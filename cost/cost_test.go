@@ -1,6 +1,7 @@
 package cost
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -77,6 +78,41 @@ func TestDec2026FrontierCatalogPricing(t *testing.T) {
 		{"openai/gpt-oss-120b", 0.33, 0.71, 0.00, 131072},
 		{"openai/gpt-oss-20b", 0.17, 0.36, 0.00, 131072},
 		{"qwen/qwen3.8-27b", 0.80, 4.00, 0.00, 131072},
+
+		// DeepSeek
+		{"deepseek-chat", 0.28, 0.42, 0.028, 128000},
+		{"deepseek-reasoner", 0.55, 2.19, 0.14, 128000},
+		{"deepseek-v3", 0.28, 0.42, 0.00, 128000},
+		{"deepseek-r1", 0.55, 2.19, 0.00, 128000},
+
+		// Perplexity
+		{"sonar", 1.00, 1.00, 0.00, 128000},
+		{"sonar-pro", 3.00, 15.00, 0.00, 200000},
+		{"sonar-reasoning-pro", 2.00, 8.00, 0.00, 128000},
+
+		// Llama 4 & Open-Weight Cloud Hosts
+		{"meta-llama/llama-4-scout-17b-16e-instruct", 0.18, 0.59, 0.00, 1000000},
+		{"llama-4-scout-17b-16e-instruct", 0.18, 0.59, 0.00, 1000000},
+		{"meta-llama/llama-4-maverick-17b-128e-instruct", 0.27, 0.85, 0.00, 1000000},
+		{"llama-4-maverick-17b-128e-instruct", 0.27, 0.85, 0.00, 1000000},
+		{"deepseek-ai/deepseek-r1-0528-maas", 0.55, 2.19, 0.00, 128000},
+
+		// Moonshot / Kimi
+		{"kimi-k2.5", 0.60, 2.50, 0.15, 256000},
+
+		// Zhipu / GLM
+		{"glm-5", 0.50, 2.00, 0.00, 128000},
+
+		// DashScope / Qwen
+		{"qwen3.8-27b", 0.40, 1.60, 0.00, 131072},
+		{"qwen-max", 1.60, 6.40, 0.00, 131072},
+
+		// Voyage AI embeddings
+		{"voyage-4", 0.06, 0.00, 0.00, 32000},
+		{"voyage-4-lite", 0.02, 0.00, 0.00, 32000},
+
+		// Jina AI embeddings
+		{"jina-embeddings-v4", 0.02, 0.00, 0.00, 32000},
 	}
 
 	for _, tc := range tokenCases {
@@ -102,6 +138,19 @@ func TestDec2026FrontierCatalogPricing(t *testing.T) {
 		require.NotNil(t, imgGemini.ImagePricing)
 		assert.InDelta(t, 0.039, imgGemini.ImagePricing.StandardPrice, 1e-9)
 
+		imgImagen4, err := GetModelPricingForProvider("vertex", "imagen-4.0-generate-001")
+		require.NoError(t, err)
+		require.NotNil(t, imgImagen4.ImagePricing)
+		assert.InDelta(t, 0.04, imgImagen4.ImagePricing.StandardPrice, 1e-9)
+
+		imgImagen4Fast, err := GetModelPricingForProvider("studio", "imagen-4.0-fast-generate-001")
+		require.NoError(t, err)
+		require.NotNil(t, imgImagen4Fast.ImagePricing)
+		assert.InDelta(t, 0.02, imgImagen4Fast.ImagePricing.StandardPrice, 1e-9)
+
+		assert.InDelta(t, 0.08, CalculateImageCost("imagen-4.0-generate-001", nil, 2), 1e-9)
+		assert.InDelta(t, 0.06, CalculateImageCost("vertex/imagen-4.0-fast-generate-001", nil, 3), 1e-9)
+
 		assert.InDelta(t, 0.012, CalculateAudioCost("openai", "gpt-4o-transcribe", 2.0, 0), 1e-9)
 		assert.InDelta(t, 0.030, CalculateAudioCost("openai", "gpt-4o-mini-tts", 0, 2000), 1e-9)
 		assert.InDelta(t, 0.020, CalculateAudioCost("google", "gemini-3.8-flash-tts", 0, 2000), 1e-9)
@@ -111,6 +160,15 @@ func TestDec2026FrontierCatalogPricing(t *testing.T) {
 		assert.InDelta(t, 2.00, CalculateRerankCost("cohere", "rerank-v4.0-pro", 1000), 1e-9)
 		assert.InDelta(t, 0.50, CalculateRerankCost("cohere", "rerank-v4.0-fast", 500), 1e-9)
 		assert.Equal(t, 0.0, CalculateRerankCost("cohere", "rerank-v4.0-pro", 0))
+
+		assert.InDelta(t, 0.05, CalculateRerankCost("voyage", "rerank-2.5", 1000), 1e-9)
+		assert.InDelta(t, 0.10, CalculateRerankCost("voyage", "voyage/rerank-2.5", 2000), 1e-9)
+		assert.InDelta(t, 0.05, CalculateRerankCost("jina", "jina-reranker-v2", 1000), 1e-9)
+		assert.InDelta(t, 0.025, CalculateRerankCost("jina", "jina/jina-reranker-v2-base-multilingual", 500), 1e-9)
+
+		assert.InDelta(t, 0.06, CalculateEmbeddingCost("voyage-4", openai.EmbeddingUsage{TotalTokens: 1_000_000}), 1e-9)
+		assert.InDelta(t, 0.02, CalculateEmbeddingCost("voyage/voyage-4-lite", openai.EmbeddingUsage{TotalTokens: 1_000_000}), 1e-9)
+		assert.InDelta(t, 0.02, CalculateEmbeddingCost("jina/jina-embeddings-v4", openai.EmbeddingUsage{TotalTokens: 1_000_000}), 1e-9)
 	})
 
 	t.Run("stale 2024/2025 models removed", func(t *testing.T) {
@@ -541,4 +599,466 @@ func TestPricingConcurrencyUnderRace(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+func TestExtendedProvidersAndOpenWeightCloudHosts(t *testing.T) {
+	t.Cleanup(resetDefaultPricing)
+	resetDefaultPricing()
+
+	openWeightProviders := []string{
+		"together",
+		"fireworks",
+		"cerebras",
+		"sambanova",
+		"deepinfra",
+		"nebius",
+		"novita",
+		"nvidia",
+		"cloudflare",
+		"modelgarden",
+	}
+
+	for _, prov := range openWeightProviders {
+		t.Run(prov, func(t *testing.T) {
+			scout, err := GetModelPricingForProvider(prov, "meta-llama/llama-4-scout-17b-16e-instruct")
+			require.NoError(t, err)
+			assert.InDelta(t, 0.18, scout.InputTokenPrice, 1e-9)
+			assert.InDelta(t, 0.59, scout.OutputTokenPrice, 1e-9)
+			assert.Equal(t, 1000000, scout.ContextWindow)
+
+			maverick, err := GetModelPricingForProvider(prov, "llama-4-maverick-17b-128e-instruct")
+			require.NoError(t, err)
+			assert.InDelta(t, 0.27, maverick.InputTokenPrice, 1e-9)
+			assert.InDelta(t, 0.85, maverick.OutputTokenPrice, 1e-9)
+			assert.Equal(t, 1000000, maverick.ContextWindow)
+
+			qwen, err := GetModelPricingForProvider(prov, "qwen/qwen3.8-27b")
+			require.NoError(t, err)
+			assert.InDelta(t, 0.40, qwen.InputTokenPrice, 1e-9)
+			assert.InDelta(t, 1.60, qwen.OutputTokenPrice, 1e-9)
+			assert.Equal(t, 131072, qwen.ContextWindow)
+
+			qwenBare, err := GetModelPricingForProvider(prov, "qwen3.8-27b")
+			require.NoError(t, err)
+			assert.InDelta(t, 0.40, qwenBare.InputTokenPrice, 1e-9)
+			assert.InDelta(t, 1.60, qwenBare.OutputTokenPrice, 1e-9)
+
+			maas, err := GetModelPricingForProvider(prov, "deepseek-ai/deepseek-r1-0528-maas")
+			require.NoError(t, err)
+			assert.InDelta(t, 0.55, maas.InputTokenPrice, 1e-9)
+			assert.InDelta(t, 2.19, maas.OutputTokenPrice, 1e-9)
+			assert.Equal(t, 128000, maas.ContextWindow)
+		})
+	}
+
+	t.Run("provider-specific qwen3.8-27b pricing distinguishes groq from dashscope and open-weight hosts", func(t *testing.T) {
+		assert.InDelta(t, 4.80, CalculateDetailedCost("groq", "qwen/qwen3.8-27b", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 4.80, CalculateDetailedCost("", "groq/qwen/qwen3.8-27b", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 2.00, CalculateDetailedCost("dashscope", "qwen3.8-27b", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 2.00, CalculateDetailedCost("", "dashscope/qwen3.8-27b", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 2.00, CalculateDetailedCost("", "together/qwen/qwen3.8-27b", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 2.00, CalculateDetailedCost("", "accounts/fireworks/models/qwen3.8-27b", 1_000_000, 0, 1_000_000, 0), 1e-9)
+	})
+
+	t.Run("deepseek and moonshot cached input discounts", func(t *testing.T) {
+		// deepseek-chat: 1M input (500k cached @ $0.028, 500k uncached @ $0.28) + 1M output ($0.42)
+		// = $0.14 + $0.014 + $0.42 = $0.574
+		assert.InDelta(t, 0.574, CalculateDetailedCost("deepseek", "deepseek-chat", 1_000_000, 500_000, 1_000_000, 0), 1e-9)
+
+		// deepseek-reasoner: 1M input (500k cached @ $0.14, 500k uncached @ $0.55) + 500k output ($1.095) + 500k reasoning ($1.095)
+		// = $0.275 + $0.07 + $2.19 = $2.535
+		assert.InDelta(t, 2.535, CalculateDetailedCost("deepseek", "deepseek-reasoner", 1_000_000, 500_000, 500_000, 500_000), 1e-9)
+
+		// kimi-k2.5: 1M input (600k cached @ $0.15, 400k uncached @ $0.60) + 1M output ($2.50)
+		// = $0.24 + $0.09 + $2.50 = $2.83
+		assert.InDelta(t, 2.83, CalculateDetailedCost("moonshot", "kimi-k2.5", 1_000_000, 600_000, 1_000_000, 0), 1e-9)
+	})
+
+	t.Run("perplexity, zhipu, and dashscope qwen-max cost calculations", func(t *testing.T) {
+		assert.InDelta(t, 2.00, CalculateDetailedCost("perplexity", "sonar", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 18.00, CalculateDetailedCost("perplexity", "sonar-pro", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 10.00, CalculateDetailedCost("perplexity", "sonar-reasoning-pro", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 2.50, CalculateDetailedCost("zhipu", "glm-5", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 8.00, CalculateDetailedCost("dashscope", "qwen-max", 1_000_000, 0, 1_000_000, 0), 1e-9)
+	})
+}
+
+func TestLocalZeroCostProvidersAndOverrides(t *testing.T) {
+	t.Cleanup(resetDefaultPricing)
+	resetDefaultPricing()
+
+	localProviders := []string{"ollama", "vllm", "lmstudio"}
+
+	for _, prov := range localProviders {
+		t.Run(prov+" returns zero cost by default", func(t *testing.T) {
+			// Known cloud model run locally: $0.00 cost, preserves context window metadata.
+			p, err := GetModelPricingForProvider(prov, "deepseek-r1")
+			require.NoError(t, err)
+			assert.Equal(t, 0.0, p.InputTokenPrice)
+			assert.Equal(t, 0.0, p.OutputTokenPrice)
+			assert.Equal(t, 0.0, p.CachedInputTokenCost)
+			assert.Equal(t, 128000, p.ContextWindow)
+			assert.Equal(t, 0.0, CalculateDetailedCost(prov, "deepseek-r1", 1_000_000, 200_000, 500_000, 100_000))
+
+			// Prefixed known model run locally (hits normalized lookup branch).
+			pNorm, err := GetModelPricingForProvider(prov, "meta-llama/llama-4-scout-17b-16e-instruct")
+			require.NoError(t, err)
+			assert.Equal(t, 0.0, pNorm.InputTokenPrice)
+			assert.Equal(t, 1000000, pNorm.ContextWindow)
+			assert.Equal(t, 0.0, CalculateDetailedCost(prov, "meta-llama/llama-4-scout-17b-16e-instruct", 1_000_000, 0, 1_000_000, 0))
+
+			// Unknown local custom model: $0.00 (NOT fallback $1/$2).
+			pCustom, err := GetModelPricingForProvider(prov, "my-local-gguf-q4")
+			require.NoError(t, err)
+			assert.Equal(t, 0.0, pCustom.InputTokenPrice)
+			assert.Equal(t, 0.0, pCustom.OutputTokenPrice)
+			assert.Equal(t, 0, pCustom.ContextWindow)
+			assert.Equal(t, 0.0, CalculateDetailedCost(prov, "my-local-gguf-q4", 1_000_000, 0, 1_000_000, 0))
+
+			// EstimateCost, audio, rerank all $0.00 for local providers.
+			est, err := EstimateCost(CostEstimateRequest{
+				Provider:              prov,
+				Model:                 "deepseek-r1",
+				EstimatedInputTokens:  1_000_000,
+				EstimatedOutputTokens: 500_000,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, 0.0, est.EstimatedCost)
+			assert.Equal(t, 0.0, CalculateAudioCost(prov, "whisper-large-v3", 5.0, 0))
+			assert.Equal(t, 0.0, CalculateRerankCost(prov, "rerank-2.5", 1000))
+
+			// Empty model still returns error.
+			_, err = GetModelPricingForProvider(prov, "")
+			assert.Error(t, err)
+		})
+	}
+
+	t.Run("prefixed local model names without explicit provider return zero cost", func(t *testing.T) {
+		assert.Equal(t, 0.0, CalculateCost("ollama/deepseek-r1", 1_000_000, 1_000_000))
+		assert.Equal(t, 0.0, CalculateCost("vllm/custom-lora-7b", 1_000_000, 1_000_000))
+		assert.Equal(t, 0.0, CalculateCost("lmstudio/qwen3.8-27b", 1_000_000, 1_000_000))
+		assert.Equal(t, 0.0, CalculateEmbeddingCost("ollama/nomic-embed-text", openai.EmbeddingUsage{TotalTokens: 1_000_000}))
+		assert.Equal(t, 0.0, CalculateImageCost("ollama/flux-local", nil, 2))
+	})
+
+	t.Run("explicit LoadPricingFile override takes precedence over zero-cost local defaults", func(t *testing.T) {
+		resetDefaultPricing()
+		structuredPath := filepath.Join(t.TempDir(), "local-override.json")
+		structured := `{
+			"providers": {
+				"vllm": {
+					"llama-4-scout-17b-16e-instruct": {
+						"input_token_price": 0.05,
+						"output_token_price": 0.10,
+						"context_window": 1000000
+					}
+				},
+				"lmstudio": {
+					"custom-gpu-model": {
+						"input_token_price": 0.02,
+						"output_token_price": 0.04
+					}
+				}
+			}
+		}`
+		require.NoError(t, os.WriteFile(structuredPath, []byte(structured), 0600))
+		require.NoError(t, LoadPricingFile(structuredPath))
+
+		// Overridden models return configured internal chargeback rates.
+		assert.InDelta(t, 0.15, CalculateDetailedCost("vllm", "llama-4-scout-17b-16e-instruct", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 0.06, CalculateDetailedCost("lmstudio", "custom-gpu-model", 1_000_000, 0, 1_000_000, 0), 1e-9)
+
+		// Non-overridden local models remain $0.00.
+		assert.Equal(t, 0.0, CalculateDetailedCost("vllm", "deepseek-r1", 1_000_000, 0, 1_000_000, 0))
+		assert.Equal(t, 0.0, CalculateDetailedCost("ollama", "llama-4-scout-17b-16e-instruct", 1_000_000, 0, 1_000_000, 0))
+
+		// Flat/LiteLLM file with ollama/ prefix overrides ollama without clobbering global deepseek-r1.
+		flatPath := filepath.Join(t.TempDir(), "ollama-litellm.json")
+		flat := `{
+			"ollama/deepseek-r1": {
+				"input_cost_per_token": 0.00000003,
+				"output_cost_per_token": 0.00000006,
+				"litellm_provider": "ollama_chat"
+			}
+		}`
+		require.NoError(t, os.WriteFile(flatPath, []byte(flat), 0600))
+		require.NoError(t, LoadPricingFile(flatPath))
+
+		assert.InDelta(t, 0.09, CalculateDetailedCost("ollama", "deepseek-r1", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 0.09, CalculateCost("ollama/deepseek-r1", 1_000_000, 1_000_000), 1e-9)
+		// Global cloud deepseek-r1 must remain untouched ($0.55 + $2.19 = $2.74).
+		assert.InDelta(t, 2.74, CalculateDetailedCost("deepseek", "deepseek-r1", 1_000_000, 0, 1_000_000, 0), 1e-9)
+	})
+}
+
+func TestNewProviderPrefixNormalization(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"vertex/gemini-4-carbon", "gemini-4-carbon"},
+		{"studio/imagen-4.0-fast-generate-001", "imagen-4.0-fast-generate-001"},
+		{"vertex/imagen-4.0-generate-001", "imagen-4.0-generate-001"},
+		{"deepseek/deepseek-chat", "deepseek-chat"},
+		{"deepseek/deepseek-reasoner", "deepseek-reasoner"},
+		{"deepseek/deepseek-v3-20260301", "deepseek-v3"},
+		{"deepseek/deepseek-r1", "deepseek-r1"},
+		{"together/meta-llama/Llama-4-Scout-17B-16E-Instruct", "llama-4-scout-17b-16e-instruct"},
+		{"together_ai/meta-llama/llama-4-maverick-17b-128e-instruct", "llama-4-maverick-17b-128e-instruct"},
+		{"fireworks/accounts/fireworks/models/llama-4-scout-17b-16e-instruct", "llama-4-scout-17b-16e-instruct"},
+		{"accounts/fireworks/models/llama-4-maverick-17b-128e-instruct", "llama-4-maverick-17b-128e-instruct"},
+		{"perplexity/sonar", "sonar"},
+		{"perplexity/sonar-20260501", "sonar"},
+		{"perplexity/sonar-pro", "sonar-pro"},
+		{"perplexity/sonar-reasoning-pro", "sonar-reasoning-pro"},
+		{"cerebras/llama-4-scout-17b-16e-instruct", "llama-4-scout-17b-16e-instruct"},
+		{"sambanova/meta-llama/llama-4-maverick-17b-128e-instruct", "llama-4-maverick-17b-128e-instruct"},
+		{"deepinfra/meta-llama/llama-4-scout-17b-16e-instruct", "llama-4-scout-17b-16e-instruct"},
+		{"nebius/deepseek-ai/deepseek-r1", "deepseek-r1"},
+		{"novita/deepseek/deepseek-v3", "deepseek-v3"},
+		{"nvidia/meta/llama-4-scout-17b-16e-instruct", "llama-4-scout-17b-16e-instruct"},
+		{"cloudflare/@cf/meta/llama-4-scout-17b-16e-instruct", "llama-4-scout-17b-16e-instruct"},
+		{"@cf/meta/llama-4-maverick-17b-128e-instruct", "llama-4-maverick-17b-128e-instruct"},
+		{"dashscope/qwen3.8-27b", "qwen/qwen3.8-27b"},
+		{"dashscope/qwen-max-2026-01-25", "qwen-max"},
+		{"moonshot/kimi-k2.5", "kimi-k2.5"},
+		{"moonshotai/kimi-k2-5", "kimi-k2.5"},
+		{"zhipu/glm-5", "glm-5"},
+		{"zhipu/glm-5-20260501", "glm-5"},
+		{"voyage/voyage-4", "voyage-4"},
+		{"voyage/voyage-4-lite", "voyage-4-lite"},
+		{"voyage/rerank-2.5", "rerank-2.5"},
+		{"jina/jina-embeddings-v4", "jina-embeddings-v4"},
+		{"jina/jina-reranker-v2", "jina-reranker-v2"},
+		{"modelgarden/meta/llama-4-scout-17b-16e-instruct-maas", "llama-4-scout-17b-16e-instruct"},
+		{"modelgarden/deepseek-ai/deepseek-r1-0528-maas", "deepseek-ai/deepseek-r1-0528-maas"},
+		{"meta/llama-4-maverick-17b-128e-instruct", "llama-4-maverick-17b-128e-instruct"},
+		{"meta-llama/llama-4-scout-17b-16e-instruct", "llama-4-scout-17b-16e-instruct"},
+		{"ollama/deepseek-r1", "deepseek-r1"},
+		{"vllm/meta-llama/llama-4-scout-17b-16e-instruct", "llama-4-scout-17b-16e-instruct"},
+		{"lmstudio/qwen-max", "qwen-max"},
+		{"qwen/qwen-max", "qwen-max"},
+		{"openrouter/deepseek/deepseek-chat", "deepseek-chat"},
+		{"custom-sonar-v2", "custom-sonar-v2"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.input, func(t *testing.T) {
+			assert.Equal(t, tc.want, normalizeModelName(tc.input))
+		})
+	}
+}
+
+func TestEdgeCasesAndFullBranchCoverage(t *testing.T) {
+	t.Cleanup(resetDefaultPricing)
+	resetDefaultPricing()
+
+	t.Run("legacy ReasoningTokenPrice and empty UpdateModelPricing", func(t *testing.T) {
+		assert.InDelta(t, 9.0, effectiveReasoningRate(ModelPricing{
+			OutputTokenPrice:    3.0,
+			ReasoningTokenPrice: 9.0,
+		}), 1e-9)
+
+		// Empty model name is a safe no-op.
+		UpdateModelPricing("", "   ", ModelPricing{InputTokenPrice: 1.0})
+
+		// Legacy ReasoningTokenPrice normalized into ReasoningTokenCost and raw != normalized stored.
+		UpdateModelPricing("", "openai/gpt-6.2-sol", ModelPricing{
+			InputTokenPrice:     2.25,
+			OutputTokenPrice:    10.0,
+			ReasoningTokenPrice: 14.0,
+		})
+		p, err := GetModelPricing("gpt-6.2-sol")
+		require.NoError(t, err)
+		assert.InDelta(t, 2.25, p.InputTokenPrice, 1e-9)
+		assert.InDelta(t, 14.0, p.ReasoningTokenCost, 1e-9)
+	})
+
+	t.Run("azure lookup branches", func(t *testing.T) {
+		resetDefaultPricing()
+		// Direct global azure-* entry accessed via provider="azure".
+		UpdateModelPricing("", "azure-gpt-5.4-mini", ModelPricing{
+			InputTokenPrice:  0.90,
+			OutputTokenPrice: 5.00,
+		})
+		p, err := GetModelPricingForProvider("azure", "gpt-5.4-mini")
+		require.NoError(t, err)
+		assert.InDelta(t, 0.90, p.InputTokenPrice, 1e-9)
+
+		// Provider-scoped azure entry accessed via dated model and azure- prefix.
+		UpdateModelPricing("azure", "gpt-5.4", ModelPricing{
+			InputTokenPrice:  3.10,
+			OutputTokenPrice: 17.0,
+		})
+		pDated, err := GetModelPricingForProvider("azure", "gpt-5.4-2026-08-01")
+		require.NoError(t, err)
+		assert.InDelta(t, 3.10, pDated.InputTokenPrice, 1e-9)
+
+		pPrefixed, err := GetModelPricingForProvider("azure", "azure-gpt-5.4")
+		require.NoError(t, err)
+		assert.InDelta(t, 3.10, pPrefixed.InputTokenPrice, 1e-9)
+	})
+
+	t.Run("negative usage clamping and unknown model fallbacks", func(t *testing.T) {
+		resetDefaultPricing()
+		assert.Equal(t, 0.0, CalculateChatCost("gpt-6.2-sol", openai.Usage{
+			PromptTokens:     0,
+			CompletionTokens: -10,
+			CompletionTokensDetails: &openai.CompletionTokensDetails{
+				ReasoningTokens: -5,
+			},
+		}))
+
+		// Unknown embedding model uses $0.10/M fallback.
+		assert.InDelta(t, 0.10, CalculateEmbeddingCost("unknown-embed-model", openai.EmbeddingUsage{TotalTokens: 1_000_000}), 1e-9)
+
+		// Unknown image model and non-image model use $0.04/image fallback.
+		assert.InDelta(t, 0.08, CalculateImageCost("unknown-image-model", nil, 2), 1e-9)
+		assert.InDelta(t, 0.04, CalculateImageCost("gpt-6.2-sol", nil, 1), 1e-9)
+
+		// HD quality and 512x512 size modifiers.
+		UpdateModelPricing("", "custom-hd-img", ModelPricing{
+			ImagePricing: &ImagePricing{
+				StandardPrice: 0.04,
+				HDPrice:       0.08,
+			},
+		})
+		hd := "HD"
+		small := "512x512"
+		tall := "1024x1792"
+		assert.InDelta(t, 0.04, CalculateImageCost("custom-hd-img", &openai.ImageGenerationRequest{Quality: &hd, Size: &small}, 1), 1e-9)
+		assert.InDelta(t, 0.16, CalculateImageCost("custom-hd-img", &openai.ImageGenerationRequest{Quality: &hd, Size: &tall}, 1), 1e-9)
+
+		// Audio and rerank return 0 for unknown or non-matching models.
+		assert.Equal(t, 0.0, CalculateAudioCost("openai", "unknown-audio", 2.0, 1000))
+		assert.Equal(t, 0.0, CalculateAudioCost("openai", "gpt-6.2-sol", 2.0, 1000))
+		assert.Equal(t, 0.0, CalculateRerankCost("cohere", "unknown-rerank", 1000))
+		assert.Equal(t, 0.0, CalculateRerankCost("cohere", "gpt-6.2-sol", 1000))
+	})
+
+	t.Run("EstimateCost error and image estimation with provider override", func(t *testing.T) {
+		resetDefaultPricing()
+		_, err := EstimateCost(CostEstimateRequest{Model: "nonexistent-model"})
+		assert.Error(t, err)
+
+		UpdateModelPricing("vertex", "imagen-4.0-generate-001", ModelPricing{
+			ImagePricing: &ImagePricing{
+				StandardPrice: 0.05,
+				HDPrice:       0.10,
+			},
+		})
+		resp, err := EstimateCost(CostEstimateRequest{
+			Provider:     "vertex",
+			Model:        "imagen-4.0-generate-001",
+			ImageCount:   2,
+			ImageSize:    "1792x1024",
+			ImageQuality: "hd",
+		})
+		require.NoError(t, err)
+		// 2 * $0.10 (HD) * 2.0 (1792x1024) = $0.40
+		assert.InDelta(t, 0.40, resp.Breakdown.ImageCost, 1e-9)
+		assert.InDelta(t, 0.40, resp.EstimatedCost, 1e-9)
+	})
+
+	t.Run("LoadPricingFile full schema and error coverage", func(t *testing.T) {
+		resetDefaultPricing()
+
+		// Opening a directory fails on read.
+		assert.Error(t, LoadPricingFile(t.TempDir()))
+
+		// Full native + LiteLLM fields (reasoning, max_tokens, rerank, image, audio, provider aliases).
+		richPath := filepath.Join(t.TempDir(), "rich.json")
+		richJSON := `{
+			"native-full": {
+				"input_token_price": 1.0,
+				"output_token_price": 2.0,
+				"reasoning_token_cost": 5.0,
+				"rerank_cost_per_1k": 0.75,
+				"image_pricing": {"standard_price": 0.03, "hd_price": 0.06},
+				"audio_pricing": {"cost_per_minute": 0.005, "cost_per_1k_chars": 0.012}
+			},
+			"legacy-reasoning": {
+				"input_token_price": 1.0,
+				"output_token_price": 2.0,
+				"reasoning_token_price": 6.0,
+				"max_tokens": 64000
+			},
+			"litellm-media": {
+				"input_cost_per_image": 0.07,
+				"input_cost_per_second": 0.0001,
+				"mode": "image_generation",
+				"litellm_provider": "bedrock_converse"
+			},
+			"together-alias": {
+				"input_cost_per_token": 0.0000002,
+				"output_cost_per_token": 0.0000005,
+				"litellm_provider": "together_ai"
+			},
+			"fireworks-alias": {
+				"input_cost_per_token": 0.0000003,
+				"output_cost_per_token": 0.0000007,
+				"litellm_provider": "fireworks_ai"
+			},
+			"models": {
+				"input_token_price": 0.1,
+				"output_token_price": 0.2
+			}
+		}`
+		require.NoError(t, os.WriteFile(richPath, []byte(richJSON), 0600))
+		require.NoError(t, LoadPricingFile(richPath))
+
+		nf, err := GetModelPricing("native-full")
+		require.NoError(t, err)
+		assert.InDelta(t, 5.0, nf.ReasoningTokenCost, 1e-9)
+		assert.InDelta(t, 0.75, nf.RerankCostPer1K, 1e-9)
+		require.NotNil(t, nf.ImagePricing)
+		assert.InDelta(t, 0.06, nf.ImagePricing.HDPrice, 1e-9)
+		require.NotNil(t, nf.AudioPricing)
+		assert.InDelta(t, 0.005, nf.AudioPricing.CostPerMinute, 1e-9)
+
+		lr, err := GetModelPricing("legacy-reasoning")
+		require.NoError(t, err)
+		assert.InDelta(t, 6.0, lr.ReasoningTokenCost, 1e-9)
+		assert.Equal(t, 64000, lr.ContextWindow)
+
+		bm, err := GetModelPricingForProvider("bedrock", "litellm-media")
+		require.NoError(t, err)
+		require.NotNil(t, bm.ImagePricing)
+		assert.InDelta(t, 0.07, bm.ImagePricing.StandardPrice, 1e-9)
+		require.NotNil(t, bm.AudioPricing)
+		assert.InDelta(t, 0.006, bm.AudioPricing.CostPerMinute, 1e-9)
+
+		ta, err := GetModelPricingForProvider("together", "together-alias")
+		require.NoError(t, err)
+		assert.InDelta(t, 0.20, ta.InputTokenPrice, 1e-9)
+
+		fa, err := GetModelPricingForProvider("fireworks", "fireworks-alias")
+		require.NoError(t, err)
+		assert.InDelta(t, 0.30, fa.InputTokenPrice, 1e-9)
+
+		// Error cases in structured and flat parsing + validation.
+		invalidFiles := []struct {
+			name    string
+			content string
+		}{
+			{"bad-models-section", `{"models": "not-an-object"}`},
+			{"invalid-model-in-models", `{"models": {"m": {"context_window": -1}}}`},
+			{"bad-providers-section", `{"providers": "not-an-object"}`},
+			{"invalid-model-in-providers", `{"providers": {"openai": {"m": {"max_output_tokens": -5}}}}`},
+			{"bad-flat-entry", `{"m": "not-an-object"}`},
+			{"neg-image-pricing", `{"m": {"image_pricing": {"standard_price": -0.01}}}`},
+			{"neg-audio-pricing", `{"m": {"audio_pricing": {"cost_per_minute": -0.01}}}`},
+		}
+		for _, tc := range invalidFiles {
+			p := filepath.Join(t.TempDir(), tc.name+".json")
+			require.NoError(t, os.WriteFile(p, []byte(tc.content), 0600))
+			assert.Error(t, LoadPricingFile(p), "expected error for %s", tc.name)
+		}
+
+		// Direct NaN/Inf validation checks.
+		assert.Error(t, validateModelPricing("nan", ModelPricing{InputTokenPrice: math.NaN()}))
+		assert.Error(t, validateModelPricing("inf", ModelPricing{OutputTokenPrice: math.Inf(1)}))
+	})
 }
