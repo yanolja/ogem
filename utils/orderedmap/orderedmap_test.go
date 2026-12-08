@@ -213,5 +213,54 @@ func TestOrderedMap(t *testing.T) {
 			err := json.Unmarshal([]byte(`{1: "a"}`), &m)
 			assert.Error(t, err)
 		})
+
+		t.Run("MarshalJSON error on unmarshalable value", func(t *testing.T) {
+			m := New()
+			m.Set("bad", make(chan int))
+			_, err := m.MarshalJSON()
+			assert.Error(t, err)
+		})
+
+		t.Run("MarshalJSON error on nested unmarshalable value", func(t *testing.T) {
+			nested := New()
+			nested.Set("bad", func() {})
+			m := New()
+			m.Set("nested", nested)
+			_, err := m.MarshalJSON()
+			assert.Error(t, err)
+		})
+
+		t.Run("Direct UnmarshalJSON error branches", func(t *testing.T) {
+			t.Run("empty input", func(t *testing.T) {
+				var m Map
+				err := m.UnmarshalJSON([]byte(""))
+				assert.Error(t, err)
+			})
+
+			t.Run("invalid token in object", func(t *testing.T) {
+				var m Map
+				err := m.UnmarshalJSON([]byte(`{1: "a"}`))
+				assert.Error(t, err)
+			})
+
+			t.Run("non-string key token from JSON array", func(t *testing.T) {
+				var m Map
+				err := m.UnmarshalJSON([]byte(`[1, 2]`))
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), "expected string key")
+			})
+
+			t.Run("invalid value decode", func(t *testing.T) {
+				var m Map
+				err := m.UnmarshalJSON([]byte(`{"a": }`))
+				assert.Error(t, err)
+			})
+
+			t.Run("missing closing brace", func(t *testing.T) {
+				var m Map
+				err := m.UnmarshalJSON([]byte(`{"a": 1`))
+				assert.Error(t, err)
+			})
+		})
 	})
 }
