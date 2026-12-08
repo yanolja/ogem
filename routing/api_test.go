@@ -14,8 +14,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 	
+	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/openai"
 )
+
+func allowRoutingGuard() auth.Guard {
+	return auth.GuardFunc(func(*http.Request) auth.Decision {
+		return auth.DecisionAllow
+	})
+}
 
 // Mock endpoint for testing
 type mockEndpoint struct {
@@ -44,7 +51,7 @@ func TestNewAPIHandler(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	router := NewRouter(nil, nil, logger)
 
-	handler := NewAPIHandler(router, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
 
 	assert.NotNil(t, handler)
 	assert.Equal(t, router, handler.router)
@@ -54,7 +61,7 @@ func TestNewAPIHandler(t *testing.T) {
 func TestAPIHandler_HandleRoutingStats(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	router := NewRouter(nil, nil, logger)
-	handler := NewAPIHandler(router, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
 
 	tests := []struct {
 		name           string
@@ -103,7 +110,7 @@ func TestAPIHandler_HandleRoutingStats(t *testing.T) {
 func TestAPIHandler_HandleEndpointMetrics(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	router := NewRouter(nil, nil, logger)
-	handler := NewAPIHandler(router, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
 
 	// Add some test metrics
 	endpoint := &EndpointStatus{
@@ -196,7 +203,7 @@ func TestAPIHandler_HandleEndpointMetrics(t *testing.T) {
 func TestAPIHandler_HandleUpdateRoutingConfig(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	router := NewRouter(nil, nil, logger)
-	handler := NewAPIHandler(router, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
 
 	tests := []struct {
 		name           string
@@ -347,7 +354,7 @@ func TestAPIHandler_HandleRoutingHealth(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := NewAPIHandler(tt.router, logger)
+			handler := NewAPIHandler(tt.router, allowRoutingGuard(), logger)
 
 			req := httptest.NewRequest(tt.method, "/v1/routing/health", nil)
 			recorder := httptest.NewRecorder()
@@ -388,7 +395,7 @@ func TestAPIHandler_HandleRoutingHealth(t *testing.T) {
 func TestAPIHandler_HandleCircuitBreakerStatus(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	router := NewRouter(nil, nil, logger)
-	handler := NewAPIHandler(router, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
 
 	// Add some test metrics with circuit breaker data
 	endpoint := &EndpointStatus{
@@ -470,7 +477,7 @@ func TestAPIHandler_HandleCircuitBreakerStatus(t *testing.T) {
 func TestAPIHandler_HandleResetCircuitBreaker(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	router := NewRouter(nil, nil, logger)
-	handler := NewAPIHandler(router, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
 
 	// Add metrics for an endpoint with failed requests
 	endpoint := &EndpointStatus{
@@ -554,7 +561,7 @@ func TestAPIHandler_HandleResetCircuitBreaker(t *testing.T) {
 func TestAPIHandler_RegisterRoutes(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	router := NewRouter(nil, nil, logger)
-	handler := NewAPIHandler(router, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
 
 	// Create some endpoint metrics for the circuit breaker tests
 	endpoint := &EndpointStatus{
@@ -657,7 +664,7 @@ func TestDummyEndpoint(t *testing.T) {
 func TestAPIHandler_EdgeCases(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	router := NewRouter(nil, nil, logger)
-	handler := NewAPIHandler(router, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
 
 	// Test with malformed JSON in config update
 	t.Run("malformed JSON config update", func(t *testing.T) {
@@ -716,7 +723,7 @@ func TestAPIHandler_EdgeCases(t *testing.T) {
 func TestAPIHandler_ConcurrentAccess(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	router := NewRouter(nil, nil, logger)
-	handler := NewAPIHandler(router, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
 
 	// Test concurrent access to different endpoints
 	done := make(chan bool, 10)
@@ -762,7 +769,7 @@ func TestAPIHandler_ConcurrentAccess(t *testing.T) {
 func TestAPIHandler_Configuration_Validation(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	router := NewRouter(nil, nil, logger)
-	handler := NewAPIHandler(router, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
 
 	tests := []struct {
 		name   string
@@ -831,4 +838,125 @@ func TestAPIHandler_Configuration_Validation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAPIHandler_FailClosedAuthorization(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(nil, nil, logger)
+
+	t.Run("nil guard denies every routing endpoint", func(t *testing.T) {
+		handler := NewAPIHandler(router, nil, logger)
+		mux := http.NewServeMux()
+		handler.RegisterRoutes(mux)
+
+		cases := []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodGet, "/v1/routing/stats", ""},
+			{http.MethodGet, "/v1/routing/health", ""},
+			{http.MethodPatch, "/v1/routing/config", `{"strategy":"cost"}`},
+			{http.MethodGet, "/v1/routing/endpoints/openai/us-east-1", ""},
+			{http.MethodGet, "/v1/routing/circuit-breakers/openai/us-east-1", ""},
+			{http.MethodPost, "/v1/routing/circuit-breakers/openai/us-east-1/reset", ""},
+		}
+		for _, tc := range cases {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusForbidden, rec.Code, "%s %s must fail closed", tc.method, tc.path)
+		}
+	})
+
+	t.Run("master key guard rejects unauthenticated and wrong key", func(t *testing.T) {
+		gate := auth.NewGate(auth.GateConfig{MasterKey: auth.NewSecret("routing-master-key")})
+		handler := NewAPIHandler(router, gate.MasterGuard(), logger)
+		mux := http.NewServeMux()
+		handler.RegisterRoutes(mux)
+
+		// Missing Authorization -> 401
+		reqNoAuth := httptest.NewRequest(http.MethodPatch, "/v1/routing/config", strings.NewReader(`{"strategy":"cost"}`))
+		recNoAuth := httptest.NewRecorder()
+		mux.ServeHTTP(recNoAuth, reqNoAuth)
+		assert.Equal(t, http.StatusUnauthorized, recNoAuth.Code)
+
+		// Wrong key -> 403
+		reqWrong := httptest.NewRequest(http.MethodPatch, "/v1/routing/config", strings.NewReader(`{"strategy":"cost"}`))
+		reqWrong.Header.Set("Authorization", "Bearer wrong")
+		recWrong := httptest.NewRecorder()
+		mux.ServeHTTP(recWrong, reqWrong)
+		assert.Equal(t, http.StatusForbidden, recWrong.Code)
+
+		// Valid master key -> 200
+		reqOK := httptest.NewRequest(http.MethodPatch, "/v1/routing/config", strings.NewReader(`{"strategy":"cost"}`))
+		reqOK.Header.Set("Authorization", "Bearer routing-master-key")
+		recOK := httptest.NewRecorder()
+		mux.ServeHTTP(recOK, reqOK)
+		assert.Equal(t, http.StatusOK, recOK.Code)
+	})
+}
+
+func TestAPIHandler_RejectsInvalidStrategyAndWeights(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(nil, nil, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
+
+	invalidBodies := []string{
+		`{"strategy":"bogus_strategy"}`,
+		`{"fallback_strategy":"not_a_strategy"}`,
+		`{"cost_weight":-0.5}`,
+		`{"endpoint_weights":{"openai/us-east-1":-1.0}}`,
+		`{"endpoint_weights":{"":1.0}}`,
+	}
+
+	for _, body := range invalidBodies {
+		req := httptest.NewRequest(http.MethodPatch, "/v1/routing/config", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.HandleUpdateRoutingConfig(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "body %s should be rejected", body)
+	}
+}
+
+func TestAPIHandler_ConcurrentConfigUpdateAndRouting(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(&RoutingConfig{
+		Strategy: StrategyWeightedRoundRobin,
+		EndpointWeights: map[string]float64{
+			"openai/us-east-1": 1.0,
+			"openai/us-west-2": 2.0,
+		},
+		CircuitBreaker: DefaultRoutingConfig().CircuitBreaker,
+	}, nil, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
+
+	endpoints := []*EndpointStatus{
+		{Endpoint: &mockEndpoint{provider: "openai", region: "us-east-1"}, Latency: 50 * time.Millisecond},
+		{Endpoint: &mockEndpoint{provider: "openai", region: "us-west-2"}, Latency: 80 * time.Millisecond},
+	}
+	chatReq := &openai.ChatCompletionRequest{Model: "gpt-4o"}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			body := `{"strategy":"weighted_round_robin","cost_weight":0.4,"latency_weight":0.6,"endpoint_weights":{"openai/us-east-1":3.0,"openai/us-west-2":1.0}}`
+			if i%2 == 1 {
+				body = `{"strategy":"performance_based","cost_weight":0.7,"latency_weight":0.3,"endpoint_weights":{"openai/us-east-1":1.0,"openai/us-west-2":5.0}}`
+			}
+			req := httptest.NewRequest(http.MethodPatch, "/v1/routing/config", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			handler.HandleUpdateRoutingConfig(rec, req)
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		ep, err := router.RouteRequest(context.Background(), endpoints, chatReq)
+		require.NoError(t, err)
+		require.NotNil(t, ep)
+		router.RecordRequestResult(ep, 25*time.Millisecond, 0.001, true, "")
+		_ = router.GetRoutingStats()
+	}
+	<-done
 }
