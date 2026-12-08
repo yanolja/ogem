@@ -2,6 +2,7 @@ package tenancy
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -9,69 +10,81 @@ import (
 
 	"github.com/gorilla/mux"
 	"go.uber.org/zap"
+
+	"github.com/yanolja/ogem/auth"
 )
+
+const maxTenantAPIBodyBytes = 1 << 20 // 1 MiB
 
 // TenantAPI provides REST API endpoints for tenant management
 type TenantAPI struct {
 	tenantManager *TenantManager
+	guard         auth.Guard
 	logger        *zap.SugaredLogger
 }
 
-// NewTenantAPI creates a new tenant API instance
-func NewTenantAPI(tenantManager *TenantManager, logger *zap.SugaredLogger) *TenantAPI {
+// NewTenantAPI creates a new tenant API instance protected by guard.
+// A nil guard fails closed (denying all requests with 403 Forbidden).
+func NewTenantAPI(tenantManager *TenantManager, guard auth.Guard, logger *zap.SugaredLogger) *TenantAPI {
+	if guard == nil {
+		guard = auth.DenyAllGuard()
+	}
 	return &TenantAPI{
 		tenantManager: tenantManager,
+		guard:         guard,
 		logger:        logger,
 	}
 }
 
-// RegisterRoutes registers all tenant API routes
+// RegisterRoutes registers all tenant API routes guarded by api.guard.
 func (api *TenantAPI) RegisterRoutes(router *mux.Router) {
 	// Statistics and analytics (most specific)
-	router.HandleFunc("/tenants/stats", api.GetTenantStats).Methods("GET")
+	router.HandleFunc("/tenants/stats", auth.Protect(api.guard, api.GetTenantStats)).Methods("GET")
 
 	// Tenant management
-	router.HandleFunc("/tenants", api.CreateTenant).Methods("POST")
-	router.HandleFunc("/tenants", api.ListTenants).Methods("GET")
+	router.HandleFunc("/tenants", auth.Protect(api.guard, api.CreateTenant)).Methods("POST")
+	router.HandleFunc("/tenants", auth.Protect(api.guard, api.ListTenants)).Methods("GET")
 
 	// Routes with tenant_id
-	router.HandleFunc("/tenants/{tenant_id}", api.GetTenant).Methods("GET")
-	router.HandleFunc("/tenants/{tenant_id}", api.UpdateTenant).Methods("PUT")
-	router.HandleFunc("/tenants/{tenant_id}", api.DeleteTenant).Methods("DELETE")
-	
+	router.HandleFunc("/tenants/{tenant_id}", auth.Protect(api.guard, api.GetTenant)).Methods("GET")
+	router.HandleFunc("/tenants/{tenant_id}", auth.Protect(api.guard, api.UpdateTenant)).Methods("PUT")
+	router.HandleFunc("/tenants/{tenant_id}", auth.Protect(api.guard, api.DeleteTenant)).Methods("DELETE")
+
 	// Tenant status management
-	router.HandleFunc("/tenants/{tenant_id}/activate", api.ActivateTenant).Methods("POST")
-	router.HandleFunc("/tenants/{tenant_id}/suspend", api.SuspendTenant).Methods("POST")
-	
+	router.HandleFunc("/tenants/{tenant_id}/activate", auth.Protect(api.guard, api.ActivateTenant)).Methods("POST")
+	router.HandleFunc("/tenants/{tenant_id}/suspend", auth.Protect(api.guard, api.SuspendTenant)).Methods("POST")
+
 	// Usage and metrics
-	router.HandleFunc("/tenants/{tenant_id}/usage", api.GetTenantUsage).Methods("GET")
-	router.HandleFunc("/tenants/{tenant_id}/limits", api.GetTenantLimits).Methods("GET")
-	router.HandleFunc("/tenants/{tenant_id}/limits", api.UpdateTenantLimits).Methods("PUT")
-	
+	router.HandleFunc("/tenants/{tenant_id}/usage", auth.Protect(api.guard, api.GetTenantUsage)).Methods("GET")
+	router.HandleFunc("/tenants/{tenant_id}/limits", auth.Protect(api.guard, api.GetTenantLimits)).Methods("GET")
+	router.HandleFunc("/tenants/{tenant_id}/limits", auth.Protect(api.guard, api.UpdateTenantLimits)).Methods("PUT")
+
 	// Tenant settings
-	router.HandleFunc("/tenants/{tenant_id}/settings", api.GetTenantSettings).Methods("GET")
-	router.HandleFunc("/tenants/{tenant_id}/settings", api.UpdateTenantSettings).Methods("PUT")
-	
+	router.HandleFunc("/tenants/{tenant_id}/settings", auth.Protect(api.guard, api.GetTenantSettings)).Methods("GET")
+	router.HandleFunc("/tenants/{tenant_id}/settings", auth.Protect(api.guard, api.UpdateTenantSettings)).Methods("PUT")
+
 	// Security settings
-	router.HandleFunc("/tenants/{tenant_id}/security", api.GetTenantSecurity).Methods("GET")
-	router.HandleFunc("/tenants/{tenant_id}/security", api.UpdateTenantSecurity).Methods("PUT")
-	
+	router.HandleFunc("/tenants/{tenant_id}/security", auth.Protect(api.guard, api.GetTenantSecurity)).Methods("GET")
+	router.HandleFunc("/tenants/{tenant_id}/security", auth.Protect(api.guard, api.UpdateTenantSecurity)).Methods("PUT")
+
 	// Subscription management
-	router.HandleFunc("/tenants/{tenant_id}/subscription", api.GetTenantSubscription).Methods("GET")
-	router.HandleFunc("/tenants/{tenant_id}/subscription", api.UpdateTenantSubscription).Methods("PUT")
-	
+	router.HandleFunc("/tenants/{tenant_id}/subscription", auth.Protect(api.guard, api.GetTenantSubscription)).Methods("GET")
+	router.HandleFunc("/tenants/{tenant_id}/subscription", auth.Protect(api.guard, api.UpdateTenantSubscription)).Methods("PUT")
+
 	// Access control
-	router.HandleFunc("/tenants/{tenant_id}/access-check", api.CheckTenantAccess).Methods("POST")
-	
+	router.HandleFunc("/tenants/{tenant_id}/access-check", auth.Protect(api.guard, api.CheckTenantAccess)).Methods("POST")
+
 	// Analytics (also has tenant_id)
-	router.HandleFunc("/tenants/{tenant_id}/analytics", api.GetTenantAnalytics).Methods("GET")
+	router.HandleFunc("/tenants/{tenant_id}/analytics", auth.Protect(api.guard, api.GetTenantAnalytics)).Methods("GET")
 }
 
 // CreateTenant handles POST /tenants
 func (api *TenantAPI) CreateTenant(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	var req CreateTenantRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+	if !api.decodeJSONBody(w, r, &req) {
 		return
 	}
 	
@@ -110,6 +123,9 @@ func (api *TenantAPI) CreateTenant(w http.ResponseWriter, r *http.Request) {
 
 // GetTenant handles GET /tenants/{tenant_id}
 func (api *TenantAPI) GetTenant(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	tenant, err := api.tenantManager.GetTenant(r.Context(), tenantID)
@@ -123,11 +139,13 @@ func (api *TenantAPI) GetTenant(w http.ResponseWriter, r *http.Request) {
 
 // UpdateTenant handles PUT /tenants/{tenant_id}
 func (api *TenantAPI) UpdateTenant(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	var req UpdateTenantRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+	if !api.decodeJSONBody(w, r, &req) {
 		return
 	}
 	
@@ -153,6 +171,9 @@ func (api *TenantAPI) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 
 // DeleteTenant handles DELETE /tenants/{tenant_id}
 func (api *TenantAPI) DeleteTenant(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	if err := api.tenantManager.DeleteTenant(r.Context(), tenantID); err != nil {
@@ -166,6 +187,9 @@ func (api *TenantAPI) DeleteTenant(w http.ResponseWriter, r *http.Request) {
 
 // ListTenants handles GET /tenants
 func (api *TenantAPI) ListTenants(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	// Parse query parameters for filtering
 	filter := &TenantFilter{}
 	
@@ -236,6 +260,9 @@ func (api *TenantAPI) ListTenants(w http.ResponseWriter, r *http.Request) {
 
 // ActivateTenant handles POST /tenants/{tenant_id}/activate
 func (api *TenantAPI) ActivateTenant(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	tenant, err := api.tenantManager.GetTenant(r.Context(), tenantID)
@@ -258,6 +285,9 @@ func (api *TenantAPI) ActivateTenant(w http.ResponseWriter, r *http.Request) {
 
 // SuspendTenant handles POST /tenants/{tenant_id}/suspend
 func (api *TenantAPI) SuspendTenant(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	tenant, err := api.tenantManager.GetTenant(r.Context(), tenantID)
@@ -280,6 +310,9 @@ func (api *TenantAPI) SuspendTenant(w http.ResponseWriter, r *http.Request) {
 
 // GetTenantUsage handles GET /tenants/{tenant_id}/usage
 func (api *TenantAPI) GetTenantUsage(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	usage, err := api.tenantManager.GetUsageMetrics(r.Context(), tenantID)
@@ -294,6 +327,9 @@ func (api *TenantAPI) GetTenantUsage(w http.ResponseWriter, r *http.Request) {
 
 // GetTenantLimits handles GET /tenants/{tenant_id}/limits
 func (api *TenantAPI) GetTenantLimits(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	tenant, err := api.tenantManager.GetTenant(r.Context(), tenantID)
@@ -307,11 +343,13 @@ func (api *TenantAPI) GetTenantLimits(w http.ResponseWriter, r *http.Request) {
 
 // UpdateTenantLimits handles PUT /tenants/{tenant_id}/limits
 func (api *TenantAPI) UpdateTenantLimits(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	var limits TenantLimits
-	if err := json.NewDecoder(r.Body).Decode(&limits); err != nil {
-		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+	if !api.decodeJSONBody(w, r, &limits) {
 		return
 	}
 	
@@ -335,6 +373,9 @@ func (api *TenantAPI) UpdateTenantLimits(w http.ResponseWriter, r *http.Request)
 
 // GetTenantSettings handles GET /tenants/{tenant_id}/settings
 func (api *TenantAPI) GetTenantSettings(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	tenant, err := api.tenantManager.GetTenant(r.Context(), tenantID)
@@ -348,11 +389,13 @@ func (api *TenantAPI) GetTenantSettings(w http.ResponseWriter, r *http.Request) 
 
 // UpdateTenantSettings handles PUT /tenants/{tenant_id}/settings
 func (api *TenantAPI) UpdateTenantSettings(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	var settings TenantSettings
-	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
-		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+	if !api.decodeJSONBody(w, r, &settings) {
 		return
 	}
 	
@@ -376,6 +419,9 @@ func (api *TenantAPI) UpdateTenantSettings(w http.ResponseWriter, r *http.Reques
 
 // GetTenantSecurity handles GET /tenants/{tenant_id}/security
 func (api *TenantAPI) GetTenantSecurity(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	tenant, err := api.tenantManager.GetTenant(r.Context(), tenantID)
@@ -389,11 +435,13 @@ func (api *TenantAPI) GetTenantSecurity(w http.ResponseWriter, r *http.Request) 
 
 // UpdateTenantSecurity handles PUT /tenants/{tenant_id}/security
 func (api *TenantAPI) UpdateTenantSecurity(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	var security TenantSecurity
-	if err := json.NewDecoder(r.Body).Decode(&security); err != nil {
-		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+	if !api.decodeJSONBody(w, r, &security) {
 		return
 	}
 	
@@ -417,6 +465,9 @@ func (api *TenantAPI) UpdateTenantSecurity(w http.ResponseWriter, r *http.Reques
 
 // GetTenantSubscription handles GET /tenants/{tenant_id}/subscription
 func (api *TenantAPI) GetTenantSubscription(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	tenant, err := api.tenantManager.GetTenant(r.Context(), tenantID)
@@ -430,11 +481,13 @@ func (api *TenantAPI) GetTenantSubscription(w http.ResponseWriter, r *http.Reque
 
 // UpdateTenantSubscription handles PUT /tenants/{tenant_id}/subscription
 func (api *TenantAPI) UpdateTenantSubscription(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	var subscription Subscription
-	if err := json.NewDecoder(r.Body).Decode(&subscription); err != nil {
-		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+	if !api.decodeJSONBody(w, r, &subscription) {
 		return
 	}
 	
@@ -458,11 +511,13 @@ func (api *TenantAPI) UpdateTenantSubscription(w http.ResponseWriter, r *http.Re
 
 // CheckTenantAccess handles POST /tenants/{tenant_id}/access-check
 func (api *TenantAPI) CheckTenantAccess(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	var req AccessCheckRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+	if !api.decodeJSONBody(w, r, &req) {
 		return
 	}
 	
@@ -478,12 +533,18 @@ func (api *TenantAPI) CheckTenantAccess(w http.ResponseWriter, r *http.Request) 
 
 // GetTenantStats handles GET /tenants/stats
 func (api *TenantAPI) GetTenantStats(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	stats := api.tenantManager.GetTenantStats()
 	api.writeJSON(w, http.StatusOK, stats)
 }
 
 // GetTenantAnalytics handles GET /tenants/{tenant_id}/analytics
 func (api *TenantAPI) GetTenantAnalytics(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	// Get tenant to verify it exists
@@ -671,6 +732,24 @@ func (api *TenantAPI) calculateUtilization(usage *UsageMetrics, limits *TenantLi
 	}
 	
 	return utilization
+}
+
+func (api *TenantAPI) decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) bool {
+	if r.Body == nil {
+		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxTenantAPIBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			api.writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body exceeds maximum allowed size")
+			return false
+		}
+		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+		return false
+	}
+	return true
 }
 
 func (api *TenantAPI) writeJSON(w http.ResponseWriter, status int, data interface{}) {

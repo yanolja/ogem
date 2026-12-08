@@ -1,10 +1,12 @@
 package config
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -241,6 +243,56 @@ func Test_fetchRemoteConfig(t *testing.T) {
 	t.Run("fails on connection refused", func(t *testing.T) {
 		_, err := fetchRemoteConfig("http://localhost:99999", "")
 		assert.Error(t, err)
+	})
+
+	t.Run("rejects oversized remote config via content-length", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(maxRemoteConfigBytes+1))
+			w.WriteHeader(http.StatusOK)
+			chunk := bytes.Repeat([]byte("a"), 64<<10)
+			remaining := maxRemoteConfigBytes + 1
+			for remaining > 0 {
+				n := len(chunk)
+				if remaining < n {
+					n = remaining
+				}
+				if _, err := w.Write(chunk[:n]); err != nil {
+					return
+				}
+				remaining -= n
+			}
+		}))
+		defer server.Close()
+
+		data, err := fetchRemoteConfig(server.URL, "")
+		assert.Nil(t, data)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds maximum allowed size")
+	})
+
+	t.Run("rejects oversized chunked remote config via limit reader", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher, ok := w.(http.Flusher)
+			w.WriteHeader(http.StatusOK)
+			if ok {
+				flusher.Flush()
+			}
+			chunk := bytes.Repeat([]byte("b"), 64<<10)
+			written := 0
+			for written <= maxRemoteConfigBytes {
+				n, err := w.Write(chunk)
+				if err != nil {
+					return
+				}
+				written += n
+			}
+		}))
+		defer server.Close()
+
+		data, err := fetchRemoteConfig(server.URL, "")
+		assert.Nil(t, data)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds maximum allowed size")
 	})
 }
 
