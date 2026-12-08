@@ -133,7 +133,7 @@ func (m *MemoryManager) SaveCache(
 	exceeding := m.cacheUsage + sizeToAdd - m.cacheMaxBytes
 	if exceeding > 0 {
 		if err := m.evictCache(exceeding); err != nil {
-			return fmt.Errorf("failed to evict cache: %v", err)
+			return fmt.Errorf("failed to evict cache: %w", err)
 		}
 	}
 

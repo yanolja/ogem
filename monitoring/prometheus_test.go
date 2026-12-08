@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -566,15 +567,15 @@ func TestGetLabelNames(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := getLabelNames(tt.labels)
-			
+
 			assert.Equal(t, len(tt.expected), len(result))
-			
+
 			// Convert to map for easier comparison (order doesn't matter)
 			expectedMap := make(map[string]bool)
 			for _, name := range tt.expected {
 				expectedMap[name] = true
 			}
-			
+
 			for _, name := range result {
 				assert.True(t, expectedMap[name], "Unexpected label name: %s", name)
 			}
@@ -659,7 +660,7 @@ func TestPrometheusMonitor_ConcurrentAccess(t *testing.T) {
 					Name:      "concurrent_test",
 					Type:      MetricTypeCounter,
 					Value:     1.0,
-					Labels:    map[string]string{"worker": string(rune(id + '0'))},
+					Labels:    map[string]string{"worker": strconv.Itoa(id)},
 					Timestamp: time.Now(),
 				}
 

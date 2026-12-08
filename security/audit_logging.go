@@ -12,15 +12,15 @@ import (
 type AuditEventType string
 
 const (
-	AuditEventRequest         AuditEventType = "request"
-	AuditEventAuthentication  AuditEventType = "authentication"
-	AuditEventAuthorization   AuditEventType = "authorization"
-	AuditEventPIIDetection    AuditEventType = "pii_detection"
-	AuditEventRateLimit       AuditEventType = "rate_limit"
-	AuditEventError           AuditEventType = "error"
-	AuditEventConfiguration   AuditEventType = "configuration"
-	AuditEventDataAccess      AuditEventType = "data_access"
-	AuditEventSecurityEvent   AuditEventType = "security_event"
+	AuditEventRequest        AuditEventType = "request"
+	AuditEventAuthentication AuditEventType = "authentication"
+	AuditEventAuthorization  AuditEventType = "authorization"
+	AuditEventPIIDetection   AuditEventType = "pii_detection"
+	AuditEventRateLimit      AuditEventType = "rate_limit"
+	AuditEventError          AuditEventType = "error"
+	AuditEventConfiguration  AuditEventType = "configuration"
+	AuditEventDataAccess     AuditEventType = "data_access"
+	AuditEventSecurityEvent  AuditEventType = "security_event"
 )
 
 // AuditSeverity represents the severity level of audit events
@@ -35,57 +35,57 @@ const (
 
 // AuditEvent represents a single audit event
 type AuditEvent struct {
-	ID            string                 `json:"id"`
-	Timestamp     time.Time              `json:"timestamp"`
-	Type          AuditEventType         `json:"type"`
-	Severity      AuditSeverity          `json:"severity"`
-	UserID        string                 `json:"user_id,omitempty"`
-	SessionID     string                 `json:"session_id,omitempty"`
-	IPAddress     string                 `json:"ip_address,omitempty"`
-	UserAgent     string                 `json:"user_agent,omitempty"`
-	Endpoint      string                 `json:"endpoint,omitempty"`
-	Method        string                 `json:"method,omitempty"`
-	StatusCode    int                    `json:"status_code,omitempty"`
-	Message       string                 `json:"message"`
-	Details       map[string]interface{} `json:"details,omitempty"`
-	RequestID     string                 `json:"request_id,omitempty"`
-	Duration      time.Duration          `json:"duration,omitempty"`
-	ErrorCode     string                 `json:"error_code,omitempty"`
-	Resource      string                 `json:"resource,omitempty"`
-	Action        string                 `json:"action,omitempty"`
-	Result        string                 `json:"result,omitempty"`
-	Metadata      map[string]string      `json:"metadata,omitempty"`
+	ID         string                 `json:"id"`
+	Timestamp  time.Time              `json:"timestamp"`
+	Type       AuditEventType         `json:"type"`
+	Severity   AuditSeverity          `json:"severity"`
+	UserID     string                 `json:"user_id,omitempty"`
+	SessionID  string                 `json:"session_id,omitempty"`
+	IPAddress  string                 `json:"ip_address,omitempty"`
+	UserAgent  string                 `json:"user_agent,omitempty"`
+	Endpoint   string                 `json:"endpoint,omitempty"`
+	Method     string                 `json:"method,omitempty"`
+	StatusCode int                    `json:"status_code,omitempty"`
+	Message    string                 `json:"message"`
+	Details    map[string]interface{} `json:"details,omitempty"`
+	RequestID  string                 `json:"request_id,omitempty"`
+	Duration   time.Duration          `json:"duration,omitempty"`
+	ErrorCode  string                 `json:"error_code,omitempty"`
+	Resource   string                 `json:"resource,omitempty"`
+	Action     string                 `json:"action,omitempty"`
+	Result     string                 `json:"result,omitempty"`
+	Metadata   map[string]string      `json:"metadata,omitempty"`
 }
 
 // AuditConfig configures audit logging behavior
 type AuditConfig struct {
 	// Enable audit logging
 	Enabled bool `yaml:"enabled"`
-	
+
 	// Log file path (optional, will use structured logging if not set)
 	LogFile string `yaml:"log_file,omitempty"`
-	
+
 	// Minimum severity level to log
 	MinSeverity AuditSeverity `yaml:"min_severity"`
-	
+
 	// Include request/response bodies (security risk!)
 	IncludeBodies bool `yaml:"include_bodies"`
-	
+
 	// Include IP addresses and user agents
 	IncludeClientInfo bool `yaml:"include_client_info"`
-	
+
 	// Specific event types to audit
 	EventTypes []AuditEventType `yaml:"event_types,omitempty"`
-	
+
 	// Buffer size for async logging
 	BufferSize int `yaml:"buffer_size"`
-	
+
 	// Flush interval for batched logging
 	FlushInterval time.Duration `yaml:"flush_interval"`
-	
+
 	// Retention period for audit logs
 	RetentionPeriod time.Duration `yaml:"retention_period"`
-	
+
 	// External audit destinations
 	Destinations []AuditDestination `yaml:"destinations,omitempty"`
 }
@@ -101,9 +101,9 @@ type AuditDestination struct {
 
 // AuditLogger handles security audit logging
 type AuditLogger struct {
-	config      *AuditConfig
-	logger      *zap.SugaredLogger
-	eventChan   chan AuditEvent
+	config       *AuditConfig
+	logger       *zap.SugaredLogger
+	eventChan    chan AuditEvent
 	destinations []AuditDestination
 }
 
@@ -267,9 +267,9 @@ func (a *AuditLogger) LogPIIDetection(ctx context.Context, detections []PIIDetec
 		Message:  fmt.Sprintf("PII detected: %d instances of types %v", len(detections), types),
 		Details: map[string]interface{}{
 			"detection_count": len(detections),
-			"pii_types":      types,
-			"masked":         masked,
-			"detections":     detections,
+			"pii_types":       types,
+			"masked":          masked,
+			"detections":      detections,
 		},
 	}
 
@@ -354,28 +354,28 @@ func (a *AuditLogger) enrichEventFromContext(ctx context.Context, event *AuditEv
 	}
 
 	// Extract request ID
-	if requestID := ctx.Value("request_id"); requestID != nil {
+	if requestID := ctx.Value(contextKeyRequestID); requestID != nil {
 		if id, ok := requestID.(string); ok {
 			event.RequestID = id
 		}
 	}
 
 	// Extract IP address
-	if ip := ctx.Value("client_ip"); ip != nil {
+	if ip := ctx.Value(contextKeyClientIP); ip != nil {
 		if ipStr, ok := ip.(string); ok {
 			event.IPAddress = ipStr
 		}
 	}
 
 	// Extract user agent
-	if ua := ctx.Value("user_agent"); ua != nil {
+	if ua := ctx.Value(contextKeyUserAgent); ua != nil {
 		if uaStr, ok := ua.(string); ok {
 			event.UserAgent = uaStr
 		}
 	}
 
 	// Extract session ID
-	if sessionID := ctx.Value("session_id"); sessionID != nil {
+	if sessionID := ctx.Value(contextKeySessionID); sessionID != nil {
 		if id, ok := sessionID.(string); ok {
 			event.SessionID = id
 		}
@@ -393,7 +393,7 @@ func (a *AuditLogger) processEvents() {
 		select {
 		case event := <-a.eventChan:
 			batch = append(batch, event)
-			
+
 			// Flush immediately for critical events
 			if event.Severity == AuditSeverityCritical {
 				a.flushBatch(batch)
@@ -424,7 +424,7 @@ func (a *AuditLogger) processEvent(event AuditEvent) {
 	// Send to external destinations
 	for _, dest := range a.destinations {
 		if err := a.sendToDestination(event, dest); err != nil {
-			a.logger.Warnw("Failed to send audit event to destination", 
+			a.logger.Warnw("Failed to send audit event to destination",
 				"destination", dest.Name, "error", err)
 		}
 	}
@@ -479,7 +479,7 @@ func (a *AuditLogger) logToStructuredLogger(event AuditEvent) {
 func (a *AuditLogger) sendToDestination(event AuditEvent, dest AuditDestination) error {
 	// This is a simplified implementation - in production you'd implement
 	// proper webhook, syslog, Elasticsearch, etc. clients
-	
+
 	switch dest.Type {
 	case "webhook":
 		return a.sendWebhook(event, dest)
@@ -493,7 +493,7 @@ func (a *AuditLogger) sendToDestination(event AuditEvent, dest AuditDestination)
 // sendWebhook sends event to webhook endpoint
 func (a *AuditLogger) sendWebhook(event AuditEvent, dest AuditDestination) error {
 	// Simplified webhook implementation
-	a.logger.Debugw("Would send audit event to webhook", 
+	a.logger.Debugw("Would send audit event to webhook",
 		"destination", dest.Name, "endpoint", dest.Endpoint, "event_id", event.ID)
 	return nil
 }
@@ -501,7 +501,7 @@ func (a *AuditLogger) sendWebhook(event AuditEvent, dest AuditDestination) error
 // writeToFile writes event to file
 func (a *AuditLogger) writeToFile(event AuditEvent, dest AuditDestination) error {
 	// Simplified file writing implementation
-	a.logger.Debugw("Would write audit event to file", 
+	a.logger.Debugw("Would write audit event to file",
 		"destination", dest.Name, "file", dest.Endpoint, "event_id", event.ID)
 	return nil
 }

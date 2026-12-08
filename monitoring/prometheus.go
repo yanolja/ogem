@@ -20,15 +20,15 @@ type PrometheusMonitor struct {
 	logger   *zap.SugaredLogger
 
 	// Standard metrics
-	requestsTotal       *prometheus.CounterVec
-	requestDuration     *prometheus.HistogramVec
-	tokensTotal         *prometheus.CounterVec
-	costTotal           *prometheus.CounterVec
-	errorsTotal         *prometheus.CounterVec
-	cacheHitsTotal      *prometheus.CounterVec
-	providerLatency     *prometheus.HistogramVec
-	activeConnections   prometheus.Gauge
-	queueSize          prometheus.Gauge
+	requestsTotal     *prometheus.CounterVec
+	requestDuration   *prometheus.HistogramVec
+	tokensTotal       *prometheus.CounterVec
+	costTotal         *prometheus.CounterVec
+	errorsTotal       *prometheus.CounterVec
+	cacheHitsTotal    *prometheus.CounterVec
+	providerLatency   *prometheus.HistogramVec
+	activeConnections prometheus.Gauge
+	queueSize         prometheus.Gauge
 
 	// Custom metrics map with mutex protection for concurrent access
 	mu            sync.RWMutex
@@ -38,19 +38,19 @@ type PrometheusMonitor struct {
 // NewPrometheusMonitor creates a new Prometheus monitor
 func NewPrometheusMonitor(config *PrometheusConfig, logger *zap.SugaredLogger) (*PrometheusMonitor, error) {
 	registry := prometheus.NewRegistry()
-	
+
 	pm := &PrometheusMonitor{
 		config:        config,
 		registry:      registry,
 		logger:        logger,
 		customMetrics: make(map[string]prometheus.Collector),
 	}
-	
+
 	// Initialize standard metrics
 	if err := pm.initializeMetrics(); err != nil {
-		return nil, fmt.Errorf("failed to initialize metrics: %v", err)
+		return nil, fmt.Errorf("failed to initialize metrics: %w", err)
 	}
-	
+
 	return pm, nil
 }
 
@@ -58,7 +58,7 @@ func NewPrometheusMonitor(config *PrometheusConfig, logger *zap.SugaredLogger) (
 func (p *PrometheusMonitor) initializeMetrics() error {
 	namespace := p.config.Namespace
 	subsystem := p.config.Subsystem
-	
+
 	// Request metrics
 	p.requestsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -69,7 +69,7 @@ func (p *PrometheusMonitor) initializeMetrics() error {
 		},
 		[]string{"provider", "model", "endpoint", "method", "status_code", "user_id", "team_id"},
 	)
-	
+
 	p.requestDuration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: namespace,
@@ -80,7 +80,7 @@ func (p *PrometheusMonitor) initializeMetrics() error {
 		},
 		[]string{"provider", "model", "endpoint", "method"},
 	)
-	
+
 	// Token metrics
 	p.tokensTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -91,7 +91,7 @@ func (p *PrometheusMonitor) initializeMetrics() error {
 		},
 		[]string{"provider", "model", "type", "user_id", "team_id"}, // type: input, output, total
 	)
-	
+
 	// Cost metrics
 	p.costTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -102,7 +102,7 @@ func (p *PrometheusMonitor) initializeMetrics() error {
 		},
 		[]string{"provider", "model", "user_id", "team_id"},
 	)
-	
+
 	// Error metrics
 	p.errorsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -113,7 +113,7 @@ func (p *PrometheusMonitor) initializeMetrics() error {
 		},
 		[]string{"provider", "model", "endpoint", "error_type"},
 	)
-	
+
 	// Cache metrics
 	p.cacheHitsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -124,7 +124,7 @@ func (p *PrometheusMonitor) initializeMetrics() error {
 		},
 		[]string{"cache_type", "hit"}, // hit: true, false
 	)
-	
+
 	// Provider latency
 	p.providerLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -136,7 +136,7 @@ func (p *PrometheusMonitor) initializeMetrics() error {
 		},
 		[]string{"provider", "model"},
 	)
-	
+
 	// System metrics
 	p.activeConnections = prometheus.NewGauge(
 		prometheus.GaugeOpts{
@@ -146,7 +146,7 @@ func (p *PrometheusMonitor) initializeMetrics() error {
 			Help:      "Number of active connections",
 		},
 	)
-	
+
 	p.queueSize = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: namespace,
@@ -155,7 +155,7 @@ func (p *PrometheusMonitor) initializeMetrics() error {
 			Help:      "Current queue size",
 		},
 	)
-	
+
 	// Register all metrics
 	collectors := []prometheus.Collector{
 		p.requestsTotal,
@@ -168,13 +168,13 @@ func (p *PrometheusMonitor) initializeMetrics() error {
 		p.activeConnections,
 		p.queueSize,
 	}
-	
+
 	for _, collector := range collectors {
 		if err := p.registry.Register(collector); err != nil {
-			return fmt.Errorf("failed to register metric: %v", err)
+			return fmt.Errorf("failed to register metric: %w", err)
 		}
 	}
-	
+
 	return nil
 }
 
@@ -231,7 +231,7 @@ func (p *PrometheusMonitor) recordCounter(metric *Metric) error {
 	)
 
 	if err := p.registry.Register(counter); err != nil {
-		return fmt.Errorf("failed to register counter %s: %v", metric.Name, err)
+		return fmt.Errorf("failed to register counter %s: %w", metric.Name, err)
 	}
 
 	p.customMetrics[metric.Name] = counter
@@ -277,7 +277,7 @@ func (p *PrometheusMonitor) recordGauge(metric *Metric) error {
 	)
 
 	if err := p.registry.Register(gauge); err != nil {
-		return fmt.Errorf("failed to register gauge %s: %v", metric.Name, err)
+		return fmt.Errorf("failed to register gauge %s: %w", metric.Name, err)
 	}
 
 	p.customMetrics[metric.Name] = gauge
@@ -324,7 +324,7 @@ func (p *PrometheusMonitor) recordHistogram(metric *Metric) error {
 	)
 
 	if err := p.registry.Register(histogram); err != nil {
-		return fmt.Errorf("failed to register histogram %s: %v", metric.Name, err)
+		return fmt.Errorf("failed to register histogram %s: %w", metric.Name, err)
 	}
 
 	p.customMetrics[metric.Name] = histogram
@@ -370,7 +370,7 @@ func (p *PrometheusMonitor) recordSummary(metric *Metric) error {
 	)
 
 	if err := p.registry.Register(summary); err != nil {
-		return fmt.Errorf("failed to register summary %s: %v", metric.Name, err)
+		return fmt.Errorf("failed to register summary %s: %w", metric.Name, err)
 	}
 
 	p.customMetrics[metric.Name] = summary
@@ -390,10 +390,10 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 		"user_id":     metrics.UserID,
 		"team_id":     metrics.TeamID,
 	}
-	
+
 	// Record request count
 	p.requestsTotal.With(labels).Inc()
-	
+
 	// Record request duration
 	durationLabels := prometheus.Labels{
 		"provider": metrics.Provider,
@@ -402,7 +402,7 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 		"method":   metrics.Method,
 	}
 	p.requestDuration.With(durationLabels).Observe(metrics.Duration.Seconds())
-	
+
 	// Record token metrics
 	tokenLabels := prometheus.Labels{
 		"provider": metrics.Provider,
@@ -410,7 +410,7 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 		"user_id":  metrics.UserID,
 		"team_id":  metrics.TeamID,
 	}
-	
+
 	if metrics.InputTokens > 0 {
 		inputLabels := make(prometheus.Labels)
 		for k, v := range tokenLabels {
@@ -419,7 +419,7 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 		inputLabels["type"] = "input"
 		p.tokensTotal.With(inputLabels).Add(float64(metrics.InputTokens))
 	}
-	
+
 	if metrics.OutputTokens > 0 {
 		outputLabels := make(prometheus.Labels)
 		for k, v := range tokenLabels {
@@ -428,7 +428,7 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 		outputLabels["type"] = "output"
 		p.tokensTotal.With(outputLabels).Add(float64(metrics.OutputTokens))
 	}
-	
+
 	if metrics.TotalTokens > 0 {
 		totalLabels := make(prometheus.Labels)
 		for k, v := range tokenLabels {
@@ -437,19 +437,19 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 		totalLabels["type"] = "total"
 		p.tokensTotal.With(totalLabels).Add(float64(metrics.TotalTokens))
 	}
-	
+
 	// Record cost
 	if metrics.Cost > 0 {
 		p.costTotal.With(tokenLabels).Add(metrics.Cost)
 	}
-	
+
 	// Record cache hit
 	cacheLabels := prometheus.Labels{
 		"cache_type": "response",
 		"hit":        strconv.FormatBool(metrics.CacheHit),
 	}
 	p.cacheHitsTotal.With(cacheLabels).Inc()
-	
+
 	// Record provider latency
 	if metrics.Provider != "" {
 		providerLabels := prometheus.Labels{
@@ -458,7 +458,7 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 		}
 		p.providerLatency.With(providerLabels).Observe(metrics.Duration.Seconds())
 	}
-	
+
 	return nil
 }
 
@@ -470,7 +470,7 @@ func (p *PrometheusMonitor) RecordError(errorMsg string, labels map[string]strin
 		"endpoint":   getLabel(labels, "endpoint"),
 		"error_type": errorMsg,
 	}
-	
+
 	p.errorsTotal.With(errorLabels).Inc()
 	return nil
 }
@@ -478,7 +478,7 @@ func (p *PrometheusMonitor) RecordError(errorMsg string, labels map[string]strin
 // StartRequest starts request tracing (no-op for Prometheus)
 func (p *PrometheusMonitor) StartRequest(ctx context.Context, operation string) (context.Context, func()) {
 	start := time.Now()
-	
+
 	return ctx, func() {
 		// Could record operation duration here if needed
 		p.logger.Debugw("Request completed", "operation", operation, "duration", time.Since(start))

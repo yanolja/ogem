@@ -23,56 +23,56 @@ const (
 type MonitoringConfig struct {
 	// Enable monitoring
 	Enabled bool `yaml:"enabled"`
-	
+
 	// Prometheus configuration
 	Prometheus *PrometheusConfig `yaml:"prometheus,omitempty"`
-	
+
 	// Datadog configuration
 	Datadog *DatadogConfig `yaml:"datadog,omitempty"`
-	
+
 	// OpenTelemetry configuration
 	OpenTelemetry *OpenTelemetryConfig `yaml:"opentelemetry,omitempty"`
-	
+
 	// Custom metrics endpoint
 	CustomEndpoint *CustomEndpointConfig `yaml:"custom_endpoint,omitempty"`
-	
+
 	// Sampling rate for traces (0.0 to 1.0)
 	TracingSampleRate float64 `yaml:"tracing_sample_rate"`
-	
+
 	// Enable detailed model performance metrics
 	DetailedMetrics bool `yaml:"detailed_metrics"`
 }
 
 // PrometheusConfig represents Prometheus configuration
 type PrometheusConfig struct {
-	Enabled    bool   `yaml:"enabled"`
-	Port       int    `yaml:"port"`
-	Path       string `yaml:"path"`
-	Namespace  string `yaml:"namespace"`
-	Subsystem  string `yaml:"subsystem"`
+	Enabled   bool   `yaml:"enabled"`
+	Port      int    `yaml:"port"`
+	Path      string `yaml:"path"`
+	Namespace string `yaml:"namespace"`
+	Subsystem string `yaml:"subsystem"`
 }
 
 // DatadogConfig represents Datadog configuration
 type DatadogConfig struct {
-	Enabled bool   `yaml:"enabled"`
-	APIKey  string `yaml:"api_key"`
-	AppKey  string `yaml:"app_key,omitempty"`
-	Site    string `yaml:"site"` // e.g., "datadoghq.com", "datadoghq.eu"
-	Service string `yaml:"service"`
-	Env     string `yaml:"env"`
-	Version string `yaml:"version"`
+	Enabled bool     `yaml:"enabled"`
+	APIKey  string   `yaml:"api_key"`
+	AppKey  string   `yaml:"app_key,omitempty"`
+	Site    string   `yaml:"site"` // e.g., "datadoghq.com", "datadoghq.eu"
+	Service string   `yaml:"service"`
+	Env     string   `yaml:"env"`
+	Version string   `yaml:"version"`
 	Tags    []string `yaml:"tags,omitempty"`
 }
 
 // OpenTelemetryConfig represents OpenTelemetry configuration
 type OpenTelemetryConfig struct {
-	Enabled      bool   `yaml:"enabled"`
-	Endpoint     string `yaml:"endpoint"`
-	ServiceName  string `yaml:"service_name"`
-	ServiceVersion string `yaml:"service_version"`
-	Environment  string `yaml:"environment"`
-	Headers      map[string]string `yaml:"headers,omitempty"`
-	Insecure     bool   `yaml:"insecure"`
+	Enabled        bool              `yaml:"enabled"`
+	Endpoint       string            `yaml:"endpoint"`
+	ServiceName    string            `yaml:"service_name"`
+	ServiceVersion string            `yaml:"service_version"`
+	Environment    string            `yaml:"environment"`
+	Headers        map[string]string `yaml:"headers,omitempty"`
+	Insecure       bool              `yaml:"insecure"`
 }
 
 // CustomEndpointConfig represents custom metrics endpoint configuration
@@ -138,48 +138,48 @@ func NewMonitoringManager(config *MonitoringConfig, logger *zap.SugaredLogger) (
 			logger: logger,
 		}, nil
 	}
-	
+
 	manager := &MonitoringManager{
 		config: config,
 		logger: logger,
 	}
-	
+
 	// Initialize Prometheus if enabled
 	if config.Prometheus != nil && config.Prometheus.Enabled {
 		prometheus, err := NewPrometheusMonitor(config.Prometheus, logger)
 		if err != nil {
-			return nil, fmt.Errorf("failed to initialize Prometheus monitor: %v", err)
+			return nil, fmt.Errorf("failed to initialize Prometheus monitor: %w", err)
 		}
 		manager.prometheus = prometheus
 	}
-	
+
 	// Initialize Datadog if enabled
 	if config.Datadog != nil && config.Datadog.Enabled {
 		datadog, err := NewDatadogMonitor(config.Datadog, logger)
 		if err != nil {
-			return nil, fmt.Errorf("failed to initialize Datadog monitor: %v", err)
+			return nil, fmt.Errorf("failed to initialize Datadog monitor: %w", err)
 		}
 		manager.datadog = datadog
 	}
-	
+
 	// Initialize OpenTelemetry if enabled
 	if config.OpenTelemetry != nil && config.OpenTelemetry.Enabled {
 		otel, err := NewOpenTelemetryMonitor(config.OpenTelemetry, logger)
 		if err != nil {
-			return nil, fmt.Errorf("failed to initialize OpenTelemetry monitor: %v", err)
+			return nil, fmt.Errorf("failed to initialize OpenTelemetry monitor: %w", err)
 		}
 		manager.otel = otel
 	}
-	
+
 	// Initialize Custom endpoint if enabled
 	if config.CustomEndpoint != nil && config.CustomEndpoint.Enabled {
 		custom, err := NewCustomMonitor(config.CustomEndpoint, logger)
 		if err != nil {
-			return nil, fmt.Errorf("failed to initialize custom monitor: %v", err)
+			return nil, fmt.Errorf("failed to initialize custom monitor: %w", err)
 		}
 		manager.custom = custom
 	}
-	
+
 	return manager, nil
 }
 
@@ -188,37 +188,37 @@ func (m *MonitoringManager) RecordMetric(metric *Metric) error {
 	if !m.config.Enabled {
 		return nil
 	}
-	
+
 	var errs []error
-	
+
 	if m.prometheus != nil {
 		if err := m.prometheus.RecordMetric(metric); err != nil {
-			errs = append(errs, fmt.Errorf("prometheus: %v", err))
+			errs = append(errs, fmt.Errorf("prometheus: %w", err))
 		}
 	}
-	
+
 	if m.datadog != nil {
 		if err := m.datadog.RecordMetric(metric); err != nil {
-			errs = append(errs, fmt.Errorf("datadog: %v", err))
+			errs = append(errs, fmt.Errorf("datadog: %w", err))
 		}
 	}
-	
+
 	if m.otel != nil {
 		if err := m.otel.RecordMetric(metric); err != nil {
-			errs = append(errs, fmt.Errorf("opentelemetry: %v", err))
+			errs = append(errs, fmt.Errorf("opentelemetry: %w", err))
 		}
 	}
-	
+
 	if m.custom != nil {
 		if err := m.custom.RecordMetric(metric); err != nil {
-			errs = append(errs, fmt.Errorf("custom: %v", err))
+			errs = append(errs, fmt.Errorf("custom: %w", err))
 		}
 	}
-	
+
 	if len(errs) > 0 {
 		return fmt.Errorf("monitoring errors: %v", errs)
 	}
-	
+
 	return nil
 }
 
@@ -227,37 +227,37 @@ func (m *MonitoringManager) RecordRequestMetrics(metrics *RequestMetrics) error 
 	if !m.config.Enabled {
 		return nil
 	}
-	
+
 	var errs []error
-	
+
 	if m.prometheus != nil {
 		if err := m.prometheus.RecordRequestMetrics(metrics); err != nil {
-			errs = append(errs, fmt.Errorf("prometheus: %v", err))
+			errs = append(errs, fmt.Errorf("prometheus: %w", err))
 		}
 	}
-	
+
 	if m.datadog != nil {
 		if err := m.datadog.RecordRequestMetrics(metrics); err != nil {
-			errs = append(errs, fmt.Errorf("datadog: %v", err))
+			errs = append(errs, fmt.Errorf("datadog: %w", err))
 		}
 	}
-	
+
 	if m.otel != nil {
 		if err := m.otel.RecordRequestMetrics(metrics); err != nil {
-			errs = append(errs, fmt.Errorf("opentelemetry: %v", err))
+			errs = append(errs, fmt.Errorf("opentelemetry: %w", err))
 		}
 	}
-	
+
 	if m.custom != nil {
 		if err := m.custom.RecordRequestMetrics(metrics); err != nil {
-			errs = append(errs, fmt.Errorf("custom: %v", err))
+			errs = append(errs, fmt.Errorf("custom: %w", err))
 		}
 	}
-	
+
 	if len(errs) > 0 {
 		return fmt.Errorf("monitoring errors: %v", errs)
 	}
-	
+
 	return nil
 }
 
@@ -266,37 +266,37 @@ func (m *MonitoringManager) RecordError(errorMsg string, labels map[string]strin
 	if !m.config.Enabled {
 		return nil
 	}
-	
+
 	var errs []error
-	
+
 	if m.prometheus != nil {
 		if err := m.prometheus.RecordError(errorMsg, labels); err != nil {
-			errs = append(errs, fmt.Errorf("prometheus: %v", err))
+			errs = append(errs, fmt.Errorf("prometheus: %w", err))
 		}
 	}
-	
+
 	if m.datadog != nil {
 		if err := m.datadog.RecordError(errorMsg, labels); err != nil {
-			errs = append(errs, fmt.Errorf("datadog: %v", err))
+			errs = append(errs, fmt.Errorf("datadog: %w", err))
 		}
 	}
-	
+
 	if m.otel != nil {
 		if err := m.otel.RecordError(errorMsg, labels); err != nil {
-			errs = append(errs, fmt.Errorf("opentelemetry: %v", err))
+			errs = append(errs, fmt.Errorf("opentelemetry: %w", err))
 		}
 	}
-	
+
 	if m.custom != nil {
 		if err := m.custom.RecordError(errorMsg, labels); err != nil {
-			errs = append(errs, fmt.Errorf("custom: %v", err))
+			errs = append(errs, fmt.Errorf("custom: %w", err))
 		}
 	}
-	
+
 	if len(errs) > 0 {
 		return fmt.Errorf("monitoring errors: %v", errs)
 	}
-	
+
 	return nil
 }
 
@@ -305,33 +305,33 @@ func (m *MonitoringManager) StartRequest(ctx context.Context, operation string) 
 	if !m.config.Enabled {
 		return ctx, func() {}
 	}
-	
+
 	var finishFuncs []func()
-	
+
 	if m.prometheus != nil {
 		newCtx, finish := m.prometheus.StartRequest(ctx, operation)
 		ctx = newCtx
 		finishFuncs = append(finishFuncs, finish)
 	}
-	
+
 	if m.datadog != nil {
 		newCtx, finish := m.datadog.StartRequest(ctx, operation)
 		ctx = newCtx
 		finishFuncs = append(finishFuncs, finish)
 	}
-	
+
 	if m.otel != nil {
 		newCtx, finish := m.otel.StartRequest(ctx, operation)
 		ctx = newCtx
 		finishFuncs = append(finishFuncs, finish)
 	}
-	
+
 	if m.custom != nil {
 		newCtx, finish := m.custom.StartRequest(ctx, operation)
 		ctx = newCtx
 		finishFuncs = append(finishFuncs, finish)
 	}
-	
+
 	return ctx, func() {
 		for _, finish := range finishFuncs {
 			finish()
@@ -347,27 +347,29 @@ func (m *MonitoringManager) Middleware() func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			
+
 			start := time.Now()
-			
+
 			// Start request tracing
 			ctx, finish := m.StartRequest(r.Context(), r.URL.Path)
 			defer finish()
-			
+
 			// Wrap response writer to capture status code
 			wrapped := &responseWriterWrapper{ResponseWriter: w, statusCode: 200}
-			
+
 			// Execute request
 			next.ServeHTTP(wrapped, r.WithContext(ctx))
-			
+
 			// Record request metrics
 			duration := time.Since(start)
-			m.RecordRequestMetrics(&RequestMetrics{
+			if err := m.RecordRequestMetrics(&RequestMetrics{
 				Endpoint:   r.URL.Path,
 				Method:     r.Method,
 				StatusCode: wrapped.statusCode,
 				Duration:   duration,
-			})
+			}); err != nil && m.logger != nil {
+				m.logger.Warnw("Failed to record request metrics", "endpoint", r.URL.Path, "error", err)
+			}
 		})
 	}
 }
@@ -388,37 +390,37 @@ func (m *MonitoringManager) Flush() error {
 	if !m.config.Enabled {
 		return nil
 	}
-	
+
 	var errs []error
-	
+
 	if m.prometheus != nil {
 		if err := m.prometheus.Flush(); err != nil {
-			errs = append(errs, fmt.Errorf("prometheus: %v", err))
+			errs = append(errs, fmt.Errorf("prometheus: %w", err))
 		}
 	}
-	
+
 	if m.datadog != nil {
 		if err := m.datadog.Flush(); err != nil {
-			errs = append(errs, fmt.Errorf("datadog: %v", err))
+			errs = append(errs, fmt.Errorf("datadog: %w", err))
 		}
 	}
-	
+
 	if m.otel != nil {
 		if err := m.otel.Flush(); err != nil {
-			errs = append(errs, fmt.Errorf("opentelemetry: %v", err))
+			errs = append(errs, fmt.Errorf("opentelemetry: %w", err))
 		}
 	}
-	
+
 	if m.custom != nil {
 		if err := m.custom.Flush(); err != nil {
-			errs = append(errs, fmt.Errorf("custom: %v", err))
+			errs = append(errs, fmt.Errorf("custom: %w", err))
 		}
 	}
-	
+
 	if len(errs) > 0 {
 		return fmt.Errorf("monitoring flush errors: %v", errs)
 	}
-	
+
 	return nil
 }
 
@@ -427,37 +429,37 @@ func (m *MonitoringManager) Close() error {
 	if !m.config.Enabled {
 		return nil
 	}
-	
+
 	var errs []error
-	
+
 	if m.prometheus != nil {
 		if err := m.prometheus.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("prometheus: %v", err))
+			errs = append(errs, fmt.Errorf("prometheus: %w", err))
 		}
 	}
-	
+
 	if m.datadog != nil {
 		if err := m.datadog.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("datadog: %v", err))
+			errs = append(errs, fmt.Errorf("datadog: %w", err))
 		}
 	}
-	
+
 	if m.otel != nil {
 		if err := m.otel.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("opentelemetry: %v", err))
+			errs = append(errs, fmt.Errorf("opentelemetry: %w", err))
 		}
 	}
-	
+
 	if m.custom != nil {
 		if err := m.custom.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("custom: %v", err))
+			errs = append(errs, fmt.Errorf("custom: %w", err))
 		}
 	}
-	
+
 	if len(errs) > 0 {
 		return fmt.Errorf("monitoring close errors: %v", errs)
 	}
-	
+
 	return nil
 }
 
@@ -499,7 +501,7 @@ func (m *MonitoringManager) RecordHealthMetrics(health *HealthMetrics) error {
 	if !m.config.Enabled {
 		return nil
 	}
-	
+
 	metrics := []*Metric{
 		{
 			Name:      "system_cpu_usage",
@@ -526,12 +528,12 @@ func (m *MonitoringManager) RecordHealthMetrics(health *HealthMetrics) error {
 			Timestamp: time.Now(),
 		},
 	}
-	
+
 	for _, metric := range metrics {
 		if err := m.RecordMetric(metric); err != nil {
 			return err
 		}
 	}
-	
+
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/metric"
@@ -15,7 +16,6 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
 	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/codes"
 	"go.uber.org/zap"
 )
 
@@ -27,7 +27,7 @@ type OpenTelemetryMonitor struct {
 	tracerProvider *sdktrace.TracerProvider
 	meter          metric.Meter
 	tracer         trace.Tracer
-	
+
 	// Standard metrics
 	requestCounter    metric.Int64Counter
 	requestDuration   metric.Float64Histogram
@@ -37,7 +37,7 @@ type OpenTelemetryMonitor struct {
 	cacheHitCounter   metric.Int64Counter
 	activeConnections metric.Int64UpDownCounter
 	queueSize         metric.Int64UpDownCounter
-	
+
 	// Custom metrics
 	customCounters   map[string]metric.Int64Counter
 	customGauges     map[string]metric.Float64UpDownCounter
@@ -49,7 +49,7 @@ func NewOpenTelemetryMonitor(config *OpenTelemetryConfig, logger *zap.SugaredLog
 	if config.Endpoint == "" {
 		return nil, fmt.Errorf("OpenTelemetry endpoint is required")
 	}
-	
+
 	otelMonitor := &OpenTelemetryMonitor{
 		config:           config,
 		logger:           logger,
@@ -57,7 +57,7 @@ func NewOpenTelemetryMonitor(config *OpenTelemetryConfig, logger *zap.SugaredLog
 		customGauges:     make(map[string]metric.Float64UpDownCounter),
 		customHistograms: make(map[string]metric.Float64Histogram),
 	}
-	
+
 	// Initialize resource
 	res, err := resource.New(context.Background(),
 		resource.WithAttributes(
@@ -67,19 +67,19 @@ func NewOpenTelemetryMonitor(config *OpenTelemetryConfig, logger *zap.SugaredLog
 		),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create resource: %v", err)
+		return nil, fmt.Errorf("failed to create resource: %w", err)
 	}
-	
+
 	// Initialize metrics
 	if err := otelMonitor.initializeMetrics(res); err != nil {
-		return nil, fmt.Errorf("failed to initialize metrics: %v", err)
+		return nil, fmt.Errorf("failed to initialize metrics: %w", err)
 	}
-	
+
 	// Initialize tracing
 	if err := otelMonitor.initializeTracing(res); err != nil {
-		return nil, fmt.Errorf("failed to initialize tracing: %v", err)
+		return nil, fmt.Errorf("failed to initialize tracing: %w", err)
 	}
-	
+
 	return otelMonitor, nil
 }
 
@@ -93,21 +93,21 @@ func (o *OpenTelemetryMonitor) initializeMetrics(res *resource.Resource) error {
 		otlpmetricgrpc.WithHeaders(o.config.Headers),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create OTLP metrics exporter: %v", err)
+		return fmt.Errorf("failed to create OTLP metrics exporter: %w", err)
 	}
-	
+
 	// Create meter provider
 	o.meterProvider = sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exporter)),
 	)
-	
+
 	// Set global meter provider
 	otel.SetMeterProvider(o.meterProvider)
-	
+
 	// Create meter
 	o.meter = o.meterProvider.Meter("ogem-proxy")
-	
+
 	// Initialize standard metrics
 	return o.createStandardMetrics()
 }
@@ -122,101 +122,101 @@ func (o *OpenTelemetryMonitor) initializeTracing(res *resource.Resource) error {
 		otlptracehttp.WithHeaders(o.config.Headers),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create OTLP trace exporter: %v", err)
+		return fmt.Errorf("failed to create OTLP trace exporter: %w", err)
 	}
-	
+
 	// Create tracer provider
 	o.tracerProvider = sdktrace.NewTracerProvider(
 		sdktrace.WithResource(res),
 		sdktrace.WithBatcher(exporter),
 		sdktrace.WithSampler(sdktrace.TraceIDRatioBased(0.1)), // 10% sampling
 	)
-	
+
 	// Set global tracer provider
 	otel.SetTracerProvider(o.tracerProvider)
-	
+
 	// Create tracer
 	o.tracer = o.tracerProvider.Tracer("ogem-proxy")
-	
+
 	return nil
 }
 
 // createStandardMetrics creates standard metrics
 func (o *OpenTelemetryMonitor) createStandardMetrics() error {
 	var err error
-	
+
 	// Request counter
 	o.requestCounter, err = o.meter.Int64Counter(
 		"ogem_requests_total",
 		metric.WithDescription("Total number of requests"),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create request counter: %v", err)
+		return fmt.Errorf("failed to create request counter: %w", err)
 	}
-	
+
 	// Request duration histogram
 	o.requestDuration, err = o.meter.Float64Histogram(
 		"ogem_request_duration_seconds",
 		metric.WithDescription("Request duration in seconds"),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create request duration histogram: %v", err)
+		return fmt.Errorf("failed to create request duration histogram: %w", err)
 	}
-	
+
 	// Token counter
 	o.tokenCounter, err = o.meter.Int64Counter(
 		"ogem_tokens_total",
 		metric.WithDescription("Total number of tokens processed"),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create token counter: %v", err)
+		return fmt.Errorf("failed to create token counter: %w", err)
 	}
-	
+
 	// Cost counter
 	o.costCounter, err = o.meter.Float64Counter(
 		"ogem_cost_total",
 		metric.WithDescription("Total cost of requests"),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create cost counter: %v", err)
+		return fmt.Errorf("failed to create cost counter: %w", err)
 	}
-	
+
 	// Error counter
 	o.errorCounter, err = o.meter.Int64Counter(
 		"ogem_errors_total",
 		metric.WithDescription("Total number of errors"),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create error counter: %v", err)
+		return fmt.Errorf("failed to create error counter: %w", err)
 	}
-	
+
 	// Cache hit counter
 	o.cacheHitCounter, err = o.meter.Int64Counter(
 		"ogem_cache_hits_total",
 		metric.WithDescription("Total number of cache hits"),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create cache hit counter: %v", err)
+		return fmt.Errorf("failed to create cache hit counter: %w", err)
 	}
-	
+
 	// Active connections gauge
 	o.activeConnections, err = o.meter.Int64UpDownCounter(
 		"ogem_active_connections",
 		metric.WithDescription("Number of active connections"),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create active connections gauge: %v", err)
+		return fmt.Errorf("failed to create active connections gauge: %w", err)
 	}
-	
+
 	// Queue size gauge
 	o.queueSize, err = o.meter.Int64UpDownCounter(
 		"ogem_queue_size",
 		metric.WithDescription("Current queue size"),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create queue size gauge: %v", err)
+		return fmt.Errorf("failed to create queue size gauge: %w", err)
 	}
-	
+
 	return nil
 }
 
@@ -224,7 +224,7 @@ func (o *OpenTelemetryMonitor) createStandardMetrics() error {
 func (o *OpenTelemetryMonitor) RecordMetric(metric *Metric) error {
 	ctx := context.Background()
 	attrs := o.convertLabelsToAttributes(metric.Labels)
-	
+
 	switch metric.Type {
 	case MetricTypeCounter:
 		return o.recordCounterMetric(ctx, metric.Name, int64(metric.Value), attrs)
@@ -247,11 +247,11 @@ func (o *OpenTelemetryMonitor) recordCounterMetric(ctx context.Context, name str
 			metric.WithDescription(fmt.Sprintf("Custom counter metric: %s", name)),
 		)
 		if err != nil {
-			return fmt.Errorf("failed to create counter %s: %v", name, err)
+			return fmt.Errorf("failed to create counter %s: %w", name, err)
 		}
 		o.customCounters[name] = counter
 	}
-	
+
 	counter.Add(ctx, value, metric.WithAttributes(attrs...))
 	return nil
 }
@@ -266,11 +266,11 @@ func (o *OpenTelemetryMonitor) recordGaugeMetric(ctx context.Context, name strin
 			metric.WithDescription(fmt.Sprintf("Custom gauge metric: %s", name)),
 		)
 		if err != nil {
-			return fmt.Errorf("failed to create gauge %s: %v", name, err)
+			return fmt.Errorf("failed to create gauge %s: %w", name, err)
 		}
 		o.customGauges[name] = gauge
 	}
-	
+
 	gauge.Add(ctx, value, metric.WithAttributes(attrs...))
 	return nil
 }
@@ -285,11 +285,11 @@ func (o *OpenTelemetryMonitor) recordHistogramMetric(ctx context.Context, name s
 			metric.WithDescription(fmt.Sprintf("Custom histogram metric: %s", name)),
 		)
 		if err != nil {
-			return fmt.Errorf("failed to create histogram %s: %v", name, err)
+			return fmt.Errorf("failed to create histogram %s: %w", name, err)
 		}
 		o.customHistograms[name] = histogram
 	}
-	
+
 	histogram.Record(ctx, value, metric.WithAttributes(attrs...))
 	return nil
 }
@@ -297,7 +297,7 @@ func (o *OpenTelemetryMonitor) recordHistogramMetric(ctx context.Context, name s
 // RecordRequestMetrics records request-specific metrics
 func (o *OpenTelemetryMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 	ctx := context.Background()
-	
+
 	attrs := []attribute.KeyValue{
 		attribute.String("provider", metrics.Provider),
 		attribute.String("model", metrics.Model),
@@ -307,57 +307,57 @@ func (o *OpenTelemetryMonitor) RecordRequestMetrics(metrics *RequestMetrics) err
 		attribute.String("user_id", metrics.UserID),
 		attribute.String("team_id", metrics.TeamID),
 	}
-	
+
 	// Record request count
 	o.requestCounter.Add(ctx, 1, metric.WithAttributes(attrs...))
-	
+
 	// Record request duration
 	o.requestDuration.Record(ctx, metrics.Duration.Seconds(), metric.WithAttributes(attrs...))
-	
+
 	// Record token metrics
 	if metrics.InputTokens > 0 {
 		tokenAttrs := append(attrs, attribute.String("token_type", "input"))
 		o.tokenCounter.Add(ctx, metrics.InputTokens, metric.WithAttributes(tokenAttrs...))
 	}
-	
+
 	if metrics.OutputTokens > 0 {
 		tokenAttrs := append(attrs, attribute.String("token_type", "output"))
 		o.tokenCounter.Add(ctx, metrics.OutputTokens, metric.WithAttributes(tokenAttrs...))
 	}
-	
+
 	if metrics.TotalTokens > 0 {
 		tokenAttrs := append(attrs, attribute.String("token_type", "total"))
 		o.tokenCounter.Add(ctx, metrics.TotalTokens, metric.WithAttributes(tokenAttrs...))
 	}
-	
+
 	// Record cost
 	if metrics.Cost > 0 {
 		o.costCounter.Add(ctx, metrics.Cost, metric.WithAttributes(attrs...))
 	}
-	
+
 	// Record cache hit
 	cacheAttrs := []attribute.KeyValue{
 		attribute.String("cache_type", "response"),
 		attribute.Bool("hit", metrics.CacheHit),
 	}
 	o.cacheHitCounter.Add(ctx, 1, metric.WithAttributes(cacheAttrs...))
-	
+
 	return nil
 }
 
 // RecordError records error metrics
 func (o *OpenTelemetryMonitor) RecordError(errorMsg string, labels map[string]string) error {
 	ctx := context.Background()
-	
+
 	attrs := []attribute.KeyValue{
 		attribute.String("error_type", errorMsg),
 	}
-	
+
 	// Add labels as attributes
 	for key, value := range labels {
 		attrs = append(attrs, attribute.String(key, value))
 	}
-	
+
 	o.errorCounter.Add(ctx, 1, metric.WithAttributes(attrs...))
 	return nil
 }
@@ -365,7 +365,7 @@ func (o *OpenTelemetryMonitor) RecordError(errorMsg string, labels map[string]st
 // StartRequest starts request tracing
 func (o *OpenTelemetryMonitor) StartRequest(ctx context.Context, operation string) (context.Context, func()) {
 	ctx, span := o.tracer.Start(ctx, operation)
-	
+
 	return ctx, func() {
 		span.End()
 	}
@@ -374,18 +374,18 @@ func (o *OpenTelemetryMonitor) StartRequest(ctx context.Context, operation strin
 // convertLabelsToAttributes converts labels map to OpenTelemetry attributes
 func (o *OpenTelemetryMonitor) convertLabelsToAttributes(labels map[string]string) []attribute.KeyValue {
 	attrs := make([]attribute.KeyValue, 0, len(labels))
-	
+
 	for key, value := range labels {
 		attrs = append(attrs, attribute.String(key, value))
 	}
-	
+
 	return attrs
 }
 
 // UpdateSystemMetrics updates system-level metrics
 func (o *OpenTelemetryMonitor) UpdateSystemMetrics(activeConns int, queueSize int) {
 	ctx := context.Background()
-	
+
 	o.activeConnections.Add(ctx, int64(activeConns))
 	o.queueSize.Add(ctx, int64(queueSize))
 }
@@ -396,7 +396,7 @@ func (o *OpenTelemetryMonitor) CreateSpan(ctx context.Context, name string, attr
 	for key, value := range attrs {
 		spanAttrs = append(spanAttrs, attribute.String(key, value))
 	}
-	
+
 	ctx, span := o.tracer.Start(ctx, name, trace.WithAttributes(spanAttrs...))
 	return ctx, span
 }
@@ -426,17 +426,17 @@ func (o *OpenTelemetryMonitor) SetSpanError(ctx context.Context, err error) {
 func (o *OpenTelemetryMonitor) Flush() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	
+
 	// Flush metrics
 	if err := o.meterProvider.ForceFlush(ctx); err != nil {
-		return fmt.Errorf("failed to flush metrics: %v", err)
+		return fmt.Errorf("failed to flush metrics: %w", err)
 	}
-	
+
 	// Flush traces
 	if err := o.tracerProvider.ForceFlush(ctx); err != nil {
-		return fmt.Errorf("failed to flush traces: %v", err)
+		return fmt.Errorf("failed to flush traces: %w", err)
 	}
-	
+
 	return nil
 }
 
@@ -444,16 +444,16 @@ func (o *OpenTelemetryMonitor) Flush() error {
 func (o *OpenTelemetryMonitor) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	
+
 	// Shutdown metrics
 	if err := o.meterProvider.Shutdown(ctx); err != nil {
-		return fmt.Errorf("failed to shutdown meter provider: %v", err)
+		return fmt.Errorf("failed to shutdown meter provider: %w", err)
 	}
-	
+
 	// Shutdown traces
 	if err := o.tracerProvider.Shutdown(ctx); err != nil {
-		return fmt.Errorf("failed to shutdown tracer provider: %v", err)
+		return fmt.Errorf("failed to shutdown tracer provider: %w", err)
 	}
-	
+
 	return nil
 }
