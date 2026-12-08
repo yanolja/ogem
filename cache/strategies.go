@@ -19,13 +19,20 @@ const maxDecompressedEntryBytes int64 = 32 << 20 // 32 MiB gzip bomb protection
 // lookupExact performs exact cache matching
 func (cm *CacheManager) lookupExact(req *CacheRequest, tenantID string) (*CacheLookupResult, error) {
 	key := cm.generateCacheKey(req, tenantID)
+	if key == "" {
+		return &CacheLookupResult{
+			Found:    false,
+			Strategy: StrategyExact,
+			Source:   "memory",
+		}, nil
+	}
 
 	cm.mutex.RLock()
 	entry, exists := cm.memoryCache[key]
-	expired := !exists || time.Now().After(entry.ExpiresAt)
+	valid := exists && entry.TenantID == tenantID && !time.Now().After(entry.ExpiresAt)
 	cm.mutex.RUnlock()
 
-	if expired {
+	if !valid {
 		return &CacheLookupResult{
 			Found:    false,
 			Strategy: StrategyExact,
@@ -75,8 +82,8 @@ func (cm *CacheManager) lookupSemantic(ctx context.Context, req *CacheRequest, t
 
 	// Search through cached entries for semantic matches
 	for _, entry := range cm.memoryCache {
-		// Skip entries from different tenants if tenant isolation is enabled
-		if cm.config.PerTenantLimits && entry.TenantID != tenantID {
+		// Enforce tenant isolation unconditionally regardless of PerTenantLimits.
+		if entry.TenantID != tenantID {
 			continue
 		}
 
@@ -90,8 +97,8 @@ func (cm *CacheManager) lookupSemantic(ctx context.Context, req *CacheRequest, t
 			continue
 		}
 
-		// Skip entries with different models (semantic matching should be model-specific)
-		if entry.Request == nil || entry.Request.Model != req.Model {
+		// Skip entries with different models or policy versions
+		if entry.Request == nil || entry.Request.Model != req.Model || entry.Request.PolicyVersion != req.PolicyVersion {
 			continue
 		}
 
@@ -151,8 +158,8 @@ func (cm *CacheManager) lookupToken(req *CacheRequest, tenantID string) (*CacheL
 	reqTokens := cm.extractTokensLocked(req, cm.config.TokenConfig)
 
 	for _, entry := range cm.memoryCache {
-		// Skip entries from different tenants if tenant isolation is enabled
-		if cm.config.PerTenantLimits && entry.TenantID != tenantID {
+		// Enforce tenant isolation unconditionally regardless of PerTenantLimits.
+		if entry.TenantID != tenantID {
 			continue
 		}
 
@@ -161,8 +168,8 @@ func (cm *CacheManager) lookupToken(req *CacheRequest, tenantID string) (*CacheL
 			continue
 		}
 
-		// Skip entries with different models
-		if entry.Request == nil || entry.Request.Model != req.Model {
+		// Skip entries with different models or policy versions
+		if entry.Request == nil || entry.Request.Model != req.Model || entry.Request.PolicyVersion != req.PolicyVersion {
 			continue
 		}
 
@@ -259,8 +266,8 @@ func (cm *CacheManager) generateEmbedding(ctx context.Context, req *CacheRequest
 				textContent.WriteString(" ")
 			} else if message.Content.Parts != nil {
 				for _, part := range message.Content.Parts {
-					if part.Content.TextContent != nil {
-						textContent.WriteString(part.Content.TextContent.Text)
+					if part.HasText() {
+						textContent.WriteString(part.GetText())
 						textContent.WriteString(" ")
 					}
 				}
@@ -335,8 +342,8 @@ func (cm *CacheManager) extractTokensLocked(req *CacheRequest, tokenCfg *TokenCo
 			} else if message.Content.Parts != nil {
 				var parts []string
 				for _, part := range message.Content.Parts {
-					if part.Content.TextContent != nil {
-						parts = append(parts, part.Content.TextContent.Text)
+					if part.HasText() {
+						parts = append(parts, part.GetText())
 					}
 				}
 				text = strings.Join(parts, " ")

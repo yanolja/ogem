@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/yanolja/ogem/openai"
 )
@@ -64,16 +65,17 @@ type AudioPricing struct {
 // ModelPricing contains token, media, rerank pricing and context window metadata for a model.
 // Token prices are expressed in USD per 1,000,000 tokens.
 type ModelPricing struct {
-	InputTokenPrice      float64       `json:"input_token_price,omitempty"`       // Price per 1M input tokens
-	OutputTokenPrice     float64       `json:"output_token_price,omitempty"`      // Price per 1M output tokens
-	CachedInputTokenCost float64       `json:"cached_input_token_cost,omitempty"` // Price per 1M cached input tokens
-	ReasoningTokenCost   float64       `json:"reasoning_token_cost,omitempty"`    // Price per 1M reasoning tokens (defaults to OutputTokenPrice if 0)
-	ReasoningTokenPrice  float64       `json:"reasoning_token_price,omitempty"`   // Legacy alias for ReasoningTokenCost
-	ContextWindow        int           `json:"context_window,omitempty"`          // Maximum input context window in tokens
-	MaxOutputTokens      int           `json:"max_output_tokens,omitempty"`       // Maximum output tokens per response
-	RerankCostPer1K      float64       `json:"rerank_cost_per_1k,omitempty"`      // Price per 1,000 rerank searches
-	ImagePricing         *ImagePricing `json:"image_pricing,omitempty"`
-	AudioPricing         *AudioPricing `json:"audio_pricing,omitempty"`
+	InputTokenPrice        float64       `json:"input_token_price,omitempty"`         // Price per 1M input tokens
+	OutputTokenPrice       float64       `json:"output_token_price,omitempty"`        // Price per 1M output tokens
+	CachedInputTokenCost   float64       `json:"cached_input_token_cost,omitempty"`   // Price per 1M cached input read tokens
+	CacheCreationTokenCost float64       `json:"cache_creation_token_cost,omitempty"` // Price per 1M cache write tokens (defaults to 1.25x InputTokenPrice when 0 and CachedInputTokenCost > 0)
+	ReasoningTokenCost     float64       `json:"reasoning_token_cost,omitempty"`      // Price per 1M reasoning tokens (defaults to OutputTokenPrice if 0)
+	ReasoningTokenPrice    float64       `json:"reasoning_token_price,omitempty"`     // Legacy alias for ReasoningTokenCost
+	ContextWindow          int           `json:"context_window,omitempty"`            // Maximum input context window in tokens
+	MaxOutputTokens        int           `json:"max_output_tokens,omitempty"`         // Maximum output tokens per response
+	RerankCostPer1K        float64       `json:"rerank_cost_per_1k,omitempty"`        // Price per 1,000 rerank searches
+	ImagePricing           *ImagePricing `json:"image_pricing,omitempty"`
+	AudioPricing           *AudioPricing `json:"audio_pricing,omitempty"`
 }
 
 func cloneModelPricing(p ModelPricing) ModelPricing {
@@ -89,17 +91,75 @@ func cloneModelPricing(p ModelPricing) ModelPricing {
 	return cp
 }
 
+// PricingCatalog is an immutable snapshot of global and provider-scoped model pricing.
+// Readers access the active catalog lock-free; reloads build a fresh snapshot and
+// publish it atomically via SwapDefaultCatalog.
+type PricingCatalog struct {
+	models    map[string]ModelPricing
+	providers map[string]map[string]ModelPricing
+}
+
+func newDefaultCatalog() *PricingCatalog {
+	return &PricingCatalog{
+		models:    defaultModelPricingCatalog(),
+		providers: defaultProviderPricingCatalog(),
+	}
+}
+
+func cloneCatalog(src *PricingCatalog) *PricingCatalog {
+	if src == nil {
+		return newDefaultCatalog()
+	}
+	models := make(map[string]ModelPricing, len(src.models))
+	for k, v := range src.models {
+		models[k] = cloneModelPricing(v)
+	}
+	providers := make(map[string]map[string]ModelPricing, len(src.providers))
+	for prov, pm := range src.providers {
+		pmCopy := make(map[string]ModelPricing, len(pm))
+		for k, v := range pm {
+			pmCopy[k] = cloneModelPricing(v)
+		}
+		providers[prov] = pmCopy
+	}
+	return &PricingCatalog{
+		models:    models,
+		providers: providers,
+	}
+}
+
+func newAtomicDefaultCatalog() *atomic.Pointer[PricingCatalog] {
+	var p atomic.Pointer[PricingCatalog]
+	p.Store(newDefaultCatalog())
+	return &p
+}
+
 var (
-	pricingMu       sync.RWMutex
-	modelPricing    = defaultModelPricingCatalog()
-	providerPricing = defaultProviderPricingCatalog()
+	defaultCatalog = newAtomicDefaultCatalog()
+	catalogWriteMu sync.Mutex
 )
 
+// SwapDefaultCatalog atomically replaces the active process-wide pricing catalog.
+// Passing nil is a safe no-op.
+func SwapDefaultCatalog(cat *PricingCatalog) {
+	if cat == nil {
+		return
+	}
+	catalogWriteMu.Lock()
+	defer catalogWriteMu.Unlock()
+	defaultCatalog.Store(cat)
+}
+
+// ResetDefaultCatalog atomically restores the built-in default pricing catalog,
+// discarding any file or runtime overrides.
+func ResetDefaultCatalog() {
+	catalogWriteMu.Lock()
+	defer catalogWriteMu.Unlock()
+	defaultCatalog.Store(newDefaultCatalog())
+}
+
 func resetDefaultPricing() {
-	pricingMu.Lock()
-	defer pricingMu.Unlock()
-	modelPricing = defaultModelPricingCatalog()
-	providerPricing = defaultProviderPricingCatalog()
+	ResetDefaultCatalog()
 }
 
 func defaultProviderPricingCatalog() map[string]map[string]ModelPricing {
@@ -632,6 +692,16 @@ func effectiveCachedInputRate(pricing ModelPricing) float64 {
 	return pricing.InputTokenPrice
 }
 
+func effectiveCacheCreationRate(pricing ModelPricing) float64 {
+	if pricing.CacheCreationTokenCost > 0 {
+		return pricing.CacheCreationTokenCost
+	}
+	if pricing.CachedInputTokenCost > 0 {
+		return pricing.InputTokenPrice * 1.25
+	}
+	return pricing.InputTokenPrice
+}
+
 var providerPrefixMappings = []struct {
 	prefix   string
 	provider string
@@ -686,6 +756,10 @@ func inferProviderFromModel(raw string) string {
 }
 
 func lookupPricing(provider, model string) (ModelPricing, bool) {
+	return defaultCatalog.Load().lookup(provider, model)
+}
+
+func (c *PricingCatalog) lookup(provider, model string) (ModelPricing, bool) {
 	prov := strings.ToLower(strings.TrimSpace(provider))
 	raw := strings.ToLower(strings.TrimSpace(model))
 	if raw == "" {
@@ -696,11 +770,8 @@ func lookupPricing(provider, model string) (ModelPricing, bool) {
 	}
 	normalized := normalizeModelName(raw)
 
-	pricingMu.RLock()
-	defer pricingMu.RUnlock()
-
 	if prov != "" {
-		if pm, ok := providerPricing[prov]; ok {
+		if pm, ok := c.providers[prov]; ok {
 			if p, exists := pm[raw]; exists {
 				return cloneModelPricing(p), true
 			}
@@ -716,37 +787,37 @@ func lookupPricing(provider, model string) (ModelPricing, bool) {
 		}
 		if isLocalZeroCostProvider(prov) {
 			var local ModelPricing
-			if base, exists := modelPricing[raw]; exists {
+			if base, exists := c.models[raw]; exists {
 				local.ContextWindow = base.ContextWindow
 				local.MaxOutputTokens = base.MaxOutputTokens
-			} else if base, exists := modelPricing[normalized]; exists {
+			} else if base, exists := c.models[normalized]; exists {
 				local.ContextWindow = base.ContextWindow
 				local.MaxOutputTokens = base.MaxOutputTokens
 			}
 			return local, true
 		}
 		if prov == "azure" && !strings.HasPrefix(normalized, "azure-") {
-			if p, exists := modelPricing["azure-"+normalized]; exists {
+			if p, exists := c.models["azure-"+normalized]; exists {
 				return cloneModelPricing(p), true
 			}
 		}
 	}
 
-	if p, exists := modelPricing[raw]; exists {
+	if p, exists := c.models[raw]; exists {
 		return cloneModelPricing(p), true
 	}
-	if p, exists := modelPricing[normalized]; exists {
+	if p, exists := c.models[normalized]; exists {
 		return cloneModelPricing(p), true
 	}
 
 	if strings.HasPrefix(normalized, "azure-") {
 		base := strings.TrimPrefix(normalized, "azure-")
-		if pm, ok := providerPricing["azure"]; ok {
+		if pm, ok := c.providers["azure"]; ok {
 			if p, exists := pm[base]; exists {
 				return cloneModelPricing(p), true
 			}
 		}
-		if p, exists := modelPricing[base]; exists {
+		if p, exists := c.models[base]; exists {
 			return cloneModelPricing(p), true
 		}
 	}
@@ -755,27 +826,36 @@ func lookupPricing(provider, model string) (ModelPricing, bool) {
 }
 
 // UpdateModelPricing updates or inserts pricing metadata for a model, optionally scoped to a provider.
-// It is safe for concurrent use with all cost calculation functions.
+// It uses copy-on-write on the immutable catalog and is safe for concurrent use with all readers.
 func UpdateModelPricing(provider, model string, pricing ModelPricing) {
-	pricingMu.Lock()
-	defer pricingMu.Unlock()
-	applyPricingUpdateLocked(provider, model, pricing)
+	catalogWriteMu.Lock()
+	defer catalogWriteMu.Unlock()
+	next := cloneCatalog(defaultCatalog.Load())
+	next.applyUpdate(provider, model, pricing)
+	defaultCatalog.Store(next)
 }
 
-// CalculateDetailedCost calculates the USD cost for a request taking into account
-// cached input token discounts and reasoning token rates.
-// cachedInputTokens is clamped to [0, inputTokens] so non-cached tokens pay the full input rate
-// and cached tokens pay CachedInputTokenCost (falling back to InputTokenPrice if unset).
-// reasoningTokens pay ReasoningTokenCost (defaulting to OutputTokenPrice if 0).
-func CalculateDetailedCost(provider, model string, inputTokens, cachedInputTokens, outputTokens, reasoningTokens int) float64 {
+// CalculateDetailedCostWithCache calculates the USD cost for a request taking into account
+// prompt cache read discounts, cache creation (write) surcharges, and reasoning token rates.
+// cachedReadTokens and cacheCreationTokens are clamped so cachedReadTokens + cacheCreationTokens <= inputTokens.
+func CalculateDetailedCostWithCache(
+	provider, model string,
+	inputTokens, cachedReadTokens, cacheCreationTokens, outputTokens, reasoningTokens int,
+) float64 {
 	if inputTokens < 0 {
 		inputTokens = 0
 	}
-	if cachedInputTokens < 0 {
-		cachedInputTokens = 0
+	if cachedReadTokens < 0 {
+		cachedReadTokens = 0
 	}
-	if cachedInputTokens > inputTokens {
-		cachedInputTokens = inputTokens
+	if cacheCreationTokens < 0 {
+		cacheCreationTokens = 0
+	}
+	if cachedReadTokens > inputTokens {
+		cachedReadTokens = inputTokens
+	}
+	if remaining := inputTokens - cachedReadTokens; cacheCreationTokens > remaining {
+		cacheCreationTokens = remaining
 	}
 	if outputTokens < 0 {
 		outputTokens = 0
@@ -789,13 +869,23 @@ func CalculateDetailedCost(provider, model string, inputTokens, cachedInputToken
 		pricing = defaultFallbackChatPricing()
 	}
 
-	uncachedInputTokens := inputTokens - cachedInputTokens
+	uncachedInputTokens := inputTokens - cachedReadTokens - cacheCreationTokens
 	inputCost := float64(uncachedInputTokens) * pricing.InputTokenPrice / tokensPerMillion
-	cachedCost := float64(cachedInputTokens) * effectiveCachedInputRate(pricing) / tokensPerMillion
+	cachedReadCost := float64(cachedReadTokens) * effectiveCachedInputRate(pricing) / tokensPerMillion
+	cacheCreationCost := float64(cacheCreationTokens) * effectiveCacheCreationRate(pricing) / tokensPerMillion
 	outputCost := float64(outputTokens) * pricing.OutputTokenPrice / tokensPerMillion
 	reasoningCost := float64(reasoningTokens) * effectiveReasoningRate(pricing) / tokensPerMillion
 
-	return inputCost + cachedCost + outputCost + reasoningCost
+	return inputCost + cachedReadCost + cacheCreationCost + outputCost + reasoningCost
+}
+
+// CalculateDetailedCost calculates the USD cost for a request taking into account
+// cached input token discounts and reasoning token rates.
+// cachedInputTokens is clamped to [0, inputTokens] so non-cached tokens pay the full input rate
+// and cached tokens pay CachedInputTokenCost (falling back to InputTokenPrice if unset).
+// reasoningTokens pay ReasoningTokenCost (defaulting to OutputTokenPrice if 0).
+func CalculateDetailedCost(provider, model string, inputTokens, cachedInputTokens, outputTokens, reasoningTokens int) float64 {
+	return CalculateDetailedCostWithCache(provider, model, inputTokens, cachedInputTokens, 0, outputTokens, reasoningTokens)
 }
 
 // CalculateCost calculates the USD cost for a model given total input and output token counts.
@@ -803,8 +893,9 @@ func CalculateCost(model string, inputTokens, outputTokens int) float64 {
 	return CalculateDetailedCost("", model, inputTokens, 0, outputTokens, 0)
 }
 
-// CalculateChatCost calculates the USD cost for a chat completion request.
-func CalculateChatCost(model string, usage openai.Usage) float64 {
+// CalculateChatCostForProvider calculates the USD cost for a chat completion request
+// using provider-scoped pricing overrides when available.
+func CalculateChatCostForProvider(provider, model string, usage openai.Usage) float64 {
 	promptTokens := int(usage.PromptTokens)
 	cachedTokens := 0
 	if usage.PromptTokensDetails != nil {
@@ -829,21 +920,32 @@ func CalculateChatCost(model string, usage openai.Usage) float64 {
 		outputTokens = completionTokens - reasoningTokens
 	}
 
-	return CalculateDetailedCost("", model, promptTokens, cachedTokens, outputTokens, reasoningTokens)
+	return CalculateDetailedCost(provider, model, promptTokens, cachedTokens, outputTokens, reasoningTokens)
 }
 
-// CalculateEmbeddingCost calculates the USD cost for an embedding request.
-func CalculateEmbeddingCost(model string, usage openai.EmbeddingUsage) float64 {
+// CalculateChatCost calculates the USD cost for a chat completion request.
+func CalculateChatCost(model string, usage openai.Usage) float64 {
+	return CalculateChatCostForProvider("", model, usage)
+}
+
+// CalculateEmbeddingCostForProvider calculates the USD cost for an embedding request
+// using provider-scoped pricing overrides (including zero-cost local providers).
+func CalculateEmbeddingCostForProvider(provider, model string, usage openai.EmbeddingUsage) float64 {
 	if usage.TotalTokens <= 0 {
 		return 0
 	}
-	pricing, exists := lookupPricing("", model)
+	pricing, exists := lookupPricing(provider, model)
 	if !exists {
 		pricing = ModelPricing{
 			InputTokenPrice: 0.1, // Default $0.10 per 1M tokens
 		}
 	}
 	return float64(usage.TotalTokens) * pricing.InputTokenPrice / tokensPerMillion
+}
+
+// CalculateEmbeddingCost calculates the USD cost for an embedding request.
+func CalculateEmbeddingCost(model string, usage openai.EmbeddingUsage) float64 {
+	return CalculateEmbeddingCostForProvider("", model, usage)
 }
 
 // CalculateImageCost calculates the USD cost for image generation.
@@ -1263,32 +1365,34 @@ func normalizeBaseModelName(lower string) string {
 // or a LiteLLM model_prices_and_context_window.json entry (USD per single token/unit).
 type pricingFileEntry struct {
 	// Ogem native fields (USD per 1M tokens)
-	InputTokenPrice      *float64      `json:"input_token_price"`
-	OutputTokenPrice     *float64      `json:"output_token_price"`
-	CachedInputTokenCost *float64      `json:"cached_input_token_cost"`
-	ReasoningTokenCost   *float64      `json:"reasoning_token_cost"`
-	ReasoningTokenPrice  *float64      `json:"reasoning_token_price"`
-	ContextWindow        *int          `json:"context_window"`
-	MaxOutputTokens      *int          `json:"max_output_tokens"`
-	RerankCostPer1K      *float64      `json:"rerank_cost_per_1k"`
-	ImagePricing         *ImagePricing `json:"image_pricing"`
-	AudioPricing         *AudioPricing `json:"audio_pricing"`
-	Provider             string        `json:"provider"`
+	InputTokenPrice        *float64      `json:"input_token_price"`
+	OutputTokenPrice       *float64      `json:"output_token_price"`
+	CachedInputTokenCost   *float64      `json:"cached_input_token_cost"`
+	CacheCreationTokenCost *float64      `json:"cache_creation_token_cost"`
+	ReasoningTokenCost     *float64      `json:"reasoning_token_cost"`
+	ReasoningTokenPrice    *float64      `json:"reasoning_token_price"`
+	ContextWindow          *int          `json:"context_window"`
+	MaxOutputTokens        *int          `json:"max_output_tokens"`
+	RerankCostPer1K        *float64      `json:"rerank_cost_per_1k"`
+	ImagePricing           *ImagePricing `json:"image_pricing"`
+	AudioPricing           *AudioPricing `json:"audio_pricing"`
+	Provider               string        `json:"provider"`
 
 	// LiteLLM model_prices_and_context_window.json subset (USD per token/unit)
-	LiteLLMProvider           string   `json:"litellm_provider"`
-	Mode                      string   `json:"mode"`
-	InputCostPerToken         *float64 `json:"input_cost_per_token"`
-	OutputCostPerToken        *float64 `json:"output_cost_per_token"`
-	CacheReadInputTokenCost   *float64 `json:"cache_read_input_token_cost"`
-	OutputCostPerReasoningTok *float64 `json:"output_cost_per_reasoning_token"`
-	MaxInputTokens            *int     `json:"max_input_tokens"`
-	MaxTokens                 *int     `json:"max_tokens"`
-	OutputCostPerImage        *float64 `json:"output_cost_per_image"`
-	InputCostPerImage         *float64 `json:"input_cost_per_image"`
-	InputCostPerSecond        *float64 `json:"input_cost_per_second"`
-	InputCostPerCharacter     *float64 `json:"input_cost_per_character"`
-	InputCostPerQuery         *float64 `json:"input_cost_per_query"`
+	LiteLLMProvider             string   `json:"litellm_provider"`
+	Mode                        string   `json:"mode"`
+	InputCostPerToken           *float64 `json:"input_cost_per_token"`
+	OutputCostPerToken          *float64 `json:"output_cost_per_token"`
+	CacheReadInputTokenCost     *float64 `json:"cache_read_input_token_cost"`
+	CacheCreationInputTokenCost *float64 `json:"cache_creation_input_token_cost"`
+	OutputCostPerReasoningTok   *float64 `json:"output_cost_per_reasoning_token"`
+	MaxInputTokens              *int     `json:"max_input_tokens"`
+	MaxTokens                   *int     `json:"max_tokens"`
+	OutputCostPerImage          *float64 `json:"output_cost_per_image"`
+	InputCostPerImage           *float64 `json:"input_cost_per_image"`
+	InputCostPerSecond          *float64 `json:"input_cost_per_second"`
+	InputCostPerCharacter       *float64 `json:"input_cost_per_character"`
+	InputCostPerQuery           *float64 `json:"input_cost_per_query"`
 }
 
 func (e pricingFileEntry) toModelPricing(modelName string) (ModelPricing, error) {
@@ -1310,6 +1414,12 @@ func (e pricingFileEntry) toModelPricing(modelName string) (ModelPricing, error)
 		p.CachedInputTokenCost = *e.CachedInputTokenCost
 	} else if e.CacheReadInputTokenCost != nil {
 		p.CachedInputTokenCost = *e.CacheReadInputTokenCost * tokensPerMillion
+	}
+
+	if e.CacheCreationTokenCost != nil {
+		p.CacheCreationTokenCost = *e.CacheCreationTokenCost
+	} else if e.CacheCreationInputTokenCost != nil {
+		p.CacheCreationTokenCost = *e.CacheCreationInputTokenCost * tokensPerMillion
 	}
 
 	switch {
@@ -1380,6 +1490,7 @@ func validateModelPricing(modelName string, p ModelPricing) error {
 		{"input_token_price", p.InputTokenPrice},
 		{"output_token_price", p.OutputTokenPrice},
 		{"cached_input_token_cost", p.CachedInputTokenCost},
+		{"cache_creation_token_cost", p.CacheCreationTokenCost},
 		{"reasoning_token_cost", p.ReasoningTokenCost},
 		{"reasoning_token_price", p.ReasoningTokenPrice},
 		{"rerank_cost_per_1k", p.RerankCostPer1K},
@@ -1413,47 +1524,57 @@ type pricingUpdate struct {
 	pricing  ModelPricing
 }
 
-// LoadPricingFile loads and merges model pricing overrides from a JSON file.
-// It supports both ogem's native pricing JSON schema (flat map or structured
-// {"models": ..., "providers": ...}) and LiteLLM's model_prices_and_context_window.json format.
-// Parsing and validation complete before mutating the active catalog (fail-closed).
-func LoadPricingFile(path string) error {
+// BuildCatalogFromFile builds a fresh immutable PricingCatalog from built-in defaults
+// overlaid with overrides from path. Parsing and validation complete before returning,
+// and the active global catalog is never mutated.
+func BuildCatalogFromFile(path string) (*PricingCatalog, error) {
 	cleaned := filepath.Clean(strings.TrimSpace(path))
 	if cleaned == "" || cleaned == "." {
-		return fmt.Errorf("pricing file path must not be empty")
+		return nil, fmt.Errorf("pricing file path must not be empty")
 	}
 
 	// #nosec G304 -- path is an operator-configured pricing catalog file
 	f, err := os.Open(cleaned)
 	if err != nil {
-		return fmt.Errorf("failed to open pricing file %q: %w", cleaned, err)
+		return nil, fmt.Errorf("failed to open pricing file %q: %w", cleaned, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxPricingFileBytes+1))
 	if err != nil {
-		return fmt.Errorf("failed to read pricing file %q: %w", cleaned, err)
+		return nil, fmt.Errorf("failed to read pricing file %q: %w", cleaned, err)
 	}
 	if int64(len(data)) > maxPricingFileBytes {
-		return fmt.Errorf("pricing file %q exceeds maximum allowed size of %d bytes", cleaned, maxPricingFileBytes)
+		return nil, fmt.Errorf("pricing file %q exceeds maximum allowed size of %d bytes", cleaned, maxPricingFileBytes)
 	}
 
 	var topLevel map[string]json.RawMessage
 	if err := json.Unmarshal(data, &topLevel); err != nil {
-		return fmt.Errorf("failed to parse pricing JSON %q: %w", cleaned, err)
+		return nil, fmt.Errorf("failed to parse pricing JSON %q: %w", cleaned, err)
 	}
 
 	updates, err := parsePricingUpdates(topLevel)
 	if err != nil {
-		return fmt.Errorf("invalid pricing file %q: %w", cleaned, err)
+		return nil, fmt.Errorf("invalid pricing file %q: %w", cleaned, err)
 	}
 
-	pricingMu.Lock()
-	defer pricingMu.Unlock()
-
+	cat := newDefaultCatalog()
 	for _, u := range updates {
-		applyPricingUpdateLocked(u.provider, u.model, u.pricing)
+		cat.applyUpdate(u.provider, u.model, u.pricing)
 	}
+	return cat, nil
+}
+
+// LoadPricingFile rebuilds the active pricing catalog atomically from built-in defaults
+// plus overrides from path. It supports both ogem's native pricing JSON schema (flat map
+// or structured {"models": ..., "providers": ...}) and LiteLLM's model_prices_and_context_window.json format.
+// A failed reload never mutates live pricing, and removing an override reverts to built-in pricing.
+func LoadPricingFile(path string) error {
+	cat, err := BuildCatalogFromFile(path)
+	if err != nil {
+		return err
+	}
+	SwapDefaultCatalog(cat)
 	return nil
 }
 
@@ -1577,7 +1698,7 @@ func parsePricingUpdates(topLevel map[string]json.RawMessage) ([]pricingUpdate, 
 	return updates, nil
 }
 
-func applyPricingUpdateLocked(provider, model string, pricing ModelPricing) {
+func (c *PricingCatalog) applyUpdate(provider, model string, pricing ModelPricing) {
 	prov := strings.ToLower(strings.TrimSpace(provider))
 	raw := strings.ToLower(strings.TrimSpace(model))
 	if raw == "" {
@@ -1590,23 +1711,23 @@ func applyPricingUpdateLocked(provider, model string, pricing ModelPricing) {
 	}
 
 	if prov != "" {
-		if providerPricing[prov] == nil {
-			providerPricing[prov] = make(map[string]ModelPricing)
+		if c.providers[prov] == nil {
+			c.providers[prov] = make(map[string]ModelPricing)
 		}
 		key := normalized
 		if prov == "azure" {
 			key = strings.TrimPrefix(normalized, "azure-")
 		}
-		providerPricing[prov][key] = cp
+		c.providers[prov][key] = cp
 		if raw != key {
-			providerPricing[prov][raw] = cloneModelPricing(cp)
+			c.providers[prov][raw] = cloneModelPricing(cp)
 		}
 		return
 	}
 
-	modelPricing[normalized] = cp
+	c.models[normalized] = cp
 	if raw != normalized {
-		modelPricing[raw] = cloneModelPricing(cp)
+		c.models[raw] = cloneModelPricing(cp)
 	}
 }
 

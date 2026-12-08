@@ -748,3 +748,115 @@ func TestPrometheusMonitor_PathNormalizationAndCardinalityCap(t *testing.T) {
 		assert.True(t, sawOverflow, "excess high-cardinality label values must collapse into _other")
 	})
 }
+
+func TestPrometheusMonitor_IncludeUserLabelDefaultAggregate(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+
+	t.Run("default omits individual user_id and aggregates across request, token, and cost metrics", func(t *testing.T) {
+		cfg := DefaultMonitoringConfig().Prometheus
+		require.NotNil(t, cfg)
+		assert.False(t, cfg.IncludeUserLabel, "IncludeUserLabel must default to false")
+
+		monitor, err := NewPrometheusMonitor(&PrometheusConfig{
+			Enabled:   true,
+			Namespace: "ogem",
+			Subsystem: "privacy",
+		}, logger)
+		require.NoError(t, err)
+
+		require.NoError(t, monitor.RecordRequestMetrics(&RequestMetrics{
+			Provider:     "openai",
+			Model:        "gpt-6.2-sol",
+			Endpoint:     "/v1/chat/completions",
+			Method:       http.MethodPost,
+			StatusCode:   http.StatusOK,
+			Duration:     50 * time.Millisecond,
+			InputTokens:  100,
+			OutputTokens: 50,
+			TotalTokens:  150,
+			Cost:         0.0123,
+			UserID:       "virtual:key_secret_tenant_a",
+			TeamID:       "team-a",
+		}))
+		require.NoError(t, monitor.RecordRequestMetrics(&RequestMetrics{
+			Provider:     "openai",
+			Model:        "gpt-6.2-sol",
+			Endpoint:     "/v1/chat/completions",
+			Method:       http.MethodPost,
+			StatusCode:   http.StatusOK,
+			Duration:     40 * time.Millisecond,
+			InputTokens:  200,
+			OutputTokens: 100,
+			TotalTokens:  300,
+			Cost:         0.0250,
+			UserID:       "virtual:key_secret_tenant_b",
+			TeamID:       "team-a",
+		}))
+
+		// Verify scraped /metrics payload never exposes individual virtual key IDs.
+		rec := httptest.NewRecorder()
+		monitor.GetHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		body := rec.Body.String()
+		assert.NotContains(t, body, "virtual:key_secret_tenant_a")
+		assert.NotContains(t, body, "virtual:key_secret_tenant_b")
+		assert.Contains(t, body, `user_id="aggregate"`)
+
+		// Verify all request, token, and cost series carry user_id="aggregate".
+		families, err := monitor.registry.Gather()
+		require.NoError(t, err)
+		checked := map[string]bool{}
+		for _, mf := range families {
+			name := mf.GetName()
+			if name == "ogem_privacy_requests_total" || name == "ogem_privacy_tokens_total" || name == "ogem_privacy_cost_total" {
+				checked[name] = true
+				for _, m := range mf.GetMetric() {
+					for _, lp := range m.GetLabel() {
+						if lp.GetName() == "user_id" {
+							assert.Equal(t, aggregateUserLabelValue, lp.GetValue(), "series %s leaked user_id", name)
+						}
+					}
+				}
+			}
+		}
+		assert.True(t, checked["ogem_privacy_requests_total"])
+		assert.True(t, checked["ogem_privacy_tokens_total"])
+		assert.True(t, checked["ogem_privacy_cost_total"])
+	})
+
+	t.Run("IncludeUserLabel true emits bounded user_id label for private scrapes", func(t *testing.T) {
+		monitor, err := NewPrometheusMonitor(&PrometheusConfig{
+			Enabled:             true,
+			Namespace:           "ogem",
+			Subsystem:           "private",
+			IncludeUserLabel:    true,
+			MaxLabelCardinality: 2,
+		}, logger)
+		require.NoError(t, err)
+
+		for _, uid := range []string{"user-alpha", "user-beta", "user-gamma"} {
+			require.NoError(t, monitor.RecordRequestMetrics(&RequestMetrics{
+				Provider:     "openai",
+				Model:        "gpt-6.2-sol",
+				Endpoint:     "/v1/chat/completions",
+				Method:       http.MethodPost,
+				StatusCode:   http.StatusOK,
+				Duration:     10 * time.Millisecond,
+				InputTokens:  10,
+				OutputTokens: 5,
+				TotalTokens:  15,
+				Cost:         0.001,
+				UserID:       uid,
+			}))
+		}
+
+		rec := httptest.NewRecorder()
+		monitor.GetHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		body := rec.Body.String()
+		assert.Contains(t, body, `user_id="user-alpha"`)
+		assert.Contains(t, body, `user_id="user-beta"`)
+		assert.Contains(t, body, `user_id="_other"`)
+		assert.NotContains(t, body, `user_id="user-gamma"`)
+	})
+}

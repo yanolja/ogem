@@ -18,6 +18,7 @@ const (
 	defaultMaxLabelCardinality = 256
 	maxLabelValueLength        = 128
 	overflowLabelValue         = "_other"
+	aggregateUserLabelValue    = "aggregate"
 )
 
 // labelCardinalityCap bounds the number of distinct values admitted for a Prometheus label,
@@ -488,7 +489,10 @@ func (p *PrometheusMonitor) recordSummary(metric *Metric) error {
 func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 	model := p.modelCap.bound(metrics.Model)
 	endpoint := p.endpointCap.bound(normalizeEndpointPath(metrics.Endpoint))
-	userID := p.userCap.bound(metrics.UserID)
+	userID := aggregateUserLabelValue
+	if p.config != nil && p.config.IncludeUserLabel {
+		userID = p.userCap.bound(metrics.UserID)
+	}
 	teamID := p.teamCap.bound(metrics.TeamID)
 
 	labels := prometheus.Labels{

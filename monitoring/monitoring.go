@@ -51,6 +51,7 @@ type PrometheusConfig struct {
 	Namespace           string `yaml:"namespace"`
 	Subsystem           string `yaml:"subsystem"`
 	MaxLabelCardinality int    `yaml:"max_label_cardinality,omitempty"`
+	IncludeUserLabel    bool   `yaml:"include_user_label,omitempty"`
 }
 
 // DatadogConfig represents Datadog configuration

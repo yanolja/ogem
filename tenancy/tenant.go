@@ -440,3 +440,202 @@ func DefaultTenantLimits(tenantType TenantType) *TenantLimits {
 		}
 	}
 }
+
+func cloneStringSlice(src []string) []string {
+	if src == nil {
+		return nil
+	}
+	dst := make([]string, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func cloneStringMap(src map[string]string) map[string]string {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func cloneTimePtr(src *time.Time) *time.Time {
+	if src == nil {
+		return nil
+	}
+	t := *src
+	return &t
+}
+
+func cloneAnyValue(v interface{}) interface{} {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		return cloneAnyMap(val)
+	case map[string]string:
+		return cloneStringMap(val)
+	case []interface{}:
+		if val == nil {
+			return nil
+		}
+		dst := make([]interface{}, len(val))
+		for i, item := range val {
+			dst[i] = cloneAnyValue(item)
+		}
+		return dst
+	case []string:
+		return cloneStringSlice(val)
+	default:
+		return val
+	}
+}
+
+func cloneAnyMap(src map[string]interface{}) map[string]interface{} {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]interface{}, len(src))
+	for k, v := range src {
+		dst[k] = cloneAnyValue(v)
+	}
+	return dst
+}
+
+func cloneTenantSettings(src *TenantSettings) *TenantSettings {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.AllowedModels = cloneStringSlice(src.AllowedModels)
+	dst.AllowedProviders = cloneStringSlice(src.AllowedProviders)
+	dst.PreferredProviders = cloneStringSlice(src.PreferredProviders)
+	dst.ComplianceProfiles = cloneStringSlice(src.ComplianceProfiles)
+	if src.Features != nil {
+		dst.Features = make(map[string]bool, len(src.Features))
+		for k, v := range src.Features {
+			dst.Features[k] = v
+		}
+	}
+	if src.RoutingWeights != nil {
+		dst.RoutingWeights = make(map[string]float64, len(src.RoutingWeights))
+		for k, v := range src.RoutingWeights {
+			dst.RoutingWeights[k] = v
+		}
+	}
+	dst.CustomConfig = cloneAnyMap(src.CustomConfig)
+	return &dst
+}
+
+func cloneTenantLimits(src *TenantLimits) *TenantLimits {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	if src.ModelLimits != nil {
+		dst.ModelLimits = make(map[string]*ModelLimits, len(src.ModelLimits))
+		for k, v := range src.ModelLimits {
+			if v == nil {
+				dst.ModelLimits[k] = nil
+				continue
+			}
+			mlCopy := *v
+			dst.ModelLimits[k] = &mlCopy
+		}
+	}
+	return &dst
+}
+
+func cloneTenantSecurity(src *TenantSecurity) *TenantSecurity {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.AllowedAuthMethods = cloneStringSlice(src.AllowedAuthMethods)
+	dst.AllowedIPs = cloneStringSlice(src.AllowedIPs)
+	dst.BlockedIPs = cloneStringSlice(src.BlockedIPs)
+	dst.AllowedCountries = cloneStringSlice(src.AllowedCountries)
+	if src.ContentFiltering != nil {
+		cfCopy := *src.ContentFiltering
+		if src.ContentFiltering.CustomRules != nil {
+			cfCopy.CustomRules = make([]security.ContentFilterRule, len(src.ContentFiltering.CustomRules))
+			copy(cfCopy.CustomRules, src.ContentFiltering.CustomRules)
+		}
+		if src.ContentFiltering.ModerationAPI != nil {
+			modCopy := *src.ContentFiltering.ModerationAPI
+			modCopy.Categories = cloneStringSlice(src.ContentFiltering.ModerationAPI.Categories)
+			cfCopy.ModerationAPI = &modCopy
+		}
+		dst.ContentFiltering = &cfCopy
+	}
+	if src.PasswordPolicy != nil {
+		ppCopy := *src.PasswordPolicy
+		dst.PasswordPolicy = &ppCopy
+	}
+	return &dst
+}
+
+func cloneOrganization(src *Organization) *Organization {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	if src.BusinessAddress != nil {
+		a := *src.BusinessAddress
+		dst.BusinessAddress = &a
+	}
+	if src.BillingAddress != nil {
+		a := *src.BillingAddress
+		dst.BillingAddress = &a
+	}
+	if src.PrimaryContact != nil {
+		c := *src.PrimaryContact
+		dst.PrimaryContact = &c
+	}
+	if src.BillingContact != nil {
+		c := *src.BillingContact
+		dst.BillingContact = &c
+	}
+	if src.TechnicalContact != nil {
+		c := *src.TechnicalContact
+		dst.TechnicalContact = &c
+	}
+	return &dst
+}
+
+func cloneSubscription(src *Subscription) *Subscription {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.EndDate = cloneTimePtr(src.EndDate)
+	dst.TrialStartDate = cloneTimePtr(src.TrialStartDate)
+	dst.TrialEndDate = cloneTimePtr(src.TrialEndDate)
+	if src.CurrentUsage != nil {
+		u := *src.CurrentUsage
+		dst.CurrentUsage = &u
+	}
+	if src.PaymentMethod != nil {
+		pm := *src.PaymentMethod
+		dst.PaymentMethod = &pm
+	}
+	return &dst
+}
+
+// cloneTenant returns a deep copy of src so callers never share mutable maps,
+// slices, or nested structs with TenantManager's live state.
+func cloneTenant(src *Tenant) *Tenant {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	dst.Settings = cloneTenantSettings(src.Settings)
+	dst.Limits = cloneTenantLimits(src.Limits)
+	dst.Security = cloneTenantSecurity(src.Security)
+	dst.Organization = cloneOrganization(src.Organization)
+	dst.Subscription = cloneSubscription(src.Subscription)
+	dst.Metadata = cloneStringMap(src.Metadata)
+	dst.DeletedAt = cloneTimePtr(src.DeletedAt)
+	dst.Children = cloneStringSlice(src.Children)
+	return &dst
+}

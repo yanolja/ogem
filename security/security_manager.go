@@ -19,6 +19,7 @@ const (
 	contextKeyClientIP  contextKey = "client_ip"
 	contextKeyUserAgent contextKey = "user_agent"
 	contextKeySessionID contextKey = "session_id"
+	contextKeyTenantID  contextKey = "tenant_id"
 )
 
 // SecurityConfig represents comprehensive security configuration
@@ -399,8 +400,8 @@ func (s *SecurityManager) validateRequest(request *openai.ChatCompletionRequest)
 			}
 			if message.Content.Parts != nil {
 				for _, part := range message.Content.Parts {
-					if part.Content.TextContent != nil {
-						totalLength += len(part.Content.TextContent.Text)
+					if part.HasText() {
+						totalLength += len(part.GetText())
 					}
 				}
 			}
@@ -413,9 +414,18 @@ func (s *SecurityManager) validateRequest(request *openai.ChatCompletionRequest)
 
 	// Check forbidden patterns
 	for _, pattern := range config.ForbiddenPatterns {
+		lowerPattern := strings.ToLower(pattern)
 		for _, message := range request.Messages {
-			if message.Content != nil && message.Content.String != nil {
-				if strings.Contains(strings.ToLower(*message.Content.String), strings.ToLower(pattern)) {
+			if message.Content == nil {
+				continue
+			}
+			if message.Content.String != nil {
+				if strings.Contains(strings.ToLower(*message.Content.String), lowerPattern) {
+					return fmt.Errorf("forbidden pattern detected: %s", pattern)
+				}
+			}
+			for _, part := range message.Content.Parts {
+				if part.HasText() && strings.Contains(strings.ToLower(part.GetText()), lowerPattern) {
 					return fmt.Errorf("forbidden pattern detected: %s", pattern)
 				}
 			}
@@ -438,8 +448,8 @@ func (s *SecurityManager) filterContent(ctx context.Context, request *openai.Cha
 			}
 			if message.Content.Parts != nil {
 				for _, part := range message.Content.Parts {
-					if part.Content.TextContent != nil {
-						textContent = append(textContent, part.Content.TextContent.Text)
+					if part.HasText() {
+						textContent = append(textContent, part.GetText())
 					}
 				}
 			}
@@ -490,8 +500,8 @@ func (s *SecurityManager) estimateTokens(request *openai.ChatCompletionRequest) 
 			}
 			if message.Content.Parts != nil {
 				for _, part := range message.Content.Parts {
-					if part.Content.TextContent != nil {
-						totalChars += len(part.Content.TextContent.Text)
+					if part.HasText() {
+						totalChars += len(part.GetText())
 					}
 				}
 			}

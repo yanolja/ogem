@@ -4,24 +4,42 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
+var (
+	_ Manager       = (*MemoryManager)(nil)
+	_ QuotaReserver = (*MemoryManager)(nil)
+)
+
+type keyReservationTotals struct {
+	requests int64
+	tokens   int64
+	cost     float64
+}
+
 type MemoryManager struct {
-	keys      map[string]*VirtualKey
-	keyMap    map[string]string
-	mutex     sync.RWMutex
-	persistMu sync.Mutex
-	store     KeyPersistence
-	logger    *slog.Logger
+	keys         map[string]*VirtualKey
+	keyMap       map[string]string
+	reservations map[string]QuotaReservation
+	reserved     map[string]*keyReservationTotals
+	resSeq       atomic.Uint64
+	mutex        sync.RWMutex
+	persistMu    sync.Mutex
+	store        KeyPersistence
+	logger       *slog.Logger
 }
 
 func NewMemoryManager() *MemoryManager {
 	return &MemoryManager{
-		keys:   make(map[string]*VirtualKey),
-		keyMap: make(map[string]string),
+		keys:         make(map[string]*VirtualKey),
+		keyMap:       make(map[string]string),
+		reservations: make(map[string]QuotaReservation),
+		reserved:     make(map[string]*keyReservationTotals),
 	}
 }
 
@@ -41,10 +59,12 @@ func NewPersistentMemoryManager(store KeyPersistence, logger *slog.Logger) (*Mem
 	}
 
 	m := &MemoryManager{
-		keys:   make(map[string]*VirtualKey, len(loaded)),
-		keyMap: make(map[string]string, len(loaded)),
-		store:  store,
-		logger: logger,
+		keys:         make(map[string]*VirtualKey, len(loaded)),
+		keyMap:       make(map[string]string, len(loaded)),
+		reservations: make(map[string]QuotaReservation),
+		reserved:     make(map[string]*keyReservationTotals),
+		store:        store,
+		logger:       logger,
 	}
 
 	for _, k := range loaded {
@@ -347,6 +367,12 @@ func (m *MemoryManager) DeleteKey(ctx context.Context, keyID string) error {
 	previous := cloneVirtualKey(key)
 	delete(m.keys, keyID)
 	delete(m.keyMap, key.Key)
+	delete(m.reserved, keyID)
+	for resID, res := range m.reservations {
+		if res.KeyID == keyID {
+			delete(m.reservations, resID)
+		}
+	}
 	var snapshot []*VirtualKey
 	if m.store != nil {
 		snapshot = m.snapshotLocked()
@@ -383,7 +409,7 @@ func (m *MemoryManager) ValidateKey(ctx context.Context, keyValue string, modelN
 
 	needsRollover := needsBudgetRollover(key, now)
 	if !needsRollover {
-		if err := validateVirtualKeyLocked(key, modelName, now); err != nil {
+		if err := validateVirtualKeyWithReservationLocked(key, modelName, now, m.reserved[keyID], 0, 0, 0); err != nil {
 			m.mutex.RUnlock()
 			return nil, err
 		}
@@ -417,7 +443,7 @@ func (m *MemoryManager) ValidateKey(ctx context.Context, keyValue string, modelN
 		}
 	}
 
-	err := validateVirtualKeyLocked(key, modelName, now)
+	err := validateVirtualKeyWithReservationLocked(key, modelName, now, m.reserved[keyID], 0, 0, 0)
 	var cloned *VirtualKey
 	if err == nil {
 		cloned = cloneVirtualKey(key)
@@ -434,6 +460,227 @@ func (m *MemoryManager) ValidateKey(ctx context.Context, keyValue string, modelN
 		return nil, err
 	}
 	return cloned, nil
+}
+
+func sanitizeNonNegativeInt64(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+func sanitizeNonNegativeFloat64(v float64) float64 {
+	if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+func (m *MemoryManager) addReservationLocked(keyID string, estTokens int64, estCost float64) QuotaReservation {
+	if m.reservations == nil {
+		m.reservations = make(map[string]QuotaReservation)
+	}
+	if m.reserved == nil {
+		m.reserved = make(map[string]*keyReservationTotals)
+	}
+	res := QuotaReservation{
+		ID:               fmt.Sprintf("res_%d", m.resSeq.Add(1)),
+		KeyID:            keyID,
+		ReservedTokens:   estTokens,
+		ReservedCost:     estCost,
+		ReservedRequests: 1,
+	}
+	m.reservations[res.ID] = res
+	totals := m.reserved[keyID]
+	if totals == nil {
+		totals = &keyReservationTotals{}
+		m.reserved[keyID] = totals
+	}
+	totals.requests += res.ReservedRequests
+	totals.tokens += res.ReservedTokens
+	totals.cost += res.ReservedCost
+	return res
+}
+
+func (m *MemoryManager) removeReservationLocked(resID string) (QuotaReservation, bool) {
+	if resID == "" || m.reservations == nil {
+		return QuotaReservation{}, false
+	}
+	active, ok := m.reservations[resID]
+	if !ok {
+		return QuotaReservation{}, false
+	}
+	delete(m.reservations, resID)
+	if totals, exists := m.reserved[active.KeyID]; exists && totals != nil {
+		totals.requests -= active.ReservedRequests
+		totals.tokens -= active.ReservedTokens
+		totals.cost -= active.ReservedCost
+		if totals.requests < 0 {
+			totals.requests = 0
+		}
+		if totals.tokens < 0 {
+			totals.tokens = 0
+		}
+		if totals.cost < 1e-12 {
+			totals.cost = 0
+		}
+		if totals.requests == 0 && totals.tokens == 0 && totals.cost == 0 {
+			delete(m.reserved, active.KeyID)
+		}
+	}
+	return active, true
+}
+
+// ReserveUsage atomically validates the key and reserves quota for an in-flight request
+// so concurrent requests cannot overspend MaxRequests, MaxTokens, or Budget.
+func (m *MemoryManager) ReserveUsage(ctx context.Context, keyValue, model string, estTokens int64, estCost float64) (*VirtualKey, QuotaReservation, error) {
+	estTokens = sanitizeNonNegativeInt64(estTokens)
+	estCost = sanitizeNonNegativeFloat64(estCost)
+	now := time.Now()
+
+	m.mutex.Lock()
+	keyID, exists := m.keyMap[keyValue]
+	if !exists {
+		m.mutex.Unlock()
+		return nil, QuotaReservation{}, fmt.Errorf("key not found")
+	}
+	key, exists := m.keys[keyID]
+	if !exists {
+		m.mutex.Unlock()
+		return nil, QuotaReservation{}, fmt.Errorf("key not found")
+	}
+
+	if !needsBudgetRollover(key, now) || m.store == nil {
+		if needsBudgetRollover(key, now) {
+			rolloverBudgetWindowLocked(key, now)
+		}
+		if err := validateVirtualKeyWithReservationLocked(key, model, now, m.reserved[keyID], 1, estTokens, estCost); err != nil {
+			m.mutex.Unlock()
+			return nil, QuotaReservation{}, err
+		}
+		res := m.addReservationLocked(keyID, estTokens, estCost)
+		cloned := cloneVirtualKey(key)
+		m.mutex.Unlock()
+		return cloned, res, nil
+	}
+	m.mutex.Unlock()
+
+	// Rollover path with persistence: acquire persistMu before mutex to keep lock order consistent.
+	unlockPersist := m.lockPersist()
+	defer unlockPersist()
+
+	m.mutex.Lock()
+	keyID, exists = m.keyMap[keyValue]
+	if !exists {
+		m.mutex.Unlock()
+		return nil, QuotaReservation{}, fmt.Errorf("key not found")
+	}
+	key, exists = m.keys[keyID]
+	if !exists {
+		m.mutex.Unlock()
+		return nil, QuotaReservation{}, fmt.Errorf("key not found")
+	}
+
+	var snapshot []*VirtualKey
+	if needsBudgetRollover(key, now) {
+		rolloverBudgetWindowLocked(key, now)
+		if m.store != nil {
+			snapshot = m.snapshotLocked()
+		}
+	}
+
+	if err := validateVirtualKeyWithReservationLocked(key, model, now, m.reserved[keyID], 1, estTokens, estCost); err != nil {
+		m.mutex.Unlock()
+		if snapshot != nil {
+			if persistErr := m.store.Save(ctx, snapshot); persistErr != nil && m.logger != nil {
+				m.logger.Warn("failed to persist virtual key budget rollover", "key_id", keyID, "error", persistErr)
+			}
+		}
+		return nil, QuotaReservation{}, err
+	}
+
+	res := m.addReservationLocked(keyID, estTokens, estCost)
+	cloned := cloneVirtualKey(key)
+	m.mutex.Unlock()
+
+	if snapshot != nil {
+		if persistErr := m.store.Save(ctx, snapshot); persistErr != nil && m.logger != nil {
+			m.logger.Warn("failed to persist virtual key budget rollover", "key_id", keyID, "error", persistErr)
+		}
+	}
+
+	return cloned, res, nil
+}
+
+// SettleUsage atomically releases res and commits actualTokens and actualCost to the key's usage stats.
+func (m *MemoryManager) SettleUsage(ctx context.Context, res QuotaReservation, actualTokens int64, actualCost float64) error {
+	actualTokens = sanitizeNonNegativeInt64(actualTokens)
+	actualCost = sanitizeNonNegativeFloat64(actualCost)
+	if res.KeyID == "" {
+		return fmt.Errorf("invalid quota reservation: missing key ID")
+	}
+
+	unlockPersist := m.lockPersist()
+	defer unlockPersist()
+
+	m.mutex.Lock()
+	reqDelta := res.ReservedRequests
+	if res.ID != "" {
+		active, ok := m.removeReservationLocked(res.ID)
+		if !ok {
+			m.mutex.Unlock()
+			return nil
+		}
+		if active.ReservedRequests > 0 {
+			reqDelta = active.ReservedRequests
+		}
+	}
+	if reqDelta <= 0 {
+		reqDelta = 1
+	}
+
+	key, exists := m.keys[res.KeyID]
+	if !exists {
+		m.mutex.Unlock()
+		return fmt.Errorf("key not found")
+	}
+
+	now := time.Now()
+	if key.UsageStats == nil {
+		key.UsageStats = &UsageStats{}
+	}
+	if needsBudgetRollover(key, now) {
+		rolloverBudgetWindowLocked(key, now)
+	}
+
+	key.UsageStats.TotalTokens += actualTokens
+	key.UsageStats.TotalRequests += reqDelta
+	key.UsageStats.TotalCost += actualCost
+	key.UsageStats.LastUsed = &now
+
+	var snapshot []*VirtualKey
+	if m.store != nil {
+		snapshot = m.snapshotLocked()
+	}
+	m.mutex.Unlock()
+
+	if m.store != nil {
+		if err := m.store.Save(ctx, snapshot); err != nil {
+			return fmt.Errorf("failed to persist virtual key usage: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// ReleaseReservation releases an active reservation without recording usage (e.g. on dispatch error).
+func (m *MemoryManager) ReleaseReservation(_ context.Context, res QuotaReservation) {
+	if res.ID == "" {
+		return
+	}
+	m.mutex.Lock()
+	m.removeReservationLocked(res.ID)
+	m.mutex.Unlock()
 }
 
 func needsBudgetRollover(key *VirtualKey, now time.Time) bool {
@@ -455,7 +702,15 @@ func rolloverBudgetWindowLocked(key *VirtualKey, now time.Time) {
 	key.BudgetResetAt = &nextReset
 }
 
-func validateVirtualKeyLocked(key *VirtualKey, modelName string, now time.Time) error {
+func validateVirtualKeyWithReservationLocked(
+	key *VirtualKey,
+	modelName string,
+	now time.Time,
+	resTotals *keyReservationTotals,
+	addRequests int64,
+	addTokens int64,
+	addCost float64,
+) error {
 	if !key.IsActive {
 		return fmt.Errorf("key is inactive")
 	}
@@ -477,16 +732,36 @@ func validateVirtualKeyLocked(key *VirtualKey, modelName string, now time.Time) 
 		}
 	}
 
+	var usedTokens, usedRequests int64
+	var usedCost float64
 	if key.UsageStats != nil {
-		if key.MaxTokens != nil && key.UsageStats.TotalTokens >= *key.MaxTokens {
+		usedTokens = key.UsageStats.TotalTokens
+		usedRequests = key.UsageStats.TotalRequests
+		usedCost = key.UsageStats.TotalCost
+	}
+
+	var resTokens, resRequests int64
+	var resCost float64
+	if resTotals != nil {
+		resTokens = resTotals.tokens
+		resRequests = resTotals.requests
+		resCost = resTotals.cost
+	}
+
+	if key.MaxTokens != nil {
+		if usedTokens+resTokens >= *key.MaxTokens || (addTokens > 0 && usedTokens+resTokens+addTokens > *key.MaxTokens) {
 			return fmt.Errorf("token limit exceeded")
 		}
+	}
 
-		if key.MaxRequests != nil && key.UsageStats.TotalRequests >= *key.MaxRequests {
+	if key.MaxRequests != nil {
+		if usedRequests+resRequests >= *key.MaxRequests || (addRequests > 0 && usedRequests+resRequests+addRequests > *key.MaxRequests) {
 			return fmt.Errorf("request limit exceeded")
 		}
+	}
 
-		if key.Budget != nil && key.UsageStats.TotalCost >= *key.Budget {
+	if key.Budget != nil {
+		if usedCost+resCost >= *key.Budget || (addCost > 0 && usedCost+resCost+addCost > *key.Budget) {
 			return fmt.Errorf("budget limit exceeded")
 		}
 	}
