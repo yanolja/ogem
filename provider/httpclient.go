@@ -2,17 +2,23 @@ package provider
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yanolja/ogem/openai"
@@ -33,7 +39,89 @@ const (
 
 	// MaxSSEScannerBytes is the maximum single SSE line size (4 MiB) so large tool calls never trigger bufio.ErrTooLong.
 	MaxSSEScannerBytes = 4 << 20
+
+	// DefaultStreamIdleTimeout bounds how long an upstream SSE stream may stay silent before failing closed.
+	DefaultStreamIdleTimeout = 90 * time.Second
+
+	// MaxRetryAfter caps parsed Retry-After header durations to prevent excessive cooldowns or overflow.
+	MaxRetryAfter = 24 * time.Hour
+
+	maxRedirects = 5
 )
+
+var (
+	// ErrCrossOriginRedirect is returned when a provider HTTP client refuses a redirect to a different origin.
+	ErrCrossOriginRedirect = errors.New("cross-origin redirect rejected")
+
+	// ErrStreamIdleTimeout is returned when an upstream SSE stream produces no bytes before the idle deadline.
+	ErrStreamIdleTimeout = errors.New("upstream stream idle timeout")
+
+	// ErrStreamTruncated is returned when an upstream SSE stream reaches EOF without [DONE] or a finish_reason.
+	ErrStreamTruncated = errors.New("upstream stream terminated prematurely")
+)
+
+// SameOrigin reports whether a and b share the same HTTP(S) scheme, lowercase hostname,
+// and effective port (defaulting to 80 for http and 443 for https).
+// It fails closed (returns false) for nil URLs, invalid ports, empty hosts, or non-HTTP(S) schemes.
+func SameOrigin(a, b *url.URL) bool {
+	schemeA, hostA, portA, okA := normalizeHTTPOrigin(a)
+	schemeB, hostB, portB, okB := normalizeHTTPOrigin(b)
+	if !okA || !okB {
+		return false
+	}
+	return schemeA == schemeB && hostA == hostB && portA == portB
+}
+
+func normalizeHTTPOrigin(u *url.URL) (scheme, host, port string, ok bool) {
+	if u == nil {
+		return "", "", "", false
+	}
+	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", "", "", false
+	}
+	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", "", "", false
+	}
+	port = u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if p, err := strconv.Atoi(port); err != nil || p <= 0 || p > 65535 {
+		return "", "", "", false
+	}
+	return scheme, host, port, true
+}
+
+// RejectCrossOriginRedirects caps redirect chains at 5 hops and fails closed on any origin
+// change relative to via[0].URL so credentials and POST bodies cannot leak via 307/308 redirects.
+func RejectCrossOriginRedirects(req *http.Request, via []*http.Request) error {
+	if req == nil || req.URL == nil {
+		return fmt.Errorf("%w: redirect target URL is nil", ErrCrossOriginRedirect)
+	}
+	if len(via) == 0 || via[0] == nil || via[0].URL == nil {
+		return fmt.Errorf("%w: origin request URL is missing", ErrCrossOriginRedirect)
+	}
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	if !SameOrigin(via[0].URL, req.URL) {
+		return fmt.Errorf(
+			"%w: %s://%s -> %s://%s",
+			ErrCrossOriginRedirect,
+			via[0].URL.Scheme,
+			via[0].URL.Host,
+			req.URL.Scheme,
+			req.URL.Host,
+		)
+	}
+	return nil
+}
 
 // NewTransport creates a tuned HTTP transport suitable for high-concurrency LLM provider calls.
 func NewTransport(responseHeaderTimeout time.Duration) *http.Transport {
@@ -56,19 +144,23 @@ func NewTransport(responseHeaderTimeout time.Duration) *http.Transport {
 	}
 }
 
-// NewHTTPClient returns a tuned *http.Client without a flat total timeout.
+// NewHTTPClient returns a tuned *http.Client without a flat total timeout and with
+// fail-closed cross-origin redirect protection.
 // Callers should enforce request deadlines via context.Context.
 func NewHTTPClient() *http.Client {
 	return &http.Client{
-		Transport: NewTransport(60 * time.Second),
+		Transport:     NewTransport(60 * time.Second),
+		CheckRedirect: RejectCrossOriginRedirects,
 	}
 }
 
 // NewStreamHTTPClient returns a tuned *http.Client for long-lived streaming responses
-// with a generous response header timeout and no flat total request timeout.
+// with a generous response header timeout, fail-closed cross-origin redirect protection,
+// and no flat total request timeout.
 func NewStreamHTTPClient() *http.Client {
 	return &http.Client{
-		Transport: NewTransport(120 * time.Second),
+		Transport:     NewTransport(120 * time.Second),
+		CheckRedirect: RejectCrossOriginRedirects,
 	}
 }
 
@@ -101,9 +193,145 @@ func DrainAndClose(body io.ReadCloser) {
 	_ = body.Close()
 }
 
+// HTTPStatusError represents a structured non-2xx HTTP response from an upstream provider.
+type HTTPStatusError struct {
+	StatusCode int
+	Code       string
+	Type       string
+	Message    string
+	RetryAfter time.Duration
+}
+
+// Error formats HTTPStatusError concisely without leaking raw payloads.
+// HTTP 429 responses preserve the "quota" keyword for backwards-compatible log/breaker checks.
+func (e *HTTPStatusError) Error() string {
+	if e == nil {
+		return ""
+	}
+	detail := e.Message
+	if detail == "" {
+		detail = e.Code
+	}
+	if detail == "" {
+		detail = e.Type
+	}
+	if e.StatusCode == 0 {
+		if e.Code != "" && e.Message != "" && e.Code != e.Message {
+			return fmt.Sprintf("%s: %s", e.Code, e.Message)
+		}
+		if detail != "" {
+			return detail
+		}
+		return "upstream error"
+	}
+	if e.StatusCode == http.StatusTooManyRequests {
+		if detail != "" {
+			return fmt.Sprintf("quota exceeded (status %d): %s", e.StatusCode, detail)
+		}
+		return fmt.Sprintf("quota exceeded (status %d)", e.StatusCode)
+	}
+	if detail != "" {
+		return fmt.Sprintf("unexpected status code: %d: %s", e.StatusCode, detail)
+	}
+	return fmt.Sprintf("unexpected status code: %d", e.StatusCode)
+}
+
+// IsRateLimit returns true ONLY for HTTP 429 or verified upstream throttling codes
+// (rate_limit_exceeded, RESOURCE_EXHAUSTED, overloaded_error, throttling_exception).
+func (e *HTTPStatusError) IsRateLimit() bool {
+	if e == nil {
+		return false
+	}
+	if e.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	return isVerifiedThrottlingCode(e.Code) || isVerifiedThrottlingCode(e.Type)
+}
+
+// IsClientError reports whether the status code represents a non-retryable 4xx client error
+// (excluding 408 Request Timeout and 429 Too Many Requests).
+func (e *HTTPStatusError) IsClientError() bool {
+	if e == nil {
+		return false
+	}
+	return e.StatusCode >= http.StatusBadRequest &&
+		e.StatusCode < http.StatusInternalServerError &&
+		e.StatusCode != http.StatusTooManyRequests &&
+		e.StatusCode != http.StatusRequestTimeout
+}
+
+// IsRetryable reports whether the status code represents a transient upstream condition
+// (429 Too Many Requests, 408 Request Timeout, or 5xx Server Error).
+func (e *HTTPStatusError) IsRetryable() bool {
+	if e == nil {
+		return false
+	}
+	return e.StatusCode == http.StatusTooManyRequests ||
+		e.StatusCode == http.StatusRequestTimeout ||
+		e.StatusCode >= http.StatusInternalServerError
+}
+
+func isVerifiedThrottlingCode(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "rate_limit_exceeded", "resource_exhausted", "overloaded_error", "throttling_exception":
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseRetryAfter parses an HTTP Retry-After header (delta-seconds or HTTP-date) relative to now.
+// Non-positive or unparseable values return 0; values exceeding MaxRetryAfter are capped at MaxRetryAfter.
+func ParseRetryAfter(header string, now time.Time) time.Duration {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	if secs, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		maxSecs := int64(MaxRetryAfter / time.Second)
+		if secs >= maxSecs {
+			return MaxRetryAfter
+		}
+		return time.Duration(secs) * time.Second
+	}
+
+	if parsedTime, err := http.ParseTime(trimmed); err == nil {
+		d := parsedTime.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > MaxRetryAfter {
+			return MaxRetryAfter
+		}
+		return d
+	}
+
+	return 0
+}
+
+// IsRateLimitError inspects err (including wrapped errors) and reports whether it is a verified
+// upstream rate-limit or throttling error, along with any parsed Retry-After duration.
+func IsRateLimitError(err error) (retryAfter time.Duration, ok bool) {
+	if err == nil {
+		return 0, false
+	}
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) && statusErr != nil && statusErr.IsRateLimit() {
+		return statusErr.RetryAfter, true
+	}
+	return 0, false
+}
+
 // CheckHTTPStatus verifies a 2xx HTTP status code. For non-2xx responses it reads a bounded
-// error snippet (without logging raw payloads) and returns a structured error.
-// HTTP 429 errors always include the "quota" keyword for circuit-breaker / cooldown handling.
+// error body (without logging raw payloads), parses Retry-After and structured JSON error fields,
+// and returns a typed *HTTPStatusError.
 func CheckHTTPStatus(resp *http.Response) error {
 	if resp == nil {
 		return fmt.Errorf("nil HTTP response")
@@ -112,58 +340,111 @@ func CheckHTTPStatus(resp *http.Response) error {
 		return nil
 	}
 
-	raw, _ := ReadBoundedBody(resp.Body, MaxErrorBodyBytes)
-	snippet := extractErrorSnippet(raw)
+	var raw []byte
+	if resp.Body != nil {
+		raw, _ = ReadBoundedBody(resp.Body, MaxErrorBodyBytes)
+	}
+	code, errType, msg := extractStructuredError(raw)
 
-	if resp.StatusCode == http.StatusTooManyRequests {
-		if snippet != "" {
-			return fmt.Errorf("quota exceeded (status %d): %s", resp.StatusCode, snippet)
-		}
-		return fmt.Errorf("quota exceeded (status %d)", resp.StatusCode)
+	var retryAfter time.Duration
+	if resp.Header != nil {
+		retryAfter = ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 	}
 
-	if snippet != "" {
-		return fmt.Errorf("unexpected status code: %d: %s", resp.StatusCode, snippet)
+	return &HTTPStatusError{
+		StatusCode: resp.StatusCode,
+		Code:       code,
+		Type:       errType,
+		Message:    msg,
+		RetryAfter: retryAfter,
 	}
-	return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 }
 
-func extractErrorSnippet(raw []byte) string {
+func extractStructuredError(raw []byte) (code, errType, message string) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
-		return ""
+		return "", "", ""
 	}
 
-	// Prefer structured error messages from common JSON error envelopes.
+	// Prefer structured error fields from common JSON error envelopes.
 	var envelope struct {
 		Error   json.RawMessage `json:"error"`
+		Code    any             `json:"code"`
+		Type    string          `json:"type"`
+		Status  string          `json:"status"`
 		Message string          `json:"message"`
 		Detail  string          `json:"detail"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err == nil {
-		if len(envelope.Error) > 0 {
+		if len(envelope.Error) > 0 && !bytes.Equal(bytes.TrimSpace(envelope.Error), []byte("null")) {
 			var errObj struct {
 				Message string `json:"message"`
 				Type    string `json:"type"`
 				Code    any    `json:"code"`
+				Status  string `json:"status"`
 			}
-			if err := json.Unmarshal(envelope.Error, &errObj); err == nil && errObj.Message != "" {
-				return sanitizeSnippet(errObj.Message)
+			if err := json.Unmarshal(envelope.Error, &errObj); err == nil {
+				code = extractErrorCode(errObj.Code, errObj.Status)
+				errType = sanitizeSnippet(errObj.Type)
+				message = sanitizeSnippet(errObj.Message)
+				if code == "" {
+					code = extractErrorCode(envelope.Code, envelope.Status)
+				}
+				if errType == "" && !strings.EqualFold(strings.TrimSpace(envelope.Type), "error") {
+					errType = sanitizeSnippet(envelope.Type)
+				}
+				if message == "" {
+					if envelope.Message != "" {
+						message = sanitizeSnippet(envelope.Message)
+					} else if envelope.Detail != "" {
+						message = sanitizeSnippet(envelope.Detail)
+					}
+				}
+				return code, errType, message
 			}
+
 			var errStr string
 			if err := json.Unmarshal(envelope.Error, &errStr); err == nil && errStr != "" {
-				return sanitizeSnippet(errStr)
+				code = extractErrorCode(envelope.Code, envelope.Status)
+				if !strings.EqualFold(strings.TrimSpace(envelope.Type), "error") {
+					errType = sanitizeSnippet(envelope.Type)
+				}
+				return code, errType, sanitizeSnippet(errStr)
 			}
 		}
+
+		code = extractErrorCode(envelope.Code, envelope.Status)
+		if !strings.EqualFold(strings.TrimSpace(envelope.Type), "error") {
+			errType = sanitizeSnippet(envelope.Type)
+		}
 		if envelope.Message != "" {
-			return sanitizeSnippet(envelope.Message)
+			return code, errType, sanitizeSnippet(envelope.Message)
 		}
 		if envelope.Detail != "" {
-			return sanitizeSnippet(envelope.Detail)
+			return code, errType, sanitizeSnippet(envelope.Detail)
+		}
+		if code != "" || errType != "" {
+			return code, errType, ""
 		}
 	}
 
-	return sanitizeSnippet(trimmed)
+	return "", "", sanitizeSnippet(trimmed)
+}
+
+func extractErrorCode(codeVal any, status string) string {
+	switch v := codeVal.(type) {
+	case string:
+		if s := sanitizeSnippet(v); s != "" {
+			return s
+		}
+	case float64:
+		// Prefer symbolic status (e.g., Google's "RESOURCE_EXHAUSTED") over numeric codes when present.
+		if s := sanitizeSnippet(status); s != "" {
+			return s
+		}
+		return strconv.FormatInt(int64(v), 10)
+	}
+	return sanitizeSnippet(status)
 }
 
 func sanitizeSnippet(s string) string {
@@ -184,24 +465,140 @@ func NewSSEScanner(r io.Reader) *bufio.Scanner {
 	return scanner
 }
 
-// StreamOpenAICompatibleSSE reads an OpenAI-compatible Server-Sent Events stream from body,
-// emits parsed chunks onto respCh, reports stream errors onto errCh, and always closes body.
+type idleTimeoutReadCloser struct {
+	ctx       context.Context
+	rc        io.ReadCloser
+	timeout   time.Duration
+	closeOnce sync.Once
+	timedOut  atomic.Bool
+}
+
+func newIdleTimeoutReadCloser(ctx context.Context, rc io.ReadCloser, timeout time.Duration) *idleTimeoutReadCloser {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return &idleTimeoutReadCloser{
+		ctx:     ctx,
+		rc:      rc,
+		timeout: timeout,
+	}
+}
+
+func (r *idleTimeoutReadCloser) Close() error {
+	var err error
+	r.closeOnce.Do(func() {
+		err = r.rc.Close()
+	})
+	return err
+}
+
+func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
+	if r.timedOut.Load() {
+		return 0, ErrStreamIdleTimeout
+	}
+	if err := r.ctx.Err(); err != nil {
+		_ = r.Close()
+		return 0, err
+	}
+
+	var (
+		mu       sync.Mutex
+		finished bool
+		fired    = make(chan struct{})
+	)
+	timer := time.AfterFunc(r.timeout, func() {
+		defer close(fired)
+		mu.Lock()
+		if finished {
+			mu.Unlock()
+			return
+		}
+		r.timedOut.Store(true)
+		mu.Unlock()
+		_ = r.Close()
+	})
+
+	var (
+		ctxFired chan struct{}
+		stopCtx  func() bool
+	)
+	if r.ctx.Done() != nil {
+		ctxFired = make(chan struct{})
+		stopCtx = context.AfterFunc(r.ctx, func() {
+			defer close(ctxFired)
+			mu.Lock()
+			if finished {
+				mu.Unlock()
+				return
+			}
+			mu.Unlock()
+			_ = r.Close()
+		})
+	}
+
+	n, err := r.rc.Read(p)
+
+	mu.Lock()
+	finished = true
+	mu.Unlock()
+
+	if !timer.Stop() {
+		<-fired
+	}
+	if stopCtx != nil && !stopCtx() {
+		<-ctxFired
+	}
+
+	if r.timedOut.Load() && (err != nil || n == 0) {
+		return n, ErrStreamIdleTimeout
+	}
+	return n, err
+}
+
+// StreamOpenAICompatibleSSE reads an OpenAI-compatible Server-Sent Events stream from body
+// using DefaultStreamIdleTimeout as the per-read idle deadline.
 func StreamOpenAICompatibleSSE(
 	ctx context.Context,
 	body io.ReadCloser,
 	respCh chan<- *openai.ChatCompletionStreamResponse,
 	errCh chan<- error,
 ) {
+	StreamOpenAICompatibleSSEWithIdleTimeout(ctx, body, DefaultStreamIdleTimeout, respCh, errCh)
+}
+
+// StreamOpenAICompatibleSSEWithIdleTimeout reads an OpenAI-compatible Server-Sent Events stream
+// from body, enforcing a per-read idleTimeout so active streams can run indefinitely while
+// silently stalled upstreams fail closed with ErrStreamIdleTimeout.
+// It checks top-level "error" frames first, fails closed on malformed JSON, and rejects
+// premature EOF without [DONE] or a choice finish_reason with ErrStreamTruncated.
+func StreamOpenAICompatibleSSEWithIdleTimeout(
+	ctx context.Context,
+	body io.ReadCloser,
+	idleTimeout time.Duration,
+	respCh chan<- *openai.ChatCompletionStreamResponse,
+	errCh chan<- error,
+) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if body == nil {
-		select {
-		case errCh <- fmt.Errorf("nil stream body"):
-		default:
-		}
+		sendStreamErr(errCh, fmt.Errorf("nil stream body"))
 		return
 	}
-	defer func() { _ = body.Close() }()
+	if idleTimeout <= 0 {
+		idleTimeout = DefaultStreamIdleTimeout
+	}
 
-	scanner := NewSSEScanner(body)
+	idleReader := newIdleTimeoutReadCloser(ctx, body, idleTimeout)
+	defer func() { _ = idleReader.Close() }()
+
+	scanner := NewSSEScanner(idleReader)
+	var (
+		sawDone     bool
+		sawFinish   bool
+		sawAnyChunk bool
+	)
+
 	for scanner.Scan() {
 		if ctx.Err() != nil {
 			return
@@ -228,23 +625,38 @@ func StreamOpenAICompatibleSSE(
 			continue
 		}
 		if data == "[DONE]" {
+			sawDone = true
+			break
+		}
+
+		raw := []byte(data)
+
+		// 1. Error-first probe: emit and abort immediately on any non-null top-level "error" field,
+		// even if id/choices/usage are also present (e.g., OpenRouter mid-stream errors).
+		var errProbe struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &errProbe); err != nil {
+			sendStreamErr(errCh, fmt.Errorf("upstream stream decode error: %w", err))
+			return
+		}
+		if trimmedErr := bytes.TrimSpace(errProbe.Error); len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, []byte("null")) {
+			sendStreamErr(errCh, buildSSEInlineError(raw, trimmedErr))
 			return
 		}
 
+		// 2. Strict JSON decode: fail closed on corrupt or schema-mismatched frames.
 		var streamResponse openai.ChatCompletionStreamResponse
-		if err := json.Unmarshal([]byte(data), &streamResponse); err != nil {
-			// Skip malformed chunks cleanly without logging raw payloads.
-			continue
+		if err := json.Unmarshal(raw, &streamResponse); err != nil {
+			sendStreamErr(errCh, fmt.Errorf("upstream stream decode error: %w", err))
+			return
 		}
 
-		// Surface inline SSE error frames (e.g., {"error":{"message":"..."}}) cleanly.
-		if len(streamResponse.Choices) == 0 && streamResponse.Usage == nil && streamResponse.Id == "" {
-			if msg := extractSSEInlineError([]byte(data)); msg != "" {
-				select {
-				case errCh <- fmt.Errorf("upstream stream error: %s", msg):
-				default:
-				}
-				return
+		sawAnyChunk = true
+		for i := range streamResponse.Choices {
+			if fr := streamResponse.Choices[i].FinishReason; fr != nil && strings.TrimSpace(*fr) != "" {
+				sawFinish = true
+				break
 			}
 		}
 
@@ -255,22 +667,51 @@ func StreamOpenAICompatibleSSE(
 		}
 	}
 
-	if err := scanner.Err(); err != nil && ctx.Err() == nil {
-		select {
-		case errCh <- fmt.Errorf("error reading stream: %w", err):
-		default:
+	if ctx.Err() != nil {
+		return
+	}
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, ErrStreamIdleTimeout) {
+			sendStreamErr(errCh, fmt.Errorf("%w: no data received for %s", ErrStreamIdleTimeout, idleTimeout))
+		} else {
+			sendStreamErr(errCh, fmt.Errorf("error reading stream: %w", err))
+		}
+		return
+	}
+	if !sawDone && !sawFinish {
+		if sawAnyChunk {
+			sendStreamErr(errCh, fmt.Errorf("%w: stream ended without [DONE] or finish_reason", ErrStreamTruncated))
+		} else {
+			sendStreamErr(errCh, fmt.Errorf("%w: empty stream without [DONE] or finish_reason", ErrStreamTruncated))
 		}
 	}
 }
 
-func extractSSEInlineError(raw []byte) string {
-	var envelope struct {
-		Error json.RawMessage `json:"error"`
+func sendStreamErr(errCh chan<- error, err error) {
+	select {
+	case errCh <- err:
+	default:
 	}
-	if err := json.Unmarshal(raw, &envelope); err != nil || len(envelope.Error) == 0 || string(envelope.Error) == "null" {
-		return ""
+}
+
+func buildSSEInlineError(raw []byte, trimmedErr []byte) error {
+	code, errType, msg := extractStructuredError(raw)
+	if msg == "" && code == "" && errType == "" {
+		msg = sanitizeSnippet(string(trimmedErr))
 	}
-	return extractErrorSnippet(raw)
+	statusCode := 0
+	if n, err := strconv.Atoi(code); err == nil && n >= http.StatusBadRequest && n < 600 {
+		statusCode = n
+	}
+	if statusCode != 0 || code != "" || errType != "" {
+		return fmt.Errorf("upstream stream error: %w", &HTTPStatusError{
+			StatusCode: statusCode,
+			Code:       code,
+			Type:       errType,
+			Message:    msg,
+		})
+	}
+	return fmt.Errorf("upstream stream error: %s", msg)
 }
 
 // WriteAudioFormFile validates and writes real binary audio bytes to a multipart form field.

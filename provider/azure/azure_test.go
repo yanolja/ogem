@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/provider"
 )
 
 func TestNewEndpointValidation(t *testing.T) {
@@ -649,6 +651,47 @@ func TestAzureFineTuningCRUD(t *testing.T) {
 	_, err = ep.CancelFineTuningJob(context.Background(), "ftjob-1")
 	failNext = false
 	require.Error(t, err)
+}
+
+func TestAzureRejectsCrossOriginRedirects(t *testing.T) {
+	var evilHits atomic.Int32
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilSrv.Close()
+
+	var redirectStatus atomic.Int32
+	redirectStatus.Store(http.StatusTemporaryRedirect)
+	azureSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilSrv.URL+"/capture", int(redirectStatus.Load()))
+	}))
+	defer azureSrv.Close()
+
+	ep, err := NewEndpoint("eastus", azureSrv.URL, "secret-azure-api-key", "2024-10-21")
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	req := &openai.ChatCompletionRequest{
+		Model: "gpt-6.2-sol",
+		Messages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: ptr("confidential prompt")}},
+		},
+	}
+
+	for _, status := range []int32{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		redirectStatus.Store(status)
+
+		_, err = ep.GenerateChatCompletion(context.Background(), req)
+		require.ErrorIs(t, err, provider.ErrCrossOriginRedirect)
+
+		respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), req)
+		for range respCh {
+		}
+		require.ErrorIs(t, <-errCh, provider.ErrCrossOriginRedirect)
+	}
+
+	assert.Zero(t, evilHits.Load(), "cross-origin redirect target must never receive Azure api-key or prompt body")
 }
 
 func ptr(s string) *string { return &s }

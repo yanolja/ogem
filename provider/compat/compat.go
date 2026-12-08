@@ -132,6 +132,9 @@ func NewEndpoint(cfg Config) (*Endpoint, error) {
 
 // NewPresetEndpoint constructs an Endpoint from a built-in preset name.
 // If baseURLOverride is non-empty it overrides the preset's DefaultBaseURL.
+// If baseURLOverride changes the normalized origin (scheme, lowercase host, effective port)
+// relative to preset.DefaultBaseURL, ZeroDataRetention is cleared to false (fail-closed);
+// custom origins must opt in via explicit Config.ZeroDataRetention in NewEndpoint.
 func NewPresetEndpoint(presetName, region, baseURLOverride string, apiKeys []string) (*Endpoint, error) {
 	preset, ok := LookupPreset(presetName)
 	if !ok {
@@ -139,8 +142,15 @@ func NewPresetEndpoint(presetName, region, baseURLOverride string, apiKeys []str
 	}
 
 	baseURL := strings.TrimSpace(baseURLOverride)
+	zdr := preset.ZeroDataRetention
 	if baseURL == "" {
 		baseURL = preset.DefaultBaseURL
+	} else if zdr {
+		defaultParsed, defaultErr := url.Parse(preset.DefaultBaseURL)
+		overrideParsed, overrideErr := url.Parse(baseURL)
+		if defaultErr != nil || overrideErr != nil || !provider.SameOrigin(defaultParsed, overrideParsed) {
+			zdr = false
+		}
 	}
 
 	return NewEndpoint(Config{
@@ -151,7 +161,7 @@ func NewPresetEndpoint(presetName, region, baseURLOverride string, apiKeys []str
 		Headers:           preset.DefaultHeaders,
 		PingModel:         preset.PingModel,
 		RequiresAPIKey:    preset.RequiresAPIKey,
-		ZeroDataRetention: preset.ZeroDataRetention,
+		ZeroDataRetention: zdr,
 		Capabilities:      preset.Capabilities,
 	})
 }
@@ -761,7 +771,21 @@ func (e *Endpoint) doWithFailover(
 			return nil, err
 		}
 
-		keyIdx, apiKey, hasKey := e.keyPool.Acquire()
+		keyIdx, apiKey, retryAfter, hasKey := e.keyPool.AcquireWithRetry()
+		if !hasKey && retryAfter > 0 {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, &provider.HTTPStatusError{
+				StatusCode: http.StatusTooManyRequests,
+				Code:       "key_pool_exhausted",
+				Message:    "all provider credentials are currently cooling down",
+				RetryAfter: retryAfter,
+			}
+		}
+		if !hasKey && e.requiresAPIKey {
+			return nil, fmt.Errorf("provider %q has no available credentials", e.providerName)
+		}
 		if hasKey && tried != nil {
 			if _, seen := tried[keyIdx]; seen {
 				break
@@ -891,34 +915,11 @@ func normalizeBaseURL(raw string) (*url.URL, error) {
 }
 
 func parseRetryAfter(header string, now time.Time) time.Duration {
-	trimmed := strings.TrimSpace(header)
-	if trimmed == "" {
-		return 0
+	d := provider.ParseRetryAfter(header, now)
+	if d > maxParsedRetryAfter {
+		return maxParsedRetryAfter
 	}
-
-	if secs, err := strconv.Atoi(trimmed); err == nil {
-		if secs <= 0 {
-			return 0
-		}
-		d := time.Duration(secs) * time.Second
-		if d > maxParsedRetryAfter {
-			return maxParsedRetryAfter
-		}
-		return d
-	}
-
-	if parsedTime, err := http.ParseTime(trimmed); err == nil {
-		d := parsedTime.Sub(now)
-		if d <= 0 {
-			return 0
-		}
-		if d > maxParsedRetryAfter {
-			return maxParsedRetryAfter
-		}
-		return d
-	}
-
-	return 0
+	return d
 }
 
 func buildAudioMultipartBody(

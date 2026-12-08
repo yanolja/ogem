@@ -206,6 +206,10 @@ func TestGenerateChatCompletionStream(t *testing.T) {
 }
 
 func TestGenerateBatchChatCompletion(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		uploadedIDs []string
+	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
 
@@ -221,7 +225,10 @@ func TestGenerateBatchChatCompletion(t *testing.T) {
 		}
 
 		if r.URL.Path == "/v1/files" && r.Method == http.MethodPost {
-			handleBatchFileUpload(w, r)
+			ids := handleBatchFileUpload(w, r)
+			mu.Lock()
+			uploadedIDs = append(uploadedIDs, ids...)
+			mu.Unlock()
 			return
 		}
 
@@ -249,30 +256,42 @@ func TestGenerateBatchChatCompletion(t *testing.T) {
 		}
 
 		if r.URL.Path == "/v1/files/test-output-file-id/content" && r.Method == http.MethodGet {
-			result := openai.ChatCompletionResponse{
-				Id:      "test-batch-response-id",
-				Object:  "chat.completion",
-				Created: time.Now().Unix(),
-				Model:   "gpt-5.4-mini",
-				Choices: []openai.Choice{
-					{
-						Message: openai.Message{
-							Role: "assistant",
-							Content: &openai.MessageContent{
-								String: stringPtr("Batch response"),
+			mu.Lock()
+			ids := append([]string(nil), uploadedIDs...)
+			mu.Unlock()
+
+			var buf bytes.Buffer
+			for _, id := range ids {
+				envelope := map[string]any{
+					"custom_id": id,
+					"response": map[string]any{
+						"status_code": http.StatusOK,
+						"body": openai.ChatCompletionResponse{
+							Id:      "test-batch-response-id",
+							Object:  "chat.completion",
+							Created: time.Now().Unix(),
+							Model:   "gpt-5.4-mini",
+							Choices: []openai.Choice{
+								{
+									Message: openai.Message{
+										Role: "assistant",
+										Content: &openai.MessageContent{
+											String: stringPtr("Batch response"),
+										},
+									},
+									FinishReason: "stop",
+								},
 							},
 						},
-						FinishReason: "stop",
 					},
-				},
-			}
-			responseBytes, err := json.Marshal(result)
-			if err != nil {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
+				}
+				if err := json.NewEncoder(&buf).Encode(envelope); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
 			}
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(responseBytes)
+			_, _ = w.Write(buf.Bytes())
 			return
 		}
 
@@ -311,6 +330,12 @@ func TestGenerateBatchChatCompletion(t *testing.T) {
 	assert.Equal(t, "Batch response", *resp.Choices[0].Message.Content.String)
 	// Ensure caller's request model was not mutated in place.
 	assert.Equal(t, "gpt-5.4-mini@batch", req.Model)
+
+	// Completed entry must be removed from batchJobs map immediately (no memory leak).
+	endpoint.batchJobMutex.RLock()
+	remainingJobs := len(endpoint.batchJobs)
+	endpoint.batchJobMutex.RUnlock()
+	assert.Zero(t, remainingJobs)
 
 	assert.NoError(t, endpoint.Shutdown())
 }
@@ -489,12 +514,12 @@ func TestAudioTranscriptionAndTranslation(t *testing.T) {
 	assert.Equal(t, "hello audio", tlResp.Text)
 }
 
-func handleBatchFileUpload(w http.ResponseWriter, r *http.Request) {
+func handleBatchFileUpload(w http.ResponseWriter, r *http.Request) []string {
 	contentType := r.Header.Get("Content-Type")
 	if !strings.HasPrefix(contentType, "multipart/form-data") {
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": "request Content-Type isn't multipart/form-data"})
-		return
+		return nil
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
@@ -502,7 +527,7 @@ func handleBatchFileUpload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
-		return
+		return nil
 	}
 
 	var purpose string
@@ -515,14 +540,14 @@ func handleBatchFileUpload(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
-			return
+			return nil
 		}
 		data, err := io.ReadAll(io.LimitReader(part, 10<<20))
 		_ = part.Close()
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
-			return
+			return nil
 		}
 		switch part.FormName() {
 		case "purpose":
@@ -535,14 +560,15 @@ func handleBatchFileUpload(w http.ResponseWriter, r *http.Request) {
 	if purpose != "batch" {
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid purpose"})
-		return
+		return nil
 	}
 	if len(content) == 0 {
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": "missing file"})
-		return
+		return nil
 	}
 
+	var ids []string
 	lines := strings.Split(string(content), "\n")
 	for _, line := range lines {
 		if line == "" {
@@ -553,17 +579,19 @@ func handleBatchFileUpload(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
-			return
+			return nil
 		}
 		if job.Id == "" || job.Method != "POST" || job.Url != "/v1/chat/completions" || job.Body == nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid job fields"})
-			return
+			return nil
 		}
+		ids = append(ids, job.Id)
 	}
 
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]string{"id": "test-file-id"})
+	return ids
 }
 
 func TestPing(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -361,17 +362,88 @@ func (p *Endpoint) CancelBatch(ctx context.Context, batchID string) (*openai.Bat
 }
 
 func (p *Endpoint) GenerateBatchChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
-	jobId, err := p.createOrGetBatchJob(ctx, openaiRequest)
+	job, waiter, err := p.registerOrJoinBatchJob(ctx, openaiRequest)
 	if err != nil {
 		return nil, err
 	}
 
-	job, err := p.waitForBatchJob(ctx, jobId)
-	if err != nil {
-		return nil, err
+	return p.waitForBatchJobHandle(ctx, job, waiter)
+}
+
+func (p *Endpoint) registerOrJoinBatchJob(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*BatchJob, chan struct{}, error) {
+	select {
+	case <-p.stopBatchSignal:
+		return nil, nil, fmt.Errorf("endpoint is shutting down")
+	default:
 	}
 
-	return job.Result, job.Error
+	jobId := generateJobId(openaiRequest)
+	waiter := make(chan struct{})
+
+	p.batchJobMutex.Lock()
+	if existing, exists := p.batchJobs[jobId]; exists && existing.Status == BatchJobStatusPending {
+		existing.Waiters = append(existing.Waiters, waiter)
+		p.batchJobMutex.Unlock()
+		return existing, waiter, nil
+	}
+
+	job := &BatchJob{
+		Id:      jobId,
+		Method:  ChatCompletionMethod,
+		Url:     "/v1/chat/completions",
+		Body:    openaiRequest,
+		Status:  BatchJobStatusPending,
+		Waiters: []chan struct{}{waiter},
+	}
+
+	p.batchJobs[jobId] = job
+	p.batchJobMutex.Unlock()
+
+	select {
+	case p.batchChan <- job:
+		return job, waiter, nil
+	case <-p.stopBatchSignal:
+		err := fmt.Errorf("endpoint is shutting down")
+		p.settleBatchJob(job, BatchJobStatusFailed, nil, err)
+		return nil, nil, err
+	case <-ctx.Done():
+		p.settleBatchJob(job, BatchJobStatusFailed, nil, ctx.Err())
+		return nil, nil, ctx.Err()
+	}
+}
+
+func (p *Endpoint) waitForBatchJobHandle(ctx context.Context, job *BatchJob, waiter chan struct{}) (*openai.ChatCompletionResponse, error) {
+	select {
+	case <-ctx.Done():
+		p.removeBatchWaiter(job, waiter)
+		return nil, ctx.Err()
+	case <-p.stopBatchSignal:
+		p.removeBatchWaiter(job, waiter)
+		return nil, fmt.Errorf("endpoint is shutting down")
+	case <-waiter:
+		p.batchJobMutex.RLock()
+		res := job.Result
+		err := job.Error
+		p.batchJobMutex.RUnlock()
+		return res, err
+	}
+}
+
+func (p *Endpoint) removeBatchWaiter(job *BatchJob, target chan struct{}) {
+	if job == nil || target == nil {
+		return
+	}
+	p.batchJobMutex.Lock()
+	defer p.batchJobMutex.Unlock()
+	for i, w := range job.Waiters {
+		if w == target {
+			last := len(job.Waiters) - 1
+			job.Waiters[i] = job.Waiters[last]
+			job.Waiters[last] = nil
+			job.Waiters = job.Waiters[:last]
+			return
+		}
+	}
 }
 
 func (p *Endpoint) createOrGetBatchJob(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (string, error) {
@@ -384,7 +456,7 @@ func (p *Endpoint) createOrGetBatchJob(ctx context.Context, openaiRequest *opena
 	jobId := generateJobId(openaiRequest)
 
 	p.batchJobMutex.Lock()
-	if _, exists := p.batchJobs[jobId]; exists {
+	if existing, exists := p.batchJobs[jobId]; exists && existing.Status == BatchJobStatusPending {
 		p.batchJobMutex.Unlock()
 		return jobId, nil
 	}
@@ -422,7 +494,7 @@ func (p *Endpoint) waitForBatchJob(ctx context.Context, jobId string) (*BatchJob
 		return nil, fmt.Errorf("batch job not found")
 	}
 
-	if job.Status == BatchJobStatusCompleted || job.Status == BatchJobStatusFailed {
+	if job.Status != "" && job.Status != BatchJobStatusPending {
 		err := job.Error
 		p.batchJobMutex.Unlock()
 		return job, err
@@ -434,12 +506,14 @@ func (p *Endpoint) waitForBatchJob(ctx context.Context, jobId string) (*BatchJob
 
 	select {
 	case <-ctx.Done():
+		p.removeBatchWaiter(job, waiter)
 		return nil, ctx.Err()
 	case <-p.stopBatchSignal:
+		p.removeBatchWaiter(job, waiter)
 		return nil, fmt.Errorf("endpoint is shutting down")
 	case <-waiter:
-		p.batchJobMutex.Lock()
-		defer p.batchJobMutex.Unlock()
+		p.batchJobMutex.RLock()
+		defer p.batchJobMutex.RUnlock()
 		return job, job.Error
 	}
 }
@@ -527,8 +601,10 @@ func (p *Endpoint) sendBatch(batch []*BatchJob) {
 
 	p.batchJobMutex.Lock()
 	for _, job := range batch {
-		job.BatchId = batchId
-		job.InputFileId = inputFileId
+		if job != nil {
+			job.BatchId = batchId
+			job.InputFileId = inputFileId
+		}
 	}
 	p.batchJobMutex.Unlock()
 
@@ -643,20 +719,15 @@ func (p *Endpoint) monitorBatchJob(ctx context.Context, batchId string, batch []
 		case <-timer.C:
 		}
 
-		status, outputFileId, err := p.checkBatchStatus(ctx, batchId)
+		status, outputFileId, errorFileId, err := p.checkBatchStatus(ctx, batchId)
 		if err != nil {
 			p.handleBatchError(batch, err)
 			return
 		}
 
 		switch status {
-		case BatchJobStatusCompleted:
-			if err := p.retrieveBatchResults(ctx, batch, outputFileId); err != nil {
-				p.handleBatchError(batch, err)
-			}
-			return
-		case BatchJobStatusFailed, BatchJobStatusCancelled, BatchJobStatusExpired:
-			p.handleBatchError(batch, fmt.Errorf("batch %s ended with status %s", batchId, status))
+		case BatchJobStatusCompleted, BatchJobStatusFailed, BatchJobStatusCancelled, BatchJobStatusExpired:
+			p.settleBatchTerminal(ctx, batchId, status, batch, outputFileId, errorFileId)
 			return
 		}
 
@@ -667,86 +738,165 @@ func (p *Endpoint) monitorBatchJob(ctx context.Context, batchId string, batch []
 	}
 }
 
-func (p *Endpoint) checkBatchStatus(ctx context.Context, batchID string) (BatchJobStatus, string, error) {
+func (p *Endpoint) checkBatchStatus(ctx context.Context, batchID string) (BatchJobStatus, string, string, error) {
 	batch, err := p.GetBatch(ctx, batchID)
 	if err != nil {
-		return "", "", fmt.Errorf("batch status check failed: %w", err)
+		return "", "", "", fmt.Errorf("batch status check failed: %w", err)
 	}
-	var outputFileID string
+	var outputFileID, errorFileID string
 	if batch.OutputFileID != nil {
-		outputFileID = *batch.OutputFileID
+		outputFileID = strings.TrimSpace(*batch.OutputFileID)
 	}
-	return BatchJobStatus(batch.Status), outputFileID, nil
+	if batch.ErrorFileID != nil {
+		errorFileID = strings.TrimSpace(*batch.ErrorFileID)
+	}
+	return BatchJobStatus(batch.Status), outputFileID, errorFileID, nil
 }
 
-func (p *Endpoint) retrieveBatchResults(ctx context.Context, batch []*BatchJob, outputFileID string) error {
-	content, err := p.downloadFileContent(ctx, outputFileID)
-	if err != nil {
-		return err
+func (p *Endpoint) settleBatchTerminal(
+	ctx context.Context,
+	batchID string,
+	status BatchJobStatus,
+	batch []*BatchJob,
+	outputFileID string,
+	errorFileID string,
+) {
+	retrieveErr := p.retrieveBatchResults(ctx, batch, outputFileID, errorFileID)
+
+	if status != BatchJobStatusCompleted {
+		fallback := fmt.Errorf("batch %s ended with status %s", batchID, status)
+		if retrieveErr != nil {
+			fallback = fmt.Errorf("%s: %w", fallback.Error(), retrieveErr)
+		}
+		p.handleBatchError(batch, fallback)
+		return
 	}
 
+	if retrieveErr != nil {
+		p.handleBatchError(batch, retrieveErr)
+		return
+	}
+
+	// Guarantee every submitted job waiter is settled exactly once even if its custom_id
+	// was absent from both output_file_id and error_file_id.
+	for _, job := range batch {
+		if job == nil {
+			continue
+		}
+		p.settleBatchJob(
+			job,
+			BatchJobStatusFailed,
+			nil,
+			fmt.Errorf("batch %s completed without result or error for custom_id %s", batchID, job.Id),
+		)
+	}
+}
+
+func (p *Endpoint) retrieveBatchResults(ctx context.Context, batch []*BatchJob, outputFileID string, errorFileID string) error {
 	jobsByID := make(map[string]*BatchJob, len(batch))
 	for _, job := range batch {
-		if job != nil {
+		if job != nil && strings.TrimSpace(job.Id) != "" {
 			jobsByID[job.Id] = job
 		}
 	}
 
-	reader := bytes.NewReader(content)
-	decoder := json.NewDecoder(reader)
-	index := 0
+	var errs []error
+
+	if outputFileID != "" {
+		content, err := p.downloadFileContent(ctx, outputFileID)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("output file %s: %w", outputFileID, err))
+		} else if err := p.processBatchResultFile(content, jobsByID, false); err != nil {
+			errs = append(errs, fmt.Errorf("output file %s: %w", outputFileID, err))
+		}
+	}
+
+	if errorFileID != "" {
+		content, err := p.downloadFileContent(ctx, errorFileID)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("error file %s: %w", errorFileID, err))
+		} else if err := p.processBatchResultFile(content, jobsByID, true); err != nil {
+			errs = append(errs, fmt.Errorf("error file %s: %w", errorFileID, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func (p *Endpoint) processBatchResultFile(content []byte, jobsByID map[string]*BatchJob, isErrorFile bool) error {
+	decoder := json.NewDecoder(bytes.NewReader(content))
 	for decoder.More() {
 		var rawLine json.RawMessage
 		if err := decoder.Decode(&rawLine); err != nil {
-			return err
+			return fmt.Errorf("failed to decode batch line: %w", err)
 		}
 
-		// Support both OpenAI batch output envelopes and raw ChatCompletionResponse lines.
 		var envelope struct {
 			CustomID string `json:"custom_id"`
 			Response *struct {
-				StatusCode int                           `json:"status_code"`
-				Body       openai.ChatCompletionResponse `json:"body"`
+				StatusCode int             `json:"status_code"`
+				Body       json.RawMessage `json:"body"`
 			} `json:"response"`
+			Error *struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rawLine, &envelope); err != nil {
+			return fmt.Errorf("failed to parse batch envelope: %w", err)
 		}
 
-		var (
-			response openai.ChatCompletionResponse
-			job      *BatchJob
-		)
-
-		if err := json.Unmarshal(rawLine, &envelope); err == nil && envelope.Response != nil {
-			response = envelope.Response.Body
-			if envelope.CustomID != "" {
-				job = jobsByID[envelope.CustomID]
-			}
-		} else {
-			if err := json.Unmarshal(rawLine, &response); err != nil {
-				return err
-			}
+		// Correlate rows strictly by custom_id; never fall back to slice position.
+		customID := strings.TrimSpace(envelope.CustomID)
+		if customID == "" {
+			continue
 		}
-
-		if job == nil {
-			if index >= len(batch) {
-				break
-			}
-			job = batch[index]
-		}
-		index++
-
-		if job == nil {
+		job, ok := jobsByID[customID]
+		if !ok || job == nil {
 			continue
 		}
 
-		resCopy := response
-		p.batchJobMutex.Lock()
-		job.Status = BatchJobStatusCompleted
-		job.Result = &resCopy
-		for _, waiter := range job.Waiters {
-			close(waiter)
+		if envelope.Error != nil && (strings.TrimSpace(envelope.Error.Message) != "" || strings.TrimSpace(envelope.Error.Code) != "") {
+			itemErr := &provider.HTTPStatusError{
+				Code:    strings.TrimSpace(envelope.Error.Code),
+				Message: strings.TrimSpace(envelope.Error.Message),
+			}
+			p.settleBatchJob(job, BatchJobStatusFailed, nil, fmt.Errorf("batch item %s failed: %w", customID, itemErr))
+			continue
 		}
-		job.Waiters = nil
-		p.batchJobMutex.Unlock()
+
+		if envelope.Response != nil {
+			statusCode := envelope.Response.StatusCode
+			if isErrorFile || (statusCode != 0 && (statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices)) {
+				if statusCode == 0 || (statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices) {
+					statusCode = http.StatusBadGateway
+				}
+				synthResp := &http.Response{
+					StatusCode: statusCode,
+					Body:       io.NopCloser(bytes.NewReader(envelope.Response.Body)),
+				}
+				itemErr := provider.CheckHTTPStatus(synthResp)
+				p.settleBatchJob(job, BatchJobStatusFailed, nil, fmt.Errorf("batch item %s failed: %w", customID, itemErr))
+				continue
+			}
+
+			if len(bytes.TrimSpace(envelope.Response.Body)) == 0 {
+				p.settleBatchJob(job, BatchJobStatusFailed, nil, fmt.Errorf("batch item %s returned empty response body", customID))
+				continue
+			}
+
+			var response openai.ChatCompletionResponse
+			if err := json.Unmarshal(envelope.Response.Body, &response); err != nil {
+				p.settleBatchJob(job, BatchJobStatusFailed, nil, fmt.Errorf("failed to decode batch item %s response: %w", customID, err))
+				continue
+			}
+
+			resCopy := response
+			p.settleBatchJob(job, BatchJobStatusCompleted, &resCopy, nil)
+			continue
+		}
+
+		p.settleBatchJob(job, BatchJobStatusFailed, nil, fmt.Errorf("batch item %s had neither response nor error", customID))
 	}
 
 	return nil
@@ -783,20 +933,40 @@ func (p *Endpoint) downloadFileContent(ctx context.Context, fileID string) ([]by
 	return provider.ReadBoundedBody(resp.Body, provider.MaxResponseBodyBytes)
 }
 
-func (p *Endpoint) handleBatchError(batch []*BatchJob, err error) {
+// settleBatchJob transitions an unsettled BatchJob exactly once, closes all registered waiters,
+// and removes the completed/failed entry from batchJobs so in-flight deduplication never leaks
+// memory or serves stale cached failures to retried requests.
+func (p *Endpoint) settleBatchJob(job *BatchJob, status BatchJobStatus, result *openai.ChatCompletionResponse, err error) bool {
+	if job == nil {
+		return false
+	}
+
 	p.batchJobMutex.Lock()
 	defer p.batchJobMutex.Unlock()
 
+	if job.Status != "" && job.Status != BatchJobStatusPending {
+		if p.batchJobs[job.Id] == job {
+			delete(p.batchJobs, job.Id)
+		}
+		return false
+	}
+
+	job.Status = status
+	job.Result = result
+	job.Error = err
+	for _, waiter := range job.Waiters {
+		close(waiter)
+	}
+	job.Waiters = nil
+	if p.batchJobs[job.Id] == job {
+		delete(p.batchJobs, job.Id)
+	}
+	return true
+}
+
+func (p *Endpoint) handleBatchError(batch []*BatchJob, err error) {
 	for _, job := range batch {
-		if job == nil {
-			continue
-		}
-		job.Status = BatchJobStatusFailed
-		job.Error = err
-		for _, waiter := range job.Waiters {
-			close(waiter)
-		}
-		job.Waiters = nil
+		p.settleBatchJob(job, BatchJobStatusFailed, nil, err)
 	}
 }
 
