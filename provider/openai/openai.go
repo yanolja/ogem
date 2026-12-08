@@ -367,8 +367,11 @@ func (p *Endpoint) batchManager() {
 
 	for {
 		select {
-		case job := <-p.batchChan:
-			log.Printf("Received batch job %v", job)
+		case job, ok := <-p.batchChan:
+			if !ok || job == nil {
+				continue
+			}
+			log.Printf("Received batch job %s", job.Id)
 			batch = append(batch, job)
 			if len(batch) == 50000 {
 				p.sendBatch(batch)
@@ -435,11 +438,13 @@ func (p *Endpoint) sendBatch(batch []*BatchJob) {
 
 	log.Printf("Created batch job %s", batchId)
 
-	// Assign BatchId and InputFileId to each job
+	// Assign BatchId and InputFileId to each job under batchJobMutex
+	p.batchJobMutex.Lock()
 	for _, job := range batch {
 		job.BatchId = batchId
 		job.InputFileId = inputFileId
 	}
+	p.batchJobMutex.Unlock()
 
 	log.Printf("Assigned batch ID %s to %d jobs", batchId, len(batch))
 
