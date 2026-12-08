@@ -986,3 +986,157 @@ func TestAPIHandler_ConcurrentConfigUpdateAndRouting(t *testing.T) {
 	}
 	<-done
 }
+
+func TestAPIHandler_SharedCircuitBreakerRegistry(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(nil, nil, logger)
+	handler := NewAPIHandler(router, allowRoutingGuard(), logger)
+
+	// Nil receiver safety.
+	var nilHandler *APIHandler
+	assert.NotPanics(t, func() {
+		nilHandler.SetCircuitBreakers(nil)
+	})
+
+	reg := NewCircuitBreakerRegistry(BreakerConfig{
+		Enabled:          true,
+		FailureThreshold: 2,
+		SuccessThreshold: 1,
+		OpenTimeout:      30 * time.Second,
+	})
+	handler.SetCircuitBreakers(reg)
+
+	// Record legacy router metrics for openai/us-east-1 so we also verify sync + override.
+	ep := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "openai", region: "us-east-1"},
+	}
+	router.RecordRequestResult(ep, 50*time.Millisecond, 0.001, true, "")
+
+	// Trip openai/us-east-1 and regionless vertex in the authoritative dispatch registry.
+	reg.RecordFailure("openai", "us-east-1")
+	reg.RecordFailure("openai", "us-east-1")
+	require.Equal(t, BreakerOpen, reg.State("openai", "us-east-1"))
+	assert.False(t, reg.Allow("openai", "us-east-1"))
+
+	reg.RecordFailure("vertex", "")
+	reg.RecordFailure("vertex", "")
+	require.Equal(t, BreakerOpen, reg.State("vertex", ""))
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	// 1. GET /v1/routing/health reports degraded + authoritative circuit_breakers snapshot.
+	healthReq := httptest.NewRequest(http.MethodGet, "/v1/routing/health", nil)
+	healthRec := httptest.NewRecorder()
+	mux.ServeHTTP(healthRec, healthReq)
+	require.Equal(t, http.StatusOK, healthRec.Code)
+
+	var healthBody map[string]interface{}
+	require.NoError(t, json.Unmarshal(healthRec.Body.Bytes(), &healthBody))
+	assert.Equal(t, "degraded", healthBody["status"])
+	assert.Equal(t, float64(2), healthBody["open_circuit_breakers"])
+	cbSnaps, ok := healthBody["circuit_breakers"].(map[string]interface{})
+	require.True(t, ok)
+	require.Contains(t, cbSnaps, "openai:us-east-1")
+	require.Contains(t, cbSnaps, "vertex")
+	openEntry := cbSnaps["openai:us-east-1"].(map[string]interface{})
+	assert.Equal(t, "open", openEntry["state"])
+
+	// 2. GET /v1/routing/circuit-breakers/ lists all authoritative breakers.
+	listReq := httptest.NewRequest(http.MethodGet, "/v1/routing/circuit-breakers/", nil)
+	listRec := httptest.NewRecorder()
+	mux.ServeHTTP(listRec, listReq)
+	require.Equal(t, http.StatusOK, listRec.Code)
+	var listBody map[string]interface{}
+	require.NoError(t, json.Unmarshal(listRec.Body.Bytes(), &listBody))
+	assert.Contains(t, listBody, "message")
+	assert.Contains(t, listBody, "circuit_breakers")
+
+	// 3. GET /v1/routing/circuit-breakers/{provider}/{region} reads from shared registry.
+	for _, path := range []string{
+		"/v1/routing/circuit-breakers/openai/us-east-1",
+		"/v1/routing/circuit-breakers/openai:us-east-1",
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var body map[string]interface{}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		data := body["openai/us-east-1"].(map[string]interface{})
+		assert.Equal(t, "open", data["circuit_state"])
+		assert.Equal(t, float64(2), data["consecutive_failures"])
+		assert.Equal(t, float64(1), data["total_trips"])
+		assert.Contains(t, data, "opened_until")
+	}
+
+	// Regionless endpoint lookup.
+	vReq := httptest.NewRequest(http.MethodGet, "/v1/routing/circuit-breakers/vertex", nil)
+	vRec := httptest.NewRecorder()
+	mux.ServeHTTP(vRec, vReq)
+	require.Equal(t, http.StatusOK, vRec.Code)
+	var vBody map[string]interface{}
+	require.NoError(t, json.Unmarshal(vRec.Body.Bytes(), &vBody))
+	assert.Equal(t, "open", vBody["vertex"].(map[string]interface{})["circuit_state"])
+
+	// Unknown endpoint returns no_circuit_breaker_data.
+	unkReq := httptest.NewRequest(http.MethodGet, "/v1/routing/circuit-breakers/unknown/region", nil)
+	unkRec := httptest.NewRecorder()
+	mux.ServeHTTP(unkRec, unkReq)
+	require.Equal(t, http.StatusOK, unkRec.Code)
+	var unkBody map[string]interface{}
+	require.NoError(t, json.Unmarshal(unkRec.Body.Bytes(), &unkBody))
+	assert.Equal(t, "no_circuit_breaker_data", unkBody["unknown/region"].(map[string]interface{})["status"])
+
+	// Endpoint metrics reflects authoritative circuit state from shared registry.
+	emReq := httptest.NewRequest(http.MethodGet, "/v1/routing/endpoints/openai/us-east-1", nil)
+	emRec := httptest.NewRecorder()
+	mux.ServeHTTP(emRec, emReq)
+	require.Equal(t, http.StatusOK, emRec.Code)
+	var emBody map[string]interface{}
+	require.NoError(t, json.Unmarshal(emRec.Body.Bytes(), &emBody))
+	assert.Equal(t, "open", emBody["openai/us-east-1"].(map[string]interface{})["circuit_state"])
+
+	// 4. POST reset resets the Open endpoint in the shared registry so traffic immediately resumes.
+	resetReq := httptest.NewRequest(http.MethodPost, "/v1/routing/circuit-breakers/openai/us-east-1/reset", nil)
+	resetRec := httptest.NewRecorder()
+	mux.ServeHTTP(resetRec, resetReq)
+	require.Equal(t, http.StatusOK, resetRec.Code)
+	assert.Equal(t, BreakerClosed, reg.State("openai", "us-east-1"))
+	assert.True(t, reg.Allow("openai", "us-east-1"))
+
+	// Reset regionless endpoint as well.
+	vResetReq := httptest.NewRequest(http.MethodPost, "/v1/routing/circuit-breakers/vertex/reset", nil)
+	vResetRec := httptest.NewRecorder()
+	mux.ServeHTTP(vResetRec, vResetReq)
+	require.Equal(t, http.StatusOK, vResetRec.Code)
+	assert.Equal(t, BreakerClosed, reg.State("vertex", ""))
+	assert.True(t, reg.Allow("vertex", ""))
+
+	// Unknown endpoint reset returns 404.
+	notFoundReq := httptest.NewRequest(http.MethodPost, "/v1/routing/circuit-breakers/unknown/region/reset", nil)
+	notFoundRec := httptest.NewRecorder()
+	mux.ServeHTTP(notFoundRec, notFoundReq)
+	assert.Equal(t, http.StatusNotFound, notFoundRec.Code)
+
+	// Re-trip and reset using provider:region endpoint key format.
+	reg.RecordFailure("openai", "us-east-1")
+	reg.RecordFailure("openai", "us-east-1")
+	require.Equal(t, BreakerOpen, reg.State("openai", "us-east-1"))
+	colonResetReq := httptest.NewRequest(http.MethodPost, "/v1/routing/circuit-breakers/openai:us-east-1/reset", nil)
+	colonResetRec := httptest.NewRecorder()
+	mux.ServeHTTP(colonResetRec, colonResetReq)
+	require.Equal(t, http.StatusOK, colonResetRec.Code)
+	assert.Equal(t, BreakerClosed, reg.State("openai", "us-east-1"))
+
+	// 5. GET /v1/routing/health returns healthy once all Open circuits are reset.
+	healthReq2 := httptest.NewRequest(http.MethodGet, "/v1/routing/health", nil)
+	healthRec2 := httptest.NewRecorder()
+	mux.ServeHTTP(healthRec2, healthReq2)
+	require.Equal(t, http.StatusOK, healthRec2.Code)
+	var healthBody2 map[string]interface{}
+	require.NoError(t, json.Unmarshal(healthRec2.Body.Bytes(), &healthBody2))
+	assert.Equal(t, "healthy", healthBody2["status"])
+	assert.NotContains(t, healthBody2, "open_circuit_breakers")
+}

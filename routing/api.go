@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -18,9 +19,10 @@ const maxRoutingConfigBodyBytes = 64 << 10 // 64 KiB
 
 // APIHandler provides authenticated HTTP handlers for routing management and statistics.
 type APIHandler struct {
-	router *Router
-	guard  auth.Guard
-	logger *zap.SugaredLogger
+	router          *Router
+	circuitBreakers atomic.Pointer[CircuitBreakerRegistry]
+	guard           auth.Guard
+	logger          *zap.SugaredLogger
 }
 
 // NewAPIHandler creates a new routing API handler protected by guard.
@@ -29,11 +31,32 @@ func NewAPIHandler(router *Router, guard auth.Guard, logger *zap.SugaredLogger) 
 	if guard == nil {
 		guard = auth.DenyAllGuard()
 	}
+	if logger == nil {
+		logger = zap.NewNop().Sugar()
+	}
 	return &APIHandler{
 		router: router,
 		guard:  guard,
 		logger: logger,
 	}
+}
+
+// SetCircuitBreakers binds the authoritative dispatch CircuitBreakerRegistry to
+// the routing API handler. When set, circuit-breaker status, reset, and health
+// endpoints read from and reset this shared registry while keeping legacy router
+// state synchronized. Safe to call concurrently.
+func (h *APIHandler) SetCircuitBreakers(reg *CircuitBreakerRegistry) {
+	if h == nil {
+		return
+	}
+	h.circuitBreakers.Store(reg)
+}
+
+func (h *APIHandler) getCircuitBreakers() *CircuitBreakerRegistry {
+	if h == nil {
+		return nil
+	}
+	return h.circuitBreakers.Load()
 }
 
 // HandleRoutingStats returns overall routing statistics.
@@ -79,6 +102,13 @@ func (h *APIHandler) HandleEndpointMetrics(w http.ResponseWriter, r *http.Reques
 
 		metrics := h.router.GetEndpointMetrics(endpointStatus)
 		if metrics != nil {
+			if reg := h.getCircuitBreakers(); reg != nil {
+				if snap, ok := reg.snapshotEndpoint(provider, region); ok {
+					metrics.CircuitState = snap.State.CircuitState()
+					metrics.ConsecutiveFailures = snap.ConsecutiveFailures
+					metrics.ConsecutiveSuccesses = snap.ConsecutiveSuccesses
+				}
+			}
 			response[fmt.Sprintf("%s/%s", provider, region)] = metrics
 		} else {
 			response[fmt.Sprintf("%s/%s", provider, region)] = map[string]string{
@@ -160,12 +190,40 @@ func (h *APIHandler) HandleRoutingHealth(w http.ResponseWriter, r *http.Request)
 		health["last_evaluation"] = snap.LastEvaluation
 		health["strategy_changes"] = snap.StrategyChanges
 	}
+	if reg := h.getCircuitBreakers(); reg != nil {
+		cbSnaps := reg.Snapshot()
+		health["circuit_breakers"] = cbSnaps
+		openCircuits := 0
+		for _, cb := range cbSnaps {
+			if cb.State == BreakerOpen {
+				openCircuits++
+			}
+		}
+		if openCircuits > 0 {
+			health["status"] = "degraded"
+			health["open_circuit_breakers"] = openCircuits
+		}
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(health); err != nil {
 		h.logger.Errorw("Failed to encode routing health", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 	}
+}
+
+func formatCircuitBreakerEntry(snap CircuitSnapshot) map[string]interface{} {
+	entry := map[string]interface{}{
+		"circuit_state":         snap.State.CircuitState(),
+		"consecutive_failures":  snap.ConsecutiveFailures,
+		"consecutive_successes": snap.ConsecutiveSuccesses,
+		"total_trips":           snap.TotalTrips,
+		"last_state_change":     snap.LastStateChange,
+	}
+	if snap.OpenedUntil != nil {
+		entry["opened_until"] = *snap.OpenedUntil
+	}
+	return entry
 }
 
 // HandleCircuitBreakerStatus returns circuit breaker status for endpoints.
@@ -178,33 +236,72 @@ func (h *APIHandler) HandleCircuitBreakerStatus(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	pathParts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/routing/circuit-breakers/"), "/")
+	trimmed := strings.TrimPrefix(r.URL.Path, "/v1/routing/circuit-breakers/")
+	pathParts := strings.Split(trimmed, "/")
 
 	response := make(map[string]interface{})
+	reg := h.getCircuitBreakers()
 
-	if len(pathParts) == 2 && pathParts[0] != "" && pathParts[1] != "" {
-		provider := pathParts[0]
-		region := pathParts[1]
-
-		endpointStatus := &EndpointStatus{
-			Endpoint: &dummyEndpoint{provider: provider, region: region},
+	var provider, region, responseKey string
+	hasEndpoint := false
+	switch {
+	case len(pathParts) == 2 && pathParts[0] != "" && pathParts[1] != "":
+		provider = pathParts[0]
+		region = pathParts[1]
+		responseKey = fmt.Sprintf("%s/%s", provider, region)
+		hasEndpoint = true
+	case len(pathParts) == 1 && strings.Contains(pathParts[0], ":"):
+		if p, rg, ok := strings.Cut(pathParts[0], ":"); ok && p != "" && rg != "" {
+			provider = p
+			region = rg
+			responseKey = fmt.Sprintf("%s/%s", provider, region)
+			hasEndpoint = true
 		}
+	case reg != nil && len(pathParts) == 1 && pathParts[0] != "":
+		if snap, ok := reg.snapshotEndpoint(pathParts[0], ""); ok {
+			response[pathParts[0]] = formatCircuitBreakerEntry(snap)
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).Encode(response); err != nil {
+				h.logger.Errorw("Failed to encode circuit breaker status", "error", err)
+				http.Error(w, "Internal server error", http.StatusInternalServerError)
+			}
+			return
+		}
+	}
 
-		metrics := h.router.GetEndpointMetrics(endpointStatus)
-		if metrics != nil {
-			response[fmt.Sprintf("%s/%s", provider, region)] = map[string]interface{}{
-				"circuit_state":         metrics.CircuitState,
-				"consecutive_failures":  metrics.ConsecutiveFailures,
-				"consecutive_successes": metrics.ConsecutiveSuccesses,
-				"last_failure_time":     metrics.LastFailureTime,
+	if hasEndpoint {
+		if reg != nil {
+			if snap, ok := reg.snapshotEndpoint(provider, region); ok {
+				response[responseKey] = formatCircuitBreakerEntry(snap)
+			} else {
+				response[responseKey] = map[string]string{
+					"status": "no_circuit_breaker_data",
+				}
 			}
 		} else {
-			response[fmt.Sprintf("%s/%s", provider, region)] = map[string]string{
-				"status": "no_circuit_breaker_data",
+			endpointStatus := &EndpointStatus{
+				Endpoint: &dummyEndpoint{provider: provider, region: region},
+			}
+
+			metrics := h.router.GetEndpointMetrics(endpointStatus)
+			if metrics != nil {
+				response[responseKey] = map[string]interface{}{
+					"circuit_state":         metrics.CircuitState,
+					"consecutive_failures":  metrics.ConsecutiveFailures,
+					"consecutive_successes": metrics.ConsecutiveSuccesses,
+					"last_failure_time":     metrics.LastFailureTime,
+				}
+			} else {
+				response[responseKey] = map[string]string{
+					"status": "no_circuit_breaker_data",
+				}
 			}
 		}
 	} else {
 		response["message"] = "Specify endpoint as /v1/routing/circuit-breakers/{provider}/{region}"
+		if reg != nil && trimmed == "" {
+			response["circuit_breakers"] = reg.Snapshot()
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -225,25 +322,49 @@ func (h *APIHandler) HandleResetCircuitBreaker(w http.ResponseWriter, r *http.Re
 	}
 
 	pathParts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/routing/circuit-breakers/"), "/")
-
-	if len(pathParts) < 3 || pathParts[0] == "" || pathParts[1] == "" || pathParts[2] != "reset" {
-		http.Error(w, "Invalid endpoint format. Use: /v1/routing/circuit-breakers/{provider}/{region}/reset", http.StatusBadRequest)
-		return
-	}
 	if len(pathParts) > 3 {
 		http.Error(w, "Endpoint not found", http.StatusNotFound)
 		return
 	}
 
-	provider := pathParts[0]
-	region := pathParts[1]
+	reg := h.getCircuitBreakers()
+	var provider, region, endpointKey string
+	switch {
+	case len(pathParts) == 3 && pathParts[0] != "" && pathParts[1] != "" && pathParts[2] == "reset":
+		provider = pathParts[0]
+		region = pathParts[1]
+		endpointKey = fmt.Sprintf("%s/%s", provider, region)
+	case len(pathParts) == 2 && pathParts[0] != "" && pathParts[1] == "reset":
+		if p, rg, ok := strings.Cut(pathParts[0], ":"); ok && p != "" && rg != "" {
+			provider = p
+			region = rg
+			endpointKey = fmt.Sprintf("%s/%s", provider, region)
+		} else if reg != nil {
+			if _, exists := reg.snapshotEndpoint(pathParts[0], ""); exists {
+				provider = pathParts[0]
+				region = ""
+				endpointKey = provider
+			}
+		}
+	}
+	if endpointKey == "" {
+		http.Error(w, "Invalid endpoint format. Use: /v1/routing/circuit-breakers/{provider}/{region}/reset", http.StatusBadRequest)
+		return
+	}
 
-	if !h.router.ResetCircuitBreaker(provider, region) {
+	var resetOK bool
+	if reg != nil {
+		regReset := reg.resetExisting(provider, region)
+		legacyReset := h.router != nil && h.router.ResetCircuitBreaker(provider, region)
+		resetOK = regReset || legacyReset
+	} else if h.router != nil {
+		resetOK = h.router.ResetCircuitBreaker(provider, region)
+	}
+	if !resetOK {
 		http.Error(w, "Endpoint not found", http.StatusNotFound)
 		return
 	}
 
-	endpointKey := fmt.Sprintf("%s/%s", provider, region)
 	h.logger.Infow("Circuit breaker manually reset", "endpoint", endpointKey)
 
 	response := map[string]interface{}{

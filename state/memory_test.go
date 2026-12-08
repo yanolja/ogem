@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -410,5 +411,95 @@ func TestMemoryManager(t *testing.T) {
 				assert.NoError(t, mgr.Close())
 			})
 		})
+	})
+
+	t.Run("CanAllow non-mutating readiness inspection", func(t *testing.T) {
+		mockClock := clock.NewMock()
+		manager, cleanup := newMemoryManagerWithClock(1024, mockClock)
+		defer cleanup()
+
+		// Confirm optional RateLimitPeeker interface satisfaction.
+		var peeker RateLimitPeeker = manager
+		ctx := context.Background()
+		interval := 100 * time.Millisecond
+
+		// Repeated CanAllow calls must NEVER consume quota or mutate state.
+		for i := 0; i < 50; i++ {
+			ok, err := peeker.CanAllow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
+			assert.NoError(t, err)
+			assert.True(t, ok)
+		}
+		assert.Empty(t, manager.state, "CanAllow must not insert state entries")
+
+		// Actual Allow still succeeds immediately because CanAllow did not burn quota.
+		allowed, wait, err := manager.Allow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
+		assert.NoError(t, err)
+		assert.True(t, allowed)
+		assert.Equal(t, time.Duration(0), wait)
+
+		// During the interval, CanAllow reports false without altering expiry.
+		for i := 0; i < 10; i++ {
+			ok, err := peeker.CanAllow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
+			assert.NoError(t, err)
+			assert.False(t, ok)
+		}
+
+		// Advancing to interval boundary makes CanAllow report true repeatedly without burning quota.
+		mockClock.Add(interval)
+		for i := 0; i < 10; i++ {
+			ok, err := peeker.CanAllow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
+			assert.NoError(t, err)
+			assert.True(t, ok)
+		}
+		allowed, wait, err = manager.Allow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
+		assert.NoError(t, err)
+		assert.True(t, allowed)
+		assert.Equal(t, time.Duration(0), wait)
+
+		// Disable blocks CanAllow until the disable duration elapses.
+		assert.NoError(t, manager.Disable(ctx, "openai", "us-east-1", "gpt-6.2-sol", 500*time.Millisecond))
+		ok, err := peeker.CanAllow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
+		assert.NoError(t, err)
+		assert.False(t, ok)
+
+		mockClock.Add(500 * time.Millisecond)
+		ok, err = peeker.CanAllow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
+		assert.NoError(t, err)
+		assert.True(t, ok)
+
+		// Canceled context fails closed.
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		ok, err = peeker.CanAllow(canceledCtx, "openai", "us-east-1", "gpt-6.2-sol", interval)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.False(t, ok)
+
+		// Nil receiver is safe.
+		var nilMgr *MemoryManager
+		ok, err = nilMgr.CanAllow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
+		assert.NoError(t, err)
+		assert.True(t, ok)
+
+		// Concurrent CanAllow + Allow + Disable must be race-free.
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				model := fmt.Sprintf("model-%d", id%2)
+				for i := 0; i < 100; i++ {
+					_, err := peeker.CanAllow(ctx, "openai", "us-east-1", model, interval)
+					assert.NoError(t, err)
+					if i%10 == 0 {
+						_, _, err = manager.Allow(ctx, "openai", "us-east-1", model, interval)
+						assert.NoError(t, err)
+					}
+					if i%25 == 0 {
+						assert.NoError(t, manager.Disable(ctx, "openai", "us-east-1", model, 10*time.Millisecond))
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
 	})
 }

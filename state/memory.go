@@ -33,6 +33,11 @@ type cacheEntry struct {
 	readCount int64
 }
 
+var (
+	_ Manager         = (*MemoryManager)(nil)
+	_ RateLimitPeeker = (*MemoryManager)(nil)
+)
+
 type MemoryManager struct {
 	// Key (provider:region:model) -> disabled_until (unix nanoseconds)
 	state   map[string]int64
@@ -111,6 +116,34 @@ func (m *MemoryManager) Allow(
 
 	m.state[key] = now + interval.Nanoseconds()
 	return true, 0, nil
+}
+
+// CanAllow reports whether the model in the provider/region is currently
+// eligible to be allowed without mutating rate-limit state or consuming quota.
+func (m *MemoryManager) CanAllow(
+	ctx context.Context, provider string, region string, model string,
+	interval time.Duration,
+) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+	if m == nil {
+		return true, nil
+	}
+
+	key := getKey(provider, region, model)
+	now := m.clock.Now().UnixNano()
+
+	m.stateMu.RLock()
+	disabledUntil, exists := m.state[key]
+	m.stateMu.RUnlock()
+
+	if exists && disabledUntil > now {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (m *MemoryManager) Disable(

@@ -2,6 +2,7 @@ package routing
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -1007,4 +1008,67 @@ func TestRouter_LatencyPercentilesAndAdaptiveHedgeDelay(t *testing.T) {
 	}
 	assert.Equal(t, minAdaptiveHedgeDelay, router.AdaptiveHedgeDelay("openai", "fast", fallback))
 	assert.Equal(t, maxAdaptiveHedgeDelay, router.AdaptiveHedgeDelay("openai", "slow", fallback))
+}
+
+func TestRouter_RecordOutputTokensAndThroughputTPS(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(nil, nil, logger)
+
+	// Nil router is a safe no-op.
+	var nilRouter *Router
+	assert.NotPanics(t, func() {
+		nilRouter.RecordOutputTokens("openai", "us-east-1", 100, time.Second)
+	})
+
+	ep := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "openai", region: "us-east-1"},
+	}
+
+	// Non-positive tokens or duration must be ignored without creating metrics.
+	router.RecordOutputTokens("openai", "us-east-1", 0, time.Second)
+	router.RecordOutputTokens("openai", "us-east-1", -10, time.Second)
+	router.RecordOutputTokens("openai", "us-east-1", 100, 0)
+	router.RecordOutputTokens("openai", "us-east-1", 100, -time.Second)
+	assert.Nil(t, router.GetEndpointMetrics(ep))
+
+	// First valid sample seeds ThroughputTPS directly.
+	router.RecordOutputTokens("openai", "us-east-1", 100, 1*time.Second)
+	m := router.GetEndpointMetrics(ep)
+	assert.NotNil(t, m)
+	assert.InDelta(t, 100.0, m.ThroughputTPS, 1e-6)
+	assert.Equal(t, 0.0, m.ThroughputRPM)
+
+	// Subsequent samples apply rolling EMA (alpha = 0.2): 100*0.8 + 200*0.2 = 120.
+	router.RecordOutputTokens("openai", "us-east-1", 400, 2*time.Second)
+	m = router.GetEndpointMetrics(ep)
+	assert.InDelta(t, 120.0, m.ThroughputTPS, 1e-6)
+
+	// Invalid sample must not overwrite or zero existing ThroughputTPS.
+	router.RecordOutputTokens("openai", "us-east-1", 0, time.Second)
+	assert.InDelta(t, 120.0, router.GetEndpointMetrics(ep).ThroughputTPS, 1e-6)
+
+	// RecordRequestResult tracks ThroughputRPM independently without clobbering ThroughputTPS.
+	router.RecordRequestResult(ep, 50*time.Millisecond, 0.001, true, "")
+	time.Sleep(5 * time.Millisecond)
+	router.RecordRequestResult(ep, 50*time.Millisecond, 0.001, true, "")
+	m = router.GetEndpointMetrics(ep)
+	assert.Greater(t, m.ThroughputRPM, 0.0)
+	assert.InDelta(t, 120.0, m.ThroughputTPS, 1e-6)
+
+	// Concurrent RecordOutputTokens + RecordRequestResult + GetEndpointMetrics must be race-free.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				router.RecordOutputTokens("openai", "us-east-1", 150+id, 500*time.Millisecond)
+				router.RecordRequestResult(ep, 20*time.Millisecond, 0.001, true, "")
+				snap := router.GetEndpointMetrics(ep)
+				assert.NotNil(t, snap)
+				assert.Greater(t, snap.ThroughputTPS, 0.0)
+			}
+		}(g)
+	}
+	wg.Wait()
 }
