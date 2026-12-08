@@ -1,296 +1,232 @@
 #!/bin/bash
 
 # Test Coverage Reporting Script for OGEM
-# This script runs all tests and generates comprehensive coverage reports
+# Runs unit, integration, and end-to-end tests and generates coverage reports.
 
-set -e
+set -euo pipefail
 
-echo "🧪 OGEM Test Coverage Report"
-echo "============================"
+echo "OGEM Test Coverage Report"
+echo "========================="
 
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
 # Configuration
 COVERAGE_DIR="coverage"
 COVERAGE_FILE="$COVERAGE_DIR/coverage.out"
 COVERAGE_HTML="$COVERAGE_DIR/coverage.html"
-COVERAGE_JSON="$COVERAGE_DIR/coverage.json"
-MIN_COVERAGE_THRESHOLD=80
+MIN_COVERAGE_THRESHOLD="${MIN_COVERAGE_THRESHOLD:-80}"
 
-# Create coverage directory
-mkdir -p $COVERAGE_DIR
+mkdir -p "$COVERAGE_DIR"
+rm -f "$COVERAGE_DIR"/*.out "$COVERAGE_HTML" "$COVERAGE_DIR/coverage-summary.txt" "$COVERAGE_DIR/package-coverage.txt"
 
-echo -e "${BLUE}📁 Setting up coverage directory...${NC}"
-
-# Clean previous coverage data
-rm -f $COVERAGE_FILE $COVERAGE_HTML $COVERAGE_JSON
-
-echo -e "${BLUE}🧹 Cleaned previous coverage data${NC}"
-
-# Function to run tests for a package
-run_package_tests() {
-    local package=$1
-    local package_name=$(basename $package)
-    
-    echo -e "${YELLOW}🔍 Testing package: $package_name${NC}"
-    
-    # Check if package has tests
-    if ls $package/*_test.go 1> /dev/null 2>&1; then
-        go test -v -race -coverprofile="$COVERAGE_DIR/${package_name}.out" -covermode=atomic ./$package || {
-            echo -e "${RED}❌ Tests failed for package: $package_name${NC}"
-            return 1
-        }
-        echo -e "${GREEN}✅ Tests passed for package: $package_name${NC}"
-    else
-        echo -e "${YELLOW}⚠️  No tests found for package: $package_name${NC}"
-    fi
+# Floating-point comparison using POSIX awk (returns 0 if $1 >= $2, else 1)
+float_gte() {
+    awk -v a="$1" -v b="$2" 'BEGIN { exit (a + 0 >= b + 0) ? 0 : 1 }'
 }
 
-# Function to combine coverage files
+# Combine individual coverage files into COVERAGE_FILE
 combine_coverage() {
-    echo -e "${BLUE}🔗 Combining coverage files...${NC}"
-    
-    # Create the combined coverage file header
-    echo "mode: atomic" > $COVERAGE_FILE
-    
-    # Combine all individual coverage files
-    for coverage_file in $COVERAGE_DIR/*.out; do
-        if [ "$coverage_file" != "$COVERAGE_FILE" ] && [ -f "$coverage_file" ]; then
-            # Skip the mode line and append the rest
-            tail -n +2 "$coverage_file" >> $COVERAGE_FILE
+    echo -e "${BLUE}Combining coverage files...${NC}"
+    echo "mode: atomic" > "$COVERAGE_FILE"
+
+    local found=0
+    for coverage_file in "$COVERAGE_DIR"/*.out; do
+        if [ "$coverage_file" != "$COVERAGE_FILE" ] && [ -s "$coverage_file" ]; then
+            tail -n +2 "$coverage_file" >> "$COVERAGE_FILE"
+            found=1
         fi
     done
-    
-    echo -e "${GREEN}✅ Coverage files combined${NC}"
+
+    if [ "$found" -eq 0 ]; then
+        echo -e "${RED}No coverage data files were generated${NC}"
+        return 1
+    fi
+
+    echo -e "${GREEN}Coverage files combined${NC}"
 }
 
-# Function to generate coverage reports
+# Generate HTML, text summary, and check threshold
 generate_reports() {
-    echo -e "${BLUE}📊 Generating coverage reports...${NC}"
-    
-    # Generate HTML report
-    go tool cover -html=$COVERAGE_FILE -o $COVERAGE_HTML
-    echo -e "${GREEN}✅ HTML report generated: $COVERAGE_HTML${NC}"
-    
-    # Generate text summary
-    go tool cover -func=$COVERAGE_FILE > "$COVERAGE_DIR/coverage-summary.txt"
-    echo -e "${GREEN}✅ Text summary generated: $COVERAGE_DIR/coverage-summary.txt${NC}"
-    
-    # Extract overall coverage percentage
-    COVERAGE_PERCENT=$(go tool cover -func=$COVERAGE_FILE | grep "total:" | awk '{print $3}' | sed 's/%//')
-    
-    echo -e "${BLUE}📈 Overall Coverage: ${COVERAGE_PERCENT}%${NC}"
-    
-    # Check if coverage meets threshold
-    if (( $(echo "$COVERAGE_PERCENT >= $MIN_COVERAGE_THRESHOLD" | bc -l) )); then
-        echo -e "${GREEN}🎉 Coverage threshold met! (${COVERAGE_PERCENT}% >= ${MIN_COVERAGE_THRESHOLD}%)${NC}"
+    echo -e "${BLUE}Generating coverage reports...${NC}"
+
+    go tool cover -html="$COVERAGE_FILE" -o "$COVERAGE_HTML"
+    echo -e "${GREEN}HTML report generated: $COVERAGE_HTML${NC}"
+
+    go tool cover -func="$COVERAGE_FILE" > "$COVERAGE_DIR/coverage-summary.txt"
+    echo -e "${GREEN}Text summary generated: $COVERAGE_DIR/coverage-summary.txt${NC}"
+
+    COVERAGE_PERCENT=$(awk '/^total:/ { gsub(/%/, "", $3); print $3 }' "$COVERAGE_DIR/coverage-summary.txt")
+    COVERAGE_PERCENT="${COVERAGE_PERCENT:-0.0}"
+
+    echo -e "${BLUE}Overall Coverage: ${COVERAGE_PERCENT}%${NC}"
+
+    if float_gte "$COVERAGE_PERCENT" "$MIN_COVERAGE_THRESHOLD"; then
+        echo -e "${GREEN}Coverage threshold met (${COVERAGE_PERCENT}% >= ${MIN_COVERAGE_THRESHOLD}%)${NC}"
         return 0
     else
-        echo -e "${RED}❌ Coverage below threshold! (${COVERAGE_PERCENT}% < ${MIN_COVERAGE_THRESHOLD}%)${NC}"
+        echo -e "${RED}Coverage below threshold (${COVERAGE_PERCENT}% < ${MIN_COVERAGE_THRESHOLD}%)${NC}"
         return 1
     fi
 }
 
-# Function to generate detailed package coverage
+# Generate per-function coverage breakdown
 generate_package_details() {
-    echo -e "${BLUE}📋 Generating package-level coverage details...${NC}"
-    
-    # Extract package-level coverage
-    go tool cover -func=$COVERAGE_FILE | grep -v "total:" | awk '{print $1, $3}' | sort -k2 -nr > "$COVERAGE_DIR/package-coverage.txt"
-    
-    echo -e "${GREEN}Package Coverage Details:${NC}"
-    echo "========================"
-    
+    echo -e "${BLUE}Generating function-level coverage details...${NC}"
+
+    awk '!/^total:/ { print $1, $3 }' "$COVERAGE_DIR/coverage-summary.txt" | sort -k2 -nr > "$COVERAGE_DIR/package-coverage.txt"
+
+    echo -e "${GREEN}Function Coverage Details:${NC}"
+    echo "=========================="
+
     while IFS= read -r line; do
-        package_func=$(echo $line | awk '{print $1}')
-        coverage=$(echo $line | awk '{print $2}' | sed 's/%//')
-        
-        if (( $(echo "$coverage >= 90" | bc -l) )); then
-            echo -e "${GREEN}✅ $package_func: $coverage%${NC}"
-        elif (( $(echo "$coverage >= 70" | bc -l) )); then
-            echo -e "${YELLOW}⚠️  $package_func: $coverage%${NC}"
+        [ -z "$line" ] && continue
+        package_func=$(awk '{ print $1 }' <<< "$line")
+        coverage=$(awk '{ gsub(/%/, "", $2); print $2 }' <<< "$line")
+
+        if float_gte "$coverage" "90"; then
+            echo -e "${GREEN}OK   $package_func: ${coverage}%${NC}"
+        elif float_gte "$coverage" "70"; then
+            echo -e "${YELLOW}WARN $package_func: ${coverage}%${NC}"
         else
-            echo -e "${RED}❌ $package_func: $coverage%${NC}"
+            echo -e "${RED}LOW  $package_func: ${coverage}%${NC}"
         fi
     done < "$COVERAGE_DIR/package-coverage.txt"
 }
 
-# Function to run specific test categories
+# Run unit tests across all Go packages in the module (excluding live e2e / provider integration dirs)
 run_unit_tests() {
-    echo -e "${BLUE}🔬 Running Unit Tests${NC}"
-    echo "===================="
-    
-    # Core packages
-    for package in "cache" "tenancy" "routing" "monitoring" "security" "provider"; do
-        if [ -d "$package" ]; then
-            run_package_tests $package
-        fi
-    done
+    echo -e "${BLUE}Running Unit Tests across ./...${NC}"
+    echo "==============================="
+
+    mapfile -t unit_pkgs < <(go list ./... | grep -Ev '/(e2e|tests/providers)(/|$)' || true)
+    if [ "${#unit_pkgs[@]}" -eq 0 ]; then
+        echo -e "${RED}No unit test packages found${NC}"
+        return 1
+    fi
+
+    go test -race -coverprofile="$COVERAGE_DIR/unit.out" -covermode=atomic "${unit_pkgs[@]}"
+    echo -e "${GREEN}Unit tests passed (${#unit_pkgs[@]} packages)${NC}"
 }
 
+# Run provider integration tests (requires provider API keys when OGEM_INTEGRATION_TESTS=true)
 run_integration_tests() {
-    echo -e "${BLUE}🔗 Running Integration Tests${NC}"
-    echo "============================"
-    
-    # Set environment variable for integration tests
+    echo -e "${BLUE}Running Integration Tests${NC}"
+    echo "========================="
+
     export OGEM_INTEGRATION_TESTS=true
-    
-    # Run provider integration tests
-    if [ -d "provider" ]; then
-        echo -e "${YELLOW}🔍 Running provider integration tests...${NC}"
-        go test -v -race -coverprofile="$COVERAGE_DIR/provider-integration.out" -covermode=atomic ./provider -run "TestProviderIntegration" || {
-            echo -e "${YELLOW}⚠️  Some provider integration tests may have been skipped due to missing API keys${NC}"
-        }
+
+    local integration_targets=("./provider/...")
+    if [ -d "tests/providers" ]; then
+        integration_targets+=("./tests/providers/...")
     fi
-    
+
+    go test -v -race -coverprofile="$COVERAGE_DIR/provider-integration.out" -covermode=atomic "${integration_targets[@]}" -run "TestProviderIntegration|Test.*Integration" || {
+        echo -e "${YELLOW}Some provider integration tests failed or were skipped due to missing API keys${NC}"
+    }
+
     unset OGEM_INTEGRATION_TESTS
 }
 
+# Run end-to-end tests in ./e2e
 run_e2e_tests() {
-    echo -e "${BLUE}🎯 Running End-to-End Tests${NC}"
-    echo "=========================="
-    
-    # Set environment variable for e2e tests
+    echo -e "${BLUE}Running End-to-End Tests${NC}"
+    echo "========================"
+
+    if [ ! -d "e2e" ]; then
+        echo -e "${YELLOW}No ./e2e directory found, skipping e2e tests${NC}"
+        return 0
+    fi
+
     export OGEM_E2E_TESTS=true
-    
-    echo -e "${YELLOW}🔍 Running end-to-end workflow tests...${NC}"
-    go test -v -race -coverprofile="$COVERAGE_DIR/e2e.out" -covermode=atomic . -run "TestCompleteWorkflow\|TestSystemResilience\|TestPerformanceBenchmarks" || {
-        echo -e "${YELLOW}⚠️  Some e2e tests may have been skipped due to missing API keys${NC}"
+
+    go test -v -race -coverprofile="$COVERAGE_DIR/e2e.out" -covermode=atomic ./e2e/... || {
+        echo -e "${YELLOW}Some e2e tests failed or were skipped due to missing API keys${NC}"
     }
-    
+
     unset OGEM_E2E_TESTS
 }
 
-# Function to validate test quality
+# Validate test presence across key packages
 validate_test_quality() {
-    echo -e "${BLUE}🔍 Validating Test Quality${NC}"
-    echo "========================="
-    
-    # Count test files
+    echo -e "${BLUE}Validating Test Quality${NC}"
+    echo "======================="
+
     UNIT_TEST_COUNT=$(find . -name "*_test.go" -not -path "./vendor/*" | wc -l)
-    echo -e "${GREEN}📁 Test files found: $UNIT_TEST_COUNT${NC}"
-    
-    # Count test functions
-    TEST_FUNC_COUNT=$(grep -r "^func Test" . --include="*_test.go" | wc -l)
-    echo -e "${GREEN}🧪 Test functions found: $TEST_FUNC_COUNT${NC}"
-    
-    # Check for benchmark tests
-    BENCH_COUNT=$(grep -r "^func Benchmark" . --include="*_test.go" | wc -l)
-    echo -e "${GREEN}⚡ Benchmark tests found: $BENCH_COUNT${NC}"
-    
-    # Check for example tests
-    EXAMPLE_COUNT=$(grep -r "^func Example" . --include="*_test.go" | wc -l)
-    echo -e "${GREEN}📚 Example tests found: $EXAMPLE_COUNT${NC}"
-    
-    # Validate minimum test count per package
-    for package in "cache" "tenancy" "routing" "monitoring" "security"; do
+    echo -e "${GREEN}Test files found: $UNIT_TEST_COUNT${NC}"
+
+    TEST_FUNC_COUNT=$({ grep -rh "^func Test" . --include="*_test.go" || true; } | wc -l)
+    echo -e "${GREEN}Test functions found: $TEST_FUNC_COUNT${NC}"
+
+    BENCH_COUNT=$({ grep -rh "^func Benchmark" . --include="*_test.go" || true; } | wc -l)
+    echo -e "${GREEN}Benchmark tests found: $BENCH_COUNT${NC}"
+
+    EXAMPLE_COUNT=$({ grep -rh "^func Example" . --include="*_test.go" || true; } | wc -l)
+    echo -e "${GREEN}Example tests found: $EXAMPLE_COUNT${NC}"
+
+    for package in "auth" "cache" "config" "cost" "files" "monitoring" "openai" "provider" "routing" "security" "server" "state" "tenancy"; do
         if [ -d "$package" ]; then
-            pkg_test_count=$(find $package -name "*_test.go" | wc -l)
-            if [ $pkg_test_count -eq 0 ]; then
-                echo -e "${RED}❌ No tests found for critical package: $package${NC}"
+            pkg_test_count=$(find "$package" -name "*_test.go" | wc -l)
+            if [ "$pkg_test_count" -eq 0 ]; then
+                echo -e "${RED}No tests found for package: $package${NC}"
             else
-                echo -e "${GREEN}✅ Package $package has $pkg_test_count test files${NC}"
+                echo -e "${GREEN}Package $package has $pkg_test_count test file(s)${NC}"
             fi
         fi
     done
 }
 
-# Function to generate coverage badge
+# Generate coverage badge URL
 generate_coverage_badge() {
     local coverage_percent=$1
     local badge_color="red"
-    
-    if (( $(echo "$coverage_percent >= 90" | bc -l) )); then
+
+    if float_gte "$coverage_percent" "90"; then
         badge_color="brightgreen"
-    elif (( $(echo "$coverage_percent >= 80" | bc -l) )); then
+    elif float_gte "$coverage_percent" "80"; then
         badge_color="green"
-    elif (( $(echo "$coverage_percent >= 70" | bc -l) )); then
+    elif float_gte "$coverage_percent" "70"; then
         badge_color="yellow"
     fi
-    
-    # Generate badge URL
+
     BADGE_URL="https://img.shields.io/badge/coverage-${coverage_percent}%25-${badge_color}"
     echo "Coverage Badge URL: $BADGE_URL" > "$COVERAGE_DIR/badge.txt"
-    echo -e "${GREEN}🏷️  Coverage badge URL saved to $COVERAGE_DIR/badge.txt${NC}"
+    echo -e "${GREEN}Coverage badge URL saved to $COVERAGE_DIR/badge.txt${NC}"
 }
 
-# Main execution
 main() {
-    echo -e "${BLUE}🚀 Starting comprehensive test coverage analysis...${NC}"
-    
-    # Check if Go is installed
+    echo -e "${BLUE}Starting comprehensive test coverage analysis...${NC}"
+
     if ! command -v go &> /dev/null; then
-        echo -e "${RED}❌ Go is not installed or not in PATH${NC}"
+        echo -e "${RED}Go is not installed or not in PATH${NC}"
         exit 1
     fi
-    
-    # Check if bc is available for calculations
-    if ! command -v bc &> /dev/null; then
-        echo -e "${YELLOW}⚠️  bc not found, installing...${NC}"
-        sudo apt-get update && sudo apt-get install -y bc 2>/dev/null || {
-            echo -e "${YELLOW}⚠️  Could not install bc, some calculations may not work${NC}"
-        }
-    fi
-    
-    # Validate test quality first
+
     validate_test_quality
-    
-    # Run different test categories
-    echo -e "\n${BLUE}📋 Test Execution Plan:${NC}"
-    echo "1. Unit Tests (core functionality)"
-    echo "2. Integration Tests (provider integrations)"
-    echo "3. End-to-End Tests (complete workflows)"
-    echo ""
-    
-    # Run unit tests
     run_unit_tests
-    
-    # Run integration tests (may skip if no API keys)
     run_integration_tests
-    
-    # Run e2e tests (may skip if no API keys)
     run_e2e_tests
-    
-    # Combine all coverage data
     combine_coverage
-    
-    # Generate reports
+
     if generate_reports; then
-        COVERAGE_PERCENT=$(go tool cover -func=$COVERAGE_FILE | grep "total:" | awk '{print $3}' | sed 's/%//')
+        COVERAGE_PERCENT=$(awk '/^total:/ { gsub(/%/, "", $3); print $3 }' "$COVERAGE_DIR/coverage-summary.txt")
         generate_package_details
         generate_coverage_badge "$COVERAGE_PERCENT"
-        
-        echo -e "\n${GREEN}🎉 Test Coverage Analysis Complete!${NC}"
-        echo "===================================="
-        echo -e "${GREEN}📊 Total Coverage: ${COVERAGE_PERCENT}%${NC}"
-        echo -e "${GREEN}📁 Reports available in: $COVERAGE_DIR/${NC}"
-        echo -e "${GREEN}🌐 HTML Report: $COVERAGE_HTML${NC}"
-        echo -e "${GREEN}📄 Text Summary: $COVERAGE_DIR/coverage-summary.txt${NC}"
-        echo ""
-        echo -e "${BLUE}💡 Tips:${NC}"
-        echo "- Open $COVERAGE_HTML in your browser for detailed coverage visualization"
-        echo "- Check $COVERAGE_DIR/package-coverage.txt for per-package coverage"
-        echo "- Run with OGEM_INTEGRATION_TESTS=true OGEM_E2E_TESTS=true for full coverage"
-        echo ""
-        
+
+        echo -e "\n${GREEN}Test Coverage Analysis Complete!${NC}"
+        echo -e "${GREEN}Total Coverage: ${COVERAGE_PERCENT}%${NC}"
+        echo -e "${GREEN}HTML Report: $COVERAGE_HTML${NC}"
         exit 0
     else
-        echo -e "\n${RED}❌ Coverage threshold not met${NC}"
-        echo "================================"
-        echo -e "${RED}Current coverage is below the minimum threshold of $MIN_COVERAGE_THRESHOLD%${NC}"
-        echo -e "${YELLOW}Please add more tests to improve coverage${NC}"
-        echo ""
-        
+        echo -e "\n${RED}Coverage threshold not met (minimum: ${MIN_COVERAGE_THRESHOLD}%)${NC}"
         exit 1
     fi
 }
 
-# Handle script arguments
 case "${1:-}" in
     "unit")
         echo -e "${BLUE}Running unit tests only...${NC}"
@@ -300,14 +236,12 @@ case "${1:-}" in
         ;;
     "integration")
         echo -e "${BLUE}Running integration tests only...${NC}"
-        export OGEM_INTEGRATION_TESTS=true
         run_integration_tests
         combine_coverage
         generate_reports
         ;;
     "e2e")
         echo -e "${BLUE}Running e2e tests only...${NC}"
-        export OGEM_E2E_TESTS=true
         run_e2e_tests
         combine_coverage
         generate_reports

@@ -1,0 +1,544 @@
+package cost
+
+import (
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/yanolja/ogem/openai"
+)
+
+func TestDec2026FrontierCatalogPricing(t *testing.T) {
+	t.Cleanup(resetDefaultPricing)
+	resetDefaultPricing()
+
+	tokenCases := []struct {
+		model     string
+		input     float64
+		output    float64
+		cached    float64
+		ctxWindow int
+	}{
+		// OpenAI
+		{"gpt-6.2-astra", 8.00, 40.00, 0.40, 922000},
+		{"gpt-6.2-sol", 2.00, 10.00, 0.10, 922000},
+		{"gpt-6-luna", 0.10, 0.50, 0.01, 922000},
+		{"gpt-5.6", 5.00, 30.00, 0.50, 1050000},
+		{"gpt-5.4", 2.50, 15.00, 0.25, 1050000},
+		{"gpt-5.4-mini", 0.75, 4.50, 0.075, 400000},
+		{"gpt-5.4-nano", 0.20, 1.25, 0.02, 400000},
+		{"text-embedding-3-large", 0.13, 0.00, 0.00, 8191},
+		{"text-embedding-3-small", 0.02, 0.00, 0.00, 8191},
+
+		// Anthropic
+		{"claude-fable-5-2", 8.00, 40.00, 0.20, 1000000},
+		{"claude-opus-5-5", 4.00, 20.00, 0.20, 1000000},
+		{"claude-sonnet-5-5", 2.00, 10.00, 0.10, 1000000},
+		{"claude-haiku-5-5", 0.10, 0.50, 0.01, 1000000},
+		{"claude-opus-4-8", 5.00, 25.00, 0.50, 1000000},
+		{"claude-sonnet-4-6", 3.00, 15.00, 0.30, 1000000},
+		{"claude-haiku-4-5", 1.00, 5.00, 0.10, 200000},
+
+		// Google Gemini
+		{"gemini-4-carbon", 4.00, 20.00, 0.20, 1000000},
+		{"gemini-4-argon", 4.00, 20.00, 0.20, 1000000},
+		{"gemini-4-neon", 3.00, 15.00, 0.15, 1000000},
+		{"gemini-4-hydrogen", 1.50, 7.50, 0.075, 1000000},
+		{"gemini-3.8-flash", 0.75, 3.75, 0.075, 1000000},
+		{"gemini-3.5-flash-lite", 0.30, 2.50, 0.03, 1000000},
+		{"gemini-embedding-2", 0.20, 0.00, 0.00, 8192},
+
+		// xAI
+		{"grok-4.7", 2.00, 6.00, 0.50, 500000},
+		{"grok-4.6", 2.00, 6.00, 0.50, 500000},
+		{"grok-4.20-reasoning", 1.25, 2.50, 0.31, 1000000},
+		{"grok-4.20-non-reasoning", 1.25, 2.50, 0.31, 1000000},
+		{"grok-code-fast", 1.00, 2.00, 0.25, 256000},
+
+		// Mistral
+		{"mistral-large-4-0", 0.70, 2.10, 0.07, 1000000},
+		{"mistral-large-latest", 0.70, 2.10, 0.07, 1000000},
+		{"mistral-medium-3-5", 1.50, 7.50, 0.15, 256000},
+		{"mistral-small-2603", 0.15, 0.60, 0.015, 256000},
+		{"mistral-small-latest", 0.15, 0.60, 0.015, 256000},
+		{"codestral-latest", 0.30, 0.90, 0.00, 256000},
+
+		// Cohere
+		{"command-a-plus-05-2026", 2.50, 10.00, 0.00, 256000},
+		{"command-a-03-2025", 2.50, 10.00, 0.00, 256000},
+		{"command-a-reasoning-08-2025", 2.50, 10.00, 0.00, 256000},
+		{"embed-v4.0", 0.12, 0.00, 0.00, 128000},
+
+		// Groq
+		{"openai/gpt-oss-120b", 0.33, 0.71, 0.00, 131072},
+		{"openai/gpt-oss-20b", 0.17, 0.36, 0.00, 131072},
+		{"qwen/qwen3.8-27b", 0.80, 4.00, 0.00, 131072},
+	}
+
+	for _, tc := range tokenCases {
+		t.Run(tc.model, func(t *testing.T) {
+			p, err := GetModelPricing(tc.model)
+			require.NoError(t, err)
+			assert.InDelta(t, tc.input, p.InputTokenPrice, 1e-9)
+			assert.InDelta(t, tc.output, p.OutputTokenPrice, 1e-9)
+			assert.InDelta(t, tc.cached, p.CachedInputTokenCost, 1e-9)
+			assert.Equal(t, tc.ctxWindow, p.ContextWindow)
+			assert.Equal(t, tc.ctxWindow, ContextWindow("", tc.model))
+		})
+	}
+
+	t.Run("media and rerank models", func(t *testing.T) {
+		imgOpenAI, err := GetModelPricing("gpt-image-1.5")
+		require.NoError(t, err)
+		require.NotNil(t, imgOpenAI.ImagePricing)
+		assert.InDelta(t, 0.04, imgOpenAI.ImagePricing.StandardPrice, 1e-9)
+
+		imgGemini, err := GetModelPricing("gemini-nano-banana-2.1")
+		require.NoError(t, err)
+		require.NotNil(t, imgGemini.ImagePricing)
+		assert.InDelta(t, 0.039, imgGemini.ImagePricing.StandardPrice, 1e-9)
+
+		assert.InDelta(t, 0.012, CalculateAudioCost("openai", "gpt-4o-transcribe", 2.0, 0), 1e-9)
+		assert.InDelta(t, 0.030, CalculateAudioCost("openai", "gpt-4o-mini-tts", 0, 2000), 1e-9)
+		assert.InDelta(t, 0.020, CalculateAudioCost("google", "gemini-3.8-flash-tts", 0, 2000), 1e-9)
+		assert.InDelta(t, 0.00067, CalculateAudioCost("groq", "whisper-large-v3-turbo", 1.0, 0), 1e-9)
+		assert.InDelta(t, 0.00185, CalculateAudioCost("groq", "whisper-large-v3", 1.0, 0), 1e-9)
+
+		assert.InDelta(t, 2.00, CalculateRerankCost("cohere", "rerank-v4.0-pro", 1000), 1e-9)
+		assert.InDelta(t, 0.50, CalculateRerankCost("cohere", "rerank-v4.0-fast", 500), 1e-9)
+		assert.Equal(t, 0.0, CalculateRerankCost("cohere", "rerank-v4.0-pro", 0))
+	})
+
+	t.Run("stale 2024/2025 models removed", func(t *testing.T) {
+		for _, stale := range []string{
+			"gpt-4o",
+			"gpt-4o-mini",
+			"gemini-2.5-flash",
+			"gemini-2.5-pro",
+			"claude-3-5-sonnet",
+			"claude-3-opus",
+			"llama-3.1-70b-versatile",
+		} {
+			_, err := GetModelPricing(stale)
+			assert.Error(t, err, "expected stale model %q to be absent from Dec 2026 catalog", stale)
+			assert.Equal(t, 0, ContextWindow("", stale))
+		}
+	})
+}
+
+func TestCalculateDetailedCostAndCaching(t *testing.T) {
+	t.Cleanup(resetDefaultPricing)
+	resetDefaultPricing()
+
+	t.Run("applies cached input discount accurately", func(t *testing.T) {
+		// gpt-6.2-sol: input $2.00/M, cached $0.10/M, output $10.00/M, reasoning defaults to output ($10.00/M)
+		// 1,000,000 total input with 600,000 cached => 400k * $2 + 600k * $0.10 = $0.80 + $0.06 = $0.86
+		// 200,000 output => $2.00
+		// 100,000 reasoning => $1.00
+		got := CalculateDetailedCost("openai", "gpt-6.2-sol", 1_000_000, 600_000, 200_000, 100_000)
+		assert.InDelta(t, 3.86, got, 1e-9)
+	})
+
+	t.Run("clamps cachedInputTokens to inputTokens", func(t *testing.T) {
+		// cachedInputTokens (2,000,000) > inputTokens (1,000,000) must clamp to 1,000,000 cached, 0 uncached.
+		got := CalculateDetailedCost("anthropic", "claude-opus-5-5", 1_000_000, 2_000_000, 0, 0)
+		// claude-opus-5-5 cached input = $0.20/M
+		assert.InDelta(t, 0.20, got, 1e-9)
+	})
+
+	t.Run("clamps negative token counts to zero", func(t *testing.T) {
+		got := CalculateDetailedCost("openai", "gpt-6.2-astra", -500, -100, -50, -10)
+		assert.Equal(t, 0.0, got)
+	})
+
+	t.Run("falls back to input rate when model has no cached discount", func(t *testing.T) {
+		// codestral-latest: input $0.30/M, cached unset (0), output $0.90/M
+		got := CalculateDetailedCost("mistral", "codestral-latest", 1_000_000, 500_000, 0, 0)
+		assert.InDelta(t, 0.30, got, 1e-9)
+	})
+
+	t.Run("uses explicit ReasoningTokenCost when configured", func(t *testing.T) {
+		UpdateModelPricing("custom", "reasoning-pro", ModelPricing{
+			InputTokenPrice:      1.00,
+			OutputTokenPrice:     4.00,
+			CachedInputTokenCost: 0.20,
+			ReasoningTokenCost:   12.00,
+			ContextWindow:        512000,
+		})
+		// 1M input (500k cached) = $0.50 + $0.10 = $0.60
+		// 500k output = $2.00
+		// 250k reasoning = $3.00
+		got := CalculateDetailedCost("custom", "reasoning-pro", 1_000_000, 500_000, 500_000, 250_000)
+		assert.InDelta(t, 5.60, got, 1e-9)
+		assert.Equal(t, 512000, ContextWindow("custom", "reasoning-pro"))
+	})
+
+	t.Run("unknown model falls back to default pricing", func(t *testing.T) {
+		got := CalculateDetailedCost("", "totally-unknown-model", 1_000_000, 0, 1_000_000, 0)
+		assert.InDelta(t, 3.00, got, 1e-9)
+	})
+}
+
+func TestCalculateChatCostAndBackwardCompat(t *testing.T) {
+	t.Cleanup(resetDefaultPricing)
+	resetDefaultPricing()
+
+	t.Run("applies cached prompt tokens without double-counting reasoning tokens", func(t *testing.T) {
+		// gpt-5.4: input $2.50/M, cached $0.25/M, output $15.00/M (reasoning defaults to $15.00/M)
+		// Prompt: 1,000,000 total (400,000 cached) => 600k * 2.50 + 400k * 0.25 = 1.50 + 0.10 = $1.60
+		// Completion: 500,000 total including 200,000 reasoning => 300k * 15 + 200k * 15 = $7.50 (NOT $10.50!)
+		usage := openai.Usage{
+			PromptTokens:     1_000_000,
+			CompletionTokens: 500_000,
+			PromptTokensDetails: openai.PromptTokensDetails{
+				CachedTokens: 400_000,
+			},
+			CompletionTokensDetails: openai.CompletionTokensDetails{
+				ReasoningTokens: 200_000,
+			},
+		}
+		got := CalculateChatCost("gpt-5.4", usage)
+		assert.InDelta(t, 9.10, got, 1e-9)
+	})
+
+	t.Run("CalculateCost helper", func(t *testing.T) {
+		// claude-sonnet-5-5: input $2.00/M, output $10.00/M
+		got := CalculateCost("claude-sonnet-5-5", 500_000, 250_000)
+		assert.InDelta(t, 3.50, got, 1e-9)
+	})
+
+	t.Run("CalculateEmbeddingCost", func(t *testing.T) {
+		got := CalculateEmbeddingCost("text-embedding-3-large", openai.EmbeddingUsage{TotalTokens: 1_000_000})
+		assert.InDelta(t, 0.13, got, 1e-9)
+		assert.Equal(t, 0.0, CalculateEmbeddingCost("text-embedding-3-large", openai.EmbeddingUsage{TotalTokens: 0}))
+	})
+
+	t.Run("CalculateImageCost handles nil request and modifiers", func(t *testing.T) {
+		assert.InDelta(t, 0.08, CalculateImageCost("gpt-image-1.5", nil, 2), 1e-9)
+		assert.InDelta(t, 0.039, CalculateImageCost("gemini-nano-banana-2.1", nil, 1), 1e-9)
+		assert.Equal(t, 0.0, CalculateImageCost("gpt-image-1.5", nil, 0))
+
+		large := "1792x1024"
+		assert.InDelta(t, 0.08, CalculateImageCost("gpt-image-1.5", &openai.ImageGenerationRequest{Size: &large}, 1), 1e-9)
+	})
+
+	t.Run("EstimateCost with cached input and reasoning tokens", func(t *testing.T) {
+		resp, err := EstimateCost(CostEstimateRequest{
+			Model:                      "gemini-4-carbon",
+			EstimatedInputTokens:       1_000_000,
+			EstimatedCachedInputTokens: 500_000,
+			EstimatedOutputTokens:      100_000,
+			EstimatedReasoningTokens:   100_000,
+		})
+		require.NoError(t, err)
+		// gemini-4-carbon: input $4, cached $0.20, output $20
+		// uncached 500k = $2.00, cached 500k = $0.10, output 100k = $2.00, reasoning 100k = $2.00 => $6.10
+		assert.InDelta(t, 2.00, resp.Breakdown.InputCost, 1e-9)
+		assert.InDelta(t, 0.10, resp.Breakdown.CachedInputCost, 1e-9)
+		assert.InDelta(t, 2.00, resp.Breakdown.OutputCost, 1e-9)
+		assert.InDelta(t, 2.00, resp.Breakdown.ReasoningCost, 1e-9)
+		assert.InDelta(t, 6.10, resp.EstimatedCost, 1e-9)
+	})
+}
+
+func TestNormalizeModelNameAndAzurePrefixHandling(t *testing.T) {
+	t.Cleanup(resetDefaultPricing)
+	resetDefaultPricing()
+
+	cases := []struct {
+		input string
+		want  string
+	}{
+		// Azure prefixes MUST NOT be shadowed by bare OpenAI model names
+		{"azure-gpt-5.4", "azure-gpt-5.4"},
+		{"azure-gpt-5.4-mini", "azure-gpt-5.4-mini"},
+		{"azure-gpt-5.4-2026-08-01", "azure-gpt-5.4"},
+		{"azure/gpt-6.2-sol", "azure-gpt-6.2-sol"},
+		{"azure_openai/gpt-6.2-astra", "azure-gpt-6.2-astra"},
+		{"AZURE-GPT-6-LUNA", "azure-gpt-6-luna"},
+
+		// Bedrock / Anthropic / Vertex Claude prefixes
+		{"us.anthropic.claude-sonnet-5-5-20260514-v1:0", "claude-sonnet-5-5"},
+		{"eu.anthropic.claude-opus-5-5-v1:0", "claude-opus-5-5"},
+		{"apac.anthropic.claude-haiku-5-5-v1:0", "claude-haiku-5-5"},
+		{"global.anthropic.claude-fable-5-2-v1:0", "claude-fable-5-2"},
+		{"bedrock/us.anthropic.claude-sonnet-4-6-v1:0", "claude-sonnet-4-6"},
+		{"anthropic.claude-opus-4-8-20260301-v1:0", "claude-opus-4-8"},
+		{"anthropic/claude-haiku-4-5", "claude-haiku-4-5"},
+		{"claude-sonnet-5-5@20260601", "claude-sonnet-5-5"},
+		{"claude-opus-5.5", "claude-opus-5-5"},
+
+		// OpenRouter / OpenAI / Google / Vertex / Groq prefixes
+		{"openai/gpt-6.2-sol", "gpt-6.2-sol"},
+		{"openrouter/openai/gpt-6.2-astra", "gpt-6.2-astra"},
+		{"google/gemini-4-carbon", "gemini-4-carbon"},
+		{"vertex_ai/gemini-3.8-flash", "gemini-3.8-flash"},
+		{"models/gemini-4-hydrogen", "gemini-4-hydrogen"},
+		{"x-ai/grok-4.7", "grok-4.7"},
+		{"mistralai/mistral-large-4-0", "mistral-large-4-0"},
+		{"cohere/command-a-plus-05-2026", "command-a-plus-05-2026"},
+		{"openai/gpt-oss-120b", "openai/gpt-oss-120b"},
+		{"groq/openai/gpt-oss-20b", "openai/gpt-oss-20b"},
+		{"qwen/qwen3.8-27b", "qwen/qwen3.8-27b"},
+		{"groq/qwen/qwen3.8-27b", "qwen/qwen3.8-27b"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.input, func(t *testing.T) {
+			assert.Equal(t, tc.want, normalizeModelName(tc.input))
+		})
+	}
+
+	t.Run("azure pricing falls back to base OpenAI pricing by default and respects azure overrides", func(t *testing.T) {
+		p, err := GetModelPricing("azure-gpt-5.4")
+		require.NoError(t, err)
+		assert.InDelta(t, 2.50, p.InputTokenPrice, 1e-9)
+
+		// Override Azure-specific pricing without mutating OpenAI direct pricing.
+		UpdateModelPricing("azure", "gpt-5.4", ModelPricing{
+			InputTokenPrice:      2.75,
+			OutputTokenPrice:     16.50,
+			CachedInputTokenCost: 0.275,
+			ContextWindow:        1050000,
+		})
+
+		azurePricing, err := GetModelPricing("azure-gpt-5.4")
+		require.NoError(t, err)
+		assert.InDelta(t, 2.75, azurePricing.InputTokenPrice, 1e-9)
+
+		azureViaProvider := CalculateDetailedCost("azure", "gpt-5.4", 1_000_000, 0, 0, 0)
+		assert.InDelta(t, 2.75, azureViaProvider, 1e-9)
+
+		openaiPricing, err := GetModelPricing("gpt-5.4")
+		require.NoError(t, err)
+		assert.InDelta(t, 2.50, openaiPricing.InputTokenPrice, 1e-9)
+	})
+}
+
+func TestLoadPricingFile(t *testing.T) {
+	t.Cleanup(resetDefaultPricing)
+
+	t.Run("loads ogem native flat JSON", func(t *testing.T) {
+		resetDefaultPricing()
+		path := filepath.Join(t.TempDir(), "ogem-flat.json")
+		content := `{
+			"gpt-6.2-sol": {
+				"input_token_price": 1.80,
+				"output_token_price": 9.00,
+				"cached_input_token_cost": 0.09,
+				"context_window": 922000,
+				"max_output_tokens": 128000
+			},
+			"custom-internal-v1": {
+				"input_token_price": 0.50,
+				"output_token_price": 1.50,
+				"context_window": 65536
+			}
+		}`
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+		require.NoError(t, LoadPricingFile(path))
+
+		sol, err := GetModelPricing("gpt-6.2-sol")
+		require.NoError(t, err)
+		assert.InDelta(t, 1.80, sol.InputTokenPrice, 1e-9)
+		assert.InDelta(t, 9.00, sol.OutputTokenPrice, 1e-9)
+		assert.InDelta(t, 0.09, sol.CachedInputTokenCost, 1e-9)
+
+		custom, err := GetModelPricing("custom-internal-v1")
+		require.NoError(t, err)
+		assert.InDelta(t, 0.50, custom.InputTokenPrice, 1e-9)
+		assert.Equal(t, 65536, ContextWindow("", "custom-internal-v1"))
+	})
+
+	t.Run("loads ogem structured providers JSON", func(t *testing.T) {
+		resetDefaultPricing()
+		path := filepath.Join(t.TempDir(), "ogem-structured.json")
+		content := `{
+			"version": "2026-12",
+			"models": {
+				"gpt-6-luna": {
+					"input_token_price": 0.08,
+					"output_token_price": 0.40,
+					"cached_input_token_cost": 0.008,
+					"context_window": 922000
+				}
+			},
+			"providers": {
+				"azure": {
+					"gpt-6.2-sol": {
+						"input_token_price": 2.20,
+						"output_token_price": 11.00,
+						"cached_input_token_cost": 0.11,
+						"context_window": 922000
+					}
+				}
+			}
+		}`
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+		require.NoError(t, LoadPricingFile(path))
+
+		luna, err := GetModelPricing("gpt-6-luna")
+		require.NoError(t, err)
+		assert.InDelta(t, 0.08, luna.InputTokenPrice, 1e-9)
+
+		assert.InDelta(t, 2.20, CalculateDetailedCost("azure", "gpt-6.2-sol", 1_000_000, 0, 0, 0), 1e-9)
+		assert.InDelta(t, 2.00, CalculateDetailedCost("openai", "gpt-6.2-sol", 1_000_000, 0, 0, 0), 1e-9)
+	})
+
+	t.Run("loads LiteLLM model_prices_and_context_window.json subset", func(t *testing.T) {
+		resetDefaultPricing()
+		path := filepath.Join(t.TempDir(), "litellm.json")
+		content := `{
+			"sample_spec": {
+				"max_tokens": "If a single value is specified, it applies to both input and output",
+				"input_cost_per_token": "Cost per input token in USD"
+			},
+			"gpt-6.2-astra": {
+				"max_input_tokens": 922000,
+				"max_output_tokens": 128000,
+				"input_cost_per_token": 0.0000075,
+				"output_cost_per_token": 0.000038,
+				"cache_read_input_token_cost": 0.000000375,
+				"output_cost_per_reasoning_token": 0.000042,
+				"litellm_provider": "openai",
+				"mode": "chat"
+			},
+			"vertex_ai/gemini-4-carbon": {
+				"max_input_tokens": 1000000,
+				"max_output_tokens": 65536,
+				"input_cost_per_token": 0.0000045,
+				"output_cost_per_token": 0.000022,
+				"cache_read_input_token_cost": 0.000000225,
+				"litellm_provider": "vertex_ai-language-models",
+				"mode": "chat"
+			},
+			"rerank-custom-v1": {
+				"input_cost_per_query": 0.0025,
+				"litellm_provider": "cohere",
+				"mode": "rerank"
+			},
+			"tts-custom-v1": {
+				"input_cost_per_character": 0.000012,
+				"litellm_provider": "openai",
+				"mode": "audio_speech"
+			},
+			"image-custom-v1": {
+				"output_cost_per_image": 0.05,
+				"litellm_provider": "openai",
+				"mode": "image_generation"
+			}
+		}`
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+		require.NoError(t, LoadPricingFile(path))
+
+		astra, err := GetModelPricing("gpt-6.2-astra")
+		require.NoError(t, err)
+		assert.InDelta(t, 7.50, astra.InputTokenPrice, 1e-9)
+		assert.InDelta(t, 38.00, astra.OutputTokenPrice, 1e-9)
+		assert.InDelta(t, 0.375, astra.CachedInputTokenCost, 1e-9)
+		assert.InDelta(t, 42.00, astra.ReasoningTokenCost, 1e-9)
+		assert.Equal(t, 922000, astra.ContextWindow)
+		assert.Equal(t, 128000, astra.MaxOutputTokens)
+
+		// Vertex prefixed override must apply to vertex provider without clobbering global gemini-4-carbon
+		assert.InDelta(t, 4.50, CalculateDetailedCost("vertex", "gemini-4-carbon", 1_000_000, 0, 0, 0), 1e-9)
+		assert.InDelta(t, 4.00, CalculateDetailedCost("studio", "gemini-4-carbon", 1_000_000, 0, 0, 0), 1e-9)
+
+		assert.InDelta(t, 2.50, CalculateRerankCost("cohere", "rerank-custom-v1", 1000), 1e-9)
+		assert.InDelta(t, 0.012, CalculateAudioCost("openai", "tts-custom-v1", 0, 1000), 1e-9)
+		assert.InDelta(t, 0.05, CalculateImageCost("image-custom-v1", nil, 1), 1e-9)
+	})
+
+	t.Run("fails closed on invalid files without mutating catalog", func(t *testing.T) {
+		resetDefaultPricing()
+		assert.Error(t, LoadPricingFile(""))
+		assert.Error(t, LoadPricingFile(filepath.Join(t.TempDir(), "does-not-exist.json")))
+
+		badJSON := filepath.Join(t.TempDir(), "bad.json")
+		require.NoError(t, os.WriteFile(badJSON, []byte(`{not valid json`), 0600))
+		assert.Error(t, LoadPricingFile(badJSON))
+
+		negPrice := filepath.Join(t.TempDir(), "neg.json")
+		content := `{
+			"gpt-6.2-sol": {
+				"input_token_price": 99.0,
+				"output_token_price": 99.0
+			},
+			"bad-model": {
+				"input_token_price": -1.0,
+				"output_token_price": 2.0
+			}
+		}`
+		require.NoError(t, os.WriteFile(negPrice, []byte(content), 0600))
+		assert.Error(t, LoadPricingFile(negPrice))
+
+		// Verify atomic fail-closed: gpt-6.2-sol must still have original $2.00 price.
+		sol, err := GetModelPricing("gpt-6.2-sol")
+		require.NoError(t, err)
+		assert.InDelta(t, 2.00, sol.InputTokenPrice, 1e-9)
+	})
+}
+
+func TestPricingConcurrencyUnderRace(t *testing.T) {
+	t.Cleanup(resetDefaultPricing)
+	resetDefaultPricing()
+
+	path := filepath.Join(t.TempDir(), "hot-reload.json")
+	content := `{
+		"gpt-6.2-sol": {
+			"input_token_price": 2.00,
+			"output_token_price": 10.00,
+			"cached_input_token_cost": 0.10,
+			"context_window": 922000
+		}
+	}`
+	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+	var wg sync.WaitGroup
+	const workers = 8
+	const iters = 100
+
+	for i := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range iters {
+				switch (id + j) % 4 {
+				case 0:
+					UpdateModelPricing("openai", "gpt-6.2-sol", ModelPricing{
+						InputTokenPrice:      2.00 + float64(j%3)*0.01,
+						OutputTokenPrice:     10.00,
+						CachedInputTokenCost: 0.10,
+						ContextWindow:        922000,
+					})
+				case 1:
+					_ = LoadPricingFile(path)
+				case 2:
+					c := CalculateDetailedCost("openai", "gpt-6.2-sol", 100_000, 40_000, 20_000, 5_000)
+					assert.Greater(t, c, 0.0)
+					assert.Equal(t, 922000, ContextWindow("openai", "gpt-6.2-sol"))
+				default:
+					_, err := GetModelPricing("us.anthropic.claude-sonnet-5-5-v1:0")
+					assert.NoError(t, err)
+					c := CalculateChatCost("gemini-4-carbon", openai.Usage{
+						PromptTokens:     1000,
+						CompletionTokens: 500,
+						PromptTokensDetails: openai.PromptTokensDetails{
+							CachedTokens: 200,
+						},
+					})
+					assert.Greater(t, c, 0.0)
+				}
+			}
+		}(i)
+	}
+
+	wg.Wait()
+}

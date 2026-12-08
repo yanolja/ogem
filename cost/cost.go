@@ -1,632 +1,1238 @@
 package cost
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/yanolja/ogem/openai"
 )
 
-// PricingTier represents different pricing tiers for models
+// PricingTier represents different pricing tiers for models.
 type PricingTier string
 
 const (
-	TierGPT4       PricingTier = "gpt-4"
-	TierGPT4Turbo  PricingTier = "gpt-4-turbo"
-	TierGPT35Turbo PricingTier = "gpt-3.5-turbo"
-	TierClaude3    PricingTier = "claude-3"
-	TierGemini     PricingTier = "gemini"
-	TierDALLE2     PricingTier = "dall-e-2"
-	TierDALLE3     PricingTier = "dall-e-3"
-	TierUnknown    PricingTier = "unknown"
+	TierGPT6      PricingTier = "gpt-6"
+	TierGPT5      PricingTier = "gpt-5"
+	TierClaude5   PricingTier = "claude-5"
+	TierClaude4   PricingTier = "claude-4"
+	TierGemini4   PricingTier = "gemini-4"
+	TierGemini3   PricingTier = "gemini-3"
+	TierGrok4     PricingTier = "grok-4"
+	TierMistral   PricingTier = "mistral"
+	TierCohere    PricingTier = "cohere"
+	TierGroq      PricingTier = "groq"
+	TierImage     PricingTier = "image"
+	TierAudio     PricingTier = "audio"
+	TierEmbedding PricingTier = "embedding"
+	TierRerank    PricingTier = "rerank"
+	TierUnknown   PricingTier = "unknown"
 )
 
-// ModelPricing contains pricing information for input and output tokens
-type ModelPricing struct {
-	InputTokenPrice     float64 // Price per 1M input tokens
-	OutputTokenPrice    float64 // Price per 1M output tokens
-	ReasoningTokenPrice float64 // Price per 1M reasoning tokens (for models that support it)
-	ImagePricing        *ImagePricing
-}
+const (
+	tokensPerMillion    = 1_000_000.0
+	unitsPerThousand    = 1_000.0
+	secondsPerMinute    = 60.0
+	maxPricingFileBytes = 32 << 20 // 32 MiB
+)
 
-// ImagePricing contains pricing information for image generation
+// ImagePricing contains pricing information for image generation models.
 type ImagePricing struct {
-	StandardPrice float64 // Price per standard image
-	HDPrice       float64 // Price per HD image (if supported)
+	StandardPrice float64 `json:"standard_price,omitempty"` // Price per standard image in USD
+	HDPrice       float64 `json:"hd_price,omitempty"`       // Price per HD image in USD (if supported)
 }
 
-// Define pricing for different models (prices per 1M tokens in USD)
-var modelPricing = map[string]ModelPricing{
-	// Latest OpenAI Models (2025)
+// AudioPricing contains pricing information for audio transcription and synthesis models.
+type AudioPricing struct {
+	CostPerMinute  float64 `json:"cost_per_minute,omitempty"`   // USD per minute of audio (STT)
+	CostPer1KChars float64 `json:"cost_per_1k_chars,omitempty"` // USD per 1,000 characters (TTS)
+}
 
-	// GPT-4.5 Series (Latest Flagship)
-	"gpt-4.5-turbo": {
-		InputTokenPrice:  2.0,
-		OutputTokenPrice: 8.0,
-	},
-	"gpt-4.5-turbo-vision": {
-		InputTokenPrice:  2.5,
-		OutputTokenPrice: 10.0,
-	},
+// ModelPricing contains token, media, rerank pricing and context window metadata for a model.
+// Token prices are expressed in USD per 1,000,000 tokens.
+type ModelPricing struct {
+	InputTokenPrice      float64       `json:"input_token_price,omitempty"`       // Price per 1M input tokens
+	OutputTokenPrice     float64       `json:"output_token_price,omitempty"`      // Price per 1M output tokens
+	CachedInputTokenCost float64       `json:"cached_input_token_cost,omitempty"` // Price per 1M cached input tokens
+	ReasoningTokenCost   float64       `json:"reasoning_token_cost,omitempty"`    // Price per 1M reasoning tokens (defaults to OutputTokenPrice if 0)
+	ReasoningTokenPrice  float64       `json:"reasoning_token_price,omitempty"`   // Legacy alias for ReasoningTokenCost
+	ContextWindow        int           `json:"context_window,omitempty"`          // Maximum input context window in tokens
+	MaxOutputTokens      int           `json:"max_output_tokens,omitempty"`       // Maximum output tokens per response
+	RerankCostPer1K      float64       `json:"rerank_cost_per_1k,omitempty"`      // Price per 1,000 rerank searches
+	ImagePricing         *ImagePricing `json:"image_pricing,omitempty"`
+	AudioPricing         *AudioPricing `json:"audio_pricing,omitempty"`
+}
 
-	// GPT-4.1 Series
-	"gpt-4.1-turbo": {
-		InputTokenPrice:  1.8,
-		OutputTokenPrice: 7.0,
-	},
-	"gpt-4.1-preview": {
-		InputTokenPrice:  2.2,
-		OutputTokenPrice: 9.0,
-	},
+func cloneModelPricing(p ModelPricing) ModelPricing {
+	cp := p
+	if p.ImagePricing != nil {
+		img := *p.ImagePricing
+		cp.ImagePricing = &img
+	}
+	if p.AudioPricing != nil {
+		aud := *p.AudioPricing
+		cp.AudioPricing = &aud
+	}
+	return cp
+}
 
-	// GPT-4o models (Current)
-	"gpt-4o": {
-		InputTokenPrice:  2.5,  // $2.50 per 1M input tokens
-		OutputTokenPrice: 10.0, // $10.00 per 1M output tokens
-	},
-	"gpt-4o-mini": {
-		InputTokenPrice:  0.15, // $0.15 per 1M input tokens
-		OutputTokenPrice: 0.6,  // $0.60 per 1M output tokens
-	},
-	"gpt-4o-realtime": {
-		InputTokenPrice:  5.0,
-		OutputTokenPrice: 20.0,
-	},
+var (
+	pricingMu       sync.RWMutex
+	modelPricing    = defaultModelPricingCatalog()
+	providerPricing = make(map[string]map[string]ModelPricing)
+)
 
-	// o4 reasoning models (Latest)
-	"o4": {
-		InputTokenPrice:  8.0,
-		OutputTokenPrice: 25.0,
-	},
-	"o4-mini": {
-		InputTokenPrice:  2.0,
-		OutputTokenPrice: 6.0,
-	},
+func resetDefaultPricing() {
+	pricingMu.Lock()
+	defer pricingMu.Unlock()
+	modelPricing = defaultModelPricingCatalog()
+	providerPricing = make(map[string]map[string]ModelPricing)
+}
 
-	// o3 reasoning models
-	"o3": {
-		InputTokenPrice:  10.0,
-		OutputTokenPrice: 30.0,
-	},
-	"o3-mini": {
-		InputTokenPrice:  2.5,
-		OutputTokenPrice: 8.0,
-	},
+// defaultModelPricingCatalog returns the verified Dec 2026 frontier model catalog
+// with USD per 1M token pricing and context window metadata.
+func defaultModelPricingCatalog() map[string]ModelPricing {
+	return map[string]ModelPricing{
+		// OpenAI (Dec 2026)
+		"gpt-6.2-astra": {
+			InputTokenPrice:      8.00,
+			OutputTokenPrice:     40.00,
+			CachedInputTokenCost: 0.40,
+			ContextWindow:        922000,
+			MaxOutputTokens:      128000,
+		},
+		"gpt-6.2-sol": {
+			InputTokenPrice:      2.00,
+			OutputTokenPrice:     10.00,
+			CachedInputTokenCost: 0.10,
+			ContextWindow:        922000,
+			MaxOutputTokens:      128000,
+		},
+		"gpt-6-luna": {
+			InputTokenPrice:      0.10,
+			OutputTokenPrice:     0.50,
+			CachedInputTokenCost: 0.01,
+			ContextWindow:        922000,
+			MaxOutputTokens:      65536,
+		},
+		"gpt-5.6": {
+			InputTokenPrice:      5.00,
+			OutputTokenPrice:     30.00,
+			CachedInputTokenCost: 0.50,
+			ContextWindow:        1050000,
+			MaxOutputTokens:      128000,
+		},
+		"gpt-5.4": {
+			InputTokenPrice:      2.50,
+			OutputTokenPrice:     15.00,
+			CachedInputTokenCost: 0.25,
+			ContextWindow:        1050000,
+			MaxOutputTokens:      128000,
+		},
+		"gpt-5.4-mini": {
+			InputTokenPrice:      0.75,
+			OutputTokenPrice:     4.50,
+			CachedInputTokenCost: 0.075,
+			ContextWindow:        400000,
+			MaxOutputTokens:      128000,
+		},
+		"gpt-5.4-nano": {
+			InputTokenPrice:      0.20,
+			OutputTokenPrice:     1.25,
+			CachedInputTokenCost: 0.02,
+			ContextWindow:        400000,
+			MaxOutputTokens:      128000,
+		},
+		"text-embedding-3-large": {
+			InputTokenPrice:  0.13,
+			OutputTokenPrice: 0.00,
+			ContextWindow:    8191,
+		},
+		"text-embedding-3-small": {
+			InputTokenPrice:  0.02,
+			OutputTokenPrice: 0.00,
+			ContextWindow:    8191,
+		},
+		"gpt-image-1.5": {
+			ImagePricing: &ImagePricing{
+				StandardPrice: 0.04,
+			},
+		},
+		"gpt-4o-transcribe": {
+			AudioPricing: &AudioPricing{
+				CostPerMinute: 0.006,
+			},
+		},
+		"gpt-4o-mini-tts": {
+			AudioPricing: &AudioPricing{
+				CostPer1KChars: 0.015,
+			},
+		},
 
-	// o1 reasoning models (Deprecated)
-	"o1-preview": {
-		InputTokenPrice:  15.0,
-		OutputTokenPrice: 60.0,
-	},
-	"o1-mini": {
-		InputTokenPrice:  3.0,
-		OutputTokenPrice: 12.0,
-	},
+		// Anthropic (Claude, Vertex Claude, AWS Bedrock)
+		"claude-fable-5-2": {
+			InputTokenPrice:      8.00,
+			OutputTokenPrice:     40.00,
+			CachedInputTokenCost: 0.20,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      128000,
+		},
+		"claude-opus-5-5": {
+			InputTokenPrice:      4.00,
+			OutputTokenPrice:     20.00,
+			CachedInputTokenCost: 0.20,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      128000,
+		},
+		"claude-sonnet-5-5": {
+			InputTokenPrice:      2.00,
+			OutputTokenPrice:     10.00,
+			CachedInputTokenCost: 0.10,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      64000,
+		},
+		"claude-haiku-5-5": {
+			InputTokenPrice:      0.10,
+			OutputTokenPrice:     0.50,
+			CachedInputTokenCost: 0.01,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      64000,
+		},
+		"claude-opus-4-8": {
+			InputTokenPrice:      5.00,
+			OutputTokenPrice:     25.00,
+			CachedInputTokenCost: 0.50,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      64000,
+		},
+		"claude-sonnet-4-6": {
+			InputTokenPrice:      3.00,
+			OutputTokenPrice:     15.00,
+			CachedInputTokenCost: 0.30,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      64000,
+		},
+		"claude-haiku-4-5": {
+			InputTokenPrice:      1.00,
+			OutputTokenPrice:     5.00,
+			CachedInputTokenCost: 0.10,
+			ContextWindow:        200000,
+			MaxOutputTokens:      64000,
+		},
 
-	// GPT-4 models
-	"gpt-4": {
-		InputTokenPrice:  30.0,
-		OutputTokenPrice: 60.0,
-	},
-	"gpt-4-turbo": {
-		InputTokenPrice:  10.0,
-		OutputTokenPrice: 30.0,
-	},
-	"gpt-4-turbo-2024-04-09": {
-		InputTokenPrice:  10.0,
-		OutputTokenPrice: 30.0,
-	},
+		// Google Gemini (AI Studio & Vertex AI)
+		"gemini-4-carbon": {
+			InputTokenPrice:      4.00,
+			OutputTokenPrice:     20.00,
+			CachedInputTokenCost: 0.20,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      65536,
+		},
+		"gemini-4-argon": {
+			InputTokenPrice:      4.00,
+			OutputTokenPrice:     20.00,
+			CachedInputTokenCost: 0.20,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      65536,
+		},
+		"gemini-4-neon": {
+			InputTokenPrice:      3.00,
+			OutputTokenPrice:     15.00,
+			CachedInputTokenCost: 0.15,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      65536,
+		},
+		"gemini-4-hydrogen": {
+			InputTokenPrice:      1.50,
+			OutputTokenPrice:     7.50,
+			CachedInputTokenCost: 0.075,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      65536,
+		},
+		"gemini-3.8-flash": {
+			InputTokenPrice:      0.75,
+			OutputTokenPrice:     3.75,
+			CachedInputTokenCost: 0.075,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      65536,
+		},
+		"gemini-3.5-flash-lite": {
+			InputTokenPrice:      0.30,
+			OutputTokenPrice:     2.50,
+			CachedInputTokenCost: 0.03,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      65536,
+		},
+		"gemini-embedding-2": {
+			InputTokenPrice:  0.20,
+			OutputTokenPrice: 0.00,
+			ContextWindow:    8192,
+		},
+		"gemini-3.8-flash-tts": {
+			AudioPricing: &AudioPricing{
+				CostPer1KChars: 0.010,
+			},
+		},
+		"gemini-nano-banana-2.1": {
+			ImagePricing: &ImagePricing{
+				StandardPrice: 0.039,
+			},
+		},
 
-	// GPT-3.5 models
-	"gpt-3.5-turbo": {
-		InputTokenPrice:  0.5,
-		OutputTokenPrice: 1.5,
-	},
-	"gpt-3.5-turbo-0125": {
-		InputTokenPrice:  0.5,
-		OutputTokenPrice: 1.5,
-	},
+		// xAI
+		"grok-4.7": {
+			InputTokenPrice:      2.00,
+			OutputTokenPrice:     6.00,
+			CachedInputTokenCost: 0.50,
+			ContextWindow:        500000,
+			MaxOutputTokens:      128000,
+		},
+		"grok-4.6": {
+			InputTokenPrice:      2.00,
+			OutputTokenPrice:     6.00,
+			CachedInputTokenCost: 0.50,
+			ContextWindow:        500000,
+			MaxOutputTokens:      128000,
+		},
+		"grok-4.20-reasoning": {
+			InputTokenPrice:      1.25,
+			OutputTokenPrice:     2.50,
+			CachedInputTokenCost: 0.31,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      128000,
+		},
+		"grok-4.20-non-reasoning": {
+			InputTokenPrice:      1.25,
+			OutputTokenPrice:     2.50,
+			CachedInputTokenCost: 0.31,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      128000,
+		},
+		"grok-code-fast": {
+			InputTokenPrice:      1.00,
+			OutputTokenPrice:     2.00,
+			CachedInputTokenCost: 0.25,
+			ContextWindow:        256000,
+			MaxOutputTokens:      65536,
+		},
 
-	// Azure OpenAI Service pricing (typically different from OpenAI direct)
-	"azure-gpt-4o": {
-		InputTokenPrice:  5.0,  // $5.00 per 1M input tokens (Azure pricing)
-		OutputTokenPrice: 15.0, // $15.00 per 1M output tokens
-	},
-	"azure-gpt-4o-mini": {
-		InputTokenPrice:  0.165, // $0.165 per 1M input tokens (Azure pricing)
-		OutputTokenPrice: 0.66,  // $0.66 per 1M output tokens
-	},
-	"azure-gpt-4-turbo": {
-		InputTokenPrice:  10.0, // $10.00 per 1M input tokens
-		OutputTokenPrice: 30.0, // $30.00 per 1M output tokens
-	},
-	"azure-gpt-4": {
-		InputTokenPrice:  30.0, // $30.00 per 1M input tokens
-		OutputTokenPrice: 60.0, // $60.00 per 1M output tokens
-	},
-	"azure-gpt-35-turbo": {
-		InputTokenPrice:  0.5, // $0.50 per 1M input tokens
-		OutputTokenPrice: 1.5, // $1.50 per 1M output tokens
-	},
+		// Mistral
+		"mistral-large-4-0": {
+			InputTokenPrice:      0.70,
+			OutputTokenPrice:     2.10,
+			CachedInputTokenCost: 0.07,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      128000,
+		},
+		"mistral-large-latest": {
+			InputTokenPrice:      0.70,
+			OutputTokenPrice:     2.10,
+			CachedInputTokenCost: 0.07,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      128000,
+		},
+		"mistral-medium-3-5": {
+			InputTokenPrice:      1.50,
+			OutputTokenPrice:     7.50,
+			CachedInputTokenCost: 0.15,
+			ContextWindow:        256000,
+			MaxOutputTokens:      65536,
+		},
+		"mistral-small-2603": {
+			InputTokenPrice:      0.15,
+			OutputTokenPrice:     0.60,
+			CachedInputTokenCost: 0.015,
+			ContextWindow:        256000,
+			MaxOutputTokens:      65536,
+		},
+		"mistral-small-latest": {
+			InputTokenPrice:      0.15,
+			OutputTokenPrice:     0.60,
+			CachedInputTokenCost: 0.015,
+			ContextWindow:        256000,
+			MaxOutputTokens:      65536,
+		},
+		"codestral-latest": {
+			InputTokenPrice:  0.30,
+			OutputTokenPrice: 0.90,
+			ContextWindow:    256000,
+			MaxOutputTokens:  65536,
+		},
 
-	// Latest Claude Models (2025)
+		// Cohere
+		"command-a-plus-05-2026": {
+			InputTokenPrice:  2.50,
+			OutputTokenPrice: 10.00,
+			ContextWindow:    256000,
+			MaxOutputTokens:  32000,
+		},
+		"command-a-03-2025": {
+			InputTokenPrice:  2.50,
+			OutputTokenPrice: 10.00,
+			ContextWindow:    256000,
+			MaxOutputTokens:  32000,
+		},
+		"command-a-reasoning-08-2025": {
+			InputTokenPrice:  2.50,
+			OutputTokenPrice: 10.00,
+			ContextWindow:    256000,
+			MaxOutputTokens:  32000,
+		},
+		"embed-v4.0": {
+			InputTokenPrice:  0.12,
+			OutputTokenPrice: 0.00,
+			ContextWindow:    128000,
+		},
+		"rerank-v4.0-pro": {
+			RerankCostPer1K: 2.00,
+		},
+		"rerank-v4.0-fast": {
+			RerankCostPer1K: 1.00,
+		},
 
-	// Claude 4 Series (Latest)
-	"claude-4-opus": {
-		InputTokenPrice:  8.0,
-		OutputTokenPrice: 30.0,
-	},
-	"claude-4-sonnet": {
-		InputTokenPrice:  2.0,
-		OutputTokenPrice: 8.0,
-	},
-	"claude-4-haiku": {
-		InputTokenPrice:  0.4,
+		// Groq
+		"openai/gpt-oss-120b": {
+			InputTokenPrice:  0.33,
+			OutputTokenPrice: 0.71,
+			ContextWindow:    131072,
+			MaxOutputTokens:  32768,
+		},
+		"openai/gpt-oss-20b": {
+			InputTokenPrice:  0.17,
+			OutputTokenPrice: 0.36,
+			ContextWindow:    131072,
+			MaxOutputTokens:  32768,
+		},
+		"qwen/qwen3.8-27b": {
+			InputTokenPrice:  0.80,
+			OutputTokenPrice: 4.00,
+			ContextWindow:    131072,
+			MaxOutputTokens:  32768,
+		},
+		"whisper-large-v3-turbo": {
+			AudioPricing: &AudioPricing{
+				CostPerMinute: 0.00067,
+			},
+		},
+		"whisper-large-v3": {
+			AudioPricing: &AudioPricing{
+				CostPerMinute: 0.00185,
+			},
+		},
+	}
+}
+
+func defaultFallbackChatPricing() ModelPricing {
+	return ModelPricing{
+		InputTokenPrice:  1.0,
 		OutputTokenPrice: 2.0,
-	},
-
-	// Claude 3.7 Series
-	"claude-3.7-opus": {
-		InputTokenPrice:  10.0,
-		OutputTokenPrice: 40.0,
-	},
-	"claude-3.7-sonnet": {
-		InputTokenPrice:  2.5,
-		OutputTokenPrice: 10.0,
-	},
-	"claude-3.7-haiku": {
-		InputTokenPrice:  0.6,
-		OutputTokenPrice: 3.0,
-	},
-
-	// Claude 3.5 Series (Current)
-	"claude-3-5-sonnet": {
-		InputTokenPrice:  3.0,  // $3.00 per 1M input tokens
-		OutputTokenPrice: 15.0, // $15.00 per 1M output tokens
-	},
-	"claude-3-5-sonnet-20241022": {
-		InputTokenPrice:  3.0,  // $3.00 per 1M input tokens
-		OutputTokenPrice: 15.0, // $15.00 per 1M output tokens
-	},
-	"claude-3-5-haiku": {
-		InputTokenPrice:  0.8, // $0.80 per 1M input tokens (as of June 2025)
-		OutputTokenPrice: 4.0, // $4.00 per 1M output tokens
-	},
-	"claude-3-5-haiku-20241022": {
-		InputTokenPrice:  0.8, // $0.80 per 1M input tokens
-		OutputTokenPrice: 4.0, // $4.00 per 1M output tokens
-	},
-
-	// Claude 3 Series (Deprecated)
-	"claude-3-opus": {
-		InputTokenPrice:  15.0,
-		OutputTokenPrice: 75.0,
-	},
-	"claude-3-sonnet": {
-		InputTokenPrice:  3.0,
-		OutputTokenPrice: 15.0,
-	},
-	"claude-3-haiku": {
-		InputTokenPrice:  0.25,
-		OutputTokenPrice: 1.25,
-	},
-
-	// Latest Gemini 2.5 Family (2025)
-	"gemini-2.5-pro": {
-		InputTokenPrice:     1.25, // $1.25 per 1M input tokens
-		OutputTokenPrice:    5.0,  // $5.00 per 1M output tokens
-		ReasoningTokenPrice: 10.0, // $10.00 per 1M reasoning tokens
-	},
-
-	// Gemini 2.5 Flash variants with different pricing tiers
-	"gemini-2.5-flash": {
-		InputTokenPrice:     0.075, // $0.075 per 1M input tokens (standard)
-		OutputTokenPrice:    0.3,   // $0.30 per 1M output tokens
-		ReasoningTokenPrice: 1.5,   // $1.50 per 1M reasoning tokens
-	},
-	"gemini-2.5-flash-8b": {
-		InputTokenPrice:     0.0375, // $0.0375 per 1M input tokens (8B variant - 50% discount)
-		OutputTokenPrice:    0.15,   // $0.15 per 1M output tokens
-		ReasoningTokenPrice: 0.75,   // $0.75 per 1M reasoning tokens
-	},
-	"gemini-2.5-flash-002": {
-		InputTokenPrice:     0.075, // $0.075 per 1M input tokens (stable version)
-		OutputTokenPrice:    0.3,   // $0.30 per 1M output tokens
-		ReasoningTokenPrice: 1.5,   // $1.50 per 1M reasoning tokens
-	},
-
-	// Gemini 2.0 Family
-	"gemini-2.0-flash": {
-		InputTokenPrice:  0.075, // Experimental low latency
-		OutputTokenPrice: 0.3,
-	},
-	"gemini-2.0-flash-lite": {
-		InputTokenPrice:  0.04, // Cost-efficient
-		OutputTokenPrice: 0.2,
-	},
-
-	// Legacy Gemini models (deprecated - removed April 29, 2025)
-	"gemini-1.5-pro-002": {
-		InputTokenPrice:  1.25, // Legacy pricing (model deprecated)
-		OutputTokenPrice: 5.0,
-	},
-	"gemini-1.5-flash-002": {
-		InputTokenPrice:  0.075, // Legacy pricing (model deprecated)
-		OutputTokenPrice: 0.3,
-	},
-	"gemini-1.5-pro": {
-		InputTokenPrice:  1.25,
-		OutputTokenPrice: 5.0,
-	},
-	"gemini-1.5-flash": {
-		InputTokenPrice:  0.075,
-		OutputTokenPrice: 0.3,
-	},
-	"gemini-pro": {
-		InputTokenPrice:  1.25, // Deprecated - maps to gemini-2.5-pro pricing
-		OutputTokenPrice: 5.0,
-	},
-
-	// Image generation models
-	"dall-e-2": {
-		InputTokenPrice:  0.0,
-		OutputTokenPrice: 0.0,
-		ImagePricing: &ImagePricing{
-			StandardPrice: 0.020, // $0.020 per image
-		},
-	},
-	"dall-e-3": {
-		InputTokenPrice:  0.0,
-		OutputTokenPrice: 0.0,
-		ImagePricing: &ImagePricing{
-			StandardPrice: 0.040, // $0.040 per standard 1024x1024
-			HDPrice:       0.080, // $0.080 per HD 1024x1024
-		},
-	},
-
-	// Text-to-speech models
-	"tts-1": {
-		InputTokenPrice:  15.0, // $15 per 1M characters
-		OutputTokenPrice: 0.0,
-	},
-	"tts-1-hd": {
-		InputTokenPrice:  30.0, // $30 per 1M characters
-		OutputTokenPrice: 0.0,
-	},
-
-	// Speech-to-text models
-	"whisper-1": {
-		InputTokenPrice:  6.0, // $0.006 per minute, approximated as tokens
-		OutputTokenPrice: 0.0,
-	},
-
-	// Embeddings models
-	"text-embedding-ada-002": {
-		InputTokenPrice:  0.1,
-		OutputTokenPrice: 0.0,
-	},
-	"text-embedding-3-small": {
-		InputTokenPrice:  0.02,
-		OutputTokenPrice: 0.0,
-	},
-	"text-embedding-3-large": {
-		InputTokenPrice:  0.13,
-		OutputTokenPrice: 0.0,
-	},
+	}
 }
 
-// CalculateChatCost calculates the cost for a chat completion request
+func effectiveReasoningRate(pricing ModelPricing) float64 {
+	if pricing.ReasoningTokenCost > 0 {
+		return pricing.ReasoningTokenCost
+	}
+	if pricing.ReasoningTokenPrice > 0 {
+		return pricing.ReasoningTokenPrice
+	}
+	return pricing.OutputTokenPrice
+}
+
+func effectiveCachedInputRate(pricing ModelPricing) float64 {
+	if pricing.CachedInputTokenCost > 0 {
+		return pricing.CachedInputTokenCost
+	}
+	return pricing.InputTokenPrice
+}
+
+func lookupPricing(provider, model string) (ModelPricing, bool) {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	raw := strings.ToLower(strings.TrimSpace(model))
+	normalized := normalizeModelName(raw)
+
+	pricingMu.RLock()
+	defer pricingMu.RUnlock()
+
+	if prov != "" {
+		if pm, ok := providerPricing[prov]; ok {
+			if p, exists := pm[raw]; exists {
+				return cloneModelPricing(p), true
+			}
+			if p, exists := pm[normalized]; exists {
+				return cloneModelPricing(p), true
+			}
+			if strings.HasPrefix(normalized, "azure-") {
+				base := strings.TrimPrefix(normalized, "azure-")
+				if p, exists := pm[base]; exists {
+					return cloneModelPricing(p), true
+				}
+			}
+		}
+		if prov == "azure" && !strings.HasPrefix(normalized, "azure-") {
+			if p, exists := modelPricing["azure-"+normalized]; exists {
+				return cloneModelPricing(p), true
+			}
+		}
+	}
+
+	if p, exists := modelPricing[raw]; exists {
+		return cloneModelPricing(p), true
+	}
+	if p, exists := modelPricing[normalized]; exists {
+		return cloneModelPricing(p), true
+	}
+
+	if strings.HasPrefix(normalized, "azure-") {
+		base := strings.TrimPrefix(normalized, "azure-")
+		if pm, ok := providerPricing["azure"]; ok {
+			if p, exists := pm[base]; exists {
+				return cloneModelPricing(p), true
+			}
+		}
+		if p, exists := modelPricing[base]; exists {
+			return cloneModelPricing(p), true
+		}
+	}
+
+	return ModelPricing{}, false
+}
+
+// UpdateModelPricing updates or inserts pricing metadata for a model, optionally scoped to a provider.
+// It is safe for concurrent use with all cost calculation functions.
+func UpdateModelPricing(provider, model string, pricing ModelPricing) {
+	pricingMu.Lock()
+	defer pricingMu.Unlock()
+	applyPricingUpdateLocked(provider, model, pricing)
+}
+
+// CalculateDetailedCost calculates the USD cost for a request taking into account
+// cached input token discounts and reasoning token rates.
+// cachedInputTokens is clamped to [0, inputTokens] so non-cached tokens pay the full input rate
+// and cached tokens pay CachedInputTokenCost (falling back to InputTokenPrice if unset).
+// reasoningTokens pay ReasoningTokenCost (defaulting to OutputTokenPrice if 0).
+func CalculateDetailedCost(provider, model string, inputTokens, cachedInputTokens, outputTokens, reasoningTokens int) float64 {
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	if cachedInputTokens < 0 {
+		cachedInputTokens = 0
+	}
+	if cachedInputTokens > inputTokens {
+		cachedInputTokens = inputTokens
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
+	if reasoningTokens < 0 {
+		reasoningTokens = 0
+	}
+
+	pricing, exists := lookupPricing(provider, model)
+	if !exists {
+		pricing = defaultFallbackChatPricing()
+	}
+
+	uncachedInputTokens := inputTokens - cachedInputTokens
+	inputCost := float64(uncachedInputTokens) * pricing.InputTokenPrice / tokensPerMillion
+	cachedCost := float64(cachedInputTokens) * effectiveCachedInputRate(pricing) / tokensPerMillion
+	outputCost := float64(outputTokens) * pricing.OutputTokenPrice / tokensPerMillion
+	reasoningCost := float64(reasoningTokens) * effectiveReasoningRate(pricing) / tokensPerMillion
+
+	return inputCost + cachedCost + outputCost + reasoningCost
+}
+
+// CalculateCost calculates the USD cost for a model given total input and output token counts.
+func CalculateCost(model string, inputTokens, outputTokens int) float64 {
+	return CalculateDetailedCost("", model, inputTokens, 0, outputTokens, 0)
+}
+
+// CalculateChatCost calculates the USD cost for a chat completion request.
 func CalculateChatCost(model string, usage openai.Usage) float64 {
-	normalizedModel := normalizeModelName(model)
-	pricing, exists := modelPricing[normalizedModel]
-	if !exists {
-		// Default to a reasonable pricing if model not found
-		pricing = ModelPricing{
-			InputTokenPrice:  1.0,
-			OutputTokenPrice: 2.0,
-		}
+	promptTokens := int(usage.PromptTokens)
+	cachedTokens := int(usage.PromptTokensDetails.CachedTokens)
+	completionTokens := int(usage.CompletionTokens)
+	reasoningTokens := int(usage.CompletionTokensDetails.ReasoningTokens)
+
+	if completionTokens < 0 {
+		completionTokens = 0
+	}
+	if reasoningTokens < 0 {
+		reasoningTokens = 0
 	}
 
-	inputCost := float64(usage.PromptTokens) * pricing.InputTokenPrice / 1000000.0
-	outputCost := float64(usage.CompletionTokens) * pricing.OutputTokenPrice / 1000000.0
-
-	// Add reasoning token cost if available (some models like Gemini 2.5 have separate reasoning token pricing)
-	var reasoningCost float64
-	if pricing.ReasoningTokenPrice > 0 && usage.CompletionTokensDetails.ReasoningTokens > 0 {
-		reasoningCost = float64(usage.CompletionTokensDetails.ReasoningTokens) * pricing.ReasoningTokenPrice / 1000000.0
+	// OpenAI-compatible usage reports reasoning_tokens as a subset of completion_tokens.
+	outputTokens := completionTokens
+	if reasoningTokens > 0 && completionTokens >= reasoningTokens {
+		outputTokens = completionTokens - reasoningTokens
 	}
 
-	return inputCost + outputCost + reasoningCost
+	return CalculateDetailedCost("", model, promptTokens, cachedTokens, outputTokens, reasoningTokens)
 }
 
-// CalculateEmbeddingCost calculates the cost for an embedding request
+// CalculateEmbeddingCost calculates the USD cost for an embedding request.
 func CalculateEmbeddingCost(model string, usage openai.EmbeddingUsage) float64 {
-	normalizedModel := normalizeModelName(model)
-	pricing, exists := modelPricing[normalizedModel]
+	if usage.TotalTokens <= 0 {
+		return 0
+	}
+	pricing, exists := lookupPricing("", model)
 	if !exists {
-		// Default embedding pricing
 		pricing = ModelPricing{
-			InputTokenPrice: 0.1, // $0.1 per 1M tokens
+			InputTokenPrice: 0.1, // Default $0.10 per 1M tokens
 		}
 	}
-
-	return float64(usage.TotalTokens) * pricing.InputTokenPrice / 1000000.0
+	return float64(usage.TotalTokens) * pricing.InputTokenPrice / tokensPerMillion
 }
 
-// CalculateImageCost calculates the cost for image generation
+// CalculateImageCost calculates the USD cost for image generation.
 func CalculateImageCost(model string, request *openai.ImageGenerationRequest, numImages int) float64 {
-	normalizedModel := normalizeModelName(model)
-	pricing, exists := modelPricing[normalizedModel]
+	if numImages <= 0 {
+		return 0
+	}
+	pricing, exists := lookupPricing("", model)
 	if !exists || pricing.ImagePricing == nil {
-		// Default image pricing
-		return float64(numImages) * 0.020 // $0.020 per image
+		return float64(numImages) * 0.04 // Default modern image generation price
 	}
 
 	baseCost := pricing.ImagePricing.StandardPrice
 
-	// Check if HD quality is requested
-	if request.Quality != nil && strings.ToLower(*request.Quality) == "hd" && pricing.ImagePricing.HDPrice > 0 {
-		baseCost = pricing.ImagePricing.HDPrice
-	}
-
-	// Adjust cost based on size (simplified pricing model)
-	if request.Size != nil {
-		switch *request.Size {
-		case "1792x1024", "1024x1792":
-			baseCost *= 2.0 // Larger images cost more
-		case "512x512":
-			baseCost *= 0.5 // Smaller images cost less
+	if request != nil {
+		if request.Quality != nil && strings.ToLower(*request.Quality) == "hd" && pricing.ImagePricing.HDPrice > 0 {
+			baseCost = pricing.ImagePricing.HDPrice
+		}
+		if request.Size != nil {
+			switch *request.Size {
+			case "1792x1024", "1024x1792":
+				baseCost *= 2.0
+			case "512x512":
+				baseCost *= 0.5
+			}
 		}
 	}
 
 	return float64(numImages) * baseCost
 }
 
-// normalizeModelName normalizes model names to match our pricing table
-func normalizeModelName(model string) string {
-	lower := strings.ToLower(model)
-
-	// Latest OpenAI models (2025)
-
-	// o4 reasoning models (Latest)
-	if strings.Contains(lower, "o4-mini") {
-		return "o4-mini"
+// CalculateAudioCost calculates the USD cost for audio transcription (minutes) or synthesis (characters).
+func CalculateAudioCost(provider, model string, minutes float64, characters int) float64 {
+	pricing, exists := lookupPricing(provider, model)
+	if !exists || pricing.AudioPricing == nil {
+		return 0
 	}
-	if strings.Contains(lower, "o4") {
-		return "o4"
+	var total float64
+	if minutes > 0 && pricing.AudioPricing.CostPerMinute > 0 {
+		total += minutes * pricing.AudioPricing.CostPerMinute
 	}
-
-	// o3 reasoning models
-	if strings.Contains(lower, "o3-mini") {
-		return "o3-mini"
+	if characters > 0 && pricing.AudioPricing.CostPer1KChars > 0 {
+		total += float64(characters) * pricing.AudioPricing.CostPer1KChars / unitsPerThousand
 	}
-	if strings.Contains(lower, "o3") {
-		return "o3"
-	}
-
-	// o1 reasoning models (Deprecated - map to o3)
-	if strings.Contains(lower, "o1-preview") {
-		return "o3" // Map deprecated o1-preview to o3
-	}
-	if strings.Contains(lower, "o1-mini") {
-		return "o3-mini" // Map deprecated o1-mini to o3-mini
-	}
-
-	// GPT-4.5 Series (Latest)
-	if strings.Contains(lower, "gpt-4.5-turbo-vision") {
-		return "gpt-4.5-turbo-vision"
-	}
-	if strings.Contains(lower, "gpt-4.5-turbo") {
-		return "gpt-4.5-turbo"
-	}
-
-	// GPT-4.1 Series
-	if strings.Contains(lower, "gpt-4.1-preview") {
-		return "gpt-4.1-preview"
-	}
-	if strings.Contains(lower, "gpt-4.1-turbo") {
-		return "gpt-4.1-turbo"
-	}
-
-	// GPT-4o models (Legacy)
-	if strings.Contains(lower, "gpt-4o-realtime") {
-		return "gpt-4o-realtime"
-	}
-	if strings.Contains(lower, "gpt-4o-mini") {
-		return "gpt-4o-mini"
-	}
-	if strings.Contains(lower, "gpt-4o") {
-		return "gpt-4o"
-	}
-
-	// GPT-4 models (Deprecated - map to GPT-4.1)
-	if strings.Contains(lower, "gpt-4-turbo-2024-04-09") {
-		return "gpt-4.1-turbo" // Map deprecated to latest
-	}
-	if strings.Contains(lower, "gpt-4-turbo") || strings.Contains(lower, "gpt-4-1106") || strings.Contains(lower, "gpt-4-0125") {
-		return "gpt-4.1-turbo" // Map deprecated to latest
-	}
-	if strings.Contains(lower, "gpt-4") {
-		return "gpt-4.1-turbo" // Map deprecated gpt-4 to latest
-	}
-
-	// Azure OpenAI models (check before regular OpenAI models)
-	if strings.Contains(lower, "azure") {
-		if strings.Contains(lower, "gpt-4o-mini") {
-			return "azure-gpt-4o-mini"
-		}
-		if strings.Contains(lower, "gpt-4o") {
-			return "azure-gpt-4o"
-		}
-		if strings.Contains(lower, "gpt-4-turbo") {
-			return "azure-gpt-4-turbo"
-		}
-		if strings.Contains(lower, "gpt-4") {
-			return "azure-gpt-4"
-		}
-		if strings.Contains(lower, "gpt-35-turbo") || strings.Contains(lower, "gpt-3.5-turbo") {
-			return "azure-gpt-35-turbo"
-		}
-	}
-
-	// OpenAI GPT-3.5 models
-	if strings.Contains(lower, "gpt-3.5-turbo-0125") {
-		return "gpt-3.5-turbo-0125"
-	}
-	if strings.Contains(lower, "gpt-3.5-turbo") {
-		return "gpt-3.5-turbo"
-	}
-
-	// Anthropic Claude models (2025)
-
-	// Claude 4 Series (Latest)
-	if strings.Contains(lower, "claude-4-opus") {
-		return "claude-4-opus"
-	}
-	if strings.Contains(lower, "claude-4-sonnet") {
-		return "claude-4-sonnet"
-	}
-	if strings.Contains(lower, "claude-4-haiku") {
-		return "claude-4-haiku"
-	}
-
-	// Claude 3.7 Series
-	if strings.Contains(lower, "claude-3.7-opus") {
-		return "claude-3.7-opus"
-	}
-	if strings.Contains(lower, "claude-3.7-sonnet") {
-		return "claude-3.7-sonnet"
-	}
-	if strings.Contains(lower, "claude-3.7-haiku") {
-		return "claude-3.7-haiku"
-	}
-
-	// Claude 3.5 Series (Legacy - map to 3.7)
-	if strings.Contains(lower, "claude-3-5-haiku-20241022") {
-		return "claude-3.7-haiku" // Map legacy to 3.7
-	}
-	if strings.Contains(lower, "claude-3-5-haiku") {
-		return "claude-3.7-haiku" // Map legacy to 3.7
-	}
-	if strings.Contains(lower, "claude-3-5-sonnet-20241022") {
-		return "claude-3.7-sonnet" // Map legacy to 3.7
-	}
-	if strings.Contains(lower, "claude-3-5-sonnet") {
-		return "claude-3.7-sonnet" // Map legacy to 3.7
-	}
-
-	// Claude 3 Series (Deprecated - map to 3.7)
-	if strings.Contains(lower, "claude-3-opus") {
-		return "claude-3.7-opus" // Map deprecated to 3.7
-	}
-	if strings.Contains(lower, "claude-3-sonnet") {
-		return "claude-3.7-sonnet" // Map deprecated to 3.7
-	}
-	if strings.Contains(lower, "claude-3-haiku") {
-		return "claude-3.7-haiku" // Map deprecated to 3.7
-	}
-
-	// Google Gemini models (latest versions first)
-	// Gemini 2.5 Family (Latest)
-	if strings.Contains(lower, "gemini-2.5-flash-8b") {
-		return "gemini-2.5-flash-8b"
-	}
-	if strings.Contains(lower, "gemini-2.5-flash-002") {
-		return "gemini-2.5-flash-002"
-	}
-	if strings.Contains(lower, "gemini-2.5-flash") {
-		return "gemini-2.5-flash"
-	}
-	if strings.Contains(lower, "gemini-2.5-pro") {
-		return "gemini-2.5-pro"
-	}
-
-	// Gemini 2.0 Family
-	if strings.Contains(lower, "gemini-2.0-flash-lite") {
-		return "gemini-2.0-flash-lite"
-	}
-	if strings.Contains(lower, "gemini-2.0-flash") {
-		return "gemini-2.0-flash"
-	}
-
-	// Legacy Gemini models (deprecated)
-	if strings.Contains(lower, "gemini-1.5-pro-002") {
-		return "gemini-1.5-pro-002"
-	}
-	if strings.Contains(lower, "gemini-1.5-pro") {
-		return "gemini-1.5-pro"
-	}
-	if strings.Contains(lower, "gemini-1.5-flash-002") {
-		return "gemini-1.5-flash-002"
-	}
-	if strings.Contains(lower, "gemini-1.5-flash") {
-		return "gemini-1.5-flash"
-	}
-	if strings.Contains(lower, "gemini-pro") {
-		return "gemini-2.5-pro" // Deprecated: gemini-pro maps to latest
-	}
-
-	// Default Gemini fallback to latest flagship
-	if strings.Contains(lower, "gemini") {
-		return "gemini-2.5-pro"
-	}
-
-	// OpenAI Audio models
-	if strings.Contains(lower, "whisper-1") {
-		return "whisper-1"
-	}
-	if strings.Contains(lower, "tts-1-hd") {
-		return "tts-1-hd"
-	}
-	if strings.Contains(lower, "tts-1") {
-		return "tts-1"
-	}
-
-	// OpenAI Embedding models
-	if strings.Contains(lower, "text-embedding-3-large") {
-		return "text-embedding-3-large"
-	}
-	if strings.Contains(lower, "text-embedding-3-small") {
-		return "text-embedding-3-small"
-	}
-	if strings.Contains(lower, "text-embedding-ada-002") {
-		return "text-embedding-ada-002"
-	}
-
-	// OpenAI Image generation models
-	if strings.Contains(lower, "dall-e-3") {
-		return "dall-e-3"
-	}
-	if strings.Contains(lower, "dall-e-2") {
-		return "dall-e-2"
-	}
-
-	// Return the original model name if no match found
-	return lower
+	return total
 }
 
-// GetModelPricing returns the pricing information for a given model
+// CalculateRerankCost calculates the USD cost for rerank API requests given the number of search units.
+func CalculateRerankCost(provider, model string, searches int) float64 {
+	if searches <= 0 {
+		return 0
+	}
+	pricing, exists := lookupPricing(provider, model)
+	if !exists || pricing.RerankCostPer1K <= 0 {
+		return 0
+	}
+	return float64(searches) * pricing.RerankCostPer1K / unitsPerThousand
+}
+
+// ContextWindow returns the maximum input context window in tokens for a provider/model pair,
+// or 0 if the model is not in the pricing catalog.
+func ContextWindow(provider, model string) int {
+	pricing, exists := lookupPricing(provider, model)
+	if !exists {
+		return 0
+	}
+	return pricing.ContextWindow
+}
+
+// GetModelPricing returns the pricing information for a given model.
 func GetModelPricing(model string) (ModelPricing, error) {
-	normalizedModel := normalizeModelName(model)
-	pricing, exists := modelPricing[normalizedModel]
+	return GetModelPricingForProvider("", model)
+}
+
+// GetModelPricingForProvider returns the pricing information for a given provider and model.
+func GetModelPricingForProvider(provider, model string) (ModelPricing, error) {
+	pricing, exists := lookupPricing(provider, model)
 	if !exists {
 		return ModelPricing{}, fmt.Errorf("pricing not available for model: %s", model)
 	}
 	return pricing, nil
 }
 
-// CostEstimateRequest represents a request for cost estimation
-type CostEstimateRequest struct {
-	Model                    string `json:"model"`
-	EstimatedInputTokens     int32  `json:"estimated_input_tokens,omitempty"`
-	EstimatedOutputTokens    int32  `json:"estimated_output_tokens,omitempty"`
-	EstimatedReasoningTokens int32  `json:"estimated_reasoning_tokens,omitempty"`
-	ImageCount               int32  `json:"image_count,omitempty"`
-	ImageSize                string `json:"image_size,omitempty"`
-	ImageQuality             string `json:"image_quality,omitempty"`
+var (
+	bedrockVersionSuffixRe = regexp.MustCompile(`-v\d+:\d+$`)
+	dateSuffixRe           = regexp.MustCompile(`(?:@|-)\d{8}$|-\d{4}-\d{2}-\d{2}$`)
+)
+
+// normalizeModelName normalizes provider-prefixed, regional, and dated model names
+// into canonical catalog keys. Azure prefixes are evaluated before base model rules
+// so azure-* identifiers are never shadowed by bare OpenAI names.
+func normalizeModelName(model string) string {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if lower == "" {
+		return ""
+	}
+
+	// Handle Azure prefixes FIRST so azure-* models are never shadowed by OpenAI rules.
+	for _, azurePrefix := range []string{"azure_openai/", "azure/", "azure-"} {
+		if strings.HasPrefix(lower, azurePrefix) {
+			rest := strings.TrimPrefix(lower, azurePrefix)
+			return "azure-" + normalizeBaseModelName(rest)
+		}
+	}
+
+	return normalizeBaseModelName(lower)
 }
 
-// CostEstimateResponse represents the cost estimation response
+func normalizeBaseModelName(lower string) string {
+	// Strip outer router/provider wrappers cleanly without losing Groq's canonical
+	// "openai/gpt-oss-*" or "qwen/qwen3.8-27b" identifiers.
+	for {
+		switch {
+		case strings.HasPrefix(lower, "openrouter/"):
+			lower = strings.TrimPrefix(lower, "openrouter/")
+		case strings.HasPrefix(lower, "bedrock/"):
+			lower = strings.TrimPrefix(lower, "bedrock/")
+		case strings.HasPrefix(lower, "vertex_ai/"):
+			lower = strings.TrimPrefix(lower, "vertex_ai/")
+		case strings.HasPrefix(lower, "vertex/"):
+			lower = strings.TrimPrefix(lower, "vertex/")
+		case strings.HasPrefix(lower, "groq/"):
+			lower = strings.TrimPrefix(lower, "groq/")
+		case strings.HasPrefix(lower, "models/"):
+			lower = strings.TrimPrefix(lower, "models/")
+		default:
+			goto strippedOuter
+		}
+	}
+strippedOuter:
+
+	// Check Groq-hosted slash-qualified open-weight models before stripping "openai/".
+	if strings.Contains(lower, "gpt-oss-120b") {
+		return "openai/gpt-oss-120b"
+	}
+	if strings.Contains(lower, "gpt-oss-20b") {
+		return "openai/gpt-oss-20b"
+	}
+	if strings.Contains(lower, "qwen3.8-27b") {
+		return "qwen/qwen3.8-27b"
+	}
+
+	// Strip Bedrock cross-region / Anthropic / OpenRouter provider prefixes.
+	for _, prefix := range []string{
+		"us.anthropic.",
+		"eu.anthropic.",
+		"apac.anthropic.",
+		"global.anthropic.",
+		"anthropic.",
+		"anthropic/",
+		"openai/",
+		"google/",
+		"x-ai/",
+		"xai/",
+		"mistralai/",
+		"mistral/",
+		"cohere/",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			lower = strings.TrimPrefix(lower, prefix)
+			break
+		}
+	}
+
+	// Strip Bedrock version suffixes (-v1:0), batch tags (@batch), and date pins.
+	clean := strings.TrimSuffix(lower, "@batch")
+	clean = bedrockVersionSuffixRe.ReplaceAllString(clean, "")
+	clean = dateSuffixRe.ReplaceAllString(clean, "")
+
+	// OpenAI Dec 2026 models (most specific first)
+	switch {
+	case strings.Contains(clean, "gpt-6.2-astra"):
+		return "gpt-6.2-astra"
+	case strings.Contains(clean, "gpt-6.2-sol"):
+		return "gpt-6.2-sol"
+	case strings.Contains(clean, "gpt-6-luna"):
+		return "gpt-6-luna"
+	case strings.Contains(clean, "gpt-5.6"):
+		return "gpt-5.6"
+	case strings.Contains(clean, "gpt-5.4-mini"):
+		return "gpt-5.4-mini"
+	case strings.Contains(clean, "gpt-5.4-nano"):
+		return "gpt-5.4-nano"
+	case strings.Contains(clean, "gpt-5.4"):
+		return "gpt-5.4"
+	case strings.Contains(clean, "text-embedding-3-large"):
+		return "text-embedding-3-large"
+	case strings.Contains(clean, "text-embedding-3-small"):
+		return "text-embedding-3-small"
+	case strings.Contains(clean, "gpt-image-1.5"):
+		return "gpt-image-1.5"
+	case strings.Contains(clean, "gpt-4o-transcribe"):
+		return "gpt-4o-transcribe"
+	case strings.Contains(clean, "gpt-4o-mini-tts"):
+		return "gpt-4o-mini-tts"
+	}
+
+	// Anthropic Claude Dec 2026 models (accept both hyphen and dot version forms)
+	claudeNorm := strings.ReplaceAll(clean, ".", "-")
+	switch {
+	case strings.Contains(claudeNorm, "claude-fable-5-2"):
+		return "claude-fable-5-2"
+	case strings.Contains(claudeNorm, "claude-opus-5-5"):
+		return "claude-opus-5-5"
+	case strings.Contains(claudeNorm, "claude-sonnet-5-5"):
+		return "claude-sonnet-5-5"
+	case strings.Contains(claudeNorm, "claude-haiku-5-5"):
+		return "claude-haiku-5-5"
+	case strings.Contains(claudeNorm, "claude-opus-4-8"):
+		return "claude-opus-4-8"
+	case strings.Contains(claudeNorm, "claude-sonnet-4-6"):
+		return "claude-sonnet-4-6"
+	case strings.Contains(claudeNorm, "claude-haiku-4-5"):
+		return "claude-haiku-4-5"
+	}
+
+	// Google Gemini Dec 2026 models (most specific first)
+	switch {
+	case strings.Contains(clean, "gemini-4-carbon"):
+		return "gemini-4-carbon"
+	case strings.Contains(clean, "gemini-4-argon"):
+		return "gemini-4-argon"
+	case strings.Contains(clean, "gemini-4-neon"):
+		return "gemini-4-neon"
+	case strings.Contains(clean, "gemini-4-hydrogen"):
+		return "gemini-4-hydrogen"
+	case strings.Contains(clean, "gemini-3.8-flash-tts"):
+		return "gemini-3.8-flash-tts"
+	case strings.Contains(clean, "gemini-3.8-flash"):
+		return "gemini-3.8-flash"
+	case strings.Contains(clean, "gemini-3.5-flash-lite"):
+		return "gemini-3.5-flash-lite"
+	case strings.Contains(clean, "gemini-embedding-2"):
+		return "gemini-embedding-2"
+	case strings.Contains(clean, "gemini-nano-banana-2.1"):
+		return "gemini-nano-banana-2.1"
+	}
+
+	// xAI Grok Dec 2026 models
+	switch {
+	case strings.Contains(clean, "grok-4.7"):
+		return "grok-4.7"
+	case strings.Contains(clean, "grok-4.6"):
+		return "grok-4.6"
+	case strings.Contains(clean, "grok-4.20-non-reasoning"):
+		return "grok-4.20-non-reasoning"
+	case strings.Contains(clean, "grok-4.20-reasoning"):
+		return "grok-4.20-reasoning"
+	case strings.Contains(clean, "grok-code-fast"):
+		return "grok-code-fast"
+	}
+
+	// Mistral Dec 2026 models
+	switch {
+	case strings.Contains(clean, "mistral-large-4-0"), strings.Contains(clean, "mistral-large-4.0"):
+		return "mistral-large-4-0"
+	case strings.Contains(clean, "mistral-large-latest"):
+		return "mistral-large-latest"
+	case strings.Contains(clean, "mistral-medium-3-5"), strings.Contains(clean, "mistral-medium-3.5"):
+		return "mistral-medium-3-5"
+	case strings.Contains(clean, "mistral-small-2603"):
+		return "mistral-small-2603"
+	case strings.Contains(clean, "mistral-small-latest"):
+		return "mistral-small-latest"
+	case strings.Contains(clean, "codestral-latest"):
+		return "codestral-latest"
+	}
+
+	// Cohere Dec 2026 models (preserve original date identifiers)
+	switch {
+	case strings.Contains(lower, "command-a-plus-05-2026"):
+		return "command-a-plus-05-2026"
+	case strings.Contains(lower, "command-a-reasoning-08-2025"):
+		return "command-a-reasoning-08-2025"
+	case strings.Contains(lower, "command-a-03-2025"):
+		return "command-a-03-2025"
+	case strings.Contains(clean, "embed-v4.0"):
+		return "embed-v4.0"
+	case strings.Contains(clean, "rerank-v4.0-pro"):
+		return "rerank-v4.0-pro"
+	case strings.Contains(clean, "rerank-v4.0-fast"):
+		return "rerank-v4.0-fast"
+	}
+
+	// Groq Whisper audio models
+	switch {
+	case strings.Contains(clean, "whisper-large-v3-turbo"):
+		return "whisper-large-v3-turbo"
+	case strings.Contains(clean, "whisper-large-v3"):
+		return "whisper-large-v3"
+	}
+
+	return clean
+}
+
+// pricingFileEntry decodes either an ogem-native JSON pricing entry (USD per 1M tokens)
+// or a LiteLLM model_prices_and_context_window.json entry (USD per single token/unit).
+type pricingFileEntry struct {
+	// Ogem native fields (USD per 1M tokens)
+	InputTokenPrice      *float64      `json:"input_token_price"`
+	OutputTokenPrice     *float64      `json:"output_token_price"`
+	CachedInputTokenCost *float64      `json:"cached_input_token_cost"`
+	ReasoningTokenCost   *float64      `json:"reasoning_token_cost"`
+	ReasoningTokenPrice  *float64      `json:"reasoning_token_price"`
+	ContextWindow        *int          `json:"context_window"`
+	MaxOutputTokens      *int          `json:"max_output_tokens"`
+	RerankCostPer1K      *float64      `json:"rerank_cost_per_1k"`
+	ImagePricing         *ImagePricing `json:"image_pricing"`
+	AudioPricing         *AudioPricing `json:"audio_pricing"`
+	Provider             string        `json:"provider"`
+
+	// LiteLLM model_prices_and_context_window.json subset (USD per token/unit)
+	LiteLLMProvider           string   `json:"litellm_provider"`
+	Mode                      string   `json:"mode"`
+	InputCostPerToken         *float64 `json:"input_cost_per_token"`
+	OutputCostPerToken        *float64 `json:"output_cost_per_token"`
+	CacheReadInputTokenCost   *float64 `json:"cache_read_input_token_cost"`
+	OutputCostPerReasoningTok *float64 `json:"output_cost_per_reasoning_token"`
+	MaxInputTokens            *int     `json:"max_input_tokens"`
+	MaxTokens                 *int     `json:"max_tokens"`
+	OutputCostPerImage        *float64 `json:"output_cost_per_image"`
+	InputCostPerImage         *float64 `json:"input_cost_per_image"`
+	InputCostPerSecond        *float64 `json:"input_cost_per_second"`
+	InputCostPerCharacter     *float64 `json:"input_cost_per_character"`
+	InputCostPerQuery         *float64 `json:"input_cost_per_query"`
+}
+
+func (e pricingFileEntry) toModelPricing(modelName string) (ModelPricing, error) {
+	var p ModelPricing
+
+	if e.InputTokenPrice != nil {
+		p.InputTokenPrice = *e.InputTokenPrice
+	} else if e.InputCostPerToken != nil {
+		p.InputTokenPrice = *e.InputCostPerToken * tokensPerMillion
+	}
+
+	if e.OutputTokenPrice != nil {
+		p.OutputTokenPrice = *e.OutputTokenPrice
+	} else if e.OutputCostPerToken != nil {
+		p.OutputTokenPrice = *e.OutputCostPerToken * tokensPerMillion
+	}
+
+	if e.CachedInputTokenCost != nil {
+		p.CachedInputTokenCost = *e.CachedInputTokenCost
+	} else if e.CacheReadInputTokenCost != nil {
+		p.CachedInputTokenCost = *e.CacheReadInputTokenCost * tokensPerMillion
+	}
+
+	switch {
+	case e.ReasoningTokenCost != nil:
+		p.ReasoningTokenCost = *e.ReasoningTokenCost
+	case e.ReasoningTokenPrice != nil:
+		p.ReasoningTokenCost = *e.ReasoningTokenPrice
+	case e.OutputCostPerReasoningTok != nil:
+		p.ReasoningTokenCost = *e.OutputCostPerReasoningTok * tokensPerMillion
+	}
+
+	if e.ContextWindow != nil {
+		p.ContextWindow = *e.ContextWindow
+	} else if e.MaxInputTokens != nil {
+		p.ContextWindow = *e.MaxInputTokens
+	} else if e.MaxTokens != nil {
+		p.ContextWindow = *e.MaxTokens
+	}
+
+	if e.MaxOutputTokens != nil {
+		p.MaxOutputTokens = *e.MaxOutputTokens
+	}
+
+	if e.RerankCostPer1K != nil {
+		p.RerankCostPer1K = *e.RerankCostPer1K
+	} else if e.InputCostPerQuery != nil && strings.EqualFold(e.Mode, "rerank") {
+		p.RerankCostPer1K = *e.InputCostPerQuery * unitsPerThousand
+	}
+
+	if e.ImagePricing != nil {
+		img := *e.ImagePricing
+		p.ImagePricing = &img
+	} else if e.OutputCostPerImage != nil {
+		p.ImagePricing = &ImagePricing{StandardPrice: *e.OutputCostPerImage}
+	} else if e.InputCostPerImage != nil && strings.Contains(strings.ToLower(e.Mode), "image") {
+		p.ImagePricing = &ImagePricing{StandardPrice: *e.InputCostPerImage}
+	}
+
+	if e.AudioPricing != nil {
+		aud := *e.AudioPricing
+		p.AudioPricing = &aud
+	} else if e.InputCostPerSecond != nil || e.InputCostPerCharacter != nil {
+		aud := &AudioPricing{}
+		if e.InputCostPerSecond != nil {
+			aud.CostPerMinute = *e.InputCostPerSecond * secondsPerMinute
+		}
+		if e.InputCostPerCharacter != nil {
+			aud.CostPer1KChars = *e.InputCostPerCharacter * unitsPerThousand
+		}
+		p.AudioPricing = aud
+	}
+
+	if err := validateModelPricing(modelName, p); err != nil {
+		return ModelPricing{}, err
+	}
+	return p, nil
+}
+
+func validateModelPricing(modelName string, p ModelPricing) error {
+	for _, pair := range []struct {
+		name string
+		val  float64
+	}{
+		{"input_token_price", p.InputTokenPrice},
+		{"output_token_price", p.OutputTokenPrice},
+		{"cached_input_token_cost", p.CachedInputTokenCost},
+		{"reasoning_token_cost", p.ReasoningTokenCost},
+		{"reasoning_token_price", p.ReasoningTokenPrice},
+		{"rerank_cost_per_1k", p.RerankCostPer1K},
+	} {
+		if math.IsNaN(pair.val) || math.IsInf(pair.val, 0) || pair.val < 0 {
+			return fmt.Errorf("invalid %s for model %q: %v", pair.name, modelName, pair.val)
+		}
+	}
+	if p.ContextWindow < 0 {
+		return fmt.Errorf("invalid context_window for model %q: %d", modelName, p.ContextWindow)
+	}
+	if p.MaxOutputTokens < 0 {
+		return fmt.Errorf("invalid max_output_tokens for model %q: %d", modelName, p.MaxOutputTokens)
+	}
+	if p.ImagePricing != nil {
+		if p.ImagePricing.StandardPrice < 0 || p.ImagePricing.HDPrice < 0 {
+			return fmt.Errorf("invalid image_pricing for model %q", modelName)
+		}
+	}
+	if p.AudioPricing != nil {
+		if p.AudioPricing.CostPerMinute < 0 || p.AudioPricing.CostPer1KChars < 0 {
+			return fmt.Errorf("invalid audio_pricing for model %q", modelName)
+		}
+	}
+	return nil
+}
+
+type pricingUpdate struct {
+	provider string
+	model    string
+	pricing  ModelPricing
+}
+
+// LoadPricingFile loads and merges model pricing overrides from a JSON file.
+// It supports both ogem's native pricing JSON schema (flat map or structured
+// {"models": ..., "providers": ...}) and LiteLLM's model_prices_and_context_window.json format.
+// Parsing and validation complete before mutating the active catalog (fail-closed).
+func LoadPricingFile(path string) error {
+	cleaned := filepath.Clean(strings.TrimSpace(path))
+	if cleaned == "" || cleaned == "." {
+		return fmt.Errorf("pricing file path must not be empty")
+	}
+
+	// #nosec G304 -- path is an operator-configured pricing catalog file
+	f, err := os.Open(cleaned)
+	if err != nil {
+		return fmt.Errorf("failed to open pricing file %q: %w", cleaned, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxPricingFileBytes+1))
+	if err != nil {
+		return fmt.Errorf("failed to read pricing file %q: %w", cleaned, err)
+	}
+	if int64(len(data)) > maxPricingFileBytes {
+		return fmt.Errorf("pricing file %q exceeds maximum allowed size of %d bytes", cleaned, maxPricingFileBytes)
+	}
+
+	var topLevel map[string]json.RawMessage
+	if err := json.Unmarshal(data, &topLevel); err != nil {
+		return fmt.Errorf("failed to parse pricing JSON %q: %w", cleaned, err)
+	}
+
+	updates, err := parsePricingUpdates(topLevel)
+	if err != nil {
+		return fmt.Errorf("invalid pricing file %q: %w", cleaned, err)
+	}
+
+	pricingMu.Lock()
+	defer pricingMu.Unlock()
+
+	for _, u := range updates {
+		applyPricingUpdateLocked(u.provider, u.model, u.pricing)
+	}
+	return nil
+}
+
+func isStructuredOgemPricing(topLevel map[string]json.RawMessage) bool {
+	if _, hasProviders := topLevel["providers"]; !hasProviders {
+		if _, hasModels := topLevel["models"]; !hasModels {
+			return false
+		}
+	}
+	for k := range topLevel {
+		switch k {
+		case "providers", "models", "version", "updated_at", "metadata":
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func parsePricingUpdates(topLevel map[string]json.RawMessage) ([]pricingUpdate, error) {
+	var updates []pricingUpdate
+
+	if isStructuredOgemPricing(topLevel) {
+		if rawModels, ok := topLevel["models"]; ok {
+			var models map[string]pricingFileEntry
+			if err := json.Unmarshal(rawModels, &models); err != nil {
+				return nil, fmt.Errorf("parse models section: %w", err)
+			}
+			for modelName, entry := range models {
+				p, err := entry.toModelPricing(modelName)
+				if err != nil {
+					return nil, err
+				}
+				updates = append(updates, pricingUpdate{
+					provider: entry.Provider,
+					model:    modelName,
+					pricing:  p,
+				})
+			}
+		}
+		if rawProviders, ok := topLevel["providers"]; ok {
+			var providers map[string]map[string]pricingFileEntry
+			if err := json.Unmarshal(rawProviders, &providers); err != nil {
+				return nil, fmt.Errorf("parse providers section: %w", err)
+			}
+			for provName, models := range providers {
+				for modelName, entry := range models {
+					p, err := entry.toModelPricing(modelName)
+					if err != nil {
+						return nil, err
+					}
+					updates = append(updates, pricingUpdate{
+						provider: provName,
+						model:    modelName,
+						pricing:  p,
+					})
+				}
+			}
+		}
+		return updates, nil
+	}
+
+	for key, raw := range topLevel {
+		if key == "sample_spec" {
+			continue
+		}
+		var entry pricingFileEntry
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return nil, fmt.Errorf("parse model %q: %w", key, err)
+		}
+		p, err := entry.toModelPricing(key)
+		if err != nil {
+			return nil, err
+		}
+
+		prov := strings.ToLower(strings.TrimSpace(entry.Provider))
+		if prov == "" {
+			prov = strings.ToLower(strings.TrimSpace(entry.LiteLLMProvider))
+		}
+
+		// Record global entry unless key carries an explicit non-default provider prefix
+		// (except azure-* which has its own distinct normalized key space).
+		lowerKey := strings.ToLower(strings.TrimSpace(key))
+		isPrefixedNonGlobal := strings.HasPrefix(lowerKey, "vertex_ai/") ||
+			strings.HasPrefix(lowerKey, "bedrock/") ||
+			strings.HasPrefix(lowerKey, "openrouter/")
+		if !isPrefixedNonGlobal {
+			updates = append(updates, pricingUpdate{
+				provider: "",
+				model:    key,
+				pricing:  p,
+			})
+		}
+		if prov != "" {
+			updates = append(updates, pricingUpdate{
+				provider: prov,
+				model:    key,
+				pricing:  p,
+			})
+			switch {
+			case strings.HasPrefix(prov, "bedrock") && prov != "bedrock":
+				updates = append(updates, pricingUpdate{provider: "bedrock", model: key, pricing: p})
+			case strings.HasPrefix(prov, "vertex_ai"):
+				updates = append(updates, pricingUpdate{provider: "vertex", model: key, pricing: p})
+			}
+		}
+	}
+
+	return updates, nil
+}
+
+func applyPricingUpdateLocked(provider, model string, pricing ModelPricing) {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	raw := strings.ToLower(strings.TrimSpace(model))
+	if raw == "" {
+		return
+	}
+	normalized := normalizeModelName(raw)
+	cp := cloneModelPricing(pricing)
+	if cp.ReasoningTokenCost == 0 && cp.ReasoningTokenPrice > 0 {
+		cp.ReasoningTokenCost = cp.ReasoningTokenPrice
+	}
+
+	if prov != "" {
+		if providerPricing[prov] == nil {
+			providerPricing[prov] = make(map[string]ModelPricing)
+		}
+		key := normalized
+		if prov == "azure" {
+			key = strings.TrimPrefix(normalized, "azure-")
+		}
+		providerPricing[prov][key] = cp
+		if raw != key {
+			providerPricing[prov][raw] = cloneModelPricing(cp)
+		}
+		return
+	}
+
+	modelPricing[normalized] = cp
+	if raw != normalized {
+		modelPricing[raw] = cloneModelPricing(cp)
+	}
+}
+
+// CostEstimateRequest represents a request for cost estimation.
+type CostEstimateRequest struct {
+	Provider                   string `json:"provider,omitempty"`
+	Model                      string `json:"model"`
+	EstimatedInputTokens       int32  `json:"estimated_input_tokens,omitempty"`
+	EstimatedCachedInputTokens int32  `json:"estimated_cached_input_tokens,omitempty"`
+	EstimatedOutputTokens      int32  `json:"estimated_output_tokens,omitempty"`
+	EstimatedReasoningTokens   int32  `json:"estimated_reasoning_tokens,omitempty"`
+	ImageCount                 int32  `json:"image_count,omitempty"`
+	ImageSize                  string `json:"image_size,omitempty"`
+	ImageQuality               string `json:"image_quality,omitempty"`
+}
+
+// CostEstimateResponse represents the cost estimation response.
 type CostEstimateResponse struct {
 	Model         string        `json:"model"`
 	Pricing       ModelPricing  `json:"pricing"`
@@ -634,17 +1240,18 @@ type CostEstimateResponse struct {
 	Breakdown     CostBreakdown `json:"breakdown,omitempty"`
 }
 
-// CostBreakdown provides detailed cost breakdown
+// CostBreakdown provides detailed cost breakdown.
 type CostBreakdown struct {
-	InputCost     float64 `json:"input_cost,omitempty"`
-	OutputCost    float64 `json:"output_cost,omitempty"`
-	ReasoningCost float64 `json:"reasoning_cost,omitempty"`
-	ImageCost     float64 `json:"image_cost,omitempty"`
+	InputCost       float64 `json:"input_cost,omitempty"`
+	CachedInputCost float64 `json:"cached_input_cost,omitempty"`
+	OutputCost      float64 `json:"output_cost,omitempty"`
+	ReasoningCost   float64 `json:"reasoning_cost,omitempty"`
+	ImageCost       float64 `json:"image_cost,omitempty"`
 }
 
-// EstimateCost estimates the cost for a given request
+// EstimateCost estimates the cost for a given request.
 func EstimateCost(req CostEstimateRequest) (CostEstimateResponse, error) {
-	pricing, err := GetModelPricing(req.Model)
+	pricing, err := GetModelPricingForProvider(req.Provider, req.Model)
 	if err != nil {
 		return CostEstimateResponse{}, err
 	}
@@ -657,18 +1264,25 @@ func EstimateCost(req CostEstimateRequest) (CostEstimateResponse, error) {
 	var breakdown CostBreakdown
 	var totalCost float64
 
-	// Calculate text generation costs
-	if req.EstimatedInputTokens > 0 || req.EstimatedOutputTokens > 0 || req.EstimatedReasoningTokens > 0 {
-		inputCost := float64(req.EstimatedInputTokens) * pricing.InputTokenPrice / 1000000.0
-		outputCost := float64(req.EstimatedOutputTokens) * pricing.OutputTokenPrice / 1000000.0
-		reasoningCost := float64(req.EstimatedReasoningTokens) * pricing.ReasoningTokenPrice / 1000000.0
+	if req.EstimatedInputTokens > 0 || req.EstimatedCachedInputTokens > 0 || req.EstimatedOutputTokens > 0 || req.EstimatedReasoningTokens > 0 {
+		inputTokens := max(0, int(req.EstimatedInputTokens))
+		cachedTokens := min(max(0, int(req.EstimatedCachedInputTokens)), inputTokens)
+		outputTokens := max(0, int(req.EstimatedOutputTokens))
+		reasoningTokens := max(0, int(req.EstimatedReasoningTokens))
+		uncachedInput := inputTokens - cachedTokens
+
+		inputCost := float64(uncachedInput) * pricing.InputTokenPrice / tokensPerMillion
+		cachedCost := float64(cachedTokens) * effectiveCachedInputRate(pricing) / tokensPerMillion
+		outputCost := float64(outputTokens) * pricing.OutputTokenPrice / tokensPerMillion
+		reasoningCost := float64(reasoningTokens) * effectiveReasoningRate(pricing) / tokensPerMillion
+
 		breakdown.InputCost = inputCost
+		breakdown.CachedInputCost = cachedCost
 		breakdown.OutputCost = outputCost
 		breakdown.ReasoningCost = reasoningCost
-		totalCost += inputCost + outputCost + reasoningCost
+		totalCost += inputCost + cachedCost + outputCost + reasoningCost
 	}
 
-	// Calculate image generation costs
 	if req.ImageCount > 0 && pricing.ImagePricing != nil {
 		imageReq := &openai.ImageGenerationRequest{
 			N: &req.ImageCount,

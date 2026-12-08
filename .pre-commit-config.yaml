@@ -7,27 +7,27 @@ repos:
       - id: check-yaml
 
   - repo: https://github.com/golangci/golangci-lint
-    rev: v1.64.8
+    rev: v2.15.0
     hooks:
       - id: golangci-lint
-        args: [ "--config=.golangci.yml" ]
+        args: ["--config=.golangci.yml"]
 
   - repo: local
     hooks:
       - id: gofmt
         name: gofmt
-        entry: gofmt -l .
+        entry: /bin/bash -c 'unformatted=$(gofmt -s -l .); if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi'
         language: system
-        types: [ file ]
+        types: [go]
         pass_filenames: false
       - id: go-mod-tidy
         name: go mod tidy
         entry: go mod tidy
         language: system
         pass_filenames: false
-      - id: go build
+      - id: go-build
         name: go build
-        entry: /bin/bash -c "go build -o ogem -trimpath -ldflags='-s -w' ./cmd/ && rm -f ogem"
+        entry: go build ./...
         language: system
         pass_filenames: false
       - id: go-test

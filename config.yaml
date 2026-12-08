@@ -1,174 +1,154 @@
+# OGEM Proxy Configuration (Dec 2026 Frontier Catalog)
+port: 8080
 retry_interval: 1m
 ping_interval: 0
+shutdown_timeout: 30s
+request_timeout: 120s
+
+# Security & auth (fail-closed by default: set OPEN_GEMINI_API_KEY or enable_virtual_keys)
+allow_unauthenticated: false
+enable_virtual_keys: false
+# Optional disk persistence path for virtual keys (or set KEY_STORE_PATH)
+# key_store_path: "./data/keys.json"
+
+# Optional JSON pricing override catalog (ogem or LiteLLM format; or set PRICING_FILE)
+# pricing_file: "./pricing.json"
+
+# Observability, PII protection, rate limiting, and response caching
+enable_metrics: true
+enable_pii_masking: false
+enable_stream_pii_redaction: false
+enable_rate_limiting: false
+# rate_limit_rpm: 600
+# rate_limit_tpm: 1000000
+enable_cache: false
+cache_ttl: 5m
+
+# Speculative request hedging for tail-latency reduction
+hedge:
+  enabled: false
+  delay: 150ms
+  max_hedge_rate: 0.10
+  adaptive: false
+
+# Ordered cross-model fallback chains when a primary model is unavailable or rate-limited
+fallback_models:
+  gpt-6.2-astra:
+    - claude-fable-5-2
+    - gemini-4-carbon
+  gpt-6.2-sol:
+    - claude-sonnet-5-5
+    - gemini-3.8-flash
+  gpt-5.4:
+    - claude-sonnet-4-6
+    - gemini-4-hydrogen
+  claude-opus-5-5:
+    - gpt-6.2-astra
+    - gemini-4-carbon
+  claude-sonnet-5-5:
+    - gpt-6.2-sol
+    - gemini-4-hydrogen
+  gemini-4-carbon:
+    - gpt-6.2-astra
+    - claude-opus-5-5
+
+# Optional provider-specific endpoint settings (credentials come from environment variables)
+# azure_base_url: "https://your-resource.openai.azure.com"
+# azure_api_version: "2025-04-01-preview"
+# azure_deployments:
+#   gpt-6.2-sol: "gpt-62-sol-prod"
+#   gpt-5.4: "gpt-54-prod"
+# bedrock_region: "us-east-1"
+# huggingface_base_url: "https://router.huggingface.co/v1"
+
 providers:
   openai:
     regions:
       openai:
         models:
-          # Latest OpenAI Models (2025)
-          
-          # GPT-4.5 Series (Latest Flagship)
-          - name: "gpt-4.5-turbo"
-            rate_key: "gpt-4.5-turbo"
-            rpm: 8_000
-            tpm: 40_000_000
-          - name: "gpt-4.5-turbo-vision"
-            rate_key: "gpt-4.5-turbo-vision"
-            rpm: 6_000
-            tpm: 35_000_000
-          
-          # GPT-4.1 Series
-          - name: "gpt-4.1-turbo"
-            rate_key: "gpt-4.1-turbo"
-            rpm: 10_000
+          # OpenAI Frontier Models (Dec 2026)
+          - name: "gpt-6.2-astra"
+            rate_key: "gpt-6.2-astra"
+            rpm: 5_000
             tpm: 30_000_000
-          - name: "gpt-4.1-preview"
-            rate_key: "gpt-4.1-preview"
-            rpm: 8_000
-            tpm: 25_000_000
-          
-          # o4 Reasoning Models (Latest)
-          - name: "o4"
-            rate_key: "o4"
-            rpm: 100
-            tpm: 5_000_000
-          - name: "o4-mini"
-            rate_key: "o4-mini"
-            rpm: 300
-            tpm: 10_000_000
-          
-          # o3 Reasoning Models
-          - name: "o3"
-            rate_key: "o3"
-            rpm: 150
-            tpm: 8_000_000
-          - name: "o3-mini"
-            rate_key: "o3-mini"
-            rpm: 500
-            tpm: 15_000_000
-          
-          # Legacy Models (GPT-4o, GPT-4, o1)
-          - name: "gpt-4o"
-            rate_key: "gpt-4o"
+          - name: "gpt-6.2-sol"
+            rate_key: "gpt-6.2-sol"
             rpm: 10_000
-            tpm: 30_000_000
-          - name: "gpt-4o-mini"
-            rate_key: "gpt-4o-mini"
+            tpm: 50_000_000
+          - name: "gpt-6-luna"
+            rate_key: "gpt-6-luna"
             rpm: 30_000
             tpm: 150_000_000
-          - name: "gpt-4-turbo"
-            rate_key: "gpt-4-turbo"
+          - name: "gpt-5.6"
+            rate_key: "gpt-5.6"
+            rpm: 8_000
+            tpm: 40_000_000
+          - name: "gpt-5.4"
+            rate_key: "gpt-5.4"
             rpm: 10_000
-            tpm: 2_000_000
-          - name: "gpt-4"
-            rate_key: "gpt-4"
+            tpm: 50_000_000
+          - name: "gpt-5.4-mini"
+            rate_key: "gpt-5.4-mini"
+            rpm: 20_000
+            tpm: 100_000_000
+          - name: "gpt-5.4-nano"
+            rate_key: "gpt-5.4-nano"
+            rpm: 30_000
+            tpm: 150_000_000
+          - name: "text-embedding-3-large"
+            rate_key: "text-embedding-3-large"
             rpm: 10_000
+            tpm: 50_000_000
+          - name: "text-embedding-3-small"
+            rate_key: "text-embedding-3-small"
+            rpm: 20_000
+            tpm: 100_000_000
+          - name: "gpt-image-1.5"
+            rate_key: "gpt-image-1.5"
+            rpm: 500
             tpm: 1_000_000
-          - name: "gpt-4-0613"
-            rate_key: "gpt-4"
-            rpm: 10_000
-            tpm: 1_000_000
-          - name: "gpt-3.5-turbo"
-            rate_key: "gpt-3.5-turbo"
-            rpm: 10_000
-            tpm: 50_000_000
-          - name: "gpt-3.5-turbo-0126"
-            rate_key: "gpt-3.5-turbo"
-            rpm: 10_000
-            tpm: 50_000_000
-          - name: "gpt-3.5-turbo-1106"
-            rate_key: "gpt-3.5-turbo"
-            rpm: 10_000
-            tpm: 50_000_000
-          - name: "gpt-4o@batch"
-            rate_key: "gpt-4o@batch"
-            rpm: 1_000_000
-            tpm: 10_000_000_000
-          - name: "gpt-4o-2024-05-13@batch"
-            rate_key: "gpt-4o@batch"
-            rpm: 1_000_000
-            tpm: 10_000_000_000
-          - name: "gpt-4o-2024-08-06@batch"
-            rate_key: "gpt-4o@batch"
-            rpm: 1_000_000
-            tpm: 10_000_000_000
-          - name: "gpt-4o-mini@batch"
-            rate_key: "gpt-4o-mini@batch"
-            rpm: 1_000_000
-            tpm: 15_000_000_000
-          - name: "gpt-4o-mini-2024-07-18@batch"
-            rate_key: "gpt-4o-mini@batch"
-            rpm: 1_000_000
-            tpm: 15_000_000_000
-          - name: "gpt-4-turbo@batch"
-            rate_key: "gpt-4-turbo@batch"
-            rpm: 1_000_000
-            tpm: 300_000_000
-          - name: "gpt-4-turbo-2024-04-09@batch"
-            rate_key: "gpt-4-turbo@batch"
-            rpm: 1_000_000
-            tpm: 300_000_000
-          - name: "gpt-4-turbo-preview@batch"
-            rate_key: "gpt-4-turbo@batch"
-            rpm: 1_000_000
-            tpm: 300_000_000
-          - name: "gpt-4-0125-preview@batch"
-            rate_key: "gpt-4@batch"
-            rpm: 1_000_000
-            tpm: 150_000_000
-          - name: "gpt-4-1106-preview@batch"
-            rate_key: "gpt-4@batch"
-            rpm: 1_000_000
-            tpm: 150_000_000
-          - name: "gpt-4@batch"
-            rate_key: "gpt-4@batch"
-            rpm: 1_000_000
-            tpm: 150_000_000
-          - name: "gpt-4-0613@batch"
-            rate_key: "gpt-4@batch"
-            rpm: 1_000_000
-            tpm: 150_000_000
-          - name: "gpt-3.5-turbo@batch"
-            rate_key: "gpt-3.5-turbo@batch"
-            rpm: 1_000_000
-            tpm: 5_000_000_000
-          - name: "gpt-3.5-turbo-0126@batch"
-            rate_key: "gpt-3.5-turbo@batch"
-            rpm: 1_000_000
-            tpm: 5_000_000_000
-          - name: "gpt-3.5-turbo-1106@batch"
-            rate_key: "gpt-3.5-turbo@batch"
-            rpm: 1_000_000
-            tpm: 5_000_000_000
+          - name: "gpt-4o-transcribe"
+            rate_key: "gpt-4o-transcribe"
+            rpm: 1_000
+            tpm: 10_000_000
+          - name: "gpt-4o-mini-tts"
+            rate_key: "gpt-4o-mini-tts"
+            rpm: 1_000
+            tpm: 10_000_000
+
   vertex:
     regions:
       default:
         models:
-          - name: "gemini-2.5-pro"
-            rate_key: "gemini-2.5-pro"
-            rpm: 100
-            tpm: 2_000_000
-          - name: "gemini-2.5-flash"
-            rate_key: "gemini-2.5-flash"
-            rpm: 300
+          # Google Gemini Frontier Models on Vertex AI (Dec 2026)
+          - name: "gemini-4-carbon"
+            rate_key: "gemini-4-carbon"
+            rpm: 200
             tpm: 4_000_000
-          - name: "gemini-2.5-flash-lite"
-            rate_key: "gemini-2.5-flash-lite"
+          - name: "gemini-4-argon"
+            rate_key: "gemini-4-argon"
+            rpm: 200
+            tpm: 4_000_000
+          - name: "gemini-4-neon"
+            rate_key: "gemini-4-neon"
+            rpm: 300
+            tpm: 6_000_000
+          - name: "gemini-4-hydrogen"
+            rate_key: "gemini-4-hydrogen"
             rpm: 500
             tpm: 8_000_000
-          - name: "gemini-2.0-flash"
-            rate_key: "gemini-2.0-flash"
-            rpm: 200
-            tpm: 4_000_000
-          # Legacy models (deprecated - will be removed April 29, 2025)
-          - name: "gemini-1.5-pro-002"
-            rate_key: "gemini-1.5-pro-legacy"
-            rpm: 60
-            tpm: 4_000_000
-          - name: "gemini-1.5-flash-002"
-            rate_key: "gemini-1.5-flash-legacy"
-            rpm: 200
-            tpm: 4_000_000
+          - name: "gemini-3.8-flash"
+            rate_key: "gemini-3.8-flash"
+            rpm: 1_000
+            tpm: 12_000_000
+          - name: "gemini-3.5-flash-lite"
+            rate_key: "gemini-3.5-flash-lite"
+            rpm: 2_000
+            tpm: 16_000_000
+          - name: "gemini-embedding-2"
+            rate_key: "gemini-embedding-2"
+            rpm: 2_000
+            tpm: 10_000_000
       northamerica-northeast1:
       southamerica-east1:
       us-central1:
@@ -197,305 +177,297 @@ providers:
       me-central1:
       me-central2:
       me-west1:
+
   studio:
     regions:
       studio:
         models:
-          - name: "gemini-2.5-pro"
-            other_names:
-              - "gemini-2.5-pro-latest"
-            rate_key: "gemini-2.5-pro"
+          # Google AI Studio Models (Dec 2026)
+          - name: "gemini-4-carbon"
+            rate_key: "gemini-4-carbon"
             rpm: 1_000
-            tpm: 2_000_000
-          - name: "gemini-2.5-flash"
-            other_names:
-              - "gemini-2.5-flash-latest"
-            rate_key: "gemini-2.5-flash"
-            rpm: 2_000
             tpm: 4_000_000
-          - name: "gemini-2.5-flash-lite"
-            rate_key: "gemini-2.5-flash-lite"
-            rpm: 3_000
-            tpm: 8_000_000
-          - name: "gemini-2.5-pro-deep-think"
-            rate_key: "gemini-2.5-pro-deep-think"
-            rpm: 100
-            tpm: 1_000_000
-          - name: "gemini-2.0-flash"
-            rate_key: "gemini-2.0-flash"
+          - name: "gemini-4-argon"
+            rate_key: "gemini-4-argon"
+            rpm: 1_000
+            tpm: 4_000_000
+          - name: "gemini-4-neon"
+            rate_key: "gemini-4-neon"
             rpm: 1_500
-            tpm: 4_000_000
-          - name: "gemini-2.0-flash-lite"
-            rate_key: "gemini-2.0-flash-lite"
-            rpm: 2_000
             tpm: 6_000_000
-          # Legacy models (deprecated - migrate to 2.5 family)
-          - name: "gemini-1.5-pro-002"
-            rate_key: "gemini-1.5-pro-legacy"
+          - name: "gemini-4-hydrogen"
+            rate_key: "gemini-4-hydrogen"
+            rpm: 2_000
+            tpm: 8_000_000
+          - name: "gemini-3.8-flash"
+            rate_key: "gemini-3.8-flash"
+            rpm: 3_000
+            tpm: 12_000_000
+          - name: "gemini-3.5-flash-lite"
+            rate_key: "gemini-3.5-flash-lite"
+            rpm: 4_000
+            tpm: 16_000_000
+          - name: "gemini-embedding-2"
+            rate_key: "gemini-embedding-2"
+            rpm: 3_000
+            tpm: 10_000_000
+          - name: "gemini-3.8-flash-tts"
+            rate_key: "gemini-3.8-flash-tts"
             rpm: 1_000
             tpm: 4_000_000
-          - name: "gemini-1.5-flash-002"
-            rate_key: "gemini-1.5-flash-legacy"
-            rpm: 2_000
-            tpm: 4_000_000
+          - name: "gemini-nano-banana-2.1"
+            rate_key: "gemini-nano-banana-2.1"
+            rpm: 500
+            tpm: 2_000_000
+
   claude:
     regions:
       claude:
         models:
-          # Latest Claude Models (2025)
-          
-          # Claude 4 Series (Latest)
-          - name: "claude-4-opus"
-            other_names:
-              - "claude-4-opus-latest"
-            rate_key: "claude-4-opus"
-            rpm: 800
-            tpm: 200_000
-          - name: "claude-4-sonnet"
-            other_names:
-              - "claude-4-sonnet-latest"
-            rate_key: "claude-4-sonnet"
-            rpm: 1_200
-            tpm: 150_000
-          - name: "claude-4-haiku"
-            other_names:
-              - "claude-4-haiku-latest"
-            rate_key: "claude-4-haiku"
+          # Anthropic Claude Frontier Models (Dec 2026)
+          - name: "claude-fable-5-2"
+            rate_key: "claude-fable-5-2"
+            rpm: 1_000
+            tpm: 400_000
+          - name: "claude-opus-5-5"
+            rate_key: "claude-opus-5-5"
             rpm: 2_000
-            tpm: 300_000
-          
-          # Claude 3.7 Series
-          - name: "claude-3.7-opus"
-            other_names:
-              - "claude-3.7-opus-latest"
-            rate_key: "claude-3.7-opus"
-            rpm: 900
-            tpm: 180_000
-          - name: "claude-3.7-sonnet"
-            other_names:
-              - "claude-3.7-sonnet-latest"
-            rate_key: "claude-3.7-sonnet"
-            rpm: 1_100
-            tpm: 120_000
-          - name: "claude-3.7-haiku"
-            other_names:
-              - "claude-3.7-haiku-latest"
-            rate_key: "claude-3.7-haiku"
-            rpm: 1_800
-            tpm: 250_000
-          
-          # Legacy models (deprecated - migrate to 4.x family)
-          - name: "claude-3.5-sonnet-20241022"
-            other_names:
-              - "claude-3.5-sonnet"
-              - "claude-3-5-sonnet@20241022"
-              - "claude-3-5-sonnet-20241022"
-            rate_key: "claude-3.5-sonnet-legacy"
-            rpm: 1_000
-            tpm: 80_000
-          - name: "claude-3.5-haiku-20241022"
-            other_names:
-              - "claude-3.5-haiku"
-              - "claude-3-5-haiku@20241022"
-              - "claude-3-5-haiku-20241022"
-            rate_key: "claude-3.5-haiku-legacy"
-            rpm: 1_000
-            tpm: 100_000
-          - name: "claude-3-opus-20240229"
-            other_names:
-              - "claude-3-opus"
-              - "claude-3-opus@20240229"
-            rate_key: "claude-3-opus-legacy"
-            rpm: 1_000
-            tpm: 40_000
-          - name: "claude-3-sonnet-20240229"
-            other_names:
-              - "claude-3-sonnet"
-              - "claude-3-sonnet@20240229"
-            rate_key: "claude-3-sonnet-legacy"
-            rpm: 1_000
-            tpm: 80_000
-          - name: "claude-3-haiku-20240307"
-            other_names:
-              - "claude-3-haiku"
-              - "claude-3-haiku@20240307"
-            rate_key: "claude-3-haiku-legacy"
-            rpm: 1_000
-            tpm: 100_000
-  mistral:
-    regions:
-      mistral:
-        models:
-          - name: "mistral-large-latest"
-            rate_key: "mistral-large"
-            rpm: 100
-            tpm: 1_000_000
-          - name: "mistral-small-latest"
-            rate_key: "mistral-small"
-            rpm: 200
+            tpm: 800_000
+          - name: "claude-sonnet-5-5"
+            rate_key: "claude-sonnet-5-5"
+            rpm: 4_000
             tpm: 2_000_000
-          - name: "mistral-medium-latest"
-            rate_key: "mistral-medium"
-            rpm: 150
-            tpm: 1_500_000
-          - name: "mistral-embed"
-            rate_key: "mistral-embed"
+          - name: "claude-haiku-5-5"
+            rate_key: "claude-haiku-5-5"
+            rpm: 6_000
+            tpm: 4_000_000
+          - name: "claude-opus-4-8"
+            rate_key: "claude-opus-4-8"
+            rpm: 2_000
+            tpm: 800_000
+          - name: "claude-sonnet-4-6"
+            rate_key: "claude-sonnet-4-6"
+            rpm: 4_000
+            tpm: 2_000_000
+          - name: "claude-haiku-4-5"
+            rate_key: "claude-haiku-4-5"
+            rpm: 6_000
+            tpm: 4_000_000
+
+  vclaude:
+    regions:
+      default:
+        models:
+          - name: "claude-haiku-5-5"
+            rate_key: "claude-haiku-5-5"
+            rpm: 2_000
+            tpm: 1_000_000
+          - name: "claude-sonnet-5-5"
+            rate_key: "claude-sonnet-5-5"
+            rpm: 1_500
+            tpm: 800_000
+          - name: "claude-opus-5-5"
+            rate_key: "claude-opus-5-5"
+            rpm: 1_000
+            tpm: 400_000
+      us-east5:
+        models:
+          - name: "claude-fable-5-2"
+            rate_key: "claude-fable-5-2"
             rpm: 500
-            tpm: 5_000_000
-          - name: "codestral-latest"
-            rate_key: "codestral"
-            rpm: 100
+            tpm: 250_000
+          - name: "claude-sonnet-4-6"
+            rate_key: "claude-sonnet-4-6"
+            rpm: 1_500
+            tpm: 800_000
+          - name: "claude-haiku-4-5"
+            rate_key: "claude-haiku-4-5"
+            rpm: 2_000
             tpm: 1_000_000
-          - name: "mixtral-8x7b-instruct"
-            rate_key: "mixtral-8x7b"
-            rpm: 150
-            tpm: 1_500_000
-          - name: "mixtral-8x22b-instruct"
-            rate_key: "mixtral-8x22b"
-            rpm: 100
-            tpm: 1_000_000
+      us-central1:
+      europe-west1:
+      europe-west4:
+      asia-southeast1:
+
   xai:
     regions:
       xai:
         models:
-          - name: "grok-beta"
-            rate_key: "grok-beta"
-            rpm: 100
+          # xAI Grok Frontier Models (Dec 2026)
+          - name: "grok-4.7"
+            rate_key: "grok-4.7"
+            rpm: 1_000
+            tpm: 4_000_000
+          - name: "grok-4.6"
+            rate_key: "grok-4.6"
+            rpm: 1_000
+            tpm: 4_000_000
+          - name: "grok-4.20-reasoning"
+            rate_key: "grok-4.20-reasoning"
+            rpm: 1_000
+            tpm: 6_000_000
+          - name: "grok-4.20-non-reasoning"
+            rate_key: "grok-4.20-non-reasoning"
+            rpm: 2_000
+            tpm: 8_000_000
+          - name: "grok-code-fast"
+            rate_key: "grok-code-fast"
+            rpm: 2_000
+            tpm: 8_000_000
+
+  mistral:
+    regions:
+      mistral:
+        models:
+          # Mistral AI Frontier Models (Dec 2026)
+          - name: "mistral-large-4-0"
+            other_names:
+              - "mistral-large-latest"
+            rate_key: "mistral-large-4-0"
+            rpm: 1_000
+            tpm: 5_000_000
+          - name: "mistral-medium-3-5"
+            rate_key: "mistral-medium-3-5"
+            rpm: 1_000
+            tpm: 5_000_000
+          - name: "mistral-small-2603"
+            other_names:
+              - "mistral-small-latest"
+            rate_key: "mistral-small-2603"
+            rpm: 2_000
+            tpm: 10_000_000
+          - name: "codestral-latest"
+            rate_key: "codestral-latest"
+            rpm: 1_000
+            tpm: 5_000_000
+
+  cohere:
+    regions:
+      cohere:
+        models:
+          # Cohere Frontier Models (Dec 2026)
+          - name: "command-a-plus-05-2026"
+            rate_key: "command-a-plus-05-2026"
+            rpm: 500
             tpm: 2_000_000
-          - name: "grok-vision-beta"
-            rate_key: "grok-vision"
-            rpm: 50
-            tpm: 1_000_000
+          - name: "command-a-03-2025"
+            rate_key: "command-a-03-2025"
+            rpm: 500
+            tpm: 2_000_000
+          - name: "command-a-reasoning-08-2025"
+            rate_key: "command-a-reasoning-08-2025"
+            rpm: 500
+            tpm: 2_000_000
+          - name: "embed-v4.0"
+            rate_key: "embed-v4.0"
+            rpm: 2_000
+            tpm: 10_000_000
+          - name: "rerank-v4.0-pro"
+            rate_key: "rerank-v4.0-pro"
+            rpm: 1_000
+            tpm: 5_000_000
+          - name: "rerank-v4.0-fast"
+            rate_key: "rerank-v4.0-fast"
+            rpm: 2_000
+            tpm: 10_000_000
+
   groq:
     regions:
       groq:
         models:
-          - name: "llama3-8b-8192"
-            rate_key: "llama3-8b"
-            rpm: 30_000
-            tpm: 14_400_000
-          - name: "llama3-70b-8192"
-            rate_key: "llama3-70b"
-            rpm: 6_000
-            tpm: 6_000_000
-          - name: "mixtral-8x7b-32768"
-            rate_key: "mixtral-8x7b"
-            rpm: 30_000
-            tpm: 14_400_000
-          - name: "gemma-7b-it"
-            rate_key: "gemma-7b"
-            rpm: 30_000
-            tpm: 14_400_000
-          - name: "whisper-large-v3"
-            rate_key: "whisper-large"
+          # Groq High-Speed Inference Models (Dec 2026)
+          - name: "openai/gpt-oss-120b"
+            rate_key: "openai/gpt-oss-120b"
             rpm: 1_000
-            tpm: 14_400_000
+            tpm: 2_000_000
+          - name: "openai/gpt-oss-20b"
+            rate_key: "openai/gpt-oss-20b"
+            rpm: 2_000
+            tpm: 4_000_000
+          - name: "qwen/qwen3.8-27b"
+            rate_key: "qwen/qwen3.8-27b"
+            rpm: 1_000
+            tpm: 2_000_000
+          - name: "whisper-large-v3-turbo"
+            rate_key: "whisper-large-v3-turbo"
+            rpm: 2_000
+            tpm: 10_000_000
+          - name: "whisper-large-v3"
+            rate_key: "whisper-large-v3"
+            rpm: 1_000
+            tpm: 10_000_000
+
   openrouter:
     regions:
       openrouter:
         models:
-          - name: "openai/gpt-4o"
-            rate_key: "openrouter-gpt4o"
-            rpm: 200
-            tpm: 10_000_000
-          - name: "anthropic/claude-3.5-sonnet"
-            rate_key: "openrouter-claude"
-            rpm: 200
-            tpm: 10_000_000
-          - name: "google/gemini-2.5-pro"
-            rate_key: "openrouter-gemini"
-            rpm: 200
-            tpm: 10_000_000
-          - name: "meta-llama/llama-3.1-8b-instruct"
-            rate_key: "openrouter-llama3"
+          - name: "openai/gpt-6.2-sol"
+            rate_key: "openrouter-gpt-6.2-sol"
             rpm: 500
-            tpm: 20_000_000
-          - name: "mistralai/mistral-7b-instruct"
-            rate_key: "openrouter-mistral"
+            tpm: 10_000_000
+          - name: "anthropic/claude-sonnet-5-5"
+            rate_key: "openrouter-claude-sonnet-5-5"
             rpm: 500
-            tpm: 20_000_000
-  vclaude:
+            tpm: 10_000_000
+          - name: "google/gemini-4-carbon"
+            rate_key: "openrouter-gemini-4-carbon"
+            rpm: 500
+            tpm: 10_000_000
+          - name: "x-ai/grok-4.7"
+            rate_key: "openrouter-grok-4.7"
+            rpm: 500
+            tpm: 10_000_000
+          - name: "mistralai/mistral-large-4-0"
+            rate_key: "openrouter-mistral-large-4-0"
+            rpm: 500
+            tpm: 10_000_000
+
+  azure:
     regions:
-      # All regions must support the claude-3.5-haiku model because it is used for ping tests.
       default:
         models:
-          - name: "claude-3.5-haiku-20241022"
-            other_names:
-              - "claude-3.5-haiku"
-              - "claude-3-5-haiku@20241022"
-              - "claude-3-5-haiku-20241022"
-            rate_key: "claude-3.5-haiku"
-            rpm: 1_000
-            tpm: 100_000
-      asia-southeast1:
+          - name: "gpt-6.2-sol"
+            rate_key: "azure-gpt-6.2-sol"
+            rpm: 2_000
+            tpm: 10_000_000
+          - name: "gpt-5.4"
+            rate_key: "azure-gpt-5.4"
+            rpm: 2_000
+            tpm: 10_000_000
+          - name: "gpt-5.4-mini"
+            rate_key: "azure-gpt-5.4-mini"
+            rpm: 5_000
+            tpm: 25_000_000
+          - name: "text-embedding-3-large"
+            rate_key: "azure-text-embedding-3-large"
+            rpm: 2_000
+            tpm: 10_000_000
+
+  bedrock:
+    regions:
+      us-east-1:
         models:
-          - name: "claude-3.5-sonnet-20241022"
+          - name: "us.anthropic.claude-opus-5-5-v1:0"
             other_names:
-              - "claude-3.5-sonnet"
-              - "claude-3-5-sonnet@20241022"
-              - "claude-3-5-sonnet-20241022"
-            rate_key: "claude-3.5-sonnet"
-            rpm: 1_000
-            tpm: 80_000
-          - name: "claude-3.5-haiku-20241022"
+              - "claude-opus-5-5"
+            rate_key: "bedrock-claude-opus-5-5"
+            rpm: 500
+            tpm: 500_000
+          - name: "us.anthropic.claude-sonnet-5-5-v1:0"
             other_names:
-              - "claude-3.5-haiku"
-              - "claude-3-5-haiku@20241022"
-              - "claude-3-5-haiku-20241022"
-            rate_key: "claude-3.5-haiku"
+              - "claude-sonnet-5-5"
+            rate_key: "bedrock-claude-sonnet-5-5"
             rpm: 1_000
-            tpm: 100_000
-      europe-west1:
-        models:
-          - name: "claude-3.5-sonnet-20241022"
+            tpm: 1_000_000
+          - name: "us.anthropic.claude-haiku-5-5-v1:0"
             other_names:
-              - "claude-3.5-sonnet"
-              - "claude-3-5-sonnet@20241022"
-              - "claude-3-5-sonnet-20241022"
-            rate_key: "claude-3.5-sonnet"
-            rpm: 1_000
-            tpm: 80_000
-      europe-west4:
-      us-central1:
-        models:
-          - name: "claude-3.5-sonnet-20241022"
+              - "claude-haiku-5-5"
+            rate_key: "bedrock-claude-haiku-5-5"
+            rpm: 2_000
+            tpm: 2_000_000
+          - name: "us.anthropic.claude-sonnet-4-6-v1:0"
             other_names:
-              - "claude-3.5-sonnet"
-              - "claude-3-5-sonnet@20241022"
-              - "claude-3-5-sonnet-20241022"
-            rate_key: "claude-3.5-sonnet"
+              - "claude-sonnet-4-6"
+            rate_key: "bedrock-claude-sonnet-4-6"
             rpm: 1_000
-            tpm: 80_000
-      us-east5:
-        models:
-          - name: "claude-3.5-sonnet-20241022"
-            other_names:
-              - "claude-3.5-sonnet"
-              - "claude-3-5-sonnet@20241022"
-              - "claude-3-5-sonnet-20241022"
-            rate_key: "claude-3.5-sonnet"
-            rpm: 1_000
-            tpm: 80_000
-          - name: "claude-3.5-haiku-20241022"
-            other_names:
-              - "claude-3.5-haiku"
-              - "claude-3-5-haiku@20241022"
-              - "claude-3-5-haiku-20241022"
-            rate_key: "claude-3.5-haiku"
-            rpm: 1_000
-            tpm: 100_000
-          # Legacy models (deprecated)
-          - name: "claude-3-opus-20240229"
-            other_names:
-              - "claude-3-opus"
-              - "claude-3-opus@20240229"
-            rate_key: "claude-3-opus-legacy"
-            rpm: 1_000
-            tpm: 40_000
-          - name: "claude-3-sonnet-20240229"
-            other_names:
-              - "claude-3-sonnet"
-              - "claude-3-sonnet@20240229"
-            rate_key: "claude-3-sonnet-legacy"
-            rpm: 1_000
-            tpm: 80_000
+            tpm: 1_000_000
