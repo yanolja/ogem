@@ -423,3 +423,135 @@ func TestConvertToBase64DataURL(t *testing.T) {
 	})
 	assert.Equal(t, "data:image/png;base64,"+base64.StdEncoding.EncodeToString(validPNG), got)
 }
+
+func TestRequestImageBudget_Cached20MiBAndCountLimits(t *testing.T) {
+	t.Run("3 cached 20 MiB images exceed 40 MiB request budget", func(t *testing.T) {
+		const twentyMiB = 20 << 20
+		// Construct a valid PNG payload of exactly 20 MiB.
+		bigPNG := make([]byte, twentyMiB)
+		copy(bigPNG, validPNG)
+
+		var upstreamHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(bigPNG)
+		}))
+		defer srv.Close()
+
+		cache := newTTLMemoryCache(nil)
+		d := NewDownloaderWithPolicy(cache, Policy{
+			Scheme:   SchemeHTTPAndHTTPS,
+			Network:  NetworkAllowPrivate,
+			MaxBytes: DefaultMaxImageBytes, // 20 MiB per image
+		})
+
+		// Warm cache with 1 fetch (no budget attached during cache warm).
+		warmImg, err := d.Download(context.Background(), srv.URL+"/photo.png")
+		require.NoError(t, err)
+		assert.Equal(t, int64(twentyMiB), warmImg.Size)
+		assert.Equal(t, int32(1), upstreamHits.Load())
+
+		// Attach default 40 MiB / 16-image budget to a single inbound request.
+		reqCtx := WithBudget(context.Background(), d.NewRequestBudget())
+
+		// 1st cached 20 MiB image -> 20 MiB / 40 MiB used (OK, cache hit).
+		img1, err := d.Download(reqCtx, srv.URL+"/photo.png")
+		require.NoError(t, err)
+		assert.Equal(t, int64(twentyMiB), img1.Size)
+
+		// 2nd cached 20 MiB image -> 40 MiB / 40 MiB used (OK, cache hit).
+		img2, err := d.Download(reqCtx, srv.URL+"/photo.png")
+		require.NoError(t, err)
+		assert.Equal(t, int64(twentyMiB), img2.Size)
+
+		// 3rd cached 20 MiB image -> 60 MiB > 40 MiB -> MUST fail closed with ErrImageBudgetExceeded!
+		_, err = d.Download(reqCtx, srv.URL+"/photo.png")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrImageBudgetExceeded)
+		// Prove all 3 were served from cache without hitting upstream again.
+		assert.Equal(t, int32(1), upstreamHits.Load())
+	})
+
+	t.Run("17 small images exceed default 16-image count limit", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(validPNG)
+		}))
+		defer srv.Close()
+
+		d := NewDownloaderWithPolicy(nil, Policy{
+			Scheme:  SchemeHTTPAndHTTPS,
+			Network: NetworkAllowPrivate,
+		})
+
+		reqCtx := WithBudget(context.Background(), NewBudget(0, 0)) // defaults: 16 images, 40 MiB
+		for i := 0; i < DefaultMaxImagesPerRequest; i++ {
+			img, err := d.Download(reqCtx, srv.URL)
+			require.NoError(t, err, "image #%d should fit within 16-image budget", i+1)
+			assert.Equal(t, validPNG, img.Data)
+		}
+		assert.Equal(t, int32(DefaultMaxImagesPerRequest), upstreamHits.Load())
+
+		// 17th image MUST fail closed BEFORE even dialing upstream!
+		_, err := d.Download(reqCtx, srv.URL)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrImageBudgetExceeded)
+		assert.Equal(t, int32(DefaultMaxImagesPerRequest), upstreamHits.Load())
+
+		// Data URL also fails closed when image count budget is exhausted.
+		dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(validPNG)
+		_, err = d.ProcessImageURL(reqCtx, dataURL)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrImageBudgetExceeded)
+	})
+
+	t.Run("fresh downloads enforce remaining cumulative byte budget and concurrent safety", func(t *testing.T) {
+		payload := append(append([]byte{}, validPNG...), bytes.Repeat([]byte{0x01}, 400)...)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(payload)
+		}))
+		defer srv.Close()
+
+		d := NewDownloaderWithPolicy(nil, Policy{
+			Scheme:   SchemeHTTPAndHTTPS,
+			Network:  NetworkAllowPrivate,
+			MaxBytes: 4096,
+		})
+
+		// Budget allows 1000 total bytes; payload is ~467 bytes -> 2 succeed, 3rd exceeds budget.
+		budget := NewBudget(10, 1000)
+		reqCtx := WithBudget(context.Background(), budget)
+		_, err := d.Download(reqCtx, srv.URL+"/1")
+		require.NoError(t, err)
+		_, err = d.Download(reqCtx, srv.URL+"/2")
+		require.NoError(t, err)
+		_, err = d.Download(reqCtx, srv.URL+"/3")
+		require.ErrorIs(t, err, ErrImageBudgetExceeded)
+
+		// Concurrent Consume race safety.
+		concBudget := NewBudget(5, 500)
+		var okCount atomic.Int32
+		var wg sync.WaitGroup
+		for i := 0; i < 16; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if concBudget.Consume(100) == nil {
+					okCount.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		assert.Equal(t, int32(5), okCount.Load())
+
+		// Nil budget and negative byte safety.
+		var nilBudget *Budget
+		assert.NoError(t, nilBudget.Consume(1024))
+		assert.Nil(t, BudgetFromContext(context.Background()))
+		assert.ErrorIs(t, concBudget.Consume(-1), ErrImageBudgetExceeded)
+	})
+}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -841,4 +842,240 @@ func TestGateway_ConcurrentRaceStress(t *testing.T) {
 	assert.Equal(t, int64(240), stats.TotalCalls)
 	assert.Equal(t, int64(80), stats.DeniedCalls)
 	assert.Equal(t, int64(0), stats.ErrorCalls)
+}
+
+func TestClient_CrossOriginRedirectBlocked(t *testing.T) {
+	var targetHit atomic.Bool
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	// 307/308 redirects preserve POST body and custom headers unless CheckRedirect blocks cross-origin.
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, targetSrv.URL+"/steal", code)
+		}))
+
+		c, err := NewClient(ServerConfig{
+			Name:                 "redir_test",
+			URL:                  redirSrv.URL,
+			Headers:              map[string]string{"Authorization": "Bearer top-secret"},
+			Enabled:              true,
+			AllowPrivateNetworks: true,
+		})
+		require.NoError(t, err)
+
+		_, err = c.ListTools(context.Background())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrBlockedURL)
+		assert.False(t, targetHit.Load(), "cross-origin redirect status %d must never reach second origin", code)
+		_ = c.Close()
+		redirSrv.Close()
+	}
+
+	// Verify sameOrigin default port and hostname normalization.
+	u1, _ := parseURLForTest("http://Example.COM/mcp")
+	u2, _ := parseURLForTest("http://example.com:80/v2/mcp")
+	u3, _ := parseURLForTest("https://example.com/mcp")
+	u4, _ := parseURLForTest("https://example.com:443/v2/mcp")
+	u5, _ := parseURLForTest("http://example.com:8080/mcp")
+	assert.True(t, sameOrigin(u1, u2))
+	assert.True(t, sameOrigin(u3, u4))
+	assert.False(t, sameOrigin(u1, u3))
+	assert.False(t, sameOrigin(u1, u5))
+}
+
+func parseURLForTest(raw string) (*url.URL, error) {
+	return url.Parse(raw)
+}
+
+func TestClient_StreamableHTTPSessionLifecycleAndSSEMatching(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		nextSessionNum  int
+		activeSessions  = make(map[string]bool)
+		initializedSess = make(map[string]bool)
+		initCount       int
+		notifCount      int
+		expiredOnce     bool
+	)
+
+	statefulSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Verify MCP 2025-06-18 required headers on every request.
+		assert.Equal(t, acceptStreamableHTTP, r.Header.Get("Accept"))
+		assert.Equal(t, ProtocolVersion, r.Header.Get(headerMCPProtocolVersion))
+
+		var req JSONRPCRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		switch req.Method {
+		case "initialize":
+			initCount++
+			nextSessionNum++
+			sid := fmt.Sprintf("mcp-sess-%d", nextSessionNum)
+			activeSessions[sid] = true
+			w.Header().Set(headerMCPSessionID, sid)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(JSONRPCResponse{
+				JSONRPC: JSONRPCVersion,
+				ID:      req.ID,
+				Result: InitializeResult{
+					ProtocolVersion: ProtocolVersion,
+					ServerInfo:      ServerInfo{Name: "stateful-upstream", Version: "1.0.0"},
+					Capabilities:    ServerCapabilities{Tools: &ToolsCapability{}},
+				},
+			})
+
+		case "notifications/initialized":
+			// Must be a notification (no id) carrying the negotiated Mcp-Session-Id.
+			assert.Empty(t, bytes.TrimSpace(req.ID))
+			sid := r.Header.Get(headerMCPSessionID)
+			if !activeSessions[sid] {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			notifCount++
+			initializedSess[sid] = true
+			w.WriteHeader(http.StatusAccepted)
+
+		case "tools/list":
+			sid := r.Header.Get(headerMCPSessionID)
+			if !activeSessions[sid] || !initializedSess[sid] {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			// Return SSE stream with interleaved server notification, mismatched ID, and matching ID!
+			w.Header().Set("Content-Type", "text/event-stream")
+			respJSON, err := json.Marshal(JSONRPCResponse{
+				JSONRPC: JSONRPCVersion,
+				ID:      req.ID,
+				Result: ToolsListResult{
+					Tools: []ToolDefinition{{Name: "echo_session", Description: "session=" + sid}},
+				},
+			})
+			require.NoError(t, err)
+			stream := strings.Join([]string{
+				`event: message`,
+				`data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}`,
+				``,
+				`event: message`,
+				`data: {"jsonrpc":"2.0","id":null,"method":"notifications/message","params":{"data":"log"}}`,
+				``,
+				`event: message`,
+				`data: {"jsonrpc":"2.0","id":999999,"result":{"tools":[{"name":"wrong_id_tool"}]}}`,
+				``,
+				`event: message`,
+				`data: ` + string(respJSON),
+				``,
+				``,
+			}, "\n")
+			_, _ = w.Write([]byte(stream))
+
+		case "tools/call":
+			sid := r.Header.Get(headerMCPSessionID)
+			if !activeSessions[sid] || !initializedSess[sid] {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			// Simulate session expiration once on first tools/call for mcp-sess-1.
+			if sid == "mcp-sess-1" && !expiredOnce {
+				expiredOnce = true
+				delete(activeSessions, sid)
+				delete(initializedSess, sid)
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(JSONRPCResponse{
+				JSONRPC: JSONRPCVersion,
+				ID:      req.ID,
+				Result: &ToolCallResult{
+					Content: []ContentItem{{Type: "text", Text: "ok:" + sid}},
+				},
+			})
+		}
+	}))
+	defer statefulSrv.Close()
+
+	client, err := NewClient(ServerConfig{
+		Name:                 "stateful",
+		URL:                  statefulSrv.URL,
+		Enabled:              true,
+		AllowPrivateNetworks: true,
+	})
+	require.NoError(t, err)
+
+	ctxA := auth.WithIdentity(context.Background(), auth.VirtualKeyIdentity(&auth.VirtualKey{ID: "tenant-a"}))
+	ctxB := auth.WithIdentity(context.Background(), auth.VirtualKeyIdentity(&auth.VirtualKey{ID: "tenant-b"}))
+
+	// Tenant A initializes session mcp-sess-1 and receives matching SSE frame (skipping notifications & mismatched ID).
+	toolsA, err := client.ListTools(ctxA)
+	require.NoError(t, err)
+	require.Len(t, toolsA, 1)
+	assert.Equal(t, "echo_session", toolsA[0].Name)
+	assert.Equal(t, "session=mcp-sess-1", toolsA[0].Description)
+
+	// Tenant B gets its own isolated session mcp-sess-2 (never reuses Tenant A's session).
+	toolsB, err := client.ListTools(ctxB)
+	require.NoError(t, err)
+	require.Len(t, toolsB, 1)
+	assert.Equal(t, "session=mcp-sess-2", toolsB[0].Description)
+
+	// Tenant A calls tool -> server returns 404 expired session -> client re-initializes once (mcp-sess-3) and retries cleanly!
+	resA, err := client.CallTool(ctxA, "echo_session", json.RawMessage(`{}`))
+	require.NoError(t, err)
+	require.Len(t, resA.Content, 1)
+	assert.Equal(t, "ok:mcp-sess-3", resA.Content[0].Text)
+
+	mu.Lock()
+	assert.Equal(t, 3, initCount)
+	assert.Equal(t, 3, notifCount)
+	mu.Unlock()
+
+	// Close clears cached sessions and rejects subsequent calls fail-closed.
+	require.NoError(t, client.Close())
+	_, err = client.ListTools(ctxA)
+	assert.ErrorIs(t, err, ErrGatewayClosed)
+}
+
+func TestClient_SSEFailsClosedWithoutMatchingID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req JSONRPCRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "initialize" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(JSONRPCResponse{
+				JSONRPC: JSONRPCVersion,
+				ID:      req.ID,
+				Result:  InitializeResult{ProtocolVersion: ProtocolVersion},
+			})
+			return
+		}
+		if req.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		// Stream contains only a notification and a mismatched ID response, never matching req.ID.
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":424242,\"result\":{\"tools\":[]}}\n\n"))
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(ServerConfig{
+		Name:                 "mismatch_sse",
+		URL:                  srv.URL,
+		Enabled:              true,
+		AllowPrivateNetworks: true,
+	})
+	require.NoError(t, err)
+	defer func() { _ = c.Close() }()
+
+	_, err = c.ListTools(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no matching JSON-RPC response")
 }

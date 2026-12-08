@@ -727,6 +727,34 @@ func TestWebhookGuardrail_VerdictsTimeoutsErrorsAndSSRF(t *testing.T) {
 		require.ErrorIs(t, err, ErrBlockedURL)
 		_ = loopWH.Close()
 
+		// Cross-origin 307/308 redirects rejected fail-closed so headers & POST body never leak.
+		var targetHit atomic.Bool
+		targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHit.Store(true)
+			_, _ = w.Write([]byte(`{"action":"allow"}`))
+		}))
+		defer targetSrv.Close()
+
+		for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, targetSrv.URL+"/exfiltrate", code)
+			}))
+			wh, err := NewWebhookGuardrail(WebhookConfig{
+				Name:                 "cross-origin-test",
+				URL:                  redirSrv.URL,
+				Headers:              map[string]string{"Authorization": "Bearer webhook-secret"},
+				FailureMode:          FailureModeClosed,
+				AllowPrivateNetworks: true,
+			})
+			require.NoError(t, err)
+			res, err := wh.Evaluate(context.Background(), EvaluationInput{Content: "sensitive prompt"})
+			require.ErrorIs(t, err, ErrBlockedURL)
+			assert.Equal(t, ActionBlock, res.Action)
+			assert.False(t, targetHit.Load(), "cross-origin redirect %d must never reach second origin", code)
+			_ = wh.Close()
+			redirSrv.Close()
+		}
+
 		// Nil receiver fails closed cleanly.
 		var nilWH *WebhookGuardrail
 		assert.Equal(t, "webhook", nilWH.Name())

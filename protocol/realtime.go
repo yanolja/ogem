@@ -1,8 +1,10 @@
 package protocol
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -24,6 +26,7 @@ const (
 	realtimeCloseGracePeriod  = 250 * time.Millisecond
 	realtimeCloseWriteTimeout = 2 * time.Second
 	maxCloseReasonBytes       = 123 // RFC 6455 control frame max 125 bytes minus 2-byte status code
+	usageHookQueueSize        = 64
 )
 
 // ErrRealtimeModelNotFound may be returned by a RealtimeTargetResolver to
@@ -31,14 +34,27 @@ const (
 // sessions, causing RealtimeProxy to respond with HTTP 404.
 var ErrRealtimeModelNotFound = errors.New("realtime model not found")
 
+// RealtimeUsage reports token usage extracted from upstream OpenAI Realtime
+// "response.done" server events.
+type RealtimeUsage struct {
+	InputTokens       int32 `json:"input_tokens"`
+	OutputTokens      int32 `json:"output_tokens"`
+	TotalTokens       int32 `json:"total_tokens"`
+	CachedTokens      int32 `json:"cached_tokens,omitempty"`
+	AudioInputTokens  int32 `json:"audio_input_tokens,omitempty"`
+	AudioOutputTokens int32 `json:"audio_output_tokens,omitempty"`
+}
+
 // RealtimeUpstream describes the resolved upstream WebSocket endpoint and
 // handshake headers for a Realtime API session.
 type RealtimeUpstream struct {
 	// URL is the upstream WebSocket endpoint (must use ws:// or wss://), e.g.
 	// "wss://api.openai.com/v1/realtime".
 	URL string
-	// Headers contains upstream handshake headers such as Authorization and
-	// OpenAI-Beta. The caller's map is never mutated.
+	// Headers contains explicitly configured upstream handshake headers such as
+	// Authorization. GA Realtime handshake is used by default (no implicit
+	// OpenAI-Beta header is assumed or forwarded from untrusted clients).
+	// The caller's map is never mutated.
 	Headers http.Header
 }
 
@@ -66,6 +82,10 @@ type RealtimeConfig struct {
 	// When non-empty, any request bearing an Origin header must strictly
 	// exact-match one of the configured values (fail-closed).
 	AllowedOrigins []string
+	// UsageHook, when non-nil, is invoked asynchronously and safely (without
+	// blocking frame relay or logging payload content) whenever an upstream
+	// text frame carries a "response.done" event with token usage metadata.
+	UsageHook func(ctx context.Context, model string, usage RealtimeUsage)
 }
 
 // RealtimeStats captures point-in-time atomic telemetry for a RealtimeProxy.
@@ -101,6 +121,7 @@ func NewRealtimeProxy(resolver RealtimeTargetResolver, cfg RealtimeConfig) *Real
 		HandshakeTimeout: cfg.HandshakeTimeout,
 		PingInterval:     cfg.PingInterval,
 		WriteTimeout:     cfg.WriteTimeout,
+		UsageHook:        cfg.UsageHook,
 	}
 	if normalized.MaxMessageBytes <= 0 {
 		normalized.MaxMessageBytes = defaultRealtimeMaxMessageBytes
@@ -191,7 +212,7 @@ func (p *RealtimeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dialHeaders := buildUpstreamDialHeaders(upstream.Headers, r.Header)
+	dialHeaders := buildUpstreamDialHeaders(upstream.Headers)
 	dialer := websocket.Dialer{
 		HandshakeTimeout: p.cfg.HandshakeTimeout,
 		TLSClientConfig: &tls.Config{
@@ -222,7 +243,7 @@ func (p *RealtimeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = clientConn.Close() }()
 
-	p.proxySession(r.Context(), clientConn, upstreamConn)
+	p.proxySession(r.Context(), model, clientConn, upstreamConn)
 }
 
 func (p *RealtimeProxy) isOriginAllowed(r *http.Request) bool {
@@ -280,14 +301,14 @@ func buildRealtimeUpstreamURL(rawURL, model string) (string, error) {
 	u.Scheme = scheme
 
 	q := u.Query()
-	if strings.TrimSpace(q.Get("model")) == "" {
-		q.Set("model", model)
-		u.RawQuery = q.Encode()
-	}
+	// Always enforce the authorized requested model on the upstream URL,
+	// overwriting any mismatched model query parameter already present.
+	q.Set("model", model)
+	u.RawQuery = q.Encode()
 	return u.String(), nil
 }
 
-func buildUpstreamDialHeaders(upstreamHeaders, clientHeaders http.Header) http.Header {
+func buildUpstreamDialHeaders(upstreamHeaders http.Header) http.Header {
 	out := make(http.Header)
 	for k, vals := range upstreamHeaders {
 		if isWebSocketHopHeader(k) {
@@ -296,11 +317,6 @@ func buildUpstreamDialHeaders(upstreamHeaders, clientHeaders http.Header) http.H
 		copied := make([]string, len(vals))
 		copy(copied, vals)
 		out[http.CanonicalHeaderKey(k)] = copied
-	}
-	if out.Get("OpenAI-Beta") == "" {
-		if beta := strings.TrimSpace(clientHeaders.Get("OpenAI-Beta")); beta != "" {
-			out.Set("OpenAI-Beta", beta)
-		}
 	}
 	return out
 }
@@ -359,7 +375,7 @@ func (c *lockedWSConn) installControlHandlers() {
 	})
 }
 
-func (p *RealtimeProxy) proxySession(ctx context.Context, clientConn, upstreamConn *websocket.Conn) {
+func (p *RealtimeProxy) proxySession(ctx context.Context, model string, clientConn, upstreamConn *websocket.Conn) {
 	p.totalSessions.Add(1)
 	p.activeSessions.Add(1)
 	defer p.activeSessions.Add(-1)
@@ -371,6 +387,25 @@ func (p *RealtimeProxy) proxySession(ctx context.Context, clientConn, upstreamCo
 	upstream := &lockedWSConn{conn: upstreamConn, writeTimeout: p.cfg.WriteTimeout}
 	client.installControlHandlers()
 	upstream.installControlHandlers()
+
+	var (
+		usageCh chan RealtimeUsage
+		hookWG  sync.WaitGroup
+	)
+	if p.cfg.UsageHook != nil {
+		usageCh = make(chan RealtimeUsage, usageHookQueueSize)
+		hookFn := p.cfg.UsageHook
+		hookWG.Add(1)
+		go func() {
+			defer hookWG.Done()
+			for usage := range usageCh {
+				func(u RealtimeUsage) {
+					defer func() { _ = recover() }()
+					hookFn(ctx, model, u)
+				}(usage)
+			}
+		}()
+	}
 
 	var closing atomic.Bool
 	pumpStopping := make(chan struct{})
@@ -422,7 +457,7 @@ func (p *RealtimeProxy) proxySession(ctx context.Context, clientConn, upstreamCo
 		}
 	}()
 
-	relay := func(src, dst *lockedWSConn, msgCounter *atomic.Int64) {
+	relay := func(src, dst *lockedWSConn, msgCounter *atomic.Int64, inspectUsage bool) {
 		defer wg.Done()
 		for {
 			msgType, payload, err := src.conn.ReadMessage()
@@ -442,6 +477,16 @@ func (p *RealtimeProxy) proxySession(ctx context.Context, clientConn, upstreamCo
 			msgCounter.Add(1)
 			p.bytesRelayed.Add(int64(len(payload)))
 
+			if inspectUsage && usageCh != nil && msgType == websocket.TextMessage {
+				if usage, ok := extractRealtimeResponseDoneUsage(payload); ok {
+					select {
+					case usageCh <- usage:
+					default:
+						// Never block frame relay if hook consumer is saturated.
+					}
+				}
+			}
+
 			if err := dst.writeMessage(msgType, payload); err != nil {
 				if closing.CompareAndSwap(false, true) {
 					if !isNormalClose(err) {
@@ -458,11 +503,93 @@ func (p *RealtimeProxy) proxySession(ctx context.Context, clientConn, upstreamCo
 	}
 
 	wg.Add(2)
-	go relay(client, upstream, &p.clientMessages)
-	go relay(upstream, client, &p.upstreamMessages)
+	go relay(client, upstream, &p.clientMessages, false)
+	go relay(upstream, client, &p.upstreamMessages, true)
 
 	wg.Wait()
 	signalStop()
+	if usageCh != nil {
+		close(usageCh)
+		hookWG.Wait()
+	}
+}
+
+var realtimeResponseDoneNeedle = []byte("response.done")
+
+func extractRealtimeResponseDoneUsage(payload []byte) (RealtimeUsage, bool) {
+	if !bytes.Contains(payload, realtimeResponseDoneNeedle) {
+		return RealtimeUsage{}, false
+	}
+	var env struct {
+		Type     string `json:"type"`
+		Response *struct {
+			Usage *struct {
+				InputTokens       int32 `json:"input_tokens"`
+				OutputTokens      int32 `json:"output_tokens"`
+				TotalTokens       int32 `json:"total_tokens"`
+				CachedTokens      int32 `json:"cached_tokens"`
+				AudioInputTokens  int32 `json:"audio_input_tokens"`
+				AudioOutputTokens int32 `json:"audio_output_tokens"`
+				InputTokenDetails *struct {
+					CachedTokens int32 `json:"cached_tokens"`
+					AudioTokens  int32 `json:"audio_tokens"`
+				} `json:"input_token_details"`
+				OutputTokenDetails *struct {
+					AudioTokens int32 `json:"audio_tokens"`
+				} `json:"output_token_details"`
+				InputTokensDetails *struct {
+					CachedTokens int32 `json:"cached_tokens"`
+					AudioTokens  int32 `json:"audio_tokens"`
+				} `json:"input_tokens_details"`
+				OutputTokensDetails *struct {
+					AudioTokens int32 `json:"audio_tokens"`
+				} `json:"output_tokens_details"`
+			} `json:"usage"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(payload, &env); err != nil {
+		return RealtimeUsage{}, false
+	}
+	if env.Type != "response.done" || env.Response == nil || env.Response.Usage == nil {
+		return RealtimeUsage{}, false
+	}
+	u := env.Response.Usage
+	out := RealtimeUsage{
+		InputTokens:       u.InputTokens,
+		OutputTokens:      u.OutputTokens,
+		TotalTokens:       u.TotalTokens,
+		CachedTokens:      u.CachedTokens,
+		AudioInputTokens:  u.AudioInputTokens,
+		AudioOutputTokens: u.AudioOutputTokens,
+	}
+	if u.InputTokenDetails != nil {
+		if u.InputTokenDetails.CachedTokens > 0 {
+			out.CachedTokens = u.InputTokenDetails.CachedTokens
+		}
+		if u.InputTokenDetails.AudioTokens > 0 {
+			out.AudioInputTokens = u.InputTokenDetails.AudioTokens
+		}
+	} else if u.InputTokensDetails != nil {
+		if u.InputTokensDetails.CachedTokens > 0 {
+			out.CachedTokens = u.InputTokensDetails.CachedTokens
+		}
+		if u.InputTokensDetails.AudioTokens > 0 {
+			out.AudioInputTokens = u.InputTokensDetails.AudioTokens
+		}
+	}
+	if u.OutputTokenDetails != nil {
+		if u.OutputTokenDetails.AudioTokens > 0 {
+			out.AudioOutputTokens = u.OutputTokenDetails.AudioTokens
+		}
+	} else if u.OutputTokensDetails != nil {
+		if u.OutputTokensDetails.AudioTokens > 0 {
+			out.AudioOutputTokens = u.OutputTokensDetails.AudioTokens
+		}
+	}
+	if out.TotalTokens == 0 && (out.InputTokens > 0 || out.OutputTokens > 0) {
+		out.TotalTokens = out.InputTokens + out.OutputTokens
+	}
+	return out, true
 }
 
 func isNormalClose(err error) bool {

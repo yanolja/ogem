@@ -1,13 +1,17 @@
 package protocol
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/state"
 )
 
 func sampleStoredResponse(id, owner, text string) StoredResponse {
@@ -368,4 +372,312 @@ func TestResponseStoreConcurrentRaceSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestResponseStoreDeltaHistoryCycleDepthAndTenantIsolation(t *testing.T) {
+	store := NewResponseStoreWithConfig(ResponseStoreConfig{
+		MaxEntries:      100,
+		TTL:             time.Hour,
+		MaxHistoryDepth: 4,
+	})
+
+	u1, a1 := "Turn 1 user", "Turn 1 assistant"
+	u2, a2 := "Turn 2 user", "Turn 2 assistant"
+	u3, a3 := "Turn 3 user", "Turn 3 assistant"
+
+	store.SaveResponse(StoredResponse{
+		OwnerID:  "tenant-a",
+		Response: &ResponsesResponse{ID: "resp_t1", Status: "completed"},
+		TurnMessages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: &u1}},
+			{Role: "assistant", Content: &openai.MessageContent{String: &a1}},
+		},
+	})
+	store.SaveResponse(StoredResponse{
+		OwnerID:          "tenant-a",
+		ParentResponseID: "resp_t1",
+		Response:         &ResponsesResponse{ID: "resp_t2", Status: "completed"},
+		TurnMessages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: &u2}},
+			{Role: "assistant", Content: &openai.MessageContent{String: &a2}},
+		},
+	})
+	store.SaveResponse(StoredResponse{
+		OwnerID:          "tenant-a",
+		ParentResponseID: "resp_t2",
+		Response:         &ResponsesResponse{ID: "resp_t3", Status: "completed"},
+		TurnMessages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: &u3}},
+			{Role: "assistant", Content: &openai.MessageContent{String: &a3}},
+		},
+	})
+
+	hist, err := store.GetConversationHistory("resp_t3", "tenant-a", false)
+	if err != nil {
+		t.Fatalf("GetConversationHistory failed: %v", err)
+	}
+	if len(hist) != 6 {
+		t.Fatalf("expected 6 messages, got %d", len(hist))
+	}
+	wantTexts := []string{u1, a1, u2, a2, u3, a3}
+	for i, want := range wantTexts {
+		if *hist[i].Content.String != want {
+			t.Fatalf("hist[%d] = %q, want %q", i, *hist[i].Content.String, want)
+		}
+	}
+
+	// Cross-tenant attempt fails closed with ErrResponseNotFound.
+	if _, err := store.GetConversationHistory("resp_t3", "tenant-b", false); !errors.Is(err, ErrResponseNotFound) {
+		t.Fatalf("cross-tenant GetConversationHistory err = %v, want ErrResponseNotFound", err)
+	}
+
+	// Cross-tenant parent pointer fails closed even if child belongs to tenant-b.
+	store.SaveResponse(StoredResponse{
+		OwnerID:          "tenant-b",
+		ParentResponseID: "resp_t1",
+		Response:         &ResponsesResponse{ID: "resp_b_hijack", Status: "completed"},
+		TurnMessages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: &u2}},
+		},
+	})
+	if _, err := store.GetConversationHistory("resp_b_hijack", "tenant-b", false); !errors.Is(err, ErrResponseNotFound) {
+		t.Fatalf("cross-tenant parent hijack err = %v, want ErrResponseNotFound", err)
+	}
+
+	// Cycle detection fails closed with ErrHistoryCycleDetected.
+	store.SaveResponse(StoredResponse{
+		OwnerID:          "tenant-a",
+		ParentResponseID: "resp_cyc_b",
+		Response:         &ResponsesResponse{ID: "resp_cyc_a", Status: "completed"},
+		TurnMessages:     []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &u1}}},
+	})
+	store.SaveResponse(StoredResponse{
+		OwnerID:          "tenant-a",
+		ParentResponseID: "resp_cyc_a",
+		Response:         &ResponsesResponse{ID: "resp_cyc_b", Status: "completed"},
+		TurnMessages:     []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &u2}}},
+	})
+	if _, err := store.GetConversationHistory("resp_cyc_a", "tenant-a", false); !errors.Is(err, ErrHistoryCycleDetected) {
+		t.Fatalf("cycle err = %v, want ErrHistoryCycleDetected", err)
+	}
+
+	// Depth limit enforcement (> 4 hops) fails closed with ErrHistoryDepthExceeded.
+	store.SaveResponse(StoredResponse{
+		OwnerID:          "tenant-a",
+		ParentResponseID: "resp_t3",
+		Response:         &ResponsesResponse{ID: "resp_t4", Status: "completed"},
+		TurnMessages:     []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &u1}}},
+	})
+	store.SaveResponse(StoredResponse{
+		OwnerID:          "tenant-a",
+		ParentResponseID: "resp_t4",
+		Response:         &ResponsesResponse{ID: "resp_t5", Status: "completed"},
+		TurnMessages:     []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &u2}}},
+	})
+	if _, err := store.GetConversationHistory("resp_t5", "tenant-a", false); !errors.Is(err, ErrHistoryDepthExceeded) {
+		t.Fatalf("depth limit err = %v, want ErrHistoryDepthExceeded", err)
+	}
+}
+
+func TestResponseStoreByteLimitsPerOwnerAndGlobal(t *testing.T) {
+	store := NewResponseStoreWithConfig(ResponseStoreConfig{
+		MaxEntries:       100,
+		TTL:              time.Hour,
+		MaxBytesPerOwner: 3000,
+		MaxTotalBytes:    4500,
+	})
+
+	big1 := strings.Repeat("a", 1200)
+	big2 := strings.Repeat("b", 1200)
+	big3 := strings.Repeat("c", 1200)
+
+	// Per-owner cap (3000 bytes): tenant-a can hold ~2 entries (~1500 each), 3rd evicts 1st.
+	store.SaveResponse(sampleStoredResponse("resp_a1", "tenant-a", big1))
+	store.SaveResponse(sampleStoredResponse("resp_a2", "tenant-a", big2))
+	store.SaveResponse(sampleStoredResponse("resp_a3", "tenant-a", big3))
+
+	if _, ok := store.GetResponse("resp_a1", "tenant-a", false); ok {
+		t.Fatal("expected resp_a1 to be evicted by per-owner byte cap")
+	}
+	if _, ok := store.GetResponse("resp_a3", "tenant-a", false); !ok {
+		t.Fatal("expected resp_a3 to be retained")
+	}
+
+	// Global cap (4500 bytes): adding tenant-b entries keeps totalBytes <= MaxTotalBytes.
+	store.SaveResponse(sampleStoredResponse("resp_b1", "tenant-b", big1))
+	store.SaveResponse(sampleStoredResponse("resp_b2", "tenant-b", big2))
+
+	store.mu.RLock()
+	total := store.totalBytes
+	ownerA := store.ownerBytes["tenant-a"]
+	ownerB := store.ownerBytes["tenant-b"]
+	store.mu.RUnlock()
+
+	if total > 4500 {
+		t.Fatalf("totalBytes=%d exceeded MaxTotalBytes=4500", total)
+	}
+	if ownerA > 3000 || ownerB > 3000 {
+		t.Fatalf("ownerBytes exceeded MaxBytesPerOwner=3000: a=%d b=%d", ownerA, ownerB)
+	}
+
+	// Oversized single entry (> MaxBytesPerOwner) is rejected without wiping existing entries.
+	store.SaveResponse(sampleStoredResponse("resp_huge", "tenant-b", strings.Repeat("z", 5000)))
+	if _, ok := store.GetResponse("resp_huge", "tenant-b", false); ok {
+		t.Fatal("oversized entry exceeding MaxBytesPerOwner must not be stored")
+	}
+	if _, ok := store.GetResponse("resp_b2", "tenant-b", false); !ok {
+		t.Fatal("existing entry should survive rejected oversized save")
+	}
+}
+
+func TestStateResponseStoreWithStateMemoryManager(t *testing.T) {
+	// Compile-time checks verifying both state managers satisfy KVStore.
+	var _ KVStore = (*state.MemoryManager)(nil)
+	var _ KVStore = (*state.ValkeyManager)(nil)
+
+	memMgr, stopCleanup := state.NewMemoryManager(4 << 20)
+	defer stopCleanup()
+	defer func() { _ = memMgr.Close() }()
+
+	// Simulate two gateway replicas sharing the same KVStore.
+	replicaA := NewStateResponseStore(memMgr, time.Hour)
+	replicaB := NewStateResponseStore(memMgr, time.Hour)
+
+	u1, a1 := "hello from replica A", "reply 1"
+	u2 := "follow up on replica B"
+	replicaA.SaveResponse(StoredResponse{
+		OwnerID:  "tenant-x",
+		Response: &ResponsesResponse{ID: "resp_shared_1", Status: "completed", OutputText: a1},
+		TurnMessages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: &u1}},
+			{Role: "assistant", Content: &openai.MessageContent{String: &a1}},
+		},
+	})
+	replicaB.SaveResponse(StoredResponse{
+		OwnerID:          "tenant-x",
+		ParentResponseID: "resp_shared_1",
+		Response:         &ResponsesResponse{ID: "resp_shared_2", Status: "completed", OutputText: "reply 2"},
+		TurnMessages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: &u2}},
+		},
+	})
+
+	// Replica B reads Replica A's response and reconstructs full history.
+	got, ok := replicaB.GetResponse("resp_shared_1", "tenant-x", false)
+	if !ok || got.Response.OutputText != a1 {
+		t.Fatalf("replicaB GetResponse failed: %+v, %v", got, ok)
+	}
+	if _, ok := replicaB.GetResponse("resp_shared_1", "tenant-other", false); ok {
+		t.Fatal("cross-tenant read on StateResponseStore must fail closed")
+	}
+
+	hist, err := replicaA.GetConversationHistory("resp_shared_2", "tenant-x", false)
+	if err != nil {
+		t.Fatalf("StateResponseStore GetConversationHistory failed: %v", err)
+	}
+	if len(hist) != 3 || *hist[0].Content.String != u1 || *hist[2].Content.String != u2 {
+		t.Fatalf("unexpected history: %+v", hist)
+	}
+
+	// Delete on replicaA tombstones across replicaB; cross-tenant delete rejected.
+	if replicaB.DeleteResponse("resp_shared_1", "tenant-other", false) {
+		t.Fatal("cross-tenant DeleteResponse must return false")
+	}
+	if !replicaA.DeleteResponse("resp_shared_1", "tenant-x", false) {
+		t.Fatal("owner DeleteResponse expected true")
+	}
+	if _, ok := replicaB.GetResponse("resp_shared_1", "tenant-x", true); ok {
+		t.Fatal("tombstoned response must not be visible on replicaB")
+	}
+	if replicaB.DeleteResponse("resp_shared_1", "tenant-x", true) {
+		t.Fatal("second DeleteResponse on tombstoned entry must return false")
+	}
+
+	// Generation attribution save/get with strict tenant isolation.
+	gen := sampleGenerationRecord("gen_shared_1", "tenant-x")
+	replicaA.SaveGeneration(gen)
+	gotGen, ok := replicaB.GetGeneration("gen_shared_1", "tenant-x", false)
+	if !ok || gotGen.Model != gen.Model {
+		t.Fatalf("replicaB GetGeneration failed: %+v, %v", gotGen, ok)
+	}
+	if _, ok := replicaB.GetGeneration("gen_shared_1", "tenant-other", false); ok {
+		t.Fatal("cross-tenant GetGeneration must fail closed")
+	}
+	if _, ok := replicaB.GetGeneration("gen_shared_1", "", true); !ok {
+		t.Fatal("master GetGeneration must succeed")
+	}
+
+	// Nil receiver / nil KV safety.
+	var nilState *StateResponseStore
+	nilState.SaveResponse(sampleStoredResponse("r", "t", "x"))
+	nilState.SaveGeneration(gen)
+	if _, ok := nilState.GetResponse("r", "t", true); ok {
+		t.Fatal("nil StateResponseStore GetResponse must fail")
+	}
+	if nilState.DeleteResponse("r", "t", true) {
+		t.Fatal("nil StateResponseStore DeleteResponse must fail")
+	}
+	if _, err := nilState.GetConversationHistory("r", "t", true); !errors.Is(err, ErrResponseNotFound) {
+		t.Fatalf("nil StateResponseStore GetConversationHistory err = %v", err)
+	}
+	if _, ok := nilState.GetGeneration("g", "t", true); ok {
+		t.Fatal("nil StateResponseStore GetGeneration must fail")
+	}
+}
+
+func TestToOpenRouterGeneration(t *testing.T) {
+	created := time.Date(2026, 12, 8, 17, 30, 0, 0, time.UTC)
+	rec := &GenerationRecord{
+		ID:               "gen_abc123",
+		OwnerID:          "secret-tenant-owner-id",
+		Provider:         "anthropic",
+		Region:           "us-east",
+		Model:            "claude-sonnet-5-5",
+		PromptTokens:     1000,
+		CompletionTokens: 250,
+		CachedTokens:     400,
+		ReasoningTokens:  80,
+		TotalCostUSD:     0.0125,
+		LatencyMs:        640,
+		Streamed:         true,
+		CreatedAt:        created,
+	}
+
+	env := ToOpenRouterGeneration(rec)
+	raw, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("Marshal OpenRouterGenerationEnvelope failed: %v", err)
+	}
+	jsonStr := string(raw)
+
+	// Must NEVER expose owner_id or internal fields!
+	if strings.Contains(jsonStr, "owner_id") || strings.Contains(jsonStr, "secret-tenant-owner-id") {
+		t.Fatalf("OpenRouter generation payload leaked owner_id: %s", jsonStr)
+	}
+
+	var decoded map[string]map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("Unmarshal failed: %v", err)
+	}
+	data := decoded["data"]
+	if data["id"] != "gen_abc123" ||
+		data["model"] != "claude-sonnet-5-5" ||
+		data["provider_name"] != "anthropic" ||
+		data["tokens_prompt"] != float64(1000) ||
+		data["tokens_completion"] != float64(250) ||
+		data["native_tokens_cached"] != float64(400) ||
+		data["native_tokens_reasoning"] != float64(80) ||
+		data["total_cost"] != 0.0125 ||
+		data["latency"] != float64(640) ||
+		data["generation_time"] != float64(640) ||
+		data["streamed"] != true ||
+		data["created_at"] != "2026-12-08T17:30:00Z" {
+		t.Fatalf("unexpected OpenRouter generation payload: %+v", data)
+	}
+
+	// Nil record returns empty envelope safely.
+	empty := ToOpenRouterGeneration(nil)
+	if empty.Data.ID != "" {
+		t.Fatalf("expected empty envelope for nil record, got %+v", empty)
+	}
 }

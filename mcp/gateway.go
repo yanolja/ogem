@@ -250,6 +250,7 @@ func (g *Gateway) HandleMCP(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Method {
 	case "initialize":
+		w.Header().Set(headerMCPProtocolVersion, ProtocolVersion)
 		writeJSONRPCResult(w, req.ID, InitializeResult{
 			ProtocolVersion: ProtocolVersion,
 			ServerInfo: ServerInfo{
@@ -260,7 +261,13 @@ func (g *Gateway) HandleMCP(w http.ResponseWriter, r *http.Request) {
 				Tools: &ToolsCapability{},
 			},
 		})
-	case "notifications/initialized", "ping":
+	case "notifications/initialized":
+		if len(bytes.TrimSpace(req.ID)) == 0 || bytes.Equal(bytes.TrimSpace(req.ID), []byte("null")) {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		writeJSONRPCResult(w, req.ID, map[string]any{})
+	case "ping":
 		writeJSONRPCResult(w, req.ID, map[string]any{})
 	case "tools/list":
 		tools, err := g.ListTools(r.Context())

@@ -1,8 +1,12 @@
 package openai
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -147,15 +151,26 @@ type ChatCompletionRequest struct {
 
 	WebSearchOptions *WebSearchOptions `json:"web_search_options,omitempty"`
 
+	// Optional safety threshold settings (e.g., Gemini safetySettings; stripped
+	// by StripGatewayExtensions before dispatching to non-Gemini upstreams).
+	SafetySettings []SafetySetting `json:"safety_settings,omitempty"`
+
 	// OpenRouter-compatible gateway extensions (stripped before upstream dispatch).
 	Models     []string              `json:"models,omitempty"`
 	Provider   *ProviderRoutingPrefs `json:"provider,omitempty"`
 	Transforms []string              `json:"transforms,omitempty"`
 }
 
+// SafetySetting configures provider-specific content safety blocking thresholds
+// (for example, Gemini safetySettings forwarded via the canonical request).
+type SafetySetting struct {
+	Category  string `json:"category"`
+	Threshold string `json:"threshold"`
+}
+
 // StripGatewayExtensions returns a shallow copy of the request with gateway-only
-// routing and transform fields cleared so upstream providers that reject unknown
-// JSON keys never receive them.
+// routing, transform, and provider-specific extension fields cleared so upstream
+// providers that reject unknown JSON keys never receive them.
 func (r *ChatCompletionRequest) StripGatewayExtensions() *ChatCompletionRequest {
 	if r == nil {
 		return nil
@@ -164,6 +179,7 @@ func (r *ChatCompletionRequest) StripGatewayExtensions() *ChatCompletionRequest 
 	cp.Models = nil
 	cp.Provider = nil
 	cp.Transforms = nil
+	cp.SafetySettings = nil
 	return &cp
 }
 
@@ -222,7 +238,7 @@ func (ss *StopSequences) UnmarshalJSON(data []byte) error {
 		ss.Sequences = []string{sequence}
 		return nil
 	}
-	return json.Unmarshal(data, &ss.Sequences)
+	return fmt.Errorf("invalid stop: expected string or array of strings")
 }
 
 type Tool struct {
@@ -277,7 +293,7 @@ func (tc *ToolChoice) UnmarshalJSON(data []byte) error {
 		tc.Struct = &objectValue
 		return nil
 	}
-	return json.Unmarshal(data, &tc.Value)
+	return fmt.Errorf("invalid tool_choice: expected string or object")
 }
 
 type LegacyFunction struct {
@@ -317,7 +333,7 @@ func (fc *LegacyFunctionChoice) UnmarshalJSON(data []byte) error {
 		fc.Function = &objectValue
 		return nil
 	}
-	return json.Unmarshal(data, &fc.Value)
+	return fmt.Errorf("invalid function_call: expected string or object")
 }
 
 type FunctionTool struct {
@@ -383,7 +399,7 @@ func (sop *MessageContent) UnmarshalJSON(data []byte) error {
 		sop.Parts = parts
 		return nil
 	}
-	return fmt.Errorf("expected string or parts, got %s", data)
+	return fmt.Errorf("invalid message content: expected string or array of parts")
 }
 
 // ImageURL represents the standard OpenAI image_url content payload.
@@ -393,11 +409,12 @@ type ImageURL struct {
 }
 
 type Part struct {
-	Type         string        `json:"type"`
-	Text         *string       `json:"text,omitempty"`
-	ImageURL     *ImageURL     `json:"image_url,omitempty"`
-	Content      Content       `json:"content,omitempty"`
-	CacheControl *CacheControl `json:"cache_control,omitempty"`
+	Type             string        `json:"type"`
+	Text             *string       `json:"text,omitempty"`
+	ImageURL         *ImageURL     `json:"image_url,omitempty"`
+	Content          Content       `json:"content,omitempty"`
+	CacheControl     *CacheControl `json:"cache_control,omitempty"`
+	ThoughtSignature string        `json:"thought_signature,omitempty"`
 }
 
 // GetText returns the text content from either the standard OpenAI "text" field
@@ -410,6 +427,18 @@ func (p Part) GetText() string {
 		return p.Content.TextContent.Text
 	}
 	return ""
+}
+
+// SetText updates both the standard OpenAI Text field and the legacy nested
+// Content.TextContent field so masking, transforms, and JSON serialization
+// never diverge.
+func (p *Part) SetText(text string) {
+	if p == nil {
+		return
+	}
+	t := text
+	p.Text = &t
+	p.Content.TextContent = &TextContent{Text: t}
 }
 
 // HasText reports whether this part carries text content.
@@ -436,14 +465,16 @@ func (p Part) MarshalJSON() ([]byte, error) {
 	switch p.Type {
 	case "text":
 		type wireTextPart struct {
-			Type         string        `json:"type"`
-			Text         string        `json:"text"`
-			CacheControl *CacheControl `json:"cache_control,omitempty"`
+			Type             string        `json:"type"`
+			Text             string        `json:"text"`
+			CacheControl     *CacheControl `json:"cache_control,omitempty"`
+			ThoughtSignature string        `json:"thought_signature,omitempty"`
 		}
 		return json.Marshal(wireTextPart{
-			Type:         "text",
-			Text:         p.GetText(),
-			CacheControl: p.CacheControl,
+			Type:             "text",
+			Text:             p.GetText(),
+			CacheControl:     p.CacheControl,
+			ThoughtSignature: p.ThoughtSignature,
 		})
 	case "image_url", "image":
 		imgURL := p.GetImageURL()
@@ -451,44 +482,50 @@ func (p Part) MarshalJSON() ([]byte, error) {
 			return nil, fmt.Errorf("image part missing image_url")
 		}
 		type wireImagePart struct {
-			Type         string        `json:"type"`
-			ImageURL     *ImageURL     `json:"image_url"`
-			CacheControl *CacheControl `json:"cache_control,omitempty"`
+			Type             string        `json:"type"`
+			ImageURL         *ImageURL     `json:"image_url"`
+			CacheControl     *CacheControl `json:"cache_control,omitempty"`
+			ThoughtSignature string        `json:"thought_signature,omitempty"`
 		}
 		return json.Marshal(wireImagePart{
-			Type:         "image_url",
-			ImageURL:     imgURL,
-			CacheControl: p.CacheControl,
+			Type:             "image_url",
+			ImageURL:         imgURL,
+			CacheControl:     p.CacheControl,
+			ThoughtSignature: p.ThoughtSignature,
 		})
 	default:
 		type wireGenericPart struct {
-			Type         string        `json:"type"`
-			Text         *string       `json:"text,omitempty"`
-			ImageURL     *ImageURL     `json:"image_url,omitempty"`
-			CacheControl *CacheControl `json:"cache_control,omitempty"`
+			Type             string        `json:"type"`
+			Text             *string       `json:"text,omitempty"`
+			ImageURL         *ImageURL     `json:"image_url,omitempty"`
+			CacheControl     *CacheControl `json:"cache_control,omitempty"`
+			ThoughtSignature string        `json:"thought_signature,omitempty"`
 		}
 		return json.Marshal(wireGenericPart{
-			Type:         p.Type,
-			Text:         p.Text,
-			ImageURL:     p.ImageURL,
-			CacheControl: p.CacheControl,
+			Type:             p.Type,
+			Text:             p.Text,
+			ImageURL:         p.ImageURL,
+			CacheControl:     p.CacheControl,
+			ThoughtSignature: p.ThoughtSignature,
 		})
 	}
 }
 
 func (p *Part) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Type         string          `json:"type"`
-		Text         *string         `json:"text"`
-		ImageURL     *ImageURL       `json:"image_url"`
-		Content      json.RawMessage `json:"content"`
-		CacheControl *CacheControl   `json:"cache_control"`
+		Type             string          `json:"type"`
+		Text             *string         `json:"text"`
+		ImageURL         *ImageURL       `json:"image_url"`
+		Content          json.RawMessage `json:"content"`
+		CacheControl     *CacheControl   `json:"cache_control"`
+		ThoughtSignature string          `json:"thought_signature"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
+		return fmt.Errorf("invalid content part: expected JSON object")
 	}
 	p.Type = raw.Type
 	p.CacheControl = raw.CacheControl
+	p.ThoughtSignature = raw.ThoughtSignature
 	p.Text = nil
 	p.ImageURL = nil
 	p.Content = Content{}
@@ -504,7 +541,7 @@ func (p *Part) UnmarshalJSON(data []byte) error {
 		if len(raw.Content) > 0 && string(raw.Content) != "null" {
 			var textContent TextContent
 			if err := json.Unmarshal(raw.Content, &textContent); err != nil {
-				return fmt.Errorf("invalid text content: %w", err)
+				return fmt.Errorf("invalid text content: expected object with non-empty text field")
 			}
 			text := textContent.Text
 			p.Text = &text
@@ -539,7 +576,7 @@ func (p *Part) UnmarshalJSON(data []byte) error {
 		}
 		var imageContent ImageContent
 		if err := json.Unmarshal(raw.Content, &imageContent); err != nil {
-			return fmt.Errorf("invalid image content: %w", err)
+			return fmt.Errorf("invalid image content: expected object with non-empty url field")
 		}
 		p.Content.ImageContent = &imageContent
 		p.ImageURL = &ImageURL{
@@ -548,7 +585,7 @@ func (p *Part) UnmarshalJSON(data []byte) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("unknown content type: %s", raw.Type)
+		return fmt.Errorf("invalid content part: unsupported type")
 	}
 }
 
@@ -575,7 +612,7 @@ func (tc *TextContent) UnmarshalJSON(data []byte) error {
 		Text string `json:"text"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return fmt.Errorf("invalid text content: %w", err)
+		return fmt.Errorf("invalid text content: expected JSON object")
 	}
 	if raw.Text == "" {
 		return fmt.Errorf("empty text content")
@@ -597,7 +634,7 @@ func (ic *ImageContent) UnmarshalJSON(data []byte) error {
 		Detail string `json:"detail"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return fmt.Errorf("invalid image content: %w", err)
+		return fmt.Errorf("invalid image content: expected JSON object")
 	}
 	if raw.Url == "" {
 		return fmt.Errorf("empty url content")
@@ -608,9 +645,10 @@ func (ic *ImageContent) UnmarshalJSON(data []byte) error {
 }
 
 type ToolCall struct {
-	Id       string        `json:"id"`
-	Type     string        `json:"type"`
-	Function *FunctionCall `json:"function,omitempty"`
+	Id               string        `json:"id"`
+	Type             string        `json:"type"`
+	Function         *FunctionCall `json:"function,omitempty"`
+	ThoughtSignature string        `json:"thought_signature,omitempty"`
 }
 
 type FunctionCall struct {
@@ -682,8 +720,9 @@ type CompletionTokensDetails struct {
 }
 
 type PromptTokensDetails struct {
-	AudioTokens  int32 `json:"audio_tokens,omitempty"`
-	CachedTokens int32 `json:"cached_tokens,omitempty"`
+	AudioTokens         int32 `json:"audio_tokens,omitempty"`
+	CachedTokens        int32 `json:"cached_tokens,omitempty"`
+	CacheCreationTokens int32 `json:"cache_creation_tokens,omitempty"`
 }
 
 type StreamOptions struct {
@@ -712,16 +751,18 @@ type MessageDelta struct {
 	Role             *string         `json:"role,omitempty"`
 	Content          *string         `json:"content,omitempty"`
 	ReasoningContent *string         `json:"reasoning_content,omitempty"`
+	ThoughtSignature *string         `json:"thought_signature,omitempty"`
 	Refusal          *string         `json:"refusal,omitempty"`
 	ToolCalls        []ToolCallDelta `json:"tool_calls,omitempty"`
 	FunctionCall     *FunctionCall   `json:"function_call,omitempty"`
 }
 
 type ToolCallDelta struct {
-	Index    *int32        `json:"index,omitempty"`
-	Id       *string       `json:"id,omitempty"`
-	Type     *string       `json:"type,omitempty"`
-	Function *FunctionCall `json:"function,omitempty"`
+	Index            *int32        `json:"index,omitempty"`
+	Id               *string       `json:"id,omitempty"`
+	Type             *string       `json:"type,omitempty"`
+	Function         *FunctionCall `json:"function,omitempty"`
+	ThoughtSignature string        `json:"thought_signature,omitempty"`
 }
 
 func FinalizeResponse(provider string, region string, model string, response *ChatCompletionResponse) *ChatCompletionResponse {
@@ -750,10 +791,160 @@ func FinalizeStreamResponse(provider string, region string, model string, respon
 
 type EmbeddingRequest struct {
 	Input          []string `json:"input"`
+	InputTokens    [][]int  `json:"-"`
 	Model          string   `json:"model"`
 	EncodingFormat *string  `json:"encoding_format,omitempty"`
 	Dimensions     *int32   `json:"dimensions,omitempty"`
 	User           *string  `json:"user,omitempty"`
+
+	singleTokenArray bool
+}
+
+// HasInput reports whether the embedding request carries at least one string
+// input or token-ID input sequence.
+func (r *EmbeddingRequest) HasInput() bool {
+	if r == nil {
+		return false
+	}
+	return len(r.Input) > 0 || len(r.InputTokens) > 0
+}
+
+// InputStrings returns the string inputs of the request (nil when token IDs were supplied).
+func (r *EmbeddingRequest) InputStrings() []string {
+	if r == nil {
+		return nil
+	}
+	return r.Input
+}
+
+// TokenInputCount returns the total number of token IDs carried in InputTokens.
+func (r *EmbeddingRequest) TokenInputCount() int {
+	if r == nil {
+		return 0
+	}
+	total := 0
+	for _, seq := range r.InputTokens {
+		total += len(seq)
+	}
+	return total
+}
+
+func (r EmbeddingRequest) MarshalJSON() ([]byte, error) {
+	type wireEmbeddingRequest struct {
+		Input          any     `json:"input"`
+		Model          string  `json:"model"`
+		EncodingFormat *string `json:"encoding_format,omitempty"`
+		Dimensions     *int32  `json:"dimensions,omitempty"`
+		User           *string `json:"user,omitempty"`
+	}
+	var inputField any = r.Input
+	if len(r.InputTokens) > 0 {
+		if len(r.InputTokens) == 1 && r.singleTokenArray {
+			inputField = r.InputTokens[0]
+		} else {
+			inputField = r.InputTokens
+		}
+	}
+	return json.Marshal(wireEmbeddingRequest{
+		Input:          inputField,
+		Model:          r.Model,
+		EncodingFormat: r.EncodingFormat,
+		Dimensions:     r.Dimensions,
+		User:           r.User,
+	})
+}
+
+func (r *EmbeddingRequest) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Input          json.RawMessage `json:"input"`
+		Model          string          `json:"model"`
+		EncodingFormat *string         `json:"encoding_format,omitempty"`
+		Dimensions     *int32          `json:"dimensions,omitempty"`
+		User           *string         `json:"user,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("invalid embedding request: expected JSON object")
+	}
+
+	r.Model = raw.Model
+	r.EncodingFormat = raw.EncodingFormat
+	r.Dimensions = raw.Dimensions
+	r.User = raw.User
+	r.Input = nil
+	r.InputTokens = nil
+	r.singleTokenArray = false
+
+	trimmed := bytes.TrimSpace(raw.Input)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	switch trimmed[0] {
+	case '"':
+		var single string
+		if err := json.Unmarshal(trimmed, &single); err != nil {
+			return fmt.Errorf("invalid embedding input: expected string, array of strings, or array of token IDs")
+		}
+		r.Input = []string{single}
+		return nil
+
+	case '[':
+		var elems []json.RawMessage
+		if err := json.Unmarshal(trimmed, &elems); err != nil {
+			return fmt.Errorf("invalid embedding input: expected string, array of strings, or array of token IDs")
+		}
+		if len(elems) == 0 {
+			r.Input = []string{}
+			return nil
+		}
+
+		first := bytes.TrimSpace(elems[0])
+		if len(first) == 0 {
+			return fmt.Errorf("invalid embedding input: expected string, array of strings, or array of token IDs")
+		}
+
+		switch first[0] {
+		case '"':
+			var strs []string
+			if err := json.Unmarshal(trimmed, &strs); err != nil {
+				return fmt.Errorf("invalid embedding input: expected string, array of strings, or array of token IDs")
+			}
+			r.Input = strs
+			return nil
+
+		case '[':
+			var tokenArrays [][]int
+			if err := json.Unmarshal(trimmed, &tokenArrays); err != nil {
+				return fmt.Errorf("invalid embedding input: expected string, array of strings, or array of token IDs")
+			}
+			for _, seq := range tokenArrays {
+				for _, tok := range seq {
+					if tok < 0 {
+						return fmt.Errorf("invalid embedding input: token IDs must be non-negative")
+					}
+				}
+			}
+			r.InputTokens = tokenArrays
+			return nil
+
+		default:
+			var tokens []int
+			if err := json.Unmarshal(trimmed, &tokens); err != nil {
+				return fmt.Errorf("invalid embedding input: expected string, array of strings, or array of token IDs")
+			}
+			for _, tok := range tokens {
+				if tok < 0 {
+					return fmt.Errorf("invalid embedding input: token IDs must be non-negative")
+				}
+			}
+			r.InputTokens = [][]int{tokens}
+			r.singleTokenArray = true
+			return nil
+		}
+
+	default:
+		return fmt.Errorf("invalid embedding input: expected string, array of strings, or array of token IDs")
+	}
 }
 
 type EmbeddingResponse struct {
@@ -763,10 +954,151 @@ type EmbeddingResponse struct {
 	Usage  EmbeddingUsage    `json:"usage"`
 }
 
+// ApplyEncodingFormat updates each EmbeddingObject in r.Data to serialize on
+// the wire in the requested format ("base64" or "float").
+func (r *EmbeddingResponse) ApplyEncodingFormat(format string) {
+	if r == nil {
+		return
+	}
+	normalized := strings.ToLower(strings.TrimSpace(format))
+	for i := range r.Data {
+		if normalized == "base64" {
+			r.Data[i].EncodingFormat = "base64"
+			r.Data[i].RawBase64 = r.Data[i].EncodeBase64()
+		} else {
+			r.Data[i].EncodingFormat = "float"
+			r.Data[i].RawBase64 = ""
+		}
+	}
+}
+
 type EmbeddingObject struct {
-	Object    string    `json:"object"`
-	Embedding []float32 `json:"embedding"`
-	Index     int32     `json:"index"`
+	Object         string    `json:"object"`
+	Embedding      []float32 `json:"embedding"`
+	Index          int32     `json:"index"`
+	RawBase64      string    `json:"-"`
+	EncodingFormat string    `json:"-"`
+}
+
+// EncodeBase64Embedding encodes a float32 vector into OpenAI's IEEE-754
+// little-endian standard base64 wire representation.
+func EncodeBase64Embedding(vec []float32) string {
+	if len(vec) == 0 {
+		return ""
+	}
+	buf := make([]byte, len(vec)*4)
+	for i, v := range vec {
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+	}
+	return base64.StdEncoding.EncodeToString(buf)
+}
+
+// DecodeBase64Embedding decodes OpenAI's IEEE-754 little-endian base64
+// embedding representation into a []float32 slice, failing closed on invalid
+// base64, misaligned byte length, or non-finite values.
+func DecodeBase64Embedding(encoded string) ([]float32, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("invalid base64 embedding: malformed base64 encoding")
+	}
+	if len(raw)%4 != 0 {
+		return nil, fmt.Errorf("invalid base64 embedding: byte length must be a multiple of 4")
+	}
+	count := len(raw) / 4
+	vec := make([]float32, count)
+	for i := 0; i < count; i++ {
+		bits := binary.LittleEndian.Uint32(raw[i*4 : i*4+4])
+		f := math.Float32frombits(bits)
+		if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+			return nil, fmt.Errorf("invalid base64 embedding: non-finite float32 value")
+		}
+		vec[i] = f
+	}
+	return vec, nil
+}
+
+// EncodeBase64 returns the IEEE-754 little-endian base64 representation of o.
+func (o EmbeddingObject) EncodeBase64() string {
+	if len(o.Embedding) > 0 {
+		return EncodeBase64Embedding(o.Embedding)
+	}
+	return o.RawBase64
+}
+
+func (o EmbeddingObject) MarshalJSON() ([]byte, error) {
+	useBase64 := strings.EqualFold(strings.TrimSpace(o.EncodingFormat), "base64") ||
+		(o.EncodingFormat == "" && o.RawBase64 != "")
+	if useBase64 {
+		type wireBase64EmbeddingObject struct {
+			Object    string `json:"object"`
+			Embedding string `json:"embedding"`
+			Index     int32  `json:"index"`
+		}
+		b64 := o.EncodeBase64()
+		return json.Marshal(wireBase64EmbeddingObject{
+			Object:    o.Object,
+			Embedding: b64,
+			Index:     o.Index,
+		})
+	}
+	type wireFloatEmbeddingObject struct {
+		Object    string    `json:"object"`
+		Embedding []float32 `json:"embedding"`
+		Index     int32     `json:"index"`
+	}
+	return json.Marshal(wireFloatEmbeddingObject{
+		Object:    o.Object,
+		Embedding: o.Embedding,
+		Index:     o.Index,
+	})
+}
+
+func (o *EmbeddingObject) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Object    string          `json:"object"`
+		Embedding json.RawMessage `json:"embedding"`
+		Index     int32           `json:"index"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("invalid embedding object: expected JSON object")
+	}
+
+	o.Object = raw.Object
+	o.Index = raw.Index
+	o.Embedding = nil
+	o.RawBase64 = ""
+	o.EncodingFormat = ""
+
+	trimmed := bytes.TrimSpace(raw.Embedding)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	switch trimmed[0] {
+	case '[':
+		var vec []float32
+		if err := json.Unmarshal(trimmed, &vec); err != nil {
+			return fmt.Errorf("invalid embedding vector: expected array of floats or base64 string")
+		}
+		o.Embedding = vec
+		o.EncodingFormat = "float"
+		return nil
+	case '"':
+		var b64 string
+		if err := json.Unmarshal(trimmed, &b64); err != nil {
+			return fmt.Errorf("invalid embedding vector: expected array of floats or base64 string")
+		}
+		vec, err := DecodeBase64Embedding(b64)
+		if err != nil {
+			return err
+		}
+		o.Embedding = vec
+		o.RawBase64 = b64
+		o.EncodingFormat = "base64"
+		return nil
+	default:
+		return fmt.Errorf("invalid embedding vector: expected array of floats or base64 string")
+	}
 }
 
 type EmbeddingUsage struct {

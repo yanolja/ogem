@@ -13,19 +13,122 @@ import (
 
 // ResponsesRequest represents an OpenAI POST /v1/responses request payload.
 type ResponsesRequest struct {
-	Model              string             `json:"model"`
-	Input              ResponsesInput     `json:"input"`
-	Instructions       string             `json:"instructions,omitempty"`
-	PreviousResponseID string             `json:"previous_response_id,omitempty"`
-	MaxOutputTokens    *int32             `json:"max_output_tokens,omitempty"`
-	Temperature        *float32           `json:"temperature,omitempty"`
-	TopP               *float32           `json:"top_p,omitempty"`
-	Tools              []ResponseTool     `json:"tools,omitempty"`
-	ToolChoice         *openai.ToolChoice `json:"tool_choice,omitempty"`
-	Reasoning          *ResponseReasoning `json:"reasoning,omitempty"`
-	Stream             bool               `json:"stream,omitempty"`
-	Metadata           map[string]string  `json:"metadata,omitempty"`
-	Store              *bool              `json:"store,omitempty"`
+	Model              string              `json:"model"`
+	Input              ResponsesInput      `json:"input"`
+	Instructions       string              `json:"instructions,omitempty"`
+	PreviousResponseID string              `json:"previous_response_id,omitempty"`
+	MaxOutputTokens    *int32              `json:"max_output_tokens,omitempty"`
+	Temperature        *float32            `json:"temperature,omitempty"`
+	TopP               *float32            `json:"top_p,omitempty"`
+	Text               *ResponseTextConfig `json:"text,omitempty"`
+	Tools              []ResponseTool      `json:"tools,omitempty"`
+	ToolChoice         *ResponseToolChoice `json:"tool_choice,omitempty"`
+	Reasoning          *ResponseReasoning  `json:"reasoning,omitempty"`
+	Stream             bool                `json:"stream,omitempty"`
+	Metadata           map[string]string   `json:"metadata,omitempty"`
+	Store              *bool               `json:"store,omitempty"`
+}
+
+// ResponseTextConfig configures structured text output on /v1/responses.
+type ResponseTextConfig struct {
+	Format *ResponseTextFormat `json:"format,omitempty"`
+}
+
+// ResponseTextFormat defines the output format ("text", "json_object", or
+// "json_schema") within ResponseTextConfig.
+type ResponseTextFormat struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Schema      json.RawMessage `json:"schema,omitempty"`
+	Strict      *bool           `json:"strict,omitempty"`
+}
+
+// ResponseToolChoice represents the polymorphic "tool_choice" field of
+// /v1/responses, accepting string modes ("auto", "none", "required"), flat
+// Responses objects ({"type":"function","name":"..."}), and nested Chat
+// Completions objects ({"type":"function","function":{"name":"..."}}).
+type ResponseToolChoice struct {
+	Mode string
+	Type string
+	Name string
+}
+
+// MarshalJSON encodes ResponseToolChoice as a JSON mode string or flat
+// Responses function tool_choice object.
+func (tc ResponseToolChoice) MarshalJSON() ([]byte, error) {
+	if tc.Mode != "" {
+		return json.Marshal(tc.Mode)
+	}
+	if tc.Type != "" || tc.Name != "" {
+		t := tc.Type
+		if t == "" {
+			t = "function"
+		}
+		type flatChoice struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		}
+		return json.Marshal(flatChoice{Type: t, Name: tc.Name})
+	}
+	return []byte("null"), nil
+}
+
+// UnmarshalJSON decodes a string mode or flat/nested function tool_choice
+// object, failing closed on unsupported types or missing function names.
+func (tc *ResponseToolChoice) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	tc.Mode = ""
+	tc.Type = ""
+	tc.Name = ""
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	switch trimmed[0] {
+	case '"':
+		var rawMode string
+		if err := json.Unmarshal(trimmed, &rawMode); err != nil {
+			return fmt.Errorf("invalid tool_choice: expected string or object")
+		}
+		mode := strings.ToLower(strings.TrimSpace(rawMode))
+		switch mode {
+		case "auto", "none", "required":
+			tc.Mode = mode
+			return nil
+		default:
+			return fmt.Errorf("unsupported tool_choice mode")
+		}
+
+	case '{':
+		var obj struct {
+			Type     string `json:"type"`
+			Name     string `json:"name"`
+			Function *struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return fmt.Errorf("invalid tool_choice: expected string or object")
+		}
+		objType := strings.ToLower(strings.TrimSpace(obj.Type))
+		if objType != "function" {
+			return fmt.Errorf("unsupported tool_choice type")
+		}
+		name := strings.TrimSpace(obj.Name)
+		if name == "" && obj.Function != nil {
+			name = strings.TrimSpace(obj.Function.Name)
+		}
+		if name == "" {
+			return fmt.Errorf("tool_choice function requires name")
+		}
+		tc.Type = "function"
+		tc.Name = name
+		return nil
+
+	default:
+		return fmt.Errorf("invalid tool_choice: expected string or object")
+	}
 }
 
 // ResponsesInput represents the polymorphic "input" field of /v1/responses,
@@ -252,17 +355,23 @@ type ResponseReasoning struct {
 	Summary string `json:"summary,omitempty"`
 }
 
+// ResponseIncompleteDetails explains why a response ended with status "incomplete".
+type ResponseIncompleteDetails struct {
+	Reason string `json:"reason"`
+}
+
 // ResponsesResponse represents an OpenAI POST /v1/responses response payload.
 type ResponsesResponse struct {
-	ID         string               `json:"id"`
-	Object     string               `json:"object"`
-	CreatedAt  int64                `json:"created_at"`
-	Status     string               `json:"status"`
-	Model      string               `json:"model"`
-	Output     []ResponseOutputItem `json:"output"`
-	OutputText string               `json:"output_text"`
-	Usage      *ResponseUsage       `json:"usage,omitempty"`
-	Metadata   map[string]string    `json:"metadata,omitempty"`
+	ID                string                     `json:"id"`
+	Object            string                     `json:"object"`
+	CreatedAt         int64                      `json:"created_at"`
+	Status            string                     `json:"status"`
+	IncompleteDetails *ResponseIncompleteDetails `json:"incomplete_details,omitempty"`
+	Model             string                     `json:"model"`
+	Output            []ResponseOutputItem       `json:"output"`
+	OutputText        string                     `json:"output_text"`
+	Usage             *ResponseUsage             `json:"usage,omitempty"`
+	Metadata          map[string]string          `json:"metadata,omitempty"`
 }
 
 // ResponseOutputItem represents a message, function_call, or reasoning item in
@@ -306,6 +415,36 @@ type ResponseOutputTokensDetails struct {
 	ReasoningTokens int32 `json:"reasoning_tokens"`
 }
 
+// ResponsesInputMessages extracts ONLY the request's input items (excluding
+// top-level Instructions) into canonical OpenAI messages for durable turn
+// persistence in previous_response_id conversation chains.
+func ResponsesInputMessages(req *ResponsesRequest) ([]openai.Message, error) {
+	if req == nil {
+		return nil, fmt.Errorf("responses request is required")
+	}
+	if req.Input.IsZero() || (len(req.Input.Items) == 0 && req.Input.Text == "") {
+		return nil, fmt.Errorf("input is required")
+	}
+	if len(req.Input.Items) == 0 {
+		text := req.Input.Text
+		return []openai.Message{
+			{
+				Role:    "user",
+				Content: &openai.MessageContent{String: &text},
+			},
+		}, nil
+	}
+	messages := make([]openai.Message, 0, len(req.Input.Items))
+	for i, item := range req.Input.Items {
+		msg, err := translateResponseInputItem(item, i)
+		if err != nil {
+			return nil, err
+		}
+		messages = append(messages, msg)
+	}
+	return messages, nil
+}
+
 // ResponsesToChat translates an OpenAI Responses API request into ogem's
 // canonical OpenAI ChatCompletionRequest. Validation fails closed on missing or
 // unsupported fields.
@@ -317,14 +456,16 @@ func ResponsesToChat(req *ResponsesRequest) (*openai.ChatCompletionRequest, erro
 	if model == "" {
 		return nil, fmt.Errorf("model is required")
 	}
-	if req.Input.IsZero() || (len(req.Input.Items) == 0 && req.Input.Text == "") {
-		return nil, fmt.Errorf("input is required")
-	}
 	if req.MaxOutputTokens != nil && *req.MaxOutputTokens < 0 {
 		return nil, fmt.Errorf("max_output_tokens must be non-negative")
 	}
 
-	messages := make([]openai.Message, 0, len(req.Input.Items)+2)
+	inputMessages, err := ResponsesInputMessages(req)
+	if err != nil {
+		return nil, err
+	}
+
+	messages := make([]openai.Message, 0, len(inputMessages)+1)
 	if strings.TrimSpace(req.Instructions) != "" {
 		instr := req.Instructions
 		messages = append(messages, openai.Message{
@@ -332,21 +473,16 @@ func ResponsesToChat(req *ResponsesRequest) (*openai.ChatCompletionRequest, erro
 			Content: &openai.MessageContent{String: &instr},
 		})
 	}
+	messages = append(messages, inputMessages...)
 
-	if len(req.Input.Items) == 0 {
-		text := req.Input.Text
-		messages = append(messages, openai.Message{
-			Role:    "user",
-			Content: &openai.MessageContent{String: &text},
-		})
-	} else {
-		for i, item := range req.Input.Items {
-			msg, err := translateResponseInputItem(item, i)
-			if err != nil {
-				return nil, err
-			}
-			messages = append(messages, msg)
-		}
+	responseFormat, err := translateResponseTextConfig(req.Text)
+	if err != nil {
+		return nil, err
+	}
+
+	toolChoice, err := translateResponseToolChoice(req.ToolChoice)
+	if err != nil {
+		return nil, err
 	}
 
 	out := &openai.ChatCompletionRequest{
@@ -355,7 +491,8 @@ func ResponsesToChat(req *ResponsesRequest) (*openai.ChatCompletionRequest, erro
 		MaxCompletionTokens: cloneInt32Ptr(req.MaxOutputTokens),
 		Temperature:         cloneFloat32Ptr(req.Temperature),
 		TopP:                cloneFloat32Ptr(req.TopP),
-		ToolChoice:          cloneToolChoice(req.ToolChoice),
+		ResponseFormat:      responseFormat,
+		ToolChoice:          toolChoice,
 		Store:               cloneBoolPtr(req.Store),
 	}
 
@@ -405,10 +542,92 @@ func ResponsesToChat(req *ResponsesRequest) (*openai.ChatCompletionRequest, erro
 	return out, nil
 }
 
+func translateResponseTextConfig(cfg *ResponseTextConfig) (*openai.ResponseFormat, error) {
+	if cfg == nil || cfg.Format == nil {
+		return nil, nil
+	}
+	f := cfg.Format
+	fmtType := strings.ToLower(strings.TrimSpace(f.Type))
+	switch fmtType {
+	case "text":
+		return &openai.ResponseFormat{Type: "text"}, nil
+	case "json_object":
+		return &openai.ResponseFormat{Type: "json_object"}, nil
+	case "json_schema":
+		name := strings.TrimSpace(f.Name)
+		if name == "" {
+			return nil, fmt.Errorf("text.format json_schema requires name")
+		}
+		trimmedSchema := bytes.TrimSpace(f.Schema)
+		if len(trimmedSchema) == 0 || bytes.Equal(trimmedSchema, []byte("null")) {
+			return nil, fmt.Errorf("text.format json_schema requires schema")
+		}
+		schema, err := unmarshalOrderedMap(trimmedSchema)
+		if err != nil {
+			return nil, fmt.Errorf("text.format json_schema has invalid schema: %w", err)
+		}
+		js := &openai.JsonSchema{
+			Name:   name,
+			Schema: schema,
+			Strict: cloneBoolPtr(f.Strict),
+		}
+		if f.Description != "" {
+			desc := f.Description
+			js.Description = &desc
+		}
+		return &openai.ResponseFormat{
+			Type:       "json_schema",
+			JsonSchema: js,
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported text.format type %q", f.Type)
+	}
+}
+
+func translateResponseToolChoice(tc *ResponseToolChoice) (*openai.ToolChoice, error) {
+	if tc == nil {
+		return nil, nil
+	}
+	if strings.TrimSpace(tc.Mode) != "" {
+		mode := strings.ToLower(strings.TrimSpace(tc.Mode))
+		switch mode {
+		case "auto":
+			v := openai.ToolChoiceAuto
+			return &openai.ToolChoice{Value: &v}, nil
+		case "none":
+			v := openai.ToolChoiceNone
+			return &openai.ToolChoice{Value: &v}, nil
+		case "required":
+			v := openai.ToolChoiceRequired
+			return &openai.ToolChoice{Value: &v}, nil
+		default:
+			return nil, fmt.Errorf("unsupported tool_choice mode %q", tc.Mode)
+		}
+	}
+	if strings.TrimSpace(tc.Type) != "" || strings.TrimSpace(tc.Name) != "" {
+		objType := strings.ToLower(strings.TrimSpace(tc.Type))
+		if objType != "function" {
+			return nil, fmt.Errorf("unsupported tool_choice type %q", tc.Type)
+		}
+		name := strings.TrimSpace(tc.Name)
+		if name == "" {
+			return nil, fmt.Errorf("tool_choice function requires name")
+		}
+		return &openai.ToolChoice{
+			Struct: &openai.ToolChoiceStruct{
+				Type:     "function",
+				Function: &openai.Function{Name: name},
+			},
+		}, nil
+	}
+	return nil, fmt.Errorf("tool_choice must specify a mode or function name")
+}
+
 // ResponsesToChatWithHistory translates req into a ChatCompletionRequest and
 // cleanly prepends prior conversation turns (for previous_response_id chaining)
-// without mutating priorMessages. When req.Instructions is set, the current
-// turn's system instruction is placed at index 0 ahead of non-system prior turns.
+// without mutating priorMessages. Top-level req.Instructions is prepended only
+// for the current turn ahead of priorMessages + currentInputMessages without
+// stripping any explicit system or developer messages persisted in priorMessages.
 func ResponsesToChatWithHistory(req *ResponsesRequest, priorMessages []openai.Message) (*openai.ChatCompletionRequest, error) {
 	chatReq, err := ResponsesToChat(req)
 	if err != nil {
@@ -428,15 +647,11 @@ func ResponsesToChatWithHistory(req *ResponsesRequest, priorMessages []openai.Me
 	}
 
 	// ResponsesToChat placed req.Instructions at chatReq.Messages[0].
-	// Skip leading system/developer messages from prior history so the explicit
-	// current-turn instructions apply cleanly at the start of the conversation.
-	priorStart := 0
-	for priorStart < len(prior) && isLeadingSystemRole(prior[priorStart].Role) {
-		priorStart++
-	}
-	merged := make([]openai.Message, 0, len(prior)-priorStart+len(chatReq.Messages))
+	// Preserve ALL priorMessages (including explicit system/developer input items)
+	// and place only the current turn's top-level instructions at index 0.
+	merged := make([]openai.Message, 0, len(prior)+len(chatReq.Messages))
 	merged = append(merged, chatReq.Messages[0])
-	merged = append(merged, prior[priorStart:]...)
+	merged = append(merged, prior...)
 	merged = append(merged, chatReq.Messages[1:]...)
 	chatReq.Messages = merged
 	return chatReq, nil
@@ -627,10 +842,12 @@ func ChatToResponses(resp *openai.ChatCompletionResponse, req *ResponsesRequest)
 	output := make([]ResponseOutputItem, 0)
 	var outputTextBuilder strings.Builder
 	status := "completed"
+	var incompleteDetails *ResponseIncompleteDetails
 
 	if len(resp.Choices) > 0 {
 		choice := resp.Choices[0]
 		status = mapFinishReasonToResponsesStatus(choice.FinishReason)
+		incompleteDetails = mapFinishReasonToIncompleteDetails(choice.FinishReason)
 		msg := choice.Message
 
 		if msg.ReasoningContent != nil && *msg.ReasoningContent != "" {
@@ -698,15 +915,16 @@ func ChatToResponses(resp *openai.ChatCompletionResponse, req *ResponsesRequest)
 	}
 
 	return &ResponsesResponse{
-		ID:         normalizeResponsesID(resp.Id),
-		Object:     "response",
-		CreatedAt:  createdAt,
-		Status:     status,
-		Model:      model,
-		Output:     output,
-		OutputText: outputTextBuilder.String(),
-		Usage:      convertOpenAIUsageToResponseUsage(&resp.Usage),
-		Metadata:   metadata,
+		ID:                normalizeResponsesID(resp.Id),
+		Object:            "response",
+		CreatedAt:         createdAt,
+		Status:            status,
+		IncompleteDetails: incompleteDetails,
+		Model:             model,
+		Output:            output,
+		OutputText:        outputTextBuilder.String(),
+		Usage:             convertOpenAIUsageToResponseUsage(&resp.Usage),
+		Metadata:          metadata,
 	}
 }
 
@@ -728,6 +946,17 @@ func mapFinishReasonToResponsesStatus(finishReason string) string {
 		return "incomplete"
 	default:
 		return "completed"
+	}
+}
+
+func mapFinishReasonToIncompleteDetails(finishReason string) *ResponseIncompleteDetails {
+	switch strings.ToLower(strings.TrimSpace(finishReason)) {
+	case "length":
+		return &ResponseIncompleteDetails{Reason: "max_output_tokens"}
+	case "content_filter":
+		return &ResponseIncompleteDetails{Reason: "content_filter"}
+	default:
+		return nil
 	}
 }
 
@@ -1084,15 +1313,23 @@ func (t *ResponsesStreamTranslator) FinishFrames() [][]byte {
 		finalOutput = append(finalOutput, ci.item)
 	}
 
+	status := mapFinishReasonToResponsesStatus(t.finishReason)
+	incompleteDetails := mapFinishReasonToIncompleteDetails(t.finishReason)
 	finalResp := ResponsesResponse{
-		ID:         t.responseID,
-		Object:     "response",
-		CreatedAt:  t.createdAt,
-		Status:     mapFinishReasonToResponsesStatus(t.finishReason),
-		Model:      t.model,
-		Output:     finalOutput,
-		OutputText: t.outputText.String(),
-		Usage:      t.usage,
+		ID:                t.responseID,
+		Object:            "response",
+		CreatedAt:         t.createdAt,
+		Status:            status,
+		IncompleteDetails: incompleteDetails,
+		Model:             t.model,
+		Output:            finalOutput,
+		OutputText:        t.outputText.String(),
+		Usage:             t.usage,
+	}
+
+	terminalEvent := "response.completed"
+	if status == "incomplete" {
+		terminalEvent = "response.incomplete"
 	}
 
 	type completedEvent struct {
@@ -1100,8 +1337,8 @@ func (t *ResponsesStreamTranslator) FinishFrames() [][]byte {
 		SequenceNumber int               `json:"sequence_number"`
 		Response       ResponsesResponse `json:"response"`
 	}
-	if f := formatSSEFrame("response.completed", completedEvent{
-		Type:           "response.completed",
+	if f := formatSSEFrame(terminalEvent, completedEvent{
+		Type:           terminalEvent,
 		SequenceNumber: t.nextSeq(),
 		Response:       finalResp,
 	}); f != nil {

@@ -1,11 +1,13 @@
 package protocol
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/utils/orderedmap"
 )
 
 func testStrPtr(s string) *string { return &s }
@@ -413,6 +415,86 @@ func TestApplyMiddleOutTransformMultimodalAndEdgeCases(t *testing.T) {
 		}
 		if got := truncateMiddleToTokens(long, 2); EstimateTextTokens(got) > 2 {
 			t.Fatalf("tiny budget 2 exceeded: %q (%d tokens)", got, EstimateTextTokens(got))
+		}
+	})
+}
+
+func TestApplyMiddleOutTransformStrict(t *testing.T) {
+	t.Run("fails closed when reserveOutputTokens >= contextWindow", func(t *testing.T) {
+		maxTok := int32(4096)
+		req := &openai.ChatCompletionRequest{
+			Model:     "gpt-6.2-sol",
+			MaxTokens: &maxTok,
+			Messages:  []openai.Message{testMsg("user", "hi")},
+		}
+		out, applied, err := ApplyMiddleOutTransformStrict(req, 4096, 4096)
+		if !errors.Is(err, ErrContextWindowExceeded) || out != nil || applied {
+			t.Fatalf("got (%v, %v, %v), want (nil, false, ErrContextWindowExceeded)", out, applied, err)
+		}
+		// Must never mutate caller's MaxTokens.
+		if *req.MaxTokens != 4096 {
+			t.Fatalf("MaxTokens was mutated to %d", *req.MaxTokens)
+		}
+	})
+
+	t.Run("fails closed when fixed tool schemas exceed remaining window", func(t *testing.T) {
+		params := orderedmap.New()
+		params.Set("type", "object")
+		params.Set("description", strings.Repeat("schema_field_doc ", 300))
+		desc := strings.Repeat("giant tool description ", 100)
+		req := &openai.ChatCompletionRequest{
+			Model:    "gpt-6.2-sol",
+			Messages: []openai.Message{testMsg("user", "call the tool")},
+			Tools: []openai.Tool{{
+				Type: "function",
+				Function: openai.FunctionTool{
+					Name:        "huge_tool",
+					Description: &desc,
+					Parameters:  params,
+				},
+			}},
+		}
+
+		out, applied, err := ApplyMiddleOutTransformStrict(req, 200, 50)
+		if !errors.Is(err, ErrContextWindowExceeded) || out != nil || applied {
+			t.Fatalf("fixed tool schema overflow got (%v, %v, %v), want ErrContextWindowExceeded", out, applied, err)
+		}
+	})
+
+	t.Run("fails closed when fixed high-detail images exceed remaining window", func(t *testing.T) {
+		req := &openai.ChatCompletionRequest{
+			Model: "gpt-6.2-sol",
+			Messages: []openai.Message{{
+				Role: "user",
+				Content: &openai.MessageContent{
+					Parts: []openai.Part{
+						newImagePart("https://example.com/1.png", "high", nil),
+						newImagePart("https://example.com/2.png", "high", nil),
+					},
+				},
+			}},
+		}
+		// Two high-detail images cost ~1530 fixed tokens; window 1000 with reserve 100 cannot fit.
+		out, applied, err := ApplyMiddleOutTransformStrict(req, 1000, 100)
+		if !errors.Is(err, ErrContextWindowExceeded) || out != nil || applied {
+			t.Fatalf("fixed image overflow got (%v, %v, %v), want ErrContextWindowExceeded", out, applied, err)
+		}
+	})
+
+	t.Run("succeeds when compressible text fits within contextWindow - reserveOutputTokens", func(t *testing.T) {
+		req := &openai.ChatCompletionRequest{
+			Model: "gpt-6.2-sol",
+			Messages: []openai.Message{
+				testMsg("system", "Be brief."),
+				testMsg("user", "START "+strings.Repeat("word ", 400)+" END"),
+			},
+		}
+		out, applied, err := ApplyMiddleOutTransformStrict(req, 200, 50)
+		if err != nil || !applied || out == nil {
+			t.Fatalf("expected successful compression, got (%v, %v, %v)", out, applied, err)
+		}
+		if EstimateChatTokens(out)+50 > 200 {
+			t.Fatalf("compressed tokens %d + reserve 50 > 200", EstimateChatTokens(out))
 		}
 	})
 }

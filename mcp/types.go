@@ -142,6 +142,13 @@ type ServerCapabilities struct {
 	Tools *ToolsCapability `json:"tools,omitempty"`
 }
 
+// InitializeParams is sent by the MCP client during the Streamable HTTP initialize handshake.
+type InitializeParams struct {
+	ProtocolVersion string         `json:"protocolVersion"`
+	Capabilities    map[string]any `json:"capabilities"`
+	ClientInfo      ServerInfo     `json:"clientInfo"`
+}
+
 // InitializeResult is returned for MCP initialize requests.
 type InitializeResult struct {
 	ProtocolVersion string             `json:"protocolVersion"`

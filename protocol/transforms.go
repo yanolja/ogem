@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -8,6 +9,12 @@ import (
 )
 
 const middleTruncateMarker = " ... [truncated] ... "
+
+// ErrContextWindowExceeded indicates that a request's fixed non-droppable
+// content (such as tool schemas, images, or message framing) plus the requested
+// reserved output tokens exceed the model's context window even after applying
+// middle-out compression.
+var ErrContextWindowExceeded = errors.New("request fixed content and requested output exceed model context window")
 
 type turnUnit struct {
 	messages []openai.Message
@@ -40,7 +47,44 @@ func ApplyMiddleOutTransform(req *openai.ChatCompletionRequest, contextWindow in
 	if EstimateChatTokens(req) <= budget {
 		return req, false
 	}
+	return applyMiddleOutCore(req, budget)
+}
 
+// ApplyMiddleOutTransformStrict applies middle-out compression while strictly
+// honoring reserveOutputTokens and failing closed with ErrContextWindowExceeded
+// whenever reserveOutputTokens >= contextWindow or the compressed request plus
+// reserveOutputTokens still exceeds contextWindow (for example, due to large
+// fixed tool schemas or images). It never mutates req or shrinks an explicit
+// reserveOutputTokens allowance.
+func ApplyMiddleOutTransformStrict(req *openai.ChatCompletionRequest, contextWindow int, reserveOutputTokens int) (*openai.ChatCompletionRequest, bool, error) {
+	if req == nil || contextWindow <= 0 {
+		return req, false, nil
+	}
+	if reserveOutputTokens < 0 {
+		reserveOutputTokens = 0
+	}
+	if reserveOutputTokens >= contextWindow {
+		return nil, false, ErrContextWindowExceeded
+	}
+	budget := contextWindow - reserveOutputTokens
+	if len(req.Messages) == 0 {
+		if EstimateChatTokens(req)+reserveOutputTokens > contextWindow {
+			return nil, false, ErrContextWindowExceeded
+		}
+		return req, false, nil
+	}
+	if EstimateChatTokens(req) <= budget {
+		return req, false, nil
+	}
+
+	out, applied := applyMiddleOutCore(req, budget)
+	if EstimateChatTokens(out)+reserveOutputTokens > contextWindow {
+		return nil, false, ErrContextWindowExceeded
+	}
+	return out, applied, nil
+}
+
+func applyMiddleOutCore(req *openai.ChatCompletionRequest, budget int) (*openai.ChatCompletionRequest, bool) {
 	nonMessageTokens := estimateNonMessageTokens(req)
 	fixedOverhead := nonMessageTokens + chatReplyPrimingTokens
 
@@ -340,11 +384,7 @@ func collectTruncatableSlots(messages []openai.Message, noticeIdx int) []textSlo
 					slots = append(slots, textSlot{
 						get: func() string { return p.GetText() },
 						set: func(s string) {
-							cp := s
-							p.Text = &cp
-							if p.Content.TextContent != nil {
-								p.Content.TextContent.Text = cp
-							}
+							p.SetText(s)
 						},
 					})
 				}
@@ -445,9 +485,10 @@ func cloneMessage(m openai.Message) openai.Message {
 			mc.Parts = make([]openai.Part, len(m.Content.Parts))
 			for i, p := range m.Content.Parts {
 				pc := openai.Part{
-					Type:         p.Type,
-					Text:         cloneStringPtr(p.Text),
-					CacheControl: cloneCacheControl(p.CacheControl),
+					Type:             p.Type,
+					Text:             cloneStringPtr(p.Text),
+					CacheControl:     cloneCacheControl(p.CacheControl),
+					ThoughtSignature: p.ThoughtSignature,
 				}
 				if p.ImageURL != nil {
 					img := *p.ImageURL
@@ -471,8 +512,9 @@ func cloneMessage(m openai.Message) openai.Message {
 		cp.ToolCalls = make([]openai.ToolCall, len(m.ToolCalls))
 		for i, tc := range m.ToolCalls {
 			tcc := openai.ToolCall{
-				Id:   tc.Id,
-				Type: tc.Type,
+				Id:               tc.Id,
+				Type:             tc.Type,
+				ThoughtSignature: tc.ThoughtSignature,
 			}
 			if tc.Function != nil {
 				fn := *tc.Function
