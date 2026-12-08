@@ -254,16 +254,21 @@ func (s *ModelProxy) recordRouterOutcome(ep *endpointStatus, latency time.Durati
 }
 
 type endpointCallResult[T any] struct {
-	Value        T
-	InputTokens  int64
-	OutputTokens int64
-	TotalTokens  int64
-	CostUSD      float64
+	Value           T
+	ResponseID      string
+	InputTokens     int64
+	OutputTokens    int64
+	CachedTokens    int64
+	ReasoningTokens int64
+	TotalTokens     int64
+	CostUSD         float64
 }
 
 type modelExecOptions[T any] struct {
 	EndpointPath    string
 	RawModel        string
+	ExtraModels     []string
+	ProviderPrefs   *routing.ProviderPreferences
 	EstimatedTokens int
 	FilterEndpoint  func(ep *endpointStatus) bool
 	ChatRequest     *openai.ChatCompletionRequest
@@ -290,7 +295,7 @@ func executeModelOperation[T any](
 	execCtx, cancelTimeout := s.withRequestTimeout(ctx)
 	defer cancelTimeout()
 
-	models := s.resolveModelChain(opts.RawModel)
+	models := s.resolveModelChainWithExtra(opts.RawModel, opts.ExtraModels)
 	if len(models) == 0 {
 		err := BadRequestError{fmt.Errorf("model is required")}
 		meta := executionMeta{TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}
@@ -341,7 +346,16 @@ func executeModelOperation[T any](
 			selectedEP     *endpointStatus
 			routerSelected bool
 		)
-		if opts.ChatRequest != nil {
+		if opts.ProviderPrefs != nil {
+			endpoints, err = s.sortedEndpoints(desiredProvider, desiredRegion, modelOrAlias)
+			if err == nil && len(endpoints) > 0 {
+				endpoints, err = s.applyProviderPreferences(endpoints, *opts.ProviderPrefs)
+				if err != nil {
+					lastErr = err
+					continue
+				}
+			}
+		} else if opts.ChatRequest != nil {
 			var allEndpoints []*endpointStatus
 			selectedEP, allEndpoints, routerSelected, err = s.intelligentRouteRequest(execCtx, desiredProvider, desiredRegion, modelOrAlias, opts.ChatRequest)
 			if err == nil && len(allEndpoints) > 0 {
@@ -449,6 +463,10 @@ func executeAcrossEndpoints[T any](
 
 		for _, ep := range endpoints {
 			if len(ready) < 2 {
+				if s.circuitBreakers != nil && s.circuitBreakers.State(ep.endpoint.Provider(), ep.endpoint.Region()) != routing.BreakerClosed {
+					rest = append(rest, ep)
+					continue
+				}
 				ok, _, reserved, rlErr := s.checkEndpointRateLimits(ctx, ep, modelOrAlias, opts.EstimatedTokens)
 				if rlErr == nil && ok {
 					ready = append(ready, ep)
@@ -482,6 +500,7 @@ func executeAcrossEndpoints[T any](
 	}
 
 	var lastErr error
+	opName := operationNameFromEndpointPath(opts.EndpointPath)
 	for waitAttempt := 0; waitAttempt <= maxLocalRateLimitWaits; waitAttempt++ {
 		var (
 			bestEndpoint    *endpointStatus
@@ -491,6 +510,17 @@ func executeAcrossEndpoints[T any](
 		for _, ep := range remainingEndpoints {
 			if ctx.Err() != nil {
 				return zero, executionMeta{}, RequestTimeoutError{fmt.Errorf("request canceled")}
+			}
+
+			if s.circuitBreakers != nil && !s.circuitBreakers.Allow(ep.endpoint.Provider(), ep.endpoint.Region()) {
+				if s.logger != nil {
+					s.logger.Infow("Endpoint skipped by circuit breaker",
+						"provider", ep.endpoint.Provider(),
+						"region", ep.endpoint.Region(),
+						"model", ep.modelStatus.Name,
+					)
+				}
+				continue
 			}
 
 			accepted, waiting, tpmReserved, rlErr := s.checkEndpointRateLimits(ctx, ep, modelOrAlias, opts.EstimatedTokens)
@@ -514,7 +544,17 @@ func executeAcrossEndpoints[T any](
 			}
 
 			callStart := time.Now()
-			callRes, callErr := opts.Invoke(ctx, ep, ep.modelStatus.Name)
+			spanCtx, span := monitoring.StartGenAISpan(ctx, opName, ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name)
+			callRes, callErr := opts.Invoke(spanCtx, ep, ep.modelStatus.Name)
+			monitoring.RecordGenAISpanResult(
+				span,
+				clampInt32(callRes.InputTokens),
+				clampInt32(callRes.OutputTokens),
+				clampInt32(callRes.CachedTokens),
+				callRes.CostUSD,
+				callErr,
+			)
+			span.End()
 			upstreamLatency := time.Since(callStart)
 
 			if ep == selectedEP {
@@ -527,6 +567,10 @@ func executeAcrossEndpoints[T any](
 				}
 				estCost := cost.CalculateChatCost(ep.modelStatus.Name, openai.Usage{PromptTokens: clampInt32(int64(opts.EstimatedTokens))})
 				s.recordRouterOutcome(ep, upstreamLatency, estCost, false, callErr.Error())
+
+				if s.circuitBreakers != nil && isCircuitBreakerFailure(callErr) {
+					s.circuitBreakers.RecordFailure(ep.endpoint.Provider(), ep.endpoint.Region())
+				}
 
 				if ctx.Err() != nil {
 					return zero, executionMeta{}, RequestTimeoutError{fmt.Errorf("request canceled")}
@@ -555,12 +599,16 @@ func executeAcrossEndpoints[T any](
 				s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), opts.EstimatedTokens, int(callRes.TotalTokens))
 			}
 
+			if s.circuitBreakers != nil {
+				s.circuitBreakers.RecordSuccess(ep.endpoint.Provider(), ep.endpoint.Region())
+			}
 			s.recordRouterOutcome(ep, upstreamLatency, callRes.CostUSD, true, "")
 
 			meta := executionMeta{
 				Provider:        ep.endpoint.Provider(),
 				Region:          ep.endpoint.Region(),
 				Model:           ep.modelStatus.Name,
+				ResponseID:      callRes.ResponseID,
 				TotalLatency:    time.Since(reqStart),
 				UpstreamLatency: upstreamLatency,
 				CostUSD:         callRes.CostUSD,
@@ -568,6 +616,8 @@ func executeAcrossEndpoints[T any](
 				Hedged:          false,
 				InputTokens:     callRes.InputTokens,
 				OutputTokens:    callRes.OutputTokens,
+				CachedTokens:    callRes.CachedTokens,
+				ReasoningTokens: callRes.ReasoningTokens,
 				TotalTokens:     callRes.TotalTokens,
 			}
 			return callRes.Value, meta, nil
@@ -620,6 +670,7 @@ func executeHedgedPair[T any](
 	}
 	infos := [2]attemptInfo{}
 
+	opName := operationNameFromEndpointPath(opts.EndpointPath)
 	candidates := make([]routing.HedgeCandidate[endpointCallResult[T]], 2)
 	for i := 0; i < 2; i++ {
 		ep := pair[i]
@@ -632,7 +683,17 @@ func executeHedgedPair[T any](
 				infos[idx].launched = true
 				infos[idx].mu.Unlock()
 
-				res, err := opts.Invoke(attemptCtx, ep, ep.modelStatus.Name)
+				spanCtx, span := monitoring.StartGenAISpan(attemptCtx, opName, ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name)
+				res, err := opts.Invoke(spanCtx, ep, ep.modelStatus.Name)
+				monitoring.RecordGenAISpanResult(
+					span,
+					clampInt32(res.InputTokens),
+					clampInt32(res.OutputTokens),
+					clampInt32(res.CachedTokens),
+					res.CostUSD,
+					err,
+				)
+				span.End()
 				dur := time.Since(start)
 
 				infos[idx].mu.Lock()
@@ -648,7 +709,7 @@ func executeHedgedPair[T any](
 	hedgeRes, hedgeErr := routing.ExecuteHedge(ctx, s.hedgeExecutor, delayOverride, candidates)
 
 	if hedgeErr != nil {
-		// Refund TPM reservations and record router/rate-limit feedback for launched candidates.
+		// Refund TPM reservations and record router/circuit-breaker/rate-limit feedback for launched candidates.
 		var rateLimited bool
 		for i := 0; i < 2; i++ {
 			ep := pair[i]
@@ -666,6 +727,9 @@ func executeHedgedPair[T any](
 					routerRecorded.Store(true)
 				}
 				s.recordRouterOutcome(ep, dur, 0, false, cErr.Error())
+				if s.circuitBreakers != nil && isCircuitBreakerFailure(cErr) {
+					s.circuitBreakers.RecordFailure(ep.endpoint.Provider(), ep.endpoint.Region())
+				}
 				if isRateLimitError(cErr) {
 					rateLimited = true
 					s.disableRateLimitedEndpoint(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias))
@@ -697,6 +761,9 @@ func executeHedgedPair[T any](
 	if winnerEP == selectedEP {
 		routerRecorded.Store(true)
 	}
+	if s.circuitBreakers != nil {
+		s.circuitBreakers.RecordSuccess(winnerEP.endpoint.Provider(), winnerEP.endpoint.Region())
+	}
 	s.recordRouterOutcome(winnerEP, hedgeRes.Latency, hedgeRes.Value.CostUSD, true, "")
 
 	// If loser failed with a real upstream error (not cancellation from hedge win), record it.
@@ -710,6 +777,9 @@ func executeHedgedPair[T any](
 			routerRecorded.Store(true)
 		}
 		s.recordRouterOutcome(loserEP, loserDur, 0, false, loserErr.Error())
+		if s.circuitBreakers != nil && isCircuitBreakerFailure(loserErr) {
+			s.circuitBreakers.RecordFailure(loserEP.endpoint.Provider(), loserEP.endpoint.Region())
+		}
 		if isRateLimitError(loserErr) {
 			s.disableRateLimitedEndpoint(ctx, loserEP, effectiveRateKey(loserEP.modelStatus, modelOrAlias))
 		}
@@ -719,6 +789,7 @@ func executeHedgedPair[T any](
 		Provider:        winnerEP.endpoint.Provider(),
 		Region:          winnerEP.endpoint.Region(),
 		Model:           winnerEP.modelStatus.Name,
+		ResponseID:      hedgeRes.Value.ResponseID,
 		TotalLatency:    time.Since(reqStart),
 		UpstreamLatency: hedgeRes.Latency,
 		CostUSD:         hedgeRes.Value.CostUSD,
@@ -726,6 +797,8 @@ func executeHedgedPair[T any](
 		Hedged:          hedgeRes.Hedged,
 		InputTokens:     hedgeRes.Value.InputTokens,
 		OutputTokens:    hedgeRes.Value.OutputTokens,
+		CachedTokens:    hedgeRes.Value.CachedTokens,
+		ReasoningTokens: hedgeRes.Value.ReasoningTokens,
 		TotalTokens:     hedgeRes.Value.TotalTokens,
 	}
 	return hedgeRes.Value.Value, meta, nil

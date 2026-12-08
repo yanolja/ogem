@@ -26,3 +26,9 @@ type BatchEndpoint interface {
 type TextCompletionEndpoint interface {
 	GenerateCompletion(ctx context.Context, req *openai.LegacyCompletionRequest) (*openai.LegacyCompletionResponse, error)
 }
+
+// ImageEditEndpoint is an optional capability interface implemented by
+// providers that natively support multipart image edits (/v1/images/edits).
+type ImageEditEndpoint interface {
+	EditImage(ctx context.Context, req *openai.ImageEditRequest) (*openai.ImageGenerationResponse, error)
+}

@@ -517,3 +517,176 @@ func TestLocalProvidersYAML_Dec2026Models(t *testing.T) {
 	assert.Contains(t, content, "gpt-oss:20b")
 	assert.Contains(t, content, "llama4:scout")
 }
+
+func TestLoadConfig_NewSubsystemsAndRedaction(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+
+	t.Run("loads YAML fields for all new subsystems and redacts deeply without mutating live config", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "config.yaml")
+		configContent := `
+model_garden_project: "mg-proj-1"
+model_garden_region: "us-central1"
+image_timeout: "15s"
+image_cache_ttl: "2h"
+provider_api_keys:
+  DeepSeek:
+    - "ds-key-1"
+    - "ds-key-2"
+  together:
+    - "tg-key-1"
+provider_base_urls:
+  Ollama: "http://127.0.0.1:11434/v1"
+circuit_breaker:
+  enabled: true
+  failure_threshold: 4
+  success_threshold: 2
+  open_timeout: "45s"
+  half_open_max_in_flight: 2
+guardrails:
+  enabled: true
+  block_prompt_injection: true
+  blocked_keywords:
+    - "secret-project"
+  keyword_action: "mask"
+  max_input_chars: 10000
+  max_output_chars: 8000
+  webhook_url: "https://guard.example.com/eval"
+  webhook_headers:
+    Authorization: "Bearer super-secret-guard"
+    X-Custom: "secret-hdr"
+  webhook_timeout: "3s"
+  failure_mode: "closed"
+  allow_private_networks: false
+mcp_servers:
+  - name: "github"
+    url: "https://mcp.example.com/github"
+    headers:
+      Authorization: "Bearer gh-secret-token"
+    timeout: "10s"
+    enabled: true
+    allow_private_networks: false
+enable_realtime: true
+realtime_upstream_url: "wss://api.openai.com/v1/realtime"
+realtime_allowed_origins:
+  - "https://voice.example.com"
+enable_otel_tracing: true
+otel_endpoint: "http://otel-collector:4318"
+otel_service_name: "ogem-prod"
+otel_insecure: true
+enable_tenancy_api: true
+enable_cache_api: true
+auto_router:
+  fast_models: ["gpt-6-luna"]
+  balanced_models: ["gpt-6.2-sol"]
+  frontier_models: ["gpt-6.2-astra"]
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(configContent), 0o600))
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		assert.Equal(t, "mg-proj-1", cfg.ModelGardenProject)
+		assert.Equal(t, "us-central1", cfg.ModelGardenRegion)
+		assert.Equal(t, "15s", cfg.ImageTimeout)
+		assert.Equal(t, "2h", cfg.ImageCacheTTL)
+		assert.Equal(t, []string{"ds-key-1", "ds-key-2"}, cfg.ProviderAPIKeys["deepseek"])
+		assert.Equal(t, []string{"tg-key-1"}, cfg.ProviderAPIKeys["together"])
+		assert.Equal(t, "http://127.0.0.1:11434/v1", cfg.ProviderBaseURLs["ollama"])
+
+		require.NotNil(t, cfg.CircuitBreaker)
+		assert.True(t, cfg.CircuitBreaker.Enabled)
+		assert.Equal(t, 4, cfg.CircuitBreaker.FailureThreshold)
+		assert.Equal(t, 2, cfg.CircuitBreaker.SuccessThreshold)
+		assert.Equal(t, "45s", cfg.CircuitBreaker.OpenTimeout)
+		assert.Equal(t, 2, cfg.CircuitBreaker.HalfOpenMaxInFlight)
+
+		require.NotNil(t, cfg.Guardrails)
+		assert.True(t, cfg.Guardrails.Enabled)
+		assert.True(t, cfg.Guardrails.BlockPromptInjection)
+		assert.Equal(t, []string{"secret-project"}, cfg.Guardrails.BlockedKeywords)
+		assert.Equal(t, "mask", cfg.Guardrails.KeywordAction)
+		assert.Equal(t, 10000, cfg.Guardrails.MaxInputChars)
+		assert.Equal(t, 8000, cfg.Guardrails.MaxOutputChars)
+		assert.Equal(t, "https://guard.example.com/eval", cfg.Guardrails.WebhookURL)
+		assert.Equal(t, "Bearer super-secret-guard", cfg.Guardrails.WebhookHeaders["Authorization"])
+
+		require.Len(t, cfg.MCPServers, 1)
+		assert.Equal(t, "github", cfg.MCPServers[0].Name)
+		assert.Equal(t, "Bearer gh-secret-token", cfg.MCPServers[0].Headers["Authorization"])
+
+		assert.True(t, cfg.EnableRealtime)
+		assert.Equal(t, "wss://api.openai.com/v1/realtime", cfg.RealtimeUpstreamURL)
+		assert.Equal(t, []string{"https://voice.example.com"}, cfg.RealtimeAllowedOrigins)
+
+		assert.True(t, cfg.EnableOTelTracing)
+		assert.Equal(t, "http://otel-collector:4318", cfg.OTelEndpoint)
+		assert.Equal(t, "ogem-prod", cfg.OTelServiceName)
+		assert.True(t, cfg.OTelInsecure)
+		assert.True(t, cfg.EnableTenancyAPI)
+		assert.True(t, cfg.EnableCacheAPI)
+
+		require.NotNil(t, cfg.AutoRouter)
+		assert.Equal(t, []string{"gpt-6-luna"}, cfg.AutoRouter.FastModels)
+		assert.Equal(t, []string{"gpt-6.2-sol"}, cfg.AutoRouter.BalancedModels)
+		assert.Equal(t, []string{"gpt-6.2-astra"}, cfg.AutoRouter.FrontierModels)
+
+		// Verify Redacted() masks ALL secret fields and deep-copies maps/slices.
+		redacted := cfg.Redacted()
+		assert.Equal(t, []string{"[REDACTED]", "[REDACTED]"}, redacted.ProviderAPIKeys["deepseek"])
+		assert.Equal(t, []string{"[REDACTED]"}, redacted.ProviderAPIKeys["together"])
+		require.NotNil(t, redacted.Guardrails)
+		assert.Equal(t, "[REDACTED]", redacted.Guardrails.WebhookHeaders["Authorization"])
+		assert.Equal(t, "[REDACTED]", redacted.Guardrails.WebhookHeaders["X-Custom"])
+		require.Len(t, redacted.MCPServers, 1)
+		assert.Equal(t, "[REDACTED]", redacted.MCPServers[0].Headers["Authorization"])
+
+		// Live config must NOT be mutated!
+		assert.Equal(t, []string{"ds-key-1", "ds-key-2"}, cfg.ProviderAPIKeys["deepseek"])
+		assert.Equal(t, "Bearer super-secret-guard", cfg.Guardrails.WebhookHeaders["Authorization"])
+		assert.Equal(t, "Bearer gh-secret-token", cfg.MCPServers[0].Headers["Authorization"])
+	})
+
+	t.Run("environment overrides take precedence for compat providers, realtime, otel, image, and control APIs", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "config.yaml")
+		require.NoError(t, os.WriteFile(configFile, []byte("# empty\n"), 0o600))
+
+		t.Setenv("MODEL_GARDEN_PROJECT", "env-mg-proj")
+		t.Setenv("MODEL_GARDEN_REGION", "global")
+		t.Setenv("IMAGE_TIMEOUT", "20s")
+		t.Setenv("IMAGE_CACHE_TTL", "30m")
+		t.Setenv("DEEPSEEK_API_KEYS", "ds-env-1, ds-env-2")
+		t.Setenv("TOGETHER_API_KEY", "tg-env-single")
+		t.Setenv("OLLAMA_BASE_URL", "http://ollama.local:11434/v1")
+		t.Setenv("ENABLE_REALTIME", "true")
+		t.Setenv("REALTIME_UPSTREAM_URL", "wss://rt.example.com/v1/realtime")
+		t.Setenv("REALTIME_ALLOWED_ORIGINS", "https://a.example.com, https://b.example.com")
+		t.Setenv("ENABLE_OTEL_TRACING", "true")
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4318")
+		t.Setenv("OTEL_SERVICE_NAME", "")
+		t.Setenv("OTEL_INSECURE", "true")
+		t.Setenv("ENABLE_TENANCY_API", "true")
+		t.Setenv("ENABLE_CACHE_API", "true")
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		assert.Equal(t, "env-mg-proj", cfg.ModelGardenProject)
+		assert.Equal(t, "global", cfg.ModelGardenRegion)
+		assert.Equal(t, "20s", cfg.ImageTimeout)
+		assert.Equal(t, "30m", cfg.ImageCacheTTL)
+		assert.Equal(t, []string{"ds-env-1", "ds-env-2"}, cfg.ProviderAPIKeys["deepseek"])
+		assert.Equal(t, []string{"tg-env-single"}, cfg.ProviderAPIKeys["together"])
+		assert.Equal(t, "http://ollama.local:11434/v1", cfg.ProviderBaseURLs["ollama"])
+		assert.True(t, cfg.EnableRealtime)
+		assert.Equal(t, "wss://rt.example.com/v1/realtime", cfg.RealtimeUpstreamURL)
+		assert.Equal(t, []string{"https://a.example.com", "https://b.example.com"}, cfg.RealtimeAllowedOrigins)
+		assert.True(t, cfg.EnableOTelTracing)
+		assert.Equal(t, "collector:4318", cfg.OTelEndpoint)
+		assert.Equal(t, "ogem", cfg.OTelServiceName)
+		assert.True(t, cfg.OTelInsecure)
+		assert.True(t, cfg.EnableTenancyAPI)
+		assert.True(t, cfg.EnableCacheAPI)
+	})
+}

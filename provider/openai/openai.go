@@ -11,6 +11,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +43,7 @@ var (
 	_ provider.AiEndpoint             = (*Endpoint)(nil)
 	_ provider.BatchEndpoint          = (*Endpoint)(nil)
 	_ provider.TextCompletionEndpoint = (*Endpoint)(nil)
+	_ provider.ImageEditEndpoint      = (*Endpoint)(nil)
 )
 
 type (
@@ -811,6 +814,126 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 		return nil, err
 	}
 	return &imageResponse, nil
+}
+
+// EditImage implements provider.ImageEditEndpoint for multipart POST /v1/images/edits.
+func (p *Endpoint) EditImage(ctx context.Context, request *openai.ImageEditRequest) (*openai.ImageGenerationResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	if len(request.ImageData) == 0 {
+		return nil, fmt.Errorf("image data is required")
+	}
+	if strings.TrimSpace(request.Prompt) == "" {
+		return nil, fmt.Errorf("prompt is required")
+	}
+
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+
+	imageName := sanitizeMultipartFilename(request.ImageFilename, "image.png")
+	imagePart, err := writer.CreateFormFile("image", imageName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create image form part: %w", err)
+	}
+	if _, err := imagePart.Write(request.ImageData); err != nil {
+		return nil, fmt.Errorf("failed to write image data: %w", err)
+	}
+
+	if len(request.MaskData) > 0 {
+		maskName := sanitizeMultipartFilename(request.MaskFilename, "mask.png")
+		maskPart, err := writer.CreateFormFile("mask", maskName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create mask form part: %w", err)
+		}
+		if _, err := maskPart.Write(request.MaskData); err != nil {
+			return nil, fmt.Errorf("failed to write mask data: %w", err)
+		}
+	}
+
+	if err := writer.WriteField("prompt", request.Prompt); err != nil {
+		return nil, fmt.Errorf("failed to write prompt field: %w", err)
+	}
+
+	model := strings.TrimSpace(request.Model)
+	if model == "" {
+		model = "gpt-image-1.5"
+	}
+	if err := writer.WriteField("model", model); err != nil {
+		return nil, fmt.Errorf("failed to write model field: %w", err)
+	}
+
+	if request.N != nil && *request.N > 0 {
+		if err := writer.WriteField("n", strconv.FormatInt(int64(*request.N), 10)); err != nil {
+			return nil, fmt.Errorf("failed to write n field: %w", err)
+		}
+	}
+	if request.Size != nil && strings.TrimSpace(*request.Size) != "" {
+		if err := writer.WriteField("size", strings.TrimSpace(*request.Size)); err != nil {
+			return nil, fmt.Errorf("failed to write size field: %w", err)
+		}
+	}
+	if request.ResponseFormat != nil && strings.TrimSpace(*request.ResponseFormat) != "" {
+		if err := writer.WriteField("response_format", strings.TrimSpace(*request.ResponseFormat)); err != nil {
+			return nil, fmt.Errorf("failed to write response_format field: %w", err)
+		}
+	}
+	if request.User != nil && strings.TrimSpace(*request.User) != "" {
+		if err := writer.WriteField("user", strings.TrimSpace(*request.User)); err != nil {
+			return nil, fmt.Errorf("failed to write user field: %w", err)
+		}
+	}
+
+	if err := writer.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close multipart writer: %w", err)
+	}
+
+	endpointPath, err := p.endpointURL("images", "edits")
+	if err != nil {
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
+	}
+
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	httpRequest.Header.Set("Content-Type", writer.FormDataContentType())
+	p.setAuthHeader(httpRequest)
+
+	httpResponse, err := p.client.Do(httpRequest)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send request: %w", err)
+	}
+	defer func() {
+		provider.DrainAndClose(httpResponse.Body)
+		_ = httpResponse.Body.Close()
+	}()
+
+	if err := provider.CheckHTTPStatus(httpResponse); err != nil {
+		return nil, err
+	}
+
+	responseBody, err := provider.ReadBoundedBody(httpResponse.Body, provider.MaxResponseBodyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	var imageResponse openai.ImageGenerationResponse
+	if err := json.Unmarshal(responseBody, &imageResponse); err != nil {
+		return nil, fmt.Errorf("failed to decode response: %w", err)
+	}
+	return &imageResponse, nil
+}
+
+func sanitizeMultipartFilename(raw, fallback string) string {
+	name := strings.TrimSpace(raw)
+	if name != "" {
+		name = filepath.Base(name)
+	}
+	if name == "" || name == "." || name == "/" || name == ".." {
+		name = fallback
+	}
+	return strings.NewReplacer(`\`, "_", `"`, "_", "\r", "", "\n", "").Replace(name)
 }
 
 func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {

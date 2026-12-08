@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gorilla/mux"
 	"go.uber.org/zap"
 
 	"github.com/yanolja/ogem"
@@ -21,17 +22,22 @@ import (
 	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/files"
+	"github.com/yanolja/ogem/guardrails"
 	"github.com/yanolja/ogem/image"
+	"github.com/yanolja/ogem/mcp"
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/provider/azure"
 	"github.com/yanolja/ogem/provider/bedrock"
 	"github.com/yanolja/ogem/provider/claude"
 	"github.com/yanolja/ogem/provider/cohere"
+	"github.com/yanolja/ogem/provider/compat"
 	"github.com/yanolja/ogem/provider/groq"
 	"github.com/yanolja/ogem/provider/huggingface"
 	"github.com/yanolja/ogem/provider/mistral"
+	"github.com/yanolja/ogem/provider/modelgarden"
 	openaiProvider "github.com/yanolja/ogem/provider/openai"
 	"github.com/yanolja/ogem/provider/openrouter"
 	"github.com/yanolja/ogem/provider/studio"
@@ -41,6 +47,7 @@ import (
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/security"
 	"github.com/yanolja/ogem/state"
+	"github.com/yanolja/ogem/tenancy"
 	deepcopy "github.com/yanolja/ogem/utils/copy"
 )
 
@@ -58,6 +65,19 @@ type (
 	RequestTimeoutError struct{ error }
 	UnavailableError    struct{ error }
 )
+
+// GuardrailBlockedError represents a content-policy block from the guardrails pipeline.
+type GuardrailBlockedError struct {
+	Status int
+	Reason string
+}
+
+func (e GuardrailBlockedError) Error() string {
+	if e.Reason != "" {
+		return e.Reason
+	}
+	return "request blocked by guardrail policy"
+}
 
 var (
 	_ admin.StatsProvider = (*ModelProxy)(nil)
@@ -121,6 +141,26 @@ type ModelProxy struct {
 
 	// Speculative multi-region request hedging coordinator
 	hedgeExecutor *routing.HedgeExecutor
+
+	// Per-endpoint 3-state circuit breakers
+	circuitBreakers *routing.CircuitBreakerRegistry
+
+	// Pluggable pre/post/stream content guardrails pipeline
+	guardrails       *guardrails.Pipeline
+	guardrailsCloser io.Closer
+
+	// Aggregated MCP tool gateway (/v1/mcp, /v1/mcp/tools)
+	mcpGateway *mcp.Gateway
+
+	// WebSocket Realtime API proxy (/v1/realtime)
+	realtimeProxy *protocol.RealtimeProxy
+
+	// Bounded tenant-isolated Responses API & OpenRouter generation store
+	responseStore     *protocol.ResponseStore
+	responseStoreOnce sync.Once
+
+	// Optional multi-tenant manager for control-plane tenancy API
+	tenantManager *tenancy.TenantManager
 
 	// Monitoring manager for metrics and observability
 	monitor *monitoring.MonitoringManager
@@ -333,9 +373,78 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 		return ep, nil
 	case "huggingface":
 		return huggingface.NewEndpoint(region, cfg.HuggingFaceBaseUrl, cfg.HuggingFaceApiKey)
+	case "modelgarden":
+		project := strings.TrimSpace(cfg.ModelGardenProject)
+		if project == "" {
+			project = strings.TrimSpace(cfg.GoogleCloudProject)
+		}
+		mgRegion := region
+		if mgRegion == "" || mgRegion == "modelgarden" {
+			mgRegion = strings.TrimSpace(cfg.ModelGardenRegion)
+		}
+		if mgRegion == "" {
+			mgRegion = modelgarden.GlobalRegion
+		}
+		ep, err := modelgarden.NewEndpoint(project, mgRegion)
+		if err != nil {
+			return nil, err
+		}
+		if region != "" && ep.Region() != region {
+			return &regionAliasEndpoint{AiEndpoint: ep, region: region}, nil
+		}
+		return ep, nil
 	default:
+		if preset, ok := compat.LookupPreset(providerName); ok {
+			apiKeys := lookupCompatAPIKeys(cfg, preset)
+			baseURL := lookupCompatBaseURL(cfg, preset)
+			return compat.NewPresetEndpoint(preset.Name, region, baseURL, apiKeys)
+		}
 		return nil, fmt.Errorf("unsupported provider: %s", providerName)
 	}
+}
+
+func lookupCompatAPIKeys(cfg *config.Config, preset compat.Preset) []string {
+	if cfg != nil && len(cfg.ProviderAPIKeys) > 0 {
+		if keys, ok := cfg.ProviderAPIKeys[preset.Name]; ok && len(keys) > 0 {
+			return keys
+		}
+		for k, keys := range cfg.ProviderAPIKeys {
+			if strings.EqualFold(strings.TrimSpace(k), preset.Name) && len(keys) > 0 {
+				return keys
+			}
+		}
+	}
+	envPrefix := strings.ToUpper(preset.Name)
+	if multi := strings.TrimSpace(os.Getenv(envPrefix + "_API_KEYS")); multi != "" {
+		parts := strings.Split(multi, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if single := strings.TrimSpace(os.Getenv(preset.EnvAPIKey)); single != "" {
+		return []string{single}
+	}
+	return nil
+}
+
+func lookupCompatBaseURL(cfg *config.Config, preset compat.Preset) string {
+	if cfg != nil && len(cfg.ProviderBaseURLs) > 0 {
+		if raw, ok := cfg.ProviderBaseURLs[preset.Name]; ok && strings.TrimSpace(raw) != "" {
+			return strings.TrimSpace(raw)
+		}
+		for k, raw := range cfg.ProviderBaseURLs {
+			if strings.EqualFold(strings.TrimSpace(k), preset.Name) && strings.TrimSpace(raw) != "" {
+				return strings.TrimSpace(raw)
+			}
+		}
+	}
+	return strings.TrimSpace(os.Getenv(preset.EnvBaseURL))
 }
 
 func newCustomEndpoint(providerName string, protocolName string, baseUrl string, apiKeyEnv string, region string) (provider.AiEndpoint, error) {
@@ -475,6 +584,91 @@ func parseHedgePolicy(hc *config.HedgeConfig) (routing.HedgePolicy, error) {
 		MaxHedgeRate: hc.MaxHedgeRate,
 		Adaptive:     hc.Adaptive,
 	}, nil
+}
+
+func parseCircuitBreakerConfig(cfg *config.Config) (routing.BreakerConfig, error) {
+	if cfg == nil || cfg.CircuitBreaker == nil {
+		return routing.DefaultBreakerConfig(), nil
+	}
+	cb := cfg.CircuitBreaker
+	var openTimeout time.Duration
+	if strings.TrimSpace(cb.OpenTimeout) != "" {
+		parsed, err := time.ParseDuration(strings.TrimSpace(cb.OpenTimeout))
+		if err != nil || parsed <= 0 {
+			return routing.BreakerConfig{}, fmt.Errorf("invalid circuit_breaker.open_timeout %q", cb.OpenTimeout)
+		}
+		openTimeout = parsed
+	}
+	return routing.BreakerConfig{
+		Enabled:             cb.Enabled,
+		FailureThreshold:    cb.FailureThreshold,
+		SuccessThreshold:    cb.SuccessThreshold,
+		OpenTimeout:         openTimeout,
+		HalfOpenMaxInFlight: cb.HalfOpenMaxInFlight,
+	}, nil
+}
+
+func parseImagePolicy(cfg *config.Config) (image.Policy, error) {
+	policy := image.DefaultPolicy()
+	if cfg == nil {
+		return policy, nil
+	}
+	if strings.TrimSpace(cfg.ImageTimeout) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(cfg.ImageTimeout))
+		if err != nil || d <= 0 {
+			return image.Policy{}, fmt.Errorf("invalid image_timeout %q", cfg.ImageTimeout)
+		}
+		policy.Timeout = d
+	}
+	if strings.TrimSpace(cfg.ImageCacheTTL) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(cfg.ImageCacheTTL))
+		if err != nil || d <= 0 {
+			return image.Policy{}, fmt.Errorf("invalid image_cache_ttl %q", cfg.ImageCacheTTL)
+		}
+		policy.CacheTTL = d
+	}
+	return policy, nil
+}
+
+func buildImageDownloader(stateManager state.Manager, cfg *config.Config) (*image.Downloader, error) {
+	policy, err := parseImagePolicy(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if stateManager == nil {
+		return nil, nil
+	}
+	imageCache := image.NewStateCacheManager(stateManager)
+	return image.NewDownloaderWithPolicy(imageCache, policy), nil
+}
+
+func buildMCPGateway(cfg *config.Config, logger *zap.SugaredLogger) (*mcp.Gateway, error) {
+	if cfg == nil || len(cfg.MCPServers) == 0 {
+		return nil, nil
+	}
+	servers := make([]mcp.ServerConfig, 0, len(cfg.MCPServers))
+	for _, s := range cfg.MCPServers {
+		var timeout time.Duration
+		if strings.TrimSpace(s.Timeout) != "" {
+			parsed, err := time.ParseDuration(strings.TrimSpace(s.Timeout))
+			if err != nil || parsed <= 0 {
+				return nil, fmt.Errorf("invalid mcp server %q timeout %q", s.Name, s.Timeout)
+			}
+			timeout = parsed
+		}
+		servers = append(servers, mcp.ServerConfig{
+			Name:                 s.Name,
+			URL:                  s.URL,
+			Headers:              s.Headers,
+			Timeout:              timeout,
+			Enabled:              s.Enabled,
+			AllowPrivateNetworks: s.AllowPrivateNetworks,
+		})
+	}
+	toolPolicy := mcp.NewToolPolicy(mcp.ToolPolicyConfig{
+		AllowAnonymous: cfg.AllowUnauthenticated,
+	})
+	return mcp.NewGateway(servers, toolPolicy, logger)
 }
 
 func buildAuthGate(cfg *config.Config, authManager auth.Manager) *auth.Gate {
@@ -630,9 +824,38 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		return nil, err
 	}
 
+	breakerCfg, err := parseCircuitBreakerConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	imageDownloader, err := buildImageDownloader(stateManager, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	guardrailPipeline, guardrailCloser, err := buildGuardrailsPipeline(cfg.Guardrails, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	mcpGateway, err := buildMCPGateway(cfg, logger)
+	if err != nil {
+		if guardrailCloser != nil {
+			_ = guardrailCloser.Close()
+		}
+		return nil, err
+	}
+
 	// Load custom pricing catalog overrides if configured (fail-closed).
 	if strings.TrimSpace(cfg.PricingFile) != "" {
 		if err := cost.LoadPricingFile(cfg.PricingFile); err != nil {
+			if mcpGateway != nil {
+				_ = mcpGateway.Close()
+			}
+			if guardrailCloser != nil {
+				_ = guardrailCloser.Close()
+			}
 			return nil, fmt.Errorf("failed to load pricing file: %w", err)
 		}
 	}
@@ -641,22 +864,28 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	if authManager == nil && cfg.EnableVirtualKeys {
 		authManager, err = NewAuthManager(cfg, stateManager, logger)
 		if err != nil {
+			if mcpGateway != nil {
+				_ = mcpGateway.Close()
+			}
+			if guardrailCloser != nil {
+				_ = guardrailCloser.Close()
+			}
 			return nil, err
 		}
 	}
 
 	endpointStatus, err := deepcopy.Deep(cfg.Providers)
 	if err != nil {
+		if mcpGateway != nil {
+			_ = mcpGateway.Close()
+		}
+		if guardrailCloser != nil {
+			_ = guardrailCloser.Close()
+		}
 		return nil, fmt.Errorf("failed to deep copy provider status: %w", err)
 	}
 	if endpointStatus == nil {
 		endpointStatus = ogem.ProvidersStatus{}
-	}
-
-	var imageDownloader *image.Downloader
-	if stateManager != nil {
-		imageCache := image.NewStateCacheManager(stateManager)
-		imageDownloader = image.NewDownloader(imageCache)
 	}
 
 	endpoints := buildEndpoints(endpointStatus, cfg, imageDownloader, logger)
@@ -679,12 +908,19 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		router = routing.NewRouter(routing.DefaultRoutingConfig(), monitor, logger)
 	}
 
-	// Initialize speculative hedging coordinator
+	// Initialize speculative hedging coordinator and 3-state circuit breakers
 	hedgeExecutor := routing.NewHedgeExecutor(hedgePolicy)
+	circuitBreakers := routing.NewCircuitBreakerRegistry(breakerCfg)
 
 	// Initialize security subsystems (PII masker + inbound rate limiters)
 	piiMasker, rateLimiter, tokenRateLimiter, err := buildSecuritySubsystems(cfg, logger)
 	if err != nil {
+		if mcpGateway != nil {
+			_ = mcpGateway.Close()
+		}
+		if guardrailCloser != nil {
+			_ = guardrailCloser.Close()
+		}
 		shutdownEndpoints(endpoints, logger)
 		return nil, err
 	}
@@ -698,8 +934,39 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		if tokenRateLimiter != nil {
 			_ = tokenRateLimiter.Close()
 		}
+		if mcpGateway != nil {
+			_ = mcpGateway.Close()
+		}
+		if guardrailCloser != nil {
+			_ = guardrailCloser.Close()
+		}
 		shutdownEndpoints(endpoints, logger)
 		return nil, err
+	}
+
+	// Initialize optional tenant manager for control-plane tenancy API
+	var tenantManager *tenancy.TenantManager
+	if cfg.EnableTenancyAPI {
+		tenantManager, err = tenancy.NewTenantManager(tenancy.DefaultTenantConfig(), nil, monitor, logger)
+		if err != nil {
+			if cacheManager != nil {
+				cacheManager.Stop()
+			}
+			if rateLimiter != nil {
+				_ = rateLimiter.Close()
+			}
+			if tokenRateLimiter != nil {
+				_ = tokenRateLimiter.Close()
+			}
+			if mcpGateway != nil {
+				_ = mcpGateway.Close()
+			}
+			if guardrailCloser != nil {
+				_ = guardrailCloser.Close()
+			}
+			shutdownEndpoints(endpoints, logger)
+			return nil, fmt.Errorf("failed to initialize tenant manager: %w", err)
+		}
 	}
 
 	// Initialize authentication gate (fail-closed by default unless AllowUnauthenticated=true)
@@ -708,6 +975,9 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	// Initialize file manager for uploads, fine-tuning, and batch API support
 	fileManager, err := files.NewManager(cfg.FileStorageDir, logger)
 	if err != nil {
+		if tenantManager != nil {
+			tenantManager.Stop()
+		}
 		if cacheManager != nil {
 			cacheManager.Stop()
 		}
@@ -716,6 +986,12 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		}
 		if tokenRateLimiter != nil {
 			_ = tokenRateLimiter.Close()
+		}
+		if mcpGateway != nil {
+			_ = mcpGateway.Close()
+		}
+		if guardrailCloser != nil {
+			_ = guardrailCloser.Close()
 		}
 		shutdownEndpoints(endpoints, logger)
 		return nil, fmt.Errorf("failed to initialize file manager: %w", err)
@@ -737,6 +1013,12 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		imageDownloader:  imageDownloader,
 		router:           router,
 		hedgeExecutor:    hedgeExecutor,
+		circuitBreakers:  circuitBreakers,
+		guardrails:       guardrailPipeline,
+		guardrailsCloser: guardrailCloser,
+		mcpGateway:       mcpGateway,
+		responseStore:    protocol.NewResponseStore(0, 0),
+		tenantManager:    tenantManager,
 		monitor:          monitor,
 		piiMasker:        piiMasker,
 		rateLimiter:      rateLimiter,
@@ -747,13 +1029,18 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		startedAt:        time.Now(),
 	}
 
+	if cacheManager != nil {
+		cacheManager.SetEmbedder(&proxyCacheEmbedder{proxy: proxy})
+	}
+	if cfg.EnableRealtime {
+		proxy.realtimeProxy = proxy.buildRealtimeProxy(cfg)
+	}
+
 	proxy.jobOwners = newJobOwnerStore(proxy.ownerStorePath("fine_tuning_owners.json"))
 	proxy.batchOwners = newJobOwnerStore(proxy.ownerStorePath("batch_owners.json"))
 
 	// Dynamic master guard delegates to current authGate so hot-reloads update master auth immediately.
-	dynamicMasterGuard := auth.GuardFunc(func(r *http.Request) auth.Decision {
-		return proxy.getAuthGate().AuthorizeMaster(r)
-	})
+	dynamicMasterGuard := proxy.MasterGuard()
 	adminServer := admin.NewAdminServer(authManager, dynamicMasterGuard)
 	adminServer.SetStatsProvider(proxy)
 	adminServer.SetReloader(proxy)
@@ -808,8 +1095,40 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		return err
 	}
 
+	newBreakerCfg, err := parseCircuitBreakerConfig(newCfg)
+	if err != nil {
+		return err
+	}
+
+	newDownloader, err := buildImageDownloader(s.stateManager, newCfg)
+	if err != nil {
+		return err
+	}
+	if newDownloader == nil {
+		newDownloader = currentDownloader
+	}
+
+	newGuardrails, newGuardrailsCloser, err := buildGuardrailsPipeline(newCfg.Guardrails, s.logger)
+	if err != nil {
+		return err
+	}
+
+	newMCPGateway, err := buildMCPGateway(newCfg, s.logger)
+	if err != nil {
+		if newGuardrailsCloser != nil {
+			_ = newGuardrailsCloser.Close()
+		}
+		return err
+	}
+
 	newStatus, err := deepcopy.Deep(newCfg.Providers)
 	if err != nil {
+		if newMCPGateway != nil {
+			_ = newMCPGateway.Close()
+		}
+		if newGuardrailsCloser != nil {
+			_ = newGuardrailsCloser.Close()
+		}
 		return fmt.Errorf("failed to copy reloaded provider status: %w", err)
 	}
 	if newStatus == nil {
@@ -818,12 +1137,24 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 
 	if strings.TrimSpace(newCfg.PricingFile) != "" {
 		if err := cost.LoadPricingFile(newCfg.PricingFile); err != nil {
+			if newMCPGateway != nil {
+				_ = newMCPGateway.Close()
+			}
+			if newGuardrailsCloser != nil {
+				_ = newGuardrailsCloser.Close()
+			}
 			return fmt.Errorf("failed to reload pricing file: %w", err)
 		}
 	}
 
 	newPIIMasker, newRateLimiter, newTokenRateLimiter, err := buildSecuritySubsystems(newCfg, s.logger)
 	if err != nil {
+		if newMCPGateway != nil {
+			_ = newMCPGateway.Close()
+		}
+		if newGuardrailsCloser != nil {
+			_ = newGuardrailsCloser.Close()
+		}
 		return err
 	}
 
@@ -835,10 +1166,24 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		if newTokenRateLimiter != nil {
 			_ = newTokenRateLimiter.Close()
 		}
+		if newMCPGateway != nil {
+			_ = newMCPGateway.Close()
+		}
+		if newGuardrailsCloser != nil {
+			_ = newGuardrailsCloser.Close()
+		}
 		return err
 	}
+	if newCacheManager != nil {
+		newCacheManager.SetEmbedder(&proxyCacheEmbedder{proxy: s})
+	}
 
-	newEndpoints := buildEndpoints(newStatus, newCfg, currentDownloader, s.logger)
+	var newRealtimeProxy *protocol.RealtimeProxy
+	if newCfg.EnableRealtime {
+		newRealtimeProxy = s.buildRealtimeProxy(newCfg)
+	}
+
+	newEndpoints := buildEndpoints(newStatus, newCfg, newDownloader, s.logger)
 	newAuthGate := buildAuthGate(newCfg, currentAuthManager)
 	newFallbacks := cloneFallbackModels(newCfg.FallbackModels)
 
@@ -866,6 +1211,8 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	oldRateLimiter := s.rateLimiter
 	oldTokenRateLimiter := s.tokenRateLimiter
 	oldCacheManager := s.cacheManager
+	oldGuardrailsCloser := s.guardrailsCloser
+	oldMCPGateway := s.mcpGateway
 
 	s.endpoints = newEndpoints
 	s.endpointStatus = newStatus
@@ -875,14 +1222,22 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.requestTimeout = requestTimeout
 	s.authGate = newAuthGate
 	s.fallbackModels = newFallbacks
+	s.imageDownloader = newDownloader
 	s.piiMasker = newPIIMasker
 	s.rateLimiter = newRateLimiter
 	s.tokenRateLimiter = newTokenRateLimiter
 	s.cacheManager = newCacheManager
+	s.guardrails = newGuardrails
+	s.guardrailsCloser = newGuardrailsCloser
+	s.mcpGateway = newMCPGateway
+	s.realtimeProxy = newRealtimeProxy
 	s.mutex.Unlock()
 
 	if s.hedgeExecutor != nil {
 		s.hedgeExecutor.UpdatePolicy(newHedgePolicy)
+	}
+	if s.circuitBreakers != nil {
+		s.circuitBreakers.UpdateConfig(newBreakerCfg)
 	}
 
 	// Cleanly retire replaced resources outside the lock.
@@ -895,6 +1250,12 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	}
 	if oldCacheManager != nil {
 		oldCacheManager.Stop()
+	}
+	if oldGuardrailsCloser != nil {
+		_ = oldGuardrailsCloser.Close()
+	}
+	if oldMCPGateway != nil {
+		_ = oldMCPGateway.Close()
 	}
 
 	if s.logger != nil {
@@ -987,6 +1348,9 @@ func (s *ModelProxy) Shutdown() {
 		rl := s.rateLimiter
 		trl := s.tokenRateLimiter
 		cm := s.cacheManager
+		gCloser := s.guardrailsCloser
+		mcpGW := s.mcpGateway
+		tm := s.tenantManager
 		s.mutex.RUnlock()
 
 		if monitor != nil {
@@ -1008,6 +1372,15 @@ func (s *ModelProxy) Shutdown() {
 		if cm != nil {
 			cm.Stop()
 		}
+		if gCloser != nil {
+			_ = gCloser.Close()
+		}
+		if mcpGW != nil {
+			_ = mcpGW.Close()
+		}
+		if tm != nil {
+			tm.Stop()
+		}
 		if s.cleanup != nil {
 			s.cleanup()
 		}
@@ -1015,6 +1388,14 @@ func (s *ModelProxy) Shutdown() {
 			_ = closer.Close()
 		}
 		shutdownEndpoints(endpoints, s.logger)
+	})
+}
+
+// MasterGuard returns a dynamic auth.Guard delegating to the active authGate so
+// hot-reloaded master keys take effect immediately across all control-plane APIs.
+func (s *ModelProxy) MasterGuard() auth.Guard {
+	return auth.GuardFunc(func(r *http.Request) auth.Decision {
+		return s.getAuthGate().AuthorizeMaster(r)
 	})
 }
 
@@ -1028,11 +1409,96 @@ func (s *ModelProxy) RegisterAdminRoutes(mux *http.ServeMux) {
 // RegisterRoutingRoutes registers routing API routes guarded by the master key.
 func (s *ModelProxy) RegisterRoutingRoutes(mux *http.ServeMux) {
 	if s.router != nil {
-		dynamicMasterGuard := auth.GuardFunc(func(r *http.Request) auth.Decision {
-			return s.getAuthGate().AuthorizeMaster(r)
-		})
-		apiHandler := routing.NewAPIHandler(s.router, dynamicMasterGuard, s.logger)
+		apiHandler := routing.NewAPIHandler(s.router, s.MasterGuard(), s.logger)
 		apiHandler.RegisterRoutes(mux)
+	}
+}
+
+// RegisterTenancyRoutes mounts the master-guarded multi-tenant control-plane API
+// on controlMux when tenantManager is initialized (config.EnableTenancyAPI).
+func (s *ModelProxy) RegisterTenancyRoutes(controlMux *http.ServeMux) {
+	if s == nil || controlMux == nil {
+		return
+	}
+	s.mutex.RLock()
+	tm := s.tenantManager
+	s.mutex.RUnlock()
+	if tm == nil {
+		return
+	}
+	router := mux.NewRouter()
+	api := tenancy.NewTenantAPI(tm, s.MasterGuard(), s.logger)
+	api.RegisterRoutes(router)
+	controlMux.Handle("/tenants", router)
+	controlMux.Handle("/tenants/", router)
+}
+
+// RegisterCacheRoutes mounts the master-guarded cache management control-plane API
+// on controlMux when cacheManager is initialized (config.EnableCache && config.EnableCacheAPI).
+func (s *ModelProxy) RegisterCacheRoutes(controlMux *http.ServeMux) {
+	if s == nil || controlMux == nil {
+		return
+	}
+	cm := s.getCacheManager()
+	if cm == nil {
+		return
+	}
+	router := mux.NewRouter()
+	api := cache.NewCacheAPI(cm, s.MasterGuard(), s.logger)
+	api.RegisterRoutes(router)
+	controlMux.Handle("/cache/", router)
+}
+
+// SetGuardrails replaces the active guardrails pipeline atomically.
+func (s *ModelProxy) SetGuardrails(pipeline *guardrails.Pipeline) {
+	s.mutex.Lock()
+	s.guardrails = pipeline
+	s.mutex.Unlock()
+}
+
+// CircuitBreakers returns the active 3-state circuit breaker registry.
+func (s *ModelProxy) CircuitBreakers() *routing.CircuitBreakerRegistry {
+	return s.circuitBreakers
+}
+
+func (s *ModelProxy) getGuardrails() *guardrails.Pipeline {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.guardrails
+}
+
+func (s *ModelProxy) getMCPGateway() *mcp.Gateway {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.mcpGateway
+}
+
+func (s *ModelProxy) getRealtimeProxy() *protocol.RealtimeProxy {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.realtimeProxy
+}
+
+func (s *ModelProxy) getResponseStore() *protocol.ResponseStore {
+	s.responseStoreOnce.Do(func() {
+		if s.responseStore == nil {
+			s.responseStore = protocol.NewResponseStore(0, 0)
+		}
+	})
+	return s.responseStore
+}
+
+func (s *ModelProxy) getAutoRouterConfig() routing.AutoRouterConfig {
+	s.mutex.RLock()
+	cfg := s.config
+	s.mutex.RUnlock()
+	if cfg == nil || cfg.AutoRouter == nil {
+		return routing.DefaultAutoRouterConfig()
+	}
+	return routing.AutoRouterConfig{
+		FastModels:     append([]string(nil), cfg.AutoRouter.FastModels...),
+		BalancedModels: append([]string(nil), cfg.AutoRouter.BalancedModels...),
+		FrontierModels: append([]string(nil), cfg.AutoRouter.FrontierModels...),
 	}
 }
 

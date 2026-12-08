@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -326,4 +330,282 @@ func TestSetupServer_SlowlorisProtections(t *testing.T) {
 	assert.Greater(t, srv.ReadHeaderTimeout, time.Duration(0))
 	assert.Greater(t, srv.IdleTimeout, time.Duration(0))
 	assert.Greater(t, srv.MaxHeaderBytes, 0)
+}
+
+func newFullTestHandler(t *testing.T, allowedOrigins []string) http.Handler {
+	t.Helper()
+	logger := zap.NewNop().Sugar()
+	sm, cleanup := state.NewMemoryManager(2 * 1024 * 1024)
+	t.Cleanup(cleanup)
+
+	cfg := &config.Config{
+		RetryInterval:     "1m",
+		PingInterval:      "0",
+		Port:              8080,
+		FileStorageDir:    t.TempDir(),
+		OgemApiKey:        "api-secret",
+		MasterApiKey:      "master-secret",
+		EnableVirtualKeys: true,
+		EnableMetrics:     true,
+		EnableCache:       true,
+		EnableCacheAPI:    true,
+		EnableTenancyAPI:  true,
+		EnableOTelTracing: true,
+		OTelServiceName:   "ogem-cmd-test",
+		AllowedOrigins:    allowedOrigins,
+		Providers: ogem.ProvidersStatus{
+			"claude": {
+				Regions: map[string]*ogem.RegionStatus{
+					"claude": {
+						Models: []*ogem.SupportedModel{
+							{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000},
+						},
+					},
+				},
+			},
+		},
+	}
+	traceShutdown := initTracing(context.Background(), cfg, logger)
+	t.Cleanup(func() { shutdownTracing(traceShutdown, 2*time.Second, logger) })
+
+	vkm := auth.NewMemoryManager()
+	proxy, err := server.NewProxyServer(sm, cleanup, cfg, vkm, logger)
+	require.NoError(t, err)
+	t.Cleanup(proxy.Shutdown)
+
+	return buildHandler(proxy, cfg)
+}
+
+func TestBuildHandler_NewGatewayRoutesTracingAndControlPlanes(t *testing.T) {
+	handler := newFullTestHandler(t, []string{"https://app.example"})
+
+	// 1. OTel TracingMiddleware extracts inbound traceparent and echoes traceparent + X-Trace-ID
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	tpReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	tpReq.Header.Set("traceparent", "00-"+traceID+"-00f067aa0ba902b7-01")
+	tpRec := httptest.NewRecorder()
+	handler.ServeHTTP(tpRec, tpReq)
+	require.Equal(t, http.StatusOK, tpRec.Code)
+	assert.Equal(t, traceID, tpRec.Header().Get("X-Trace-ID"))
+	assert.Contains(t, tpRec.Header().Get("traceparent"), traceID)
+
+	// 2. Tenancy & Cache control-plane routes: require master key AND emit ZERO CORS headers
+	for _, ep := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/tenants"},
+		{http.MethodGet, "/tenants/stats"},
+		{http.MethodGet, "/cache/stats"},
+	} {
+		// Unauthenticated -> 401
+		wUnauth := httptest.NewRecorder()
+		handler.ServeHTTP(wUnauth, httptest.NewRequest(ep.method, ep.path, nil))
+		assert.Equal(t, http.StatusUnauthorized, wUnauth.Code, "%s %s", ep.method, ep.path)
+
+		// Data-plane API key -> 403
+		reqWrong := httptest.NewRequest(ep.method, ep.path, nil)
+		reqWrong.Header.Set("Authorization", "Bearer api-secret")
+		wWrong := httptest.NewRecorder()
+		handler.ServeHTTP(wWrong, reqWrong)
+		assert.Equal(t, http.StatusForbidden, wWrong.Code, "%s %s", ep.method, ep.path)
+
+		// Master key -> 200
+		reqOK := httptest.NewRequest(ep.method, ep.path, nil)
+		reqOK.Header.Set("Authorization", "Bearer master-secret")
+		reqOK.Header.Set("Origin", "https://app.example")
+		wOK := httptest.NewRecorder()
+		handler.ServeHTTP(wOK, reqOK)
+		assert.Equal(t, http.StatusOK, wOK.Code, "%s %s", ep.method, ep.path)
+		assert.Empty(t, wOK.Header().Get("Access-Control-Allow-Origin"), "control path %s must never emit CORS", ep.path)
+	}
+
+	// 3. New data-plane routes: auth key info, generation, responses GET/DELETE/405, images/edits,
+	//    Gemini v1beta (x-goog-api-key & ?key=), MCP, and Realtime
+	authKeyReq := httptest.NewRequest(http.MethodGet, "/v1/auth/key", nil)
+	authKeyReq.Header.Set("Authorization", "Bearer api-secret")
+	authKeyRec := httptest.NewRecorder()
+	handler.ServeHTTP(authKeyRec, authKeyReq)
+	assert.Equal(t, http.StatusOK, authKeyRec.Code)
+	assert.NotContains(t, authKeyRec.Body.String(), "api-secret")
+
+	genReq := httptest.NewRequest(http.MethodGet, "/v1/generation?id=missing", nil)
+	genReq.Header.Set("Authorization", "Bearer api-secret")
+	genRec := httptest.NewRecorder()
+	handler.ServeHTTP(genRec, genReq)
+	assert.Equal(t, http.StatusNotFound, genRec.Code)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodGet, "/v1/responses/resp_missing", http.StatusNotFound},
+		{http.MethodDelete, "/v1/responses/resp_missing", http.StatusNotFound},
+		{http.MethodPut, "/v1/responses/resp_missing", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/images/edits", http.StatusBadRequest},
+		{http.MethodPost, "/v1/mcp", http.StatusServiceUnavailable},
+		{http.MethodGet, "/v1/mcp/tools", http.StatusServiceUnavailable},
+		{http.MethodGet, "/v1/realtime?model=gpt-6.2-sol", http.StatusServiceUnavailable},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer api-secret")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		assert.Equal(t, tc.want, w.Code, "%s %s", tc.method, tc.path)
+	}
+
+	// Gemini v1beta inbound routes via x-goog-api-key & ?key=
+	gemListReq := httptest.NewRequest(http.MethodGet, "/v1beta/models", nil)
+	gemListReq.Header.Set("x-goog-api-key", "api-secret")
+	gemListRec := httptest.NewRecorder()
+	handler.ServeHTTP(gemListRec, gemListReq)
+	require.Equal(t, http.StatusOK, gemListRec.Code)
+	assert.Contains(t, gemListRec.Body.String(), "models/gpt-6.2-sol")
+
+	gemCountReq := httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-6.2-sol:countTokens?key=api-secret",
+		strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hello gemini"}]}]}`))
+	gemCountRec := httptest.NewRecorder()
+	handler.ServeHTTP(gemCountRec, gemCountReq)
+	require.Equal(t, http.StatusOK, gemCountRec.Code)
+	assert.Contains(t, gemCountRec.Body.String(), `"totalTokens"`)
+
+	// 4. Method dispatch & 405 Method Not Allowed across files, fine_tuning, batches, and keys muxes
+	methodCases := []struct {
+		method string
+		path   string
+		key    string
+		want   int
+	}{
+		{http.MethodGet, "/v1/files", "api-secret", http.StatusOK},
+		{http.MethodPost, "/v1/files", "api-secret", http.StatusBadRequest},
+		{http.MethodPut, "/v1/files", "api-secret", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/v1/files/file-missing", "api-secret", http.StatusNotFound},
+		{http.MethodDelete, "/v1/files/file-missing", "api-secret", http.StatusNotFound},
+		{http.MethodPatch, "/v1/files/file-missing", "api-secret", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/v1/files/file-missing/content", "api-secret", http.StatusNotFound},
+		{http.MethodPost, "/v1/files/file-missing/content", "api-secret", http.StatusMethodNotAllowed},
+
+		{http.MethodGet, "/v1/fine_tuning/jobs", "api-secret", http.StatusServiceUnavailable},
+		{http.MethodPost, "/v1/fine_tuning/jobs", "api-secret", http.StatusBadRequest},
+		{http.MethodDelete, "/v1/fine_tuning/jobs", "api-secret", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/v1/fine_tuning/jobs/ft-missing", "api-secret", http.StatusNotFound},
+		{http.MethodDelete, "/v1/fine_tuning/jobs/ft-missing", "api-secret", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/fine_tuning/jobs/ft-missing/cancel", "api-secret", http.StatusNotFound},
+		{http.MethodGet, "/v1/fine_tuning/jobs/ft-missing/cancel", "api-secret", http.StatusMethodNotAllowed},
+
+		{http.MethodGet, "/v1/batches", "api-secret", http.StatusServiceUnavailable},
+		{http.MethodPost, "/v1/batches", "api-secret", http.StatusBadRequest},
+		{http.MethodDelete, "/v1/batches", "api-secret", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/v1/batches/batch-missing", "api-secret", http.StatusServiceUnavailable},
+		{http.MethodDelete, "/v1/batches/batch-missing", "api-secret", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/batches/batch-missing/cancel", "api-secret", http.StatusServiceUnavailable},
+		{http.MethodGet, "/v1/batches/batch-missing/cancel", "api-secret", http.StatusMethodNotAllowed},
+
+		{http.MethodGet, "/v1/keys", "master-secret", http.StatusOK},
+		{http.MethodPost, "/v1/keys", "master-secret", http.StatusBadRequest},
+		{http.MethodPut, "/v1/keys", "master-secret", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/v1/keys/k-missing", "master-secret", http.StatusNotFound},
+		{http.MethodDelete, "/v1/keys/k-missing", "master-secret", http.StatusInternalServerError},
+		{http.MethodPatch, "/v1/keys/k-missing", "master-secret", http.StatusMethodNotAllowed},
+	}
+	for _, tc := range methodCases {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer "+tc.key)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		assert.Equal(t, tc.want, w.Code, "%s %s", tc.method, tc.path)
+	}
+}
+
+func TestLifecycleHelpers_TracingRuntimePingSignalsAndRun(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+
+	// 1. parseShutdownTimeout
+	assert.Equal(t, defaultShutdownTimeout, parseShutdownTimeout(""))
+	assert.Equal(t, defaultShutdownTimeout, parseShutdownTimeout("not-a-duration"))
+	assert.Equal(t, defaultShutdownTimeout, parseShutdownTimeout("-5s"))
+	assert.Equal(t, 12*time.Second, parseShutdownTimeout("12s"))
+
+	// 2. initTracing & shutdownTracing
+	assert.Nil(t, initTracing(context.Background(), nil, logger))
+	assert.Nil(t, initTracing(context.Background(), &config.Config{EnableOTelTracing: false}, logger))
+	shutdownTracing(nil, 0, logger)
+
+	fn := initTracing(context.Background(), &config.Config{
+		EnableOTelTracing: true,
+		OTelServiceName:   "ogem-unit",
+	}, logger)
+	require.NotNil(t, fn)
+	shutdownTracing(fn, 0, logger)
+
+	// Error branch of shutdownTracing
+	shutdownTracing(func(context.Context) error { return errors.New("flush failed") }, time.Second, logger)
+
+	// 3. setupStateManager (memory + unreachable Valkey error)
+	sm, memCleanup, valkeyClose, err := setupStateManager("")
+	require.NoError(t, err)
+	require.NotNil(t, sm)
+	assert.Nil(t, valkeyClose)
+	memCleanup()
+
+	smBad, memBad, valkeyBad, err := setupStateManager("127.0.0.1:1")
+	assert.Error(t, err)
+	assert.Nil(t, smBad)
+	assert.Nil(t, memBad)
+	assert.Nil(t, valkeyBad)
+
+	// 4. setupProxyRuntime + startPingWorker + handleSignals (SIGHUP reload + SIGTERM shutdown)
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`
+port: 0
+retry_interval: "1m"
+ping_interval: "15ms"
+ogem_api_key: "test-key"
+enable_virtual_keys: true
+`), 0o600))
+
+	cfg, err := config.LoadConfig(cfgPath, logger)
+	require.NoError(t, err)
+	cfg.FileStorageDir = tmpDir
+
+	proxy, vClose, err := setupProxyRuntime(cfgPath, cfg, logger)
+	require.NoError(t, err)
+	require.NotNil(t, proxy)
+	assert.Nil(t, vClose)
+
+	// startPingWorker with nil proxy, disabled ping, and active ping
+	var wg sync.WaitGroup
+	startPingWorker(context.Background(), &wg, nil, logger)
+
+	pingCtx, pingCancel := context.WithCancel(context.Background())
+	startPingWorker(pingCtx, &wg, proxy, logger)
+	time.Sleep(25 * time.Millisecond)
+
+	// handleSignals processes SIGHUP (reload) then SIGTERM (graceful shutdown)
+	sigCh := make(chan os.Signal, 2)
+	sigCh <- syscall.SIGHUP
+	sigCh <- syscall.SIGTERM
+	var valkeyClosed bool
+	handleSignals(sigCh, nil, 2*time.Second, pingCancel, &wg, proxy, func() { valkeyClosed = true }, logger)
+	assert.True(t, valkeyClosed)
+
+	// setupProxyRuntime error path (bad retry_interval)
+	_, _, err = setupProxyRuntime(cfgPath, &config.Config{RetryInterval: "bad-dur"}, logger)
+	assert.Error(t, err)
+
+	// 5. run() error paths: missing config file, and port bind failure cleanup
+	err = run(filepath.Join(tmpDir, "does-not-exist.yaml"), logger)
+	assert.Error(t, err)
+
+	badPortCfg := filepath.Join(tmpDir, "bad-port.yaml")
+	require.NoError(t, os.WriteFile(badPortCfg, []byte(`
+port: -1
+retry_interval: "1m"
+ping_interval: "0"
+ogem_api_key: "test-key"
+`), 0o600))
+	err = run(badPortCfg, logger)
+	assert.Error(t, err)
 }

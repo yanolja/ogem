@@ -609,3 +609,75 @@ func TestResponsesEdgeCases_NestedToolsLegacyFnAndUnindexedStreamTool(t *testing
 	assert.Equal(t, "refused", completed.Response.OutputText)
 	require.Len(t, completed.Response.Output, 3)
 }
+
+func TestResponsesToChatWithHistory(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+
+	t.Run("prepends prior turns cleanly without instructions", func(t *testing.T) {
+		prior := []openai.Message{
+			{Role: "system", Content: &openai.MessageContent{String: strPtr("Be concise.")}},
+			{Role: "user", Content: &openai.MessageContent{String: strPtr("What is 2+2?")}},
+			{Role: "assistant", Content: &openai.MessageContent{String: strPtr("4")}},
+		}
+		req := &ResponsesRequest{
+			Model:              "gpt-6.2-sol",
+			PreviousResponseID: "resp_prev123",
+			Input:              ResponsesTextInput("Multiply that by 3."),
+		}
+
+		chat, err := ResponsesToChatWithHistory(req, prior)
+		require.NoError(t, err)
+		require.Len(t, chat.Messages, 4)
+		assert.Equal(t, "system", chat.Messages[0].Role)
+		assert.Equal(t, "Be concise.", *chat.Messages[0].Content.String)
+		assert.Equal(t, "user", chat.Messages[1].Role)
+		assert.Equal(t, "What is 2+2?", *chat.Messages[1].Content.String)
+		assert.Equal(t, "assistant", chat.Messages[2].Role)
+		assert.Equal(t, "4", *chat.Messages[2].Content.String)
+		assert.Equal(t, "user", chat.Messages[3].Role)
+		assert.Equal(t, "Multiply that by 3.", *chat.Messages[3].Content.String)
+
+		// Mutating returned chat messages must not mutate prior slice.
+		*chat.Messages[1].Content.String = "mutated"
+		assert.Equal(t, "What is 2+2?", *prior[1].Content.String)
+	})
+
+	t.Run("places new instructions at index 0 replacing prior leading system message", func(t *testing.T) {
+		prior := []openai.Message{
+			{Role: "system", Content: &openai.MessageContent{String: strPtr("Old instructions")}},
+			{Role: "user", Content: &openai.MessageContent{String: strPtr("Hello")}},
+			{Role: "assistant", Content: &openai.MessageContent{String: strPtr("Hi there")}},
+		}
+		req := &ResponsesRequest{
+			Model:              "gpt-6.2-sol",
+			PreviousResponseID: "resp_prev123",
+			Instructions:       "Respond in French.",
+			Input:              ResponsesTextInput("How are you?"),
+		}
+
+		chat, err := ResponsesToChatWithHistory(req, prior)
+		require.NoError(t, err)
+		require.Len(t, chat.Messages, 4)
+		assert.Equal(t, "system", chat.Messages[0].Role)
+		assert.Equal(t, "Respond in French.", *chat.Messages[0].Content.String)
+		assert.Equal(t, "user", chat.Messages[1].Role)
+		assert.Equal(t, "Hello", *chat.Messages[1].Content.String)
+		assert.Equal(t, "assistant", chat.Messages[2].Role)
+		assert.Equal(t, "Hi there", *chat.Messages[2].Content.String)
+		assert.Equal(t, "user", chat.Messages[3].Role)
+		assert.Equal(t, "How are you?", *chat.Messages[3].Content.String)
+	})
+
+	t.Run("empty prior history delegates directly and invalid request fails closed", func(t *testing.T) {
+		req := &ResponsesRequest{
+			Model: "gpt-6.2-sol",
+			Input: ResponsesTextInput("First turn"),
+		}
+		chat, err := ResponsesToChatWithHistory(req, nil)
+		require.NoError(t, err)
+		require.Len(t, chat.Messages, 1)
+
+		_, err = ResponsesToChatWithHistory(nil, nil)
+		assert.Error(t, err)
+	})
+}

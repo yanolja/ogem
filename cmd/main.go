@@ -18,6 +18,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/yanolja/ogem/config"
+	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/server"
 	"github.com/yanolja/ogem/state"
@@ -36,48 +37,32 @@ func main() {
 
 	configPath := flag.String("config", "config.yaml", "path to config file")
 	flag.Parse()
-	cfg, err := config.LoadConfig(*configPath, sugar)
+
+	if err := run(*configPath, sugar); err != nil {
+		sugar.Fatalw("Server terminated with error", "error", err)
+	}
+}
+
+func run(configPath string, sugar *zap.SugaredLogger) error {
+	cfg, err := config.LoadConfig(configPath, sugar)
 	if err != nil {
-		sugar.Fatalw("Failed to load config", "error", err)
+		return fmt.Errorf("failed to load config: %w", err)
 	}
 
-	stateManager, memCleanup, valkeyClose, err := setupStateManager(cfg.ValkeyEndpoint)
-	if err != nil {
-		sugar.Fatalw("Failed to setup state manager", "error", err)
-	}
+	traceShutdown := initTracing(context.Background(), cfg, sugar)
+	defer shutdownTracing(traceShutdown, parseShutdownTimeout(cfg.ShutdownTimeout), sugar)
 
-	sugar.Infow("Loaded config", "config", cfg.Redacted())
-
-	// Setup durable or in-memory virtual key manager according to config.
-	authManager, err := server.NewAuthManager(cfg, stateManager, sugar)
+	proxy, valkeyClose, err := setupProxyRuntime(configPath, cfg, sugar)
 	if err != nil {
-		sugar.Fatalw("Failed to setup auth manager", "error", err)
+		return err
 	}
-	if cfg.EnableVirtualKeys {
-		sugar.Infow("Virtual keys authentication enabled")
-	}
-
-	proxy, err := server.NewProxyServer(stateManager, memCleanup, cfg, authManager, sugar)
-	if err != nil {
-		sugar.Fatalw("Failed to create proxy server", "error", err)
-	}
-	proxy.SetConfigPath(*configPath)
 
 	handler := buildHandler(proxy, cfg)
 	httpServer := setupServer(cfg.Port, handler)
 
 	pingCtx, pingCancel := context.WithCancel(context.Background())
 	var pingWG sync.WaitGroup
-	if pingInterval := proxy.PingInterval(); pingInterval > 0 {
-		sugar.Infow("Starting ping loop", "interval", pingInterval)
-		pingWG.Add(1)
-		go func() {
-			defer pingWG.Done()
-			proxy.StartPingLoop(pingCtx)
-		}()
-	} else {
-		sugar.Infow("Ping loop disabled")
-	}
+	startPingWorker(pingCtx, &pingWG, proxy, sugar)
 
 	shutdownTimeout := parseShutdownTimeout(cfg.ShutdownTimeout)
 
@@ -88,21 +73,7 @@ func main() {
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
-		for sig := range sigCh {
-			if sig == syscall.SIGHUP {
-				sugar.Infow("Received SIGHUP, reloading configuration")
-				reloadCtx, reloadCancel := context.WithTimeout(context.Background(), reloadTimeout)
-				if reloadErr := proxy.Reload(reloadCtx); reloadErr != nil {
-					sugar.Errorw("Configuration reload failed; keeping active configuration", "error", reloadErr)
-				}
-				reloadCancel()
-				continue
-			}
-
-			sugar.Infow("Received shutdown signal, draining in-flight requests", "signal", sig.String(), "timeout", shutdownTimeout)
-			gracefulShutdown(httpServer, shutdownTimeout, pingCancel, &pingWG, proxy.Shutdown, valkeyClose, sugar)
-			return
-		}
+		handleSignals(sigCh, httpServer, shutdownTimeout, pingCancel, &pingWG, proxy, valkeyClose, sugar)
 	}()
 
 	sugar.Infow("Starting server", "address", httpServer.Addr)
@@ -114,12 +85,143 @@ func main() {
 		if valkeyClose != nil {
 			valkeyClose()
 		}
-		sugar.Fatalw("Failed to start server", "error", serveErr)
+		return fmt.Errorf("failed to start server: %w", serveErr)
 	}
 
 	// Wait for the graceful shutdown goroutine to finish draining and cleaning up.
 	<-shutdownDone
 	sugar.Infow("Server exited gracefully")
+	return nil
+}
+
+func initTracing(ctx context.Context, cfg *config.Config, logger *zap.SugaredLogger) func(context.Context) error {
+	if cfg == nil || !cfg.EnableOTelTracing {
+		return nil
+	}
+	shutdownFn, err := monitoring.InitTracerProvider(ctx, monitoring.TracingConfig{
+		Enabled:     true,
+		Endpoint:    cfg.OTelEndpoint,
+		ServiceName: cfg.OTelServiceName,
+		Insecure:    cfg.OTelInsecure,
+	})
+	if err != nil {
+		if logger != nil {
+			logger.Warnw("Failed to initialize OpenTelemetry tracing", "error", err)
+		}
+		return nil
+	}
+	if logger != nil {
+		logger.Infow("OpenTelemetry tracing enabled", "service", cfg.OTelServiceName)
+	}
+	return shutdownFn
+}
+
+func shutdownTracing(traceShutdown func(context.Context) error, timeout time.Duration, logger *zap.SugaredLogger) {
+	if traceShutdown == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = defaultShutdownTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := traceShutdown(ctx); err != nil && logger != nil {
+		logger.Warnw("Failed to shutdown OpenTelemetry tracer provider", "error", err)
+	}
+}
+
+func setupProxyRuntime(configPath string, cfg *config.Config, sugar *zap.SugaredLogger) (*server.ModelProxy, func(), error) {
+	stateManager, memCleanup, valkeyClose, err := setupStateManager(cfg.ValkeyEndpoint)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to setup state manager: %w", err)
+	}
+
+	if sugar != nil {
+		sugar.Infow("Loaded config", "config", cfg.Redacted())
+	}
+
+	// Setup durable or in-memory virtual key manager according to config.
+	authManager, err := server.NewAuthManager(cfg, stateManager, sugar)
+	if err != nil {
+		if memCleanup != nil {
+			memCleanup()
+		}
+		if valkeyClose != nil {
+			valkeyClose()
+		}
+		return nil, nil, fmt.Errorf("failed to setup auth manager: %w", err)
+	}
+	if cfg.EnableVirtualKeys && sugar != nil {
+		sugar.Infow("Virtual keys authentication enabled")
+	}
+
+	proxy, err := server.NewProxyServer(stateManager, memCleanup, cfg, authManager, sugar)
+	if err != nil {
+		if memCleanup != nil {
+			memCleanup()
+		}
+		if valkeyClose != nil {
+			valkeyClose()
+		}
+		return nil, nil, fmt.Errorf("failed to create proxy server: %w", err)
+	}
+	proxy.SetConfigPath(configPath)
+	return proxy, valkeyClose, nil
+}
+
+func startPingWorker(ctx context.Context, wg *sync.WaitGroup, proxy *server.ModelProxy, sugar *zap.SugaredLogger) {
+	if proxy == nil {
+		return
+	}
+	if pingInterval := proxy.PingInterval(); pingInterval > 0 {
+		if sugar != nil {
+			sugar.Infow("Starting ping loop", "interval", pingInterval)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			proxy.StartPingLoop(ctx)
+		}()
+	} else if sugar != nil {
+		sugar.Infow("Ping loop disabled")
+	}
+}
+
+func handleSignals(
+	sigCh <-chan os.Signal,
+	httpServer *http.Server,
+	shutdownTimeout time.Duration,
+	pingCancel context.CancelFunc,
+	pingWG *sync.WaitGroup,
+	proxy *server.ModelProxy,
+	valkeyClose func(),
+	sugar *zap.SugaredLogger,
+) {
+	for sig := range sigCh {
+		if sig == syscall.SIGHUP {
+			if sugar != nil {
+				sugar.Infow("Received SIGHUP, reloading configuration")
+			}
+			reloadCtx, reloadCancel := context.WithTimeout(context.Background(), reloadTimeout)
+			if proxy != nil {
+				if reloadErr := proxy.Reload(reloadCtx); reloadErr != nil && sugar != nil {
+					sugar.Errorw("Configuration reload failed; keeping active configuration", "error", reloadErr)
+				}
+			}
+			reloadCancel()
+			continue
+		}
+
+		if sugar != nil {
+			sugar.Infow("Received shutdown signal, draining in-flight requests", "signal", sig.String(), "timeout", shutdownTimeout)
+		}
+		var proxyShutdown func()
+		if proxy != nil {
+			proxyShutdown = proxy.Shutdown
+		}
+		gracefulShutdown(httpServer, shutdownTimeout, pingCancel, pingWG, proxyShutdown, valkeyClose, sugar)
+		return
+	}
 }
 
 func parseShutdownTimeout(raw string) time.Duration {
@@ -174,25 +276,47 @@ func writeMethodNotAllowed(w http.ResponseWriter) {
 func buildHandler(proxy *server.ModelProxy, cfg *config.Config) http.Handler {
 	apiMux := http.NewServeMux()
 
-	// Model discovery (tenant-filtered)
+	// Model discovery & caller key self-inspection (tenant-filtered)
 	apiMux.HandleFunc("/v1/models", proxy.HandleAuthentication(proxy.HandleListModels))
 	apiMux.HandleFunc("/v1/models/", proxy.HandleAuthentication(proxy.HandleGetModel))
+	apiMux.HandleFunc("/v1/auth/key", proxy.HandleAuthentication(proxy.HandleAuthKeyInfo))
+	apiMux.HandleFunc("/v1/generation", proxy.HandleAuthentication(proxy.HandleGetGeneration))
 
 	// Core inference & protocol-translation endpoints
 	apiMux.HandleFunc("/v1/chat/completions", proxy.HandleAuthentication(proxy.HandleChatCompletions))
 	apiMux.HandleFunc("/v1/completions", proxy.HandleAuthentication(proxy.HandleCompletions))
 	apiMux.HandleFunc("/v1/responses", proxy.HandleAuthentication(proxy.HandleResponses))
+	apiMux.HandleFunc("/v1/responses/", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			proxy.HandleAuthentication(proxy.HandleGetResponse)(w, r)
+		case http.MethodDelete:
+			proxy.HandleAuthentication(proxy.HandleDeleteResponse)(w, r)
+		default:
+			writeMethodNotAllowed(w)
+		}
+	})
 	apiMux.HandleFunc("/v1/messages", proxy.HandleAnthropicAuthentication(proxy.HandleMessages))
 	apiMux.HandleFunc("/v1/messages/count_tokens", proxy.HandleAnthropicAuthentication(proxy.HandleMessagesCountTokens))
 	apiMux.HandleFunc("/v1/embeddings", proxy.HandleAuthentication(proxy.HandleEmbeddings))
 	apiMux.HandleFunc("/v1/rerank", proxy.HandleAuthentication(proxy.HandleRerank))
 	apiMux.HandleFunc("/v1/tokens/count", proxy.HandleAuthentication(proxy.HandleCountTokens))
 	apiMux.HandleFunc("/v1/images/generations", proxy.HandleAuthentication(proxy.HandleImages))
+	apiMux.HandleFunc("/v1/images/edits", proxy.HandleAuthentication(proxy.HandleImageEdits))
 	apiMux.HandleFunc("/v1/audio/transcriptions", proxy.HandleAuthentication(proxy.HandleAudioTranscriptions))
 	apiMux.HandleFunc("/v1/audio/translations", proxy.HandleAuthentication(proxy.HandleAudioTranslations))
 	apiMux.HandleFunc("/v1/audio/speech", proxy.HandleAuthentication(proxy.HandleAudioSpeech))
 	apiMux.HandleFunc("/v1/moderations", proxy.HandleAuthentication(proxy.HandleModerations))
 	apiMux.HandleFunc("/v1/cost/estimate", proxy.HandleCostEstimate) // Unauthenticated cost estimator
+
+	// Native Google Gemini v1beta inbound endpoints (x-goog-api-key, ?key=, or Bearer auth)
+	apiMux.HandleFunc("/v1beta/models", proxy.HandleGeminiAuthentication(proxy.HandleGeminiListModels))
+	apiMux.HandleFunc("/v1beta/models/", proxy.HandleGeminiAuthentication(proxy.HandleGeminiModelAction))
+
+	// MCP Tool Gateway & WebSocket Realtime API proxy
+	apiMux.HandleFunc("/v1/mcp", proxy.HandleAuthentication(proxy.HandleMCP))
+	apiMux.HandleFunc("/v1/mcp/tools", proxy.HandleAuthentication(proxy.HandleMCPListTools))
+	apiMux.HandleFunc("/v1/realtime", proxy.HandleAuthentication(proxy.HandleRealtime))
 
 	// Files API endpoints (tenant-scoped)
 	apiMux.HandleFunc("/v1/files", func(w http.ResponseWriter, r *http.Request) {
@@ -283,7 +407,7 @@ func buildHandler(proxy *server.ModelProxy, cfg *config.Config) http.Handler {
 		corsMiddleware := cors.New(cors.Options{
 			AllowedOrigins: cfg.AllowedOrigins,
 			AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-			AllowedHeaders: []string{"Authorization", "Content-Type", "x-api-key", "anthropic-version", "X-Request-ID"},
+			AllowedHeaders: []string{"Authorization", "Content-Type", "x-api-key", "x-goog-api-key", "anthropic-version", "X-Request-ID", "traceparent"},
 			Debug:          false,
 		})
 		apiHandler = corsMiddleware.Handler(apiMux)
@@ -315,6 +439,12 @@ func buildHandler(proxy *server.ModelProxy, cfg *config.Config) http.Handler {
 	}
 	proxy.RegisterAdminRoutes(controlMux)
 	proxy.RegisterRoutingRoutes(controlMux)
+	if cfg != nil && cfg.EnableTenancyAPI {
+		proxy.RegisterTenancyRoutes(controlMux)
+	}
+	if cfg != nil && cfg.EnableCacheAPI {
+		proxy.RegisterCacheRoutes(controlMux)
+	}
 
 	rootMux := http.NewServeMux()
 	// Operational probes & Prometheus metrics (standard K8s/Prometheus scrape paths)
@@ -329,11 +459,22 @@ func buildHandler(proxy *server.ModelProxy, cfg *config.Config) http.Handler {
 	rootMux.Handle("/v1/keys", controlMux)
 	rootMux.Handle("/v1/keys/", controlMux)
 	rootMux.Handle("/v1/routing/", controlMux)
+	if cfg != nil && cfg.EnableTenancyAPI {
+		rootMux.Handle("/tenants", controlMux)
+		rootMux.Handle("/tenants/", controlMux)
+	}
+	if cfg != nil && cfg.EnableCacheAPI {
+		rootMux.Handle("/cache/", controlMux)
+	}
 
 	// Data-plane routes
 	rootMux.Handle("/", apiHandler)
 
-	return proxy.WrapHTTPHandler(rootMux)
+	wrapped := proxy.WrapHTTPHandler(rootMux)
+	if cfg != nil && cfg.EnableOTelTracing {
+		wrapped = monitoring.TracingMiddleware(cfg.OTelServiceName)(wrapped)
+	}
+	return wrapped
 }
 
 func setupStateManager(valkeyEndpoint string) (state.Manager, func(), func(), error) {

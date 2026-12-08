@@ -13,7 +13,50 @@ import (
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/protocol"
+	"github.com/yanolja/ogem/provider"
 )
+
+func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, executionMeta, error) {
+	if embeddingRequest == nil || len(embeddingRequest.Input) == 0 {
+		return nil, executionMeta{}, BadRequestError{fmt.Errorf("no input provided")}
+	}
+	if strings.TrimSpace(embeddingRequest.Model) == "" {
+		return nil, executionMeta{}, BadRequestError{fmt.Errorf("model is required")}
+	}
+
+	estTokens := 0
+	for _, item := range embeddingRequest.Input {
+		estTokens += protocol.EstimateTextTokens(item)
+	}
+
+	return executeModelOperation(ctx, s, modelExecOptions[*openai.EmbeddingResponse]{
+		EndpointPath:    "/v1/embeddings",
+		RawModel:        embeddingRequest.Model,
+		EstimatedTokens: estTokens,
+		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.EmbeddingResponse], error) {
+			reqCopy := *embeddingRequest
+			reqCopy.Model = resolvedModel
+			resp, callErr := ep.endpoint.GenerateEmbedding(callCtx, &reqCopy)
+			if callErr != nil {
+				return endpointCallResult[*openai.EmbeddingResponse]{}, callErr
+			}
+			if resp == nil {
+				return endpointCallResult[*openai.EmbeddingResponse]{}, fmt.Errorf("empty embedding response")
+			}
+			totalTokens := int64(resp.Usage.TotalTokens)
+			if totalTokens == 0 {
+				totalTokens = int64(resp.Usage.PromptTokens)
+			}
+			calcCost := cost.CalculateEmbeddingCost(resolvedModel, resp.Usage)
+			return endpointCallResult[*openai.EmbeddingResponse]{
+				Value:       resp,
+				InputTokens: int64(resp.Usage.PromptTokens),
+				TotalTokens: totalTokens,
+				CostUSD:     calcCost,
+			}, nil
+		},
+	})
+}
 
 func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body != nil {
@@ -43,38 +86,7 @@ func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequ
 		return
 	}
 
-	estTokens := 0
-	for _, item := range embeddingRequest.Input {
-		estTokens += protocol.EstimateTextTokens(item)
-	}
-
-	embeddingResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.EmbeddingResponse]{
-		EndpointPath:    "/v1/embeddings",
-		RawModel:        embeddingRequest.Model,
-		EstimatedTokens: estTokens,
-		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.EmbeddingResponse], error) {
-			reqCopy := embeddingRequest
-			reqCopy.Model = resolvedModel
-			resp, callErr := ep.endpoint.GenerateEmbedding(callCtx, &reqCopy)
-			if callErr != nil {
-				return endpointCallResult[*openai.EmbeddingResponse]{}, callErr
-			}
-			if resp == nil {
-				return endpointCallResult[*openai.EmbeddingResponse]{}, fmt.Errorf("empty embedding response")
-			}
-			totalTokens := int64(resp.Usage.TotalTokens)
-			if totalTokens == 0 {
-				totalTokens = int64(resp.Usage.PromptTokens)
-			}
-			calcCost := cost.CalculateEmbeddingCost(resolvedModel, resp.Usage)
-			return endpointCallResult[*openai.EmbeddingResponse]{
-				Value:       resp,
-				InputTokens: int64(resp.Usage.PromptTokens),
-				TotalTokens: totalTokens,
-				CostUSD:     calcCost,
-			}, nil
-		},
-	})
+	embeddingResponse, meta, err := s.generateEmbedding(httpRequest.Context(), &embeddingRequest)
 	if err != nil {
 		handleError(httpResponse, err)
 		return
@@ -142,6 +154,149 @@ func (s *ModelProxy) HandleImages(httpResponse http.ResponseWriter, httpRequest 
 	writeAttributionHeaders(httpResponse, meta)
 	if err := writeJSON(httpResponse, imageResponse); err != nil {
 		s.logger.Errorw("Failed to encode image generation response", "error", err)
+	}
+}
+
+// HandleImageEdits implements POST /v1/images/edits accepting bounded multipart
+// uploads with real image bytes and optional mask bytes, dispatching to endpoints
+// implementing provider.ImageEditEndpoint.
+func (s *ModelProxy) HandleImageEdits(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodPost {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if httpRequest.Body == nil {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
+		return
+	}
+	httpRequest.Body = http.MaxBytesReader(httpResponse, httpRequest.Body, maxUploadBodyBytes)
+	defer func() { _ = httpRequest.Body.Close() }()
+
+	// #nosec G120 -- request body bounded by http.MaxBytesReader above
+	if err := httpRequest.ParseMultipartForm(maxUploadBodyBytes); err != nil {
+		s.logger.Warnw("Failed to parse image edits multipart form", "error", err)
+		writeBodyReadError(httpResponse, err)
+		return
+	}
+	if httpRequest.MultipartForm != nil {
+		defer func() { _ = httpRequest.MultipartForm.RemoveAll() }()
+	}
+
+	prompt := strings.TrimSpace(httpRequest.FormValue("prompt"))
+	if prompt == "" {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_prompt", "Prompt is required")
+		return
+	}
+
+	imageFile, imageHeader, err := httpRequest.FormFile("image")
+	if err != nil {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_image", "Image file is required")
+		return
+	}
+	defer func() { _ = imageFile.Close() }()
+
+	imageData, tooLarge, err := readBoundedAudioUpload(imageFile)
+	if err != nil {
+		writeBodyReadError(httpResponse, err)
+		return
+	}
+	if tooLarge {
+		protocol.WriteOpenAIError(httpResponse, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Image file exceeds maximum allowed size")
+		return
+	}
+	if len(imageData) == 0 {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "empty_image", "Image file must not be empty")
+		return
+	}
+
+	editReq := &openai.ImageEditRequest{
+		Model:         strings.TrimSpace(httpRequest.FormValue("model")),
+		Prompt:        prompt,
+		ImageData:     imageData,
+		ImageFilename: imageHeader.Filename,
+	}
+	if editReq.Model == "" {
+		editReq.Model = "gpt-image-1.5"
+	}
+
+	if maskFile, maskHeader, maskErr := httpRequest.FormFile("mask"); maskErr == nil {
+		defer func() { _ = maskFile.Close() }()
+		maskData, maskTooLarge, readErr := readBoundedAudioUpload(maskFile)
+		if readErr != nil {
+			writeBodyReadError(httpResponse, readErr)
+			return
+		}
+		if maskTooLarge {
+			protocol.WriteOpenAIError(httpResponse, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Mask file exceeds maximum allowed size")
+			return
+		}
+		if len(maskData) > 0 {
+			editReq.MaskData = maskData
+			editReq.MaskFilename = maskHeader.Filename
+		}
+	}
+
+	if nStr := strings.TrimSpace(httpRequest.FormValue("n")); nStr != "" {
+		nParsed, parseErr := strconv.ParseInt(nStr, 10, 32)
+		if parseErr != nil || nParsed <= 0 {
+			protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_n", "Parameter 'n' must be a positive integer")
+			return
+		}
+		nVal := int32(nParsed)
+		editReq.N = &nVal
+	}
+	if size := strings.TrimSpace(httpRequest.FormValue("size")); size != "" {
+		editReq.Size = &size
+	}
+	if respFmt := strings.TrimSpace(httpRequest.FormValue("response_format")); respFmt != "" {
+		editReq.ResponseFormat = &respFmt
+	}
+	if user := strings.TrimSpace(httpRequest.FormValue("user")); user != "" {
+		editReq.User = &user
+	}
+
+	imageResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.ImageGenerationResponse]{
+		EndpointPath:    "/v1/images/edits",
+		RawModel:        editReq.Model,
+		EstimatedTokens: protocol.EstimateTextTokens(editReq.Prompt),
+		FilterEndpoint: func(ep *endpointStatus) bool {
+			_, ok := ep.endpoint.(provider.ImageEditEndpoint)
+			return ok
+		},
+		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ImageGenerationResponse], error) {
+			editEP, ok := ep.endpoint.(provider.ImageEditEndpoint)
+			if !ok {
+				return endpointCallResult[*openai.ImageGenerationResponse]{}, fmt.Errorf("endpoint does not support image edits")
+			}
+			reqCopy := *editReq
+			reqCopy.Model = resolvedModel
+			resp, callErr := editEP.EditImage(callCtx, &reqCopy)
+			if callErr != nil {
+				return endpointCallResult[*openai.ImageGenerationResponse]{}, callErr
+			}
+			if resp == nil {
+				return endpointCallResult[*openai.ImageGenerationResponse]{}, fmt.Errorf("empty image edit response")
+			}
+			numImages := len(resp.Data)
+			calcCost := cost.CalculateImageCost(resolvedModel, &openai.ImageGenerationRequest{
+				N:    reqCopy.N,
+				Size: reqCopy.Size,
+			}, numImages)
+			return endpointCallResult[*openai.ImageGenerationResponse]{
+				Value:       resp,
+				TotalTokens: int64(numImages),
+				CostUSD:     calcCost,
+			}, nil
+		},
+	})
+	if err != nil {
+		handleError(httpResponse, err)
+		return
+	}
+
+	writeAttributionHeaders(httpResponse, meta)
+	if err := writeJSON(httpResponse, imageResponse); err != nil {
+		s.logger.Errorw("Failed to encode image edit response", "error", err)
 	}
 }
 

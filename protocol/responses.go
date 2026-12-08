@@ -13,18 +13,19 @@ import (
 
 // ResponsesRequest represents an OpenAI POST /v1/responses request payload.
 type ResponsesRequest struct {
-	Model           string             `json:"model"`
-	Input           ResponsesInput     `json:"input"`
-	Instructions    string             `json:"instructions,omitempty"`
-	MaxOutputTokens *int32             `json:"max_output_tokens,omitempty"`
-	Temperature     *float32           `json:"temperature,omitempty"`
-	TopP            *float32           `json:"top_p,omitempty"`
-	Tools           []ResponseTool     `json:"tools,omitempty"`
-	ToolChoice      *openai.ToolChoice `json:"tool_choice,omitempty"`
-	Reasoning       *ResponseReasoning `json:"reasoning,omitempty"`
-	Stream          bool               `json:"stream,omitempty"`
-	Metadata        map[string]string  `json:"metadata,omitempty"`
-	Store           *bool              `json:"store,omitempty"`
+	Model              string             `json:"model"`
+	Input              ResponsesInput     `json:"input"`
+	Instructions       string             `json:"instructions,omitempty"`
+	PreviousResponseID string             `json:"previous_response_id,omitempty"`
+	MaxOutputTokens    *int32             `json:"max_output_tokens,omitempty"`
+	Temperature        *float32           `json:"temperature,omitempty"`
+	TopP               *float32           `json:"top_p,omitempty"`
+	Tools              []ResponseTool     `json:"tools,omitempty"`
+	ToolChoice         *openai.ToolChoice `json:"tool_choice,omitempty"`
+	Reasoning          *ResponseReasoning `json:"reasoning,omitempty"`
+	Stream             bool               `json:"stream,omitempty"`
+	Metadata           map[string]string  `json:"metadata,omitempty"`
+	Store              *bool              `json:"store,omitempty"`
 }
 
 // ResponsesInput represents the polymorphic "input" field of /v1/responses,
@@ -402,6 +403,43 @@ func ResponsesToChat(req *ResponsesRequest) (*openai.ChatCompletionRequest, erro
 	}
 
 	return out, nil
+}
+
+// ResponsesToChatWithHistory translates req into a ChatCompletionRequest and
+// cleanly prepends prior conversation turns (for previous_response_id chaining)
+// without mutating priorMessages. When req.Instructions is set, the current
+// turn's system instruction is placed at index 0 ahead of non-system prior turns.
+func ResponsesToChatWithHistory(req *ResponsesRequest, priorMessages []openai.Message) (*openai.ChatCompletionRequest, error) {
+	chatReq, err := ResponsesToChat(req)
+	if err != nil {
+		return nil, err
+	}
+	if len(priorMessages) == 0 {
+		return chatReq, nil
+	}
+
+	prior := cloneMessages(priorMessages)
+	if strings.TrimSpace(req.Instructions) == "" {
+		merged := make([]openai.Message, 0, len(prior)+len(chatReq.Messages))
+		merged = append(merged, prior...)
+		merged = append(merged, chatReq.Messages...)
+		chatReq.Messages = merged
+		return chatReq, nil
+	}
+
+	// ResponsesToChat placed req.Instructions at chatReq.Messages[0].
+	// Skip leading system/developer messages from prior history so the explicit
+	// current-turn instructions apply cleanly at the start of the conversation.
+	priorStart := 0
+	for priorStart < len(prior) && isLeadingSystemRole(prior[priorStart].Role) {
+		priorStart++
+	}
+	merged := make([]openai.Message, 0, len(prior)-priorStart+len(chatReq.Messages))
+	merged = append(merged, chatReq.Messages[0])
+	merged = append(merged, prior[priorStart:]...)
+	merged = append(merged, chatReq.Messages[1:]...)
+	chatReq.Messages = merged
+	return chatReq, nil
 }
 
 func translateResponseInputItem(item ResponseInputItem, idx int) (openai.Message, error) {

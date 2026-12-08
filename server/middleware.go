@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/http"
 	"runtime/debug"
 	"strconv"
@@ -99,7 +101,10 @@ type trackingResponseWriter struct {
 	statusCode  int
 }
 
-var _ http.Flusher = (*trackingResponseWriter)(nil)
+var (
+	_ http.Flusher  = (*trackingResponseWriter)(nil)
+	_ http.Hijacker = (*trackingResponseWriter)(nil)
+)
 
 func (w *trackingResponseWriter) WriteHeader(code int) {
 	if !w.wroteHeader {
@@ -121,6 +126,13 @@ func (w *trackingResponseWriter) Flush() {
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+func (w *trackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return hj.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
 }
 
 func (w *trackingResponseWriter) Unwrap() http.ResponseWriter {
@@ -145,9 +157,12 @@ func RecoveryMiddleware(logger *zap.SugaredLogger) func(http.Handler) http.Handl
 						)
 					}
 					if !tw.wroteHeader {
-						if strings.HasPrefix(r.URL.Path, "/v1/messages") {
+						switch {
+						case strings.HasPrefix(r.URL.Path, "/v1/messages"):
 							protocol.WriteAnthropicError(tw, http.StatusInternalServerError, "api_error", "Internal server error")
-						} else {
+						case strings.HasPrefix(r.URL.Path, "/v1beta/models"):
+							protocol.WriteGeminiError(tw, http.StatusInternalServerError, "INTERNAL", "Internal server error")
+						default:
 							protocol.WriteOpenAIError(tw, http.StatusInternalServerError, "server_error", "internal_error", "Internal server error")
 						}
 					}
@@ -174,9 +189,25 @@ func rateLimitSubject(r *http.Request) string {
 	}
 }
 
+type errorProtocol uint8
+
+const (
+	errorProtocolOpenAI errorProtocol = iota
+	errorProtocolAnthropic
+	errorProtocolGemini
+)
+
 // enforceInboundRateLimit applies the configured per-key/per-IP inbound RPM rate limiter.
 // Returns true iff the request is permitted to proceed.
 func (s *ModelProxy) enforceInboundRateLimit(w http.ResponseWriter, r *http.Request, anthropic bool) bool {
+	proto := errorProtocolOpenAI
+	if anthropic {
+		proto = errorProtocolAnthropic
+	}
+	return s.enforceInboundRateLimitWithProtocol(w, r, proto)
+}
+
+func (s *ModelProxy) enforceInboundRateLimitWithProtocol(w http.ResponseWriter, r *http.Request, proto errorProtocol) bool {
 	rl := s.getRateLimiter()
 	if rl == nil {
 		return true
@@ -201,9 +232,12 @@ func (s *ModelProxy) enforceInboundRateLimit(w http.ResponseWriter, r *http.Requ
 		}
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 	}
-	if anthropic {
+	switch proto {
+	case errorProtocolAnthropic:
 		protocol.WriteAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", "Rate limit exceeded")
-	} else {
+	case errorProtocolGemini:
+		protocol.WriteGeminiError(w, http.StatusTooManyRequests, "RESOURCE_EXHAUSTED", "Rate limit exceeded")
+	default:
 		protocol.WriteOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "Rate limit exceeded")
 	}
 	return false
@@ -238,8 +272,14 @@ func (s *ModelProxy) enforceInboundTokenRateLimit(ctx context.Context, endpointP
 // RateLimitMiddleware wraps next with inbound per-key/per-IP RPM enforcement.
 func (s *ModelProxy) RateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		anthropic := strings.HasPrefix(r.URL.Path, "/v1/messages")
-		if !s.enforceInboundRateLimit(w, r, anthropic) {
+		proto := errorProtocolOpenAI
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1/messages"):
+			proto = errorProtocolAnthropic
+		case strings.HasPrefix(r.URL.Path, "/v1beta/models"):
+			proto = errorProtocolGemini
+		}
+		if !s.enforceInboundRateLimitWithProtocol(w, r, proto) {
 			return
 		}
 		next.ServeHTTP(w, r)

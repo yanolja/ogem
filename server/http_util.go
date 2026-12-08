@@ -25,6 +25,8 @@ const (
 	maxEstimateBodyBytes int64 = 1 << 20 // 1 MiB
 	// maxInferenceBodyBytes caps inference JSON payloads and multipart uploads.
 	maxInferenceBodyBytes int64 = 32 << 20 // 32 MiB
+	// maxUploadBodyBytes caps multipart file/image/audio upload payloads.
+	maxUploadBodyBytes int64 = maxInferenceBodyBytes
 )
 
 // cacheStatus is the closed 3-state cache disposition reported in X-Ogem-Cache.
@@ -41,13 +43,17 @@ type executionMeta struct {
 	Provider        string
 	Region          string
 	Model           string
+	ResponseID      string
 	TotalLatency    time.Duration
 	UpstreamLatency time.Duration
 	CostUSD         float64
 	Cache           cacheStatus
 	Hedged          bool
+	Streamed        bool
 	InputTokens     int64
 	OutputTokens    int64
+	CachedTokens    int64
+	ReasoningTokens int64
 	TotalTokens     int64
 }
 
@@ -119,6 +125,15 @@ func writeAnthropicBodyReadError(w http.ResponseWriter, err error) {
 	protocol.WriteAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "Invalid request body")
 }
 
+// writeGeminiBodyReadError writes a Google Gemini-native JSON error for body read failures.
+func writeGeminiBodyReadError(w http.ResponseWriter, err error) {
+	if isBodyTooLarge(err) {
+		protocol.WriteGeminiError(w, http.StatusRequestEntityTooLarge, "INVALID_ARGUMENT", "Request body too large")
+		return
+	}
+	protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid request body")
+}
+
 // writeJSON sets the JSON Content-Type header and encodes v to w.
 func writeJSON(w http.ResponseWriter, v any) error {
 	w.Header().Set("Content-Type", "application/json")
@@ -156,6 +171,7 @@ func classifyError(err error) classifiedError {
 	}
 
 	var badReqErr BadRequestError
+	var guardrailErr GuardrailBlockedError
 	var forbiddenErr ForbiddenError
 	var notFoundErr NotFoundError
 	var unavailableErr UnavailableError
@@ -164,6 +180,17 @@ func classifyError(err error) classifiedError {
 	var internalErr InternalServerError
 
 	switch {
+	case errors.As(err, &guardrailErr):
+		status := guardrailErr.Status
+		if status == 0 {
+			status = http.StatusBadRequest
+		}
+		msg := sanitizePublicErrorMessage(guardrailErr.Reason, "Request blocked by content policy")
+		errType := "invalid_request_error"
+		if status == http.StatusUnprocessableEntity {
+			errType = "content_policy_violation"
+		}
+		return classifiedError{status, errType, "content_policy_violation", "invalid_request_error", msg}
 	case errors.As(err, &badReqErr):
 		msg := sanitizePublicErrorMessage(badReqErr.Error(), "Invalid request")
 		return classifiedError{http.StatusBadRequest, "invalid_request_error", "invalid_request", "invalid_request_error", msg}
@@ -206,6 +233,11 @@ func handleError(w http.ResponseWriter, err error) {
 func handleAnthropicError(w http.ResponseWriter, err error) {
 	ce := classifyError(err)
 	protocol.WriteAnthropicError(w, ce.status, ce.anthropicType, ce.message)
+}
+
+func handleGeminiError(w http.ResponseWriter, err error) {
+	ce := classifyError(err)
+	protocol.WriteGeminiError(w, ce.status, "", ce.message)
 }
 
 // clampInt32 saturates n into the signed 32-bit integer range without overflow.

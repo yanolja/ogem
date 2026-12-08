@@ -6,12 +6,42 @@ import (
 	"strings"
 )
 
+// ProviderMaxPrice caps maximum accepted pricing in USD per 1,000,000 tokens
+// for OpenRouter-compatible per-request provider preferences.
+type ProviderMaxPrice struct {
+	Prompt     float64 `json:"prompt,omitempty"`
+	Completion float64 `json:"completion,omitempty"`
+}
+
+// ProviderRoutingPrefs carries OpenRouter-compatible per-request provider
+// filtering and ranking preferences on ChatCompletionRequest.
+type ProviderRoutingPrefs struct {
+	Order          []string          `json:"order,omitempty"`
+	Only           []string          `json:"only,omitempty"`
+	Ignore         []string          `json:"ignore,omitempty"`
+	AllowFallbacks *bool             `json:"allow_fallbacks,omitempty"`
+	Sort           string            `json:"sort,omitempty"`
+	ZDR            bool              `json:"zdr,omitempty"`
+	DataCollection string            `json:"data_collection,omitempty"`
+	MaxPrice       *ProviderMaxPrice `json:"max_price,omitempty"`
+}
+
+// ModelPricingInfo reports USD per 1M token pricing metadata on GET /v1/models.
+type ModelPricingInfo struct {
+	Prompt     float64 `json:"prompt,omitempty"`
+	Completion float64 `json:"completion,omitempty"`
+	CachedRead float64 `json:"cached_read,omitempty"`
+}
+
 // ModelObject represents a single model entry returned by GET /v1/models.
 type ModelObject struct {
-	ID      string `json:"id"`
-	Object  string `json:"object"`
-	Created int64  `json:"created"`
-	OwnedBy string `json:"owned_by"`
+	ID              string            `json:"id"`
+	Object          string            `json:"object"`
+	Created         int64             `json:"created"`
+	OwnedBy         string            `json:"owned_by"`
+	ContextLength   int               `json:"context_length,omitempty"`
+	MaxOutputTokens int               `json:"max_output_tokens,omitempty"`
+	Pricing         *ModelPricingInfo `json:"pricing,omitempty"`
 }
 
 // ModelListResponse represents the response payload for GET /v1/models.
@@ -210,4 +240,19 @@ type TokenCountResponse struct {
 	InputTokens int32  `json:"input_tokens"`
 	TotalTokens int32  `json:"total_tokens"`
 	Estimated   bool   `json:"estimated,omitempty"`
+}
+
+// ImageEditRequest represents the multipart payload for POST /v1/images/edits.
+type ImageEditRequest struct {
+	Model          string  `json:"model,omitempty"`
+	Prompt         string  `json:"prompt"`
+	N              *int32  `json:"n,omitempty"`
+	Size           *string `json:"size,omitempty"`
+	ResponseFormat *string `json:"response_format,omitempty"`
+	User           *string `json:"user,omitempty"`
+
+	ImageData     []byte `json:"-"`
+	ImageFilename string `json:"-"`
+	MaskData      []byte `json:"-"`
+	MaskFilename  string `json:"-"`
 }

@@ -82,6 +82,23 @@ func (s *ModelProxy) HandleGetModel(httpResponse http.ResponseWriter, httpReques
 	}
 }
 
+func enrichModelMetadata(obj openai.ModelObject) openai.ModelObject {
+	pricing, err := cost.GetModelPricingForProvider(obj.OwnedBy, obj.ID)
+	if err != nil {
+		return obj
+	}
+	obj.ContextLength = pricing.ContextWindow
+	obj.MaxOutputTokens = pricing.MaxOutputTokens
+	if pricing.InputTokenPrice > 0 || pricing.OutputTokenPrice > 0 || pricing.CachedInputTokenCost > 0 {
+		obj.Pricing = &openai.ModelPricingInfo{
+			Prompt:     pricing.InputTokenPrice,
+			Completion: pricing.OutputTokenPrice,
+			CachedRead: pricing.CachedInputTokenCost,
+		}
+	}
+	return obj
+}
+
 func (s *ModelProxy) enumerateConfiguredModels() []openai.ModelObject {
 	s.mutex.RLock()
 	created := s.startedAt.Unix()
@@ -96,12 +113,12 @@ func (s *ModelProxy) enumerateConfiguredModels() []openai.ModelObject {
 				continue
 			}
 			if _, exists := byID[m.Name]; !exists {
-				byID[m.Name] = openai.ModelObject{
+				byID[m.Name] = enrichModelMetadata(openai.ModelObject{
 					ID:      m.Name,
 					Object:  "model",
 					Created: created,
 					OwnedBy: providerName,
-				}
+				})
 			}
 		}
 		return false
@@ -136,23 +153,23 @@ func (s *ModelProxy) findConfiguredModel(modelID string) (openai.ModelObject, bo
 				continue
 			}
 			if m.Name == modelID || providerName+"/"+m.Name == modelID {
-				matched = openai.ModelObject{
+				matched = enrichModelMetadata(openai.ModelObject{
 					ID:      m.Name,
 					Object:  "model",
 					Created: created,
 					OwnedBy: providerName,
-				}
+				})
 				found = true
 				return true
 			}
 			for _, alias := range m.OtherNames {
 				if alias == modelID || providerName+"/"+alias == modelID {
-					matched = openai.ModelObject{
+					matched = enrichModelMetadata(openai.ModelObject{
 						ID:      alias,
 						Object:  "model",
 						Created: created,
 						OwnedBy: providerName,
-					}
+					})
 					found = true
 					return true
 				}
@@ -278,6 +295,9 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 	}
 
 	anthResp := protocol.OpenAIToAnthropic(chatResp, anthReq.Model)
+	if anthResp != nil && anthResp.ID != "" && anthResp.ID != chatResp.Id {
+		s.recordGeneration(httpRequest.Context(), anthResp.ID, meta)
+	}
 	writeAttributionHeaders(httpResponse, meta)
 	if err := writeJSON(httpResponse, anthResp); err != nil {
 		s.logger.Errorw("Failed to encode Anthropic messages response", "error", err)
@@ -324,6 +344,7 @@ type responsesStreamSink struct {
 	w          http.ResponseWriter
 	flusher    http.Flusher
 	translator *protocol.ResponsesStreamTranslator
+	onComplete func(resp *protocol.ResponsesResponse)
 }
 
 func (s *responsesStreamSink) writeFrames(frames [][]byte) error {
@@ -357,7 +378,61 @@ func (s *responsesStreamSink) WriteChunk(chunk *openai.ChatCompletionStreamRespo
 }
 
 func (s *responsesStreamSink) WriteFinish() error {
-	return s.writeFrames(s.translator.FinishFrames())
+	frames := s.translator.FinishFrames()
+	if err := s.writeFrames(frames); err != nil {
+		return err
+	}
+	if s.onComplete != nil {
+		if completed := extractCompletedResponsesPayload(frames); completed != nil {
+			s.onComplete(completed)
+		}
+	}
+	return nil
+}
+
+func extractCompletedResponsesPayload(frames [][]byte) *protocol.ResponsesResponse {
+	for i := len(frames) - 1; i >= 0; i-- {
+		for _, line := range strings.Split(string(frames[i]), "\n") {
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var env struct {
+				Type     string                      `json:"type"`
+				Response *protocol.ResponsesResponse `json:"response"`
+			}
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &env); err == nil && env.Response != nil && env.Type == "response.completed" {
+				return env.Response
+			}
+		}
+	}
+	return nil
+}
+
+func assistantMessageFromResponsesResponse(resp *protocol.ResponsesResponse) (openai.Message, bool) {
+	if resp == nil {
+		return openai.Message{}, false
+	}
+	msg := openai.Message{Role: "assistant"}
+	if resp.OutputText != "" {
+		txt := resp.OutputText
+		msg.Content = &openai.MessageContent{String: &txt}
+	}
+	for _, item := range resp.Output {
+		if item.Type == "function_call" && item.Name != "" {
+			msg.ToolCalls = append(msg.ToolCalls, openai.ToolCall{
+				Id:   item.CallID,
+				Type: "function",
+				Function: &openai.FunctionCall{
+					Name:      item.Name,
+					Arguments: item.Arguments,
+				},
+			})
+		}
+	}
+	if msg.Content == nil && len(msg.ToolCalls) == 0 {
+		return openai.Message{}, false
+	}
+	return msg, true
 }
 
 func (s *responsesStreamSink) WriteMidStreamError(err error) {
@@ -378,7 +453,7 @@ func (s *responsesStreamSink) WriteMidStreamError(err error) {
 }
 
 // HandleResponses implements the OpenAI Responses API (POST /v1/responses),
-// supporting both synchronous and streaming execution.
+// supporting synchronous, streaming, and stateful previous_response_id continuation.
 func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Method != http.MethodPost {
 		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -402,7 +477,20 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 		return
 	}
 
-	chatReq, err := protocol.ResponsesToChat(&respReq)
+	ownerID, isMaster := callerStoreScope(httpRequest.Context())
+	shouldStore := respReq.Store == nil || *respReq.Store
+
+	var chatReq *openai.ChatCompletionRequest
+	if prevID := strings.TrimSpace(respReq.PreviousResponseID); prevID != "" {
+		prior, ok := s.getResponseStore().GetResponse(prevID, ownerID, isMaster)
+		if !ok || prior == nil {
+			protocol.WriteOpenAIError(httpResponse, http.StatusNotFound, "not_found_error", "response_not_found", "Previous response not found")
+			return
+		}
+		chatReq, err = protocol.ResponsesToChatWithHistory(&respReq, prior.Messages)
+	} else {
+		chatReq, err = protocol.ResponsesToChat(&respReq)
+	}
 	if err != nil {
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", sanitizePublicErrorMessage(err.Error(), "Invalid request"))
 		return
@@ -418,6 +506,22 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 			w:          httpResponse,
 			flusher:    flusher,
 			translator: protocol.NewResponsesStreamTranslator("", respReq.Model),
+			onComplete: func(completed *protocol.ResponsesResponse) {
+				if !shouldStore || completed == nil {
+					return
+				}
+				history := make([]openai.Message, 0, len(chatReq.Messages)+1)
+				history = append(history, chatReq.Messages...)
+				if assistantMsg, ok := assistantMessageFromResponsesResponse(completed); ok {
+					history = append(history, assistantMsg)
+				}
+				s.getResponseStore().SaveResponse(protocol.StoredResponse{
+					Response:  completed,
+					Messages:  history,
+					OwnerID:   ownerID,
+					CreatedAt: time.Now(),
+				})
+			},
 		}
 		committed, streamErr := s.executeChatStream(httpRequest.Context(), chatReq, "/v1/responses", sink)
 		if streamErr != nil && !committed {
@@ -433,9 +537,102 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 	}
 
 	responsesResp := protocol.ChatToResponses(chatResp, &respReq)
+	if shouldStore && responsesResp != nil {
+		history := make([]openai.Message, 0, len(chatReq.Messages)+1)
+		history = append(history, chatReq.Messages...)
+		if len(chatResp.Choices) > 0 {
+			history = append(history, chatResp.Choices[0].Message)
+		}
+		s.getResponseStore().SaveResponse(protocol.StoredResponse{
+			Response:  responsesResp,
+			Messages:  history,
+			OwnerID:   ownerID,
+			CreatedAt: time.Now(),
+		})
+	}
+	if responsesResp != nil && responsesResp.ID != "" {
+		s.recordGeneration(httpRequest.Context(), responsesResp.ID, meta)
+	}
+
 	writeAttributionHeaders(httpResponse, meta)
 	if err := writeJSON(httpResponse, responsesResp); err != nil {
 		s.logger.Errorw("Failed to encode Responses API response", "error", err)
+	}
+}
+
+// HandleGetResponse implements GET /v1/responses/{id} with strict tenant isolation.
+func (s *ModelProxy) HandleGetResponse(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodGet {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	responseID := strings.TrimSpace(strings.TrimPrefix(httpRequest.URL.Path, "/v1/responses/"))
+	if responseID == "" || strings.Contains(responseID, "/") {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_response_id", "Response ID is required")
+		return
+	}
+
+	ownerID, isMaster := callerStoreScope(httpRequest.Context())
+	stored, ok := s.getResponseStore().GetResponse(responseID, ownerID, isMaster)
+	if !ok || stored == nil || stored.Response == nil {
+		protocol.WriteOpenAIError(httpResponse, http.StatusNotFound, "not_found_error", "response_not_found", "Response not found")
+		return
+	}
+
+	if err := writeJSON(httpResponse, stored.Response); err != nil {
+		s.logger.Errorw("Failed to encode stored response", "error", err)
+	}
+}
+
+// HandleDeleteResponse implements DELETE /v1/responses/{id} with strict tenant isolation.
+func (s *ModelProxy) HandleDeleteResponse(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodDelete {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	responseID := strings.TrimSpace(strings.TrimPrefix(httpRequest.URL.Path, "/v1/responses/"))
+	if responseID == "" || strings.Contains(responseID, "/") {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_response_id", "Response ID is required")
+		return
+	}
+
+	ownerID, isMaster := callerStoreScope(httpRequest.Context())
+	if !s.getResponseStore().DeleteResponse(responseID, ownerID, isMaster) {
+		protocol.WriteOpenAIError(httpResponse, http.StatusNotFound, "not_found_error", "response_not_found", "Response not found")
+		return
+	}
+
+	if err := writeJSON(httpResponse, map[string]any{
+		"id":      responseID,
+		"object":  "response.deleted",
+		"deleted": true,
+	}); err != nil {
+		s.logger.Errorw("Failed to encode delete response payload", "error", err)
+	}
+}
+
+// HandleGetGeneration implements GET /v1/generation?id=... (OpenRouter parity)
+// returning tenant-scoped provider attribution, token breakdown, latency, and cost.
+func (s *ModelProxy) HandleGetGeneration(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodGet {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	genID := strings.TrimSpace(httpRequest.URL.Query().Get("id"))
+	if genID == "" {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_generation_id", "Query parameter 'id' is required")
+		return
+	}
+
+	ownerID, isMaster := callerStoreScope(httpRequest.Context())
+	rec, ok := s.getResponseStore().GetGeneration(genID, ownerID, isMaster)
+	if !ok || rec == nil {
+		protocol.WriteOpenAIError(httpResponse, http.StatusNotFound, "not_found_error", "generation_not_found", "Generation record not found")
+		return
+	}
+
+	if err := writeJSON(httpResponse, rec); err != nil {
+		s.logger.Errorw("Failed to encode generation record response", "error", err)
 	}
 }
 
@@ -1036,7 +1233,7 @@ func (s *ModelProxy) HandleHealth(httpResponse http.ResponseWriter, httpRequest 
 		routingStrategy = string(s.router.HealthSnapshot().Strategy)
 	}
 
-	_ = writeJSON(httpResponse, map[string]any{
+	payload := map[string]any{
 		"status":           "ok",
 		"uptime":           uptime.String(),
 		"endpoints":        activeEndpoints,
@@ -1044,7 +1241,12 @@ func (s *ModelProxy) HandleHealth(httpResponse http.ResponseWriter, httpRequest 
 		"cache_enabled":    cacheEnabled,
 		"hedging_enabled":  hedgingEnabled,
 		"routing_strategy": routingStrategy,
-	})
+	}
+	if s.circuitBreakers != nil {
+		payload["circuit_breakers"] = s.circuitBreakers.Snapshot()
+	}
+
+	_ = writeJSON(httpResponse, payload)
 }
 
 // HandleMetrics implements GET /metrics serving Prometheus exposition metrics.
