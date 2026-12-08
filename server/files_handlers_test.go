@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/files"
 	"github.com/yanolja/ogem/openai"
@@ -368,4 +369,110 @@ func TestFileManagerMethods(t *testing.T) {
 		assert.True(t, response.Deleted)
 		assert.Equal(t, uploaded.ID, response.ID)
 	})
+}
+
+func TestFilesHandlers_CrossTenantIsolation(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	tmpDir := t.TempDir()
+
+	vkm := auth.NewMemoryManager()
+	keyA, err := vkm.CreateKey(context.Background(), &auth.KeyRequest{Name: "tenant-a"})
+	require.NoError(t, err)
+	keyB, err := vkm.CreateKey(context.Background(), &auth.KeyRequest{Name: "tenant-b"})
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		FileStorageDir:    tmpDir,
+		RetryInterval:     "1m",
+		PingInterval:      "1h",
+		OgemApiKey:        "master-api-key",
+		EnableVirtualKeys: true,
+	}
+	stateManager, cleanup := state.NewMemoryManager(1000)
+	defer cleanup()
+	fileManager, err := files.NewManager(tmpDir, logger)
+	require.NoError(t, err)
+
+	authGate := auth.NewGate(auth.GateConfig{
+		APIKey:            auth.NewSecret(cfg.OgemApiKey),
+		VirtualKeys:       vkm,
+		EnableVirtualKeys: true,
+	})
+	proxy := &ModelProxy{
+		config:       cfg,
+		logger:       logger,
+		stateManager: stateManager,
+		cleanup:      cleanup,
+		fileManager:  fileManager,
+		authManager:  vkm,
+		authGate:     authGate,
+	}
+
+	// Upload a file as Tenant A
+	uploadAs := func(bearer string, filename string, payload string) openai.File {
+		body := &bytes.Buffer{}
+		writer := multipart.NewWriter(body)
+		part, err := writer.CreateFormFile("file", filename)
+		require.NoError(t, err)
+		_, err = part.Write([]byte(payload))
+		require.NoError(t, err)
+		require.NoError(t, writer.WriteField("purpose", "fine-tune"))
+		require.NoError(t, writer.Close())
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/files", body)
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		w := httptest.NewRecorder()
+		authGate.Middleware(proxy.HandleFilesUpload)(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+
+		var out openai.File
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&out))
+		return out
+	}
+
+	fileA := uploadAs(keyA.Key, "a.jsonl", "tenant-a-secret")
+	_ = uploadAs(keyB.Key, "b.jsonl", "tenant-b-secret")
+
+	// Tenant B listing only sees its own file
+	listReq := httptest.NewRequest(http.MethodGet, "/v1/files", nil)
+	listReq.Header.Set("Authorization", "Bearer "+keyB.Key)
+	listW := httptest.NewRecorder()
+	authGate.Middleware(proxy.HandleFilesList)(listW, listReq)
+	require.Equal(t, http.StatusOK, listW.Code)
+	var listResp openai.FileList
+	require.NoError(t, json.NewDecoder(listW.Body).Decode(&listResp))
+	require.Len(t, listResp.Data, 1)
+	assert.Equal(t, "b.jsonl", listResp.Data[0].Filename)
+
+	// Tenant B cannot retrieve, read content, or delete Tenant A's file
+	for _, tc := range []struct {
+		method  string
+		path    string
+		handler http.HandlerFunc
+	}{
+		{http.MethodGet, "/v1/files/" + fileA.ID, proxy.HandleFilesRetrieve},
+		{http.MethodGet, "/v1/files/" + fileA.ID + "/content", proxy.HandleFilesContent},
+		{http.MethodDelete, "/v1/files/" + fileA.ID, proxy.HandleFilesDelete},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer "+keyB.Key)
+		w := httptest.NewRecorder()
+		authGate.Middleware(tc.handler)(w, req)
+		assert.Equal(t, http.StatusNotFound, w.Code, "tenant B must not access %s %s", tc.method, tc.path)
+	}
+
+	// Unauthenticated direct handler call when auth is enabled fails closed (403)
+	unauthReq := httptest.NewRequest(http.MethodGet, "/v1/files", nil)
+	unauthW := httptest.NewRecorder()
+	proxy.HandleFilesList(unauthW, unauthReq)
+	assert.Equal(t, http.StatusForbidden, unauthW.Code)
+
+	// Master API key can read Tenant A's file
+	masterReq := httptest.NewRequest(http.MethodGet, "/v1/files/"+fileA.ID+"/content", nil)
+	masterReq.Header.Set("Authorization", "Bearer "+cfg.OgemApiKey)
+	masterW := httptest.NewRecorder()
+	authGate.Middleware(proxy.HandleFilesContent)(masterW, masterReq)
+	assert.Equal(t, http.StatusOK, masterW.Code)
+	assert.Equal(t, "tenant-a-secret", masterW.Body.String())
 }

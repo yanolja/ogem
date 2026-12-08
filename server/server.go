@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -1675,26 +1676,42 @@ func (s *ModelProxy) HandleModerations(httpResponse http.ResponseWriter, httpReq
 	}
 }
 
-// File management methods delegate to fileManager
+// File management methods translate verified auth.Identity into a closed files.Scope.
+
+func (s *ModelProxy) fileScope(ctx context.Context) files.Scope {
+	id := auth.IdentityFromContext(ctx)
+	switch id.Role() {
+	case auth.RoleMaster:
+		return files.AdminScope()
+	case auth.RoleVirtualKey:
+		return files.OwnerScope(id.KeyID())
+	default:
+		// Fail closed whenever authentication is enabled.
+		if s.config != nil && (s.config.EnableVirtualKeys || s.config.OgemApiKey != "") {
+			return files.Scope{}
+		}
+		return files.AdminScope()
+	}
+}
 
 func (s *ModelProxy) uploadFile(ctx context.Context, filename string, content io.Reader, purpose string) (*openai.File, error) {
-	return s.fileManager.Upload(ctx, filename, content, purpose)
+	return s.fileManager.Upload(ctx, s.fileScope(ctx), filename, content, purpose)
 }
 
 func (s *ModelProxy) listFiles(ctx context.Context) (*openai.FileList, error) {
-	return s.fileManager.List(ctx)
+	return s.fileManager.List(ctx, s.fileScope(ctx))
 }
 
 func (s *ModelProxy) retrieveFile(ctx context.Context, fileID string) (*openai.File, error) {
-	return s.fileManager.Retrieve(ctx, fileID)
+	return s.fileManager.Retrieve(ctx, s.fileScope(ctx), fileID)
 }
 
 func (s *ModelProxy) deleteFile(ctx context.Context, fileID string) (*openai.FileDeleteResponse, error) {
-	return s.fileManager.Delete(ctx, fileID)
+	return s.fileManager.Delete(ctx, s.fileScope(ctx), fileID)
 }
 
 func (s *ModelProxy) getFileContent(ctx context.Context, fileID string) ([]byte, error) {
-	return s.fileManager.GetContent(ctx, fileID)
+	return s.fileManager.GetContent(ctx, s.fileScope(ctx), fileID)
 }
 
 // HandleFilesUpload handles file upload requests
@@ -2071,6 +2088,18 @@ func (s *ModelProxy) Shutdown() {
 }
 
 func handleError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, files.ErrInvalidPurpose):
+		http.Error(w, "Invalid request", http.StatusBadRequest)
+		return
+	case errors.Is(err, files.ErrAccessDenied):
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	case errors.Is(err, files.ErrNotFound):
+		http.Error(w, "Not found", http.StatusNotFound)
+		return
+	}
+
 	switch err.(type) {
 	case BadRequestError:
 		http.Error(w, "Invalid request", http.StatusBadRequest)

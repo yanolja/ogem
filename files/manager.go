@@ -17,62 +17,64 @@ import (
 	"github.com/yanolja/ogem/openai"
 )
 
-// Manager handles file storage and retrieval
+type fileRecord struct {
+	file    *openai.File
+	ownerID string
+}
+
+// Manager handles tenant-scoped file storage and retrieval.
 type Manager struct {
 	storageDir string
-	metadata   map[string]*openai.File
+	entries    map[string]*fileRecord
 	mutex      sync.RWMutex
 	logger     *zap.SugaredLogger
 }
 
-// NewManager creates a new file manager
+// NewManager creates a new file manager.
 func NewManager(storageDir string, logger *zap.SugaredLogger) (*Manager, error) {
 	if storageDir == "" {
 		storageDir = "./data/files"
 	}
 
-	// Create storage directory if it doesn't exist
-	if err := os.MkdirAll(storageDir, 0755); err != nil {
+	if err := os.MkdirAll(storageDir, 0750); err != nil {
 		return nil, fmt.Errorf("failed to create storage directory: %v", err)
 	}
 
 	return &Manager{
 		storageDir: storageDir,
-		metadata:   make(map[string]*openai.File),
+		entries:    make(map[string]*fileRecord),
 		logger:     logger,
 	}, nil
 }
 
-// Upload stores a file and returns metadata
-func (m *Manager) Upload(ctx context.Context, filename string, content io.Reader, purpose string) (*openai.File, error) {
-	m.mutex.Lock()
-	defer m.mutex.Unlock()
-
-	// Validate purpose
-	if !isValidPurpose(purpose) {
-		return nil, fmt.Errorf("invalid purpose: %s. Must be one of: fine-tune, assistants, batch", purpose)
+// Upload stores a file owned by scope and returns a copy of its metadata.
+func (m *Manager) Upload(ctx context.Context, scope Scope, filename string, content io.Reader, purpose string) (*openai.File, error) {
+	if !scope.allowed() {
+		return nil, ErrAccessDenied
 	}
 
-	// Generate unique file ID
-	fileID := fmt.Sprintf("file-%s", uuid.New().String())
+	if !isValidPurpose(purpose) {
+		return nil, fmt.Errorf("%w: %s. Must be one of: fine-tune, assistants, batch", ErrInvalidPurpose, purpose)
+	}
 
-	// Create storage path
+	fileID := fmt.Sprintf("file-%s", uuid.New().String())
 	storagePath := filepath.Join(m.storageDir, fileID)
 
-	// Write file content
-	file, err := os.Create(storagePath)
+	file, err := os.OpenFile(storagePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create file: %v", err)
 	}
-	defer file.Close()
 
-	bytesWritten, err := io.Copy(file, content)
-	if err != nil {
-		os.Remove(storagePath) // Cleanup on error
-		return nil, fmt.Errorf("failed to write file: %v", err)
+	bytesWritten, copyErr := io.Copy(file, content)
+	closeErr := file.Close()
+	if copyErr != nil || closeErr != nil {
+		os.Remove(storagePath)
+		if copyErr != nil {
+			return nil, fmt.Errorf("failed to write file: %v", copyErr)
+		}
+		return nil, fmt.Errorf("failed to close file: %v", closeErr)
 	}
 
-	// Create metadata
 	metadata := &openai.File{
 		ID:        fileID,
 		Object:    "file",
@@ -83,22 +85,33 @@ func (m *Manager) Upload(ctx context.Context, filename string, content io.Reader
 		Status:    "uploaded",
 	}
 
-	// Store metadata
-	m.metadata[fileID] = metadata
+	m.mutex.Lock()
+	m.entries[fileID] = &fileRecord{
+		file:    metadata,
+		ownerID: scope.ownerForUpload(),
+	}
+	m.mutex.Unlock()
 
-	m.logger.Infow("File uploaded", "file_id", fileID, "filename", filename, "size", bytesWritten)
+	m.logger.Infow("File uploaded", "file_id", fileID, "filename", metadata.Filename, "size", bytesWritten)
 
-	return metadata, nil
+	copied := *metadata
+	return &copied, nil
 }
 
-// List returns a list of files
-func (m *Manager) List(ctx context.Context) (*openai.FileList, error) {
+// List returns all files visible to scope.
+func (m *Manager) List(ctx context.Context, scope Scope) (*openai.FileList, error) {
+	if !scope.allowed() {
+		return nil, ErrAccessDenied
+	}
+
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
-	files := make([]openai.File, 0, len(m.metadata))
-	for _, file := range m.metadata {
-		files = append(files, *file)
+	files := make([]openai.File, 0)
+	for _, rec := range m.entries {
+		if scope.canAccess(rec.ownerID) {
+			files = append(files, *rec.file)
+		}
 	}
 
 	return &openai.FileList{
@@ -108,37 +121,44 @@ func (m *Manager) List(ctx context.Context) (*openai.FileList, error) {
 	}, nil
 }
 
-// Retrieve returns file metadata
-func (m *Manager) Retrieve(ctx context.Context, fileID string) (*openai.File, error) {
+// Retrieve returns metadata for fileID if accessible under scope.
+func (m *Manager) Retrieve(ctx context.Context, scope Scope, fileID string) (*openai.File, error) {
+	if !scope.allowed() {
+		return nil, ErrAccessDenied
+	}
+
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
-	file, exists := m.metadata[fileID]
-	if !exists {
-		return nil, fmt.Errorf("file not found: %s", fileID)
+	rec, exists := m.entries[fileID]
+	if !exists || !scope.canAccess(rec.ownerID) {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, fileID)
 	}
 
-	return file, nil
+	copied := *rec.file
+	return &copied, nil
 }
 
-// Delete removes a file
-func (m *Manager) Delete(ctx context.Context, fileID string) (*openai.FileDeleteResponse, error) {
+// Delete removes fileID if accessible under scope.
+func (m *Manager) Delete(ctx context.Context, scope Scope, fileID string) (*openai.FileDeleteResponse, error) {
+	if !scope.allowed() {
+		return nil, ErrAccessDenied
+	}
+
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
-	if _, exists := m.metadata[fileID]; !exists {
-		return nil, fmt.Errorf("file not found: %s", fileID)
+	rec, exists := m.entries[fileID]
+	if !exists || !scope.canAccess(rec.ownerID) {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, fileID)
 	}
 
-	// Remove file from storage
 	storagePath := filepath.Join(m.storageDir, fileID)
 	if err := os.Remove(storagePath); err != nil {
 		m.logger.Warnw("Failed to delete file from storage", "file_id", fileID, "error", err)
 	}
 
-	// Remove metadata
-	delete(m.metadata, fileID)
-
+	delete(m.entries, fileID)
 	m.logger.Infow("File deleted", "file_id", fileID)
 
 	return &openai.FileDeleteResponse{
@@ -148,13 +168,18 @@ func (m *Manager) Delete(ctx context.Context, fileID string) (*openai.FileDelete
 	}, nil
 }
 
-// GetContent returns file content
-func (m *Manager) GetContent(ctx context.Context, fileID string) ([]byte, error) {
+// GetContent returns the bytes of fileID if accessible under scope.
+func (m *Manager) GetContent(ctx context.Context, scope Scope, fileID string) ([]byte, error) {
+	if !scope.allowed() {
+		return nil, ErrAccessDenied
+	}
+
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
-	if _, exists := m.metadata[fileID]; !exists {
-		return nil, fmt.Errorf("file not found: %s", fileID)
+	rec, exists := m.entries[fileID]
+	if !exists || !scope.canAccess(rec.ownerID) {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, fileID)
 	}
 
 	storagePath := filepath.Join(m.storageDir, fileID)
@@ -166,9 +191,9 @@ func (m *Manager) GetContent(ctx context.Context, fileID string) ([]byte, error)
 	return content, nil
 }
 
-// ComputeChecksum computes SHA-256 checksum of file content
-func (m *Manager) ComputeChecksum(ctx context.Context, fileID string) (string, error) {
-	content, err := m.GetContent(ctx, fileID)
+// ComputeChecksum computes the SHA-256 checksum of fileID if accessible under scope.
+func (m *Manager) ComputeChecksum(ctx context.Context, scope Scope, fileID string) (string, error) {
+	content, err := m.GetContent(ctx, scope, fileID)
 	if err != nil {
 		return "", err
 	}
@@ -176,8 +201,6 @@ func (m *Manager) ComputeChecksum(ctx context.Context, fileID string) (string, e
 	hash := sha256.Sum256(content)
 	return hex.EncodeToString(hash[:]), nil
 }
-
-// Helper functions
 
 func isValidPurpose(purpose string) bool {
 	validPurposes := map[string]bool{
