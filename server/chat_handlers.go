@@ -20,7 +20,7 @@ import (
 
 func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body != nil {
-		defer httpRequest.Body.Close()
+		defer func() { _ = httpRequest.Body.Close() }()
 	}
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxInferenceBodyBytes)
@@ -104,12 +104,18 @@ func (s *ModelProxy) handleStreamingChatCompletions(httpResponse http.ResponseWr
 	if lastError != nil {
 		// Write error as SSE event
 		errorData := fmt.Sprintf(`{"error": {"message": "%s", "type": "server_error"}}`, lastError.Error())
-		fmt.Fprintf(httpResponse, "data: %s\n\n", errorData)
+		if _, err := fmt.Fprintf(httpResponse, "data: %s\n\n", errorData); err != nil {
+			s.logger.Warnw("Failed to write SSE error event", "error", err)
+			return
+		}
 		flusher.Flush()
 	}
 
 	// Send termination signal
-	fmt.Fprintf(httpResponse, "data: [DONE]\n\n")
+	if _, err := fmt.Fprintf(httpResponse, "data: [DONE]\n\n"); err != nil {
+		s.logger.Warnw("Failed to write SSE termination event", "error", err)
+		return
+	}
 	flusher.Flush()
 }
 
@@ -181,7 +187,10 @@ func (s *ModelProxy) generateChatCompletionStream(ctx context.Context, openAiReq
 						continue
 					}
 
-					fmt.Fprintf(httpResponse, "data: %s\n\n", string(responseData))
+					if _, err := fmt.Fprintf(httpResponse, "data: %s\n\n", string(responseData)); err != nil {
+						s.logger.Warnw("Failed to write SSE response chunk", "error", err)
+						return false, err
+					}
 					flusher.Flush()
 
 				case err, ok := <-errorCh:
@@ -191,7 +200,7 @@ func (s *ModelProxy) generateChatCompletionStream(ctx context.Context, openAiReq
 					}
 					if err != nil {
 						if isRateLimitError(err) {
-							s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, 1*time.Minute)
+							s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
 							return false, err
 						}
 						s.logger.Warnw("Failed to generate streaming completion", "error", err)
@@ -234,7 +243,7 @@ func (s *ModelProxy) generateChatCompletion(ctx context.Context, openAiRequest *
 	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, openAiRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", openAiRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
+			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
 		}
 	}
 
@@ -313,7 +322,7 @@ func (s *ModelProxy) generateChatCompletion(ctx context.Context, openAiRequest *
 				}
 
 				if isRateLimitError(err) {
-					s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, 1*time.Minute)
+					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
 					continue
 				}
 				s.logger.Warnw("Failed to generate completion", "error", err, "request", openAiRequest, "response", openAiResponse)
@@ -321,8 +330,9 @@ func (s *ModelProxy) generateChatCompletion(ctx context.Context, openAiRequest *
 			}
 
 			if cacheable {
-				// Caching should be done even if the request has been canceled.
-				err := s.storeResponseInCache(context.Background(), openAiRequest, openAiResponse)
+				// Caching should be done even if the request has been canceled, preserving tenant scope.
+				cacheCtx := auth.WithIdentity(context.Background(), auth.IdentityFromContext(ctx))
+				err := s.storeResponseInCache(cacheCtx, openAiRequest, openAiResponse)
 				if err != nil {
 					s.logger.Warnw("Failed to cache response", "error", err)
 				}
@@ -365,9 +375,9 @@ func (s *ModelProxy) generateChatCompletion(ctx context.Context, openAiRequest *
 }
 
 func (s *ModelProxy) cachedResponse(ctx context.Context, request *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
-	cacheKey, err := generateCacheKey(request)
+	cacheKey, err := generateCacheKey(ctx, request)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build cache key: %v", err)
+		return nil, fmt.Errorf("failed to build cache key: %w", err)
 	}
 	s.logger.Infow("Checking cache", "key", cacheKey)
 
@@ -381,26 +391,38 @@ func (s *ModelProxy) cachedResponse(ctx context.Context, request *openai.ChatCom
 
 	var cachedResponse openai.ChatCompletionResponse
 	if err := json.Unmarshal(data, &cachedResponse); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal cached response: %v", err)
+		return nil, fmt.Errorf("failed to unmarshal cached response: %w", err)
 	}
 	return &cachedResponse, nil
 }
 
 func (s *ModelProxy) storeResponseInCache(ctx context.Context, request *openai.ChatCompletionRequest, response *openai.ChatCompletionResponse) error {
-	cacheKey, err := generateCacheKey(request)
+	cacheKey, err := generateCacheKey(ctx, request)
 	if err != nil {
-		return fmt.Errorf("failed to build cache key: %v", err)
+		return fmt.Errorf("failed to build cache key: %w", err)
 	}
 
 	jsonBytes, err := json.Marshal(response)
 	if err != nil {
-		return fmt.Errorf("failed to marshal response for caching: %v", err)
+		return fmt.Errorf("failed to marshal response for caching: %w", err)
 	}
 
 	return s.stateManager.SaveCache(ctx, cacheKey, jsonBytes, 24*time.Hour)
 }
 
-func generateCacheKey(request *openai.ChatCompletionRequest) (string, error) {
+func cacheTenantPrefix(ctx context.Context) string {
+	id := auth.IdentityFromContext(ctx)
+	switch id.Role() {
+	case auth.RoleVirtualKey:
+		return "vk:" + id.KeyID()
+	case auth.RoleMaster:
+		return "master"
+	default:
+		return "anon"
+	}
+}
+
+func generateCacheKey(ctx context.Context, request *openai.ChatCompletionRequest) (string, error) {
 	hasher := sha256.New()
 	requestBytes, err := json.Marshal(request)
 	if err != nil {
@@ -408,5 +430,5 @@ func generateCacheKey(request *openai.ChatCompletionRequest) (string, error) {
 	}
 	hasher.Write(requestBytes)
 	hash := hex.EncodeToString(hasher.Sum(nil))
-	return fmt.Sprintf("ogem:cache:%s", hash), nil
+	return fmt.Sprintf("ogem:cache:%s:%s", cacheTenantPrefix(ctx), hash), nil
 }

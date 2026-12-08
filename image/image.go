@@ -86,7 +86,7 @@ func (d *Downloader) processDataURL(dataURL string) (*ImageData, error) {
 		}
 		imageData, err = base64.StdEncoding.DecodeString(data)
 		if err != nil {
-			return nil, fmt.Errorf("failed to decode base64 data: %v", err)
+			return nil, fmt.Errorf("failed to decode base64 data: %w", err)
 		}
 	} else {
 		if int64(len(data)) > maxBytes {
@@ -123,14 +123,14 @@ func (d *Downloader) downloadAndCache(ctx context.Context, imageURL string) (*Im
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	resp, err := d.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download image: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("failed to download image: HTTP %d", resp.StatusCode)
@@ -149,7 +149,7 @@ func (d *Downloader) downloadAndCache(ctx context.Context, imageURL string) (*Im
 	limited := io.LimitReader(resp.Body, maxBytes+1)
 	imageData, err := io.ReadAll(limited)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read image data: %v", err)
+		return nil, fmt.Errorf("failed to read image data: %w", err)
 	}
 	if int64(len(imageData)) > maxBytes {
 		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrImageTooLarge, maxBytes)
@@ -167,7 +167,8 @@ func (d *Downloader) downloadAndCache(ctx context.Context, imageURL string) (*Im
 
 	if d.cache != nil {
 		if serialized, err := d.serializeImageData(result); err == nil {
-			d.cache.Set(ctx, cacheKey, serialized, 24*time.Hour)
+			// Best-effort cache population; download already succeeded.
+			_ = d.cache.Set(ctx, cacheKey, serialized, 24*time.Hour)
 		}
 	}
 

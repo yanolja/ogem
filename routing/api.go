@@ -253,7 +253,10 @@ func (h *APIHandler) HandleResetCircuitBreaker(w http.ResponseWriter, r *http.Re
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	if err := json.NewEncoder(w).Encode(response); err != nil {
+		h.logger.Errorw("Failed to encode circuit breaker reset response", "error", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+	}
 }
 
 // RegisterRoutes registers all routing API routes guarded by h.guard.
@@ -277,9 +280,9 @@ type dummyEndpoint struct {
 	region   string
 }
 
-func (d *dummyEndpoint) Provider() string                                                      { return d.provider }
-func (d *dummyEndpoint) Region() string                                                        { return d.region }
-func (d *dummyEndpoint) Ping(ctx context.Context) (time.Duration, error)                       { return 0, nil }
+func (d *dummyEndpoint) Provider() string                                { return d.provider }
+func (d *dummyEndpoint) Region() string                                  { return d.region }
+func (d *dummyEndpoint) Ping(ctx context.Context) (time.Duration, error) { return 0, nil }
 func (d *dummyEndpoint) GenerateChatCompletion(ctx context.Context, req *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 	return nil, nil
 }

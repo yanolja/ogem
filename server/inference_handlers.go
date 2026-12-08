@@ -17,7 +17,7 @@ import (
 
 func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body != nil {
-		defer httpRequest.Body.Close()
+		defer func() { _ = httpRequest.Body.Close() }()
 	}
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxInferenceBodyBytes)
@@ -78,7 +78,7 @@ func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *op
 	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, embeddingRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", embeddingRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
+			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
 		}
 	}
 
@@ -121,7 +121,7 @@ func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *op
 			embeddingResponse, err := endpoint.endpoint.GenerateEmbedding(ctx, embeddingRequest)
 			if err != nil {
 				if isRateLimitError(err) {
-					s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, 1*time.Minute)
+					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
 					continue
 				}
 				s.logger.Warnw("Failed to generate embedding", "error", err, "request", embeddingRequest, "response", embeddingResponse)
@@ -154,7 +154,7 @@ func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *op
 
 func (s *ModelProxy) HandleImages(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body != nil {
-		defer httpRequest.Body.Close()
+		defer func() { _ = httpRequest.Body.Close() }()
 	}
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxInferenceBodyBytes)
@@ -216,7 +216,7 @@ func (s *ModelProxy) generateImage(ctx context.Context, imageRequest *openai.Ima
 	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, *imageRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", *imageRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
+			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
 		}
 	}
 
@@ -259,7 +259,7 @@ func (s *ModelProxy) generateImage(ctx context.Context, imageRequest *openai.Ima
 			imageResponse, err := endpoint.endpoint.GenerateImage(ctx, imageRequest)
 			if err != nil {
 				if isRateLimitError(err) {
-					s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, 1*time.Minute)
+					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
 					continue
 				}
 				s.logger.Warnw("Failed to generate image", "error", err, "request", imageRequest, "response", imageResponse)
@@ -297,9 +297,10 @@ func (s *ModelProxy) HandleAudioTranscriptions(httpResponse http.ResponseWriter,
 		return
 	}
 	httpRequest.Body = http.MaxBytesReader(httpResponse, httpRequest.Body, maxInferenceBodyBytes)
-	defer httpRequest.Body.Close()
+	defer func() { _ = httpRequest.Body.Close() }()
 
 	// Parse multipart form with hard request body cap
+	// #nosec G120 -- request body bounded by http.MaxBytesReader above
 	err := httpRequest.ParseMultipartForm(maxInferenceBodyBytes)
 	if err != nil {
 		s.logger.Warnw("Failed to parse multipart form", "error", err)
@@ -307,7 +308,7 @@ func (s *ModelProxy) HandleAudioTranscriptions(httpResponse http.ResponseWriter,
 		return
 	}
 	if httpRequest.MultipartForm != nil {
-		defer httpRequest.MultipartForm.RemoveAll()
+		defer func() { _ = httpRequest.MultipartForm.RemoveAll() }()
 	}
 
 	// Extract form values
@@ -338,7 +339,7 @@ func (s *ModelProxy) HandleAudioTranscriptions(httpResponse http.ResponseWriter,
 		http.Error(httpResponse, "File required", http.StatusBadRequest)
 		return
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	audioRequest.File = handler.Filename
 
 	// Set default model if not specified
@@ -385,7 +386,7 @@ func (s *ModelProxy) transcribeAudio(ctx context.Context, audioRequest *openai.A
 	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, audioRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", audioRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
+			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
 		}
 	}
 
@@ -428,7 +429,7 @@ func (s *ModelProxy) transcribeAudio(ctx context.Context, audioRequest *openai.A
 			audioResponse, err := endpoint.endpoint.TranscribeAudio(ctx, audioRequest)
 			if err != nil {
 				if isRateLimitError(err) {
-					s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, 1*time.Minute)
+					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
 					continue
 				}
 				s.logger.Warnw("Failed to transcribe audio", "error", err, "request", audioRequest, "response", audioResponse)
@@ -438,7 +439,7 @@ func (s *ModelProxy) transcribeAudio(ctx context.Context, audioRequest *openai.A
 			// Update virtual key usage if using virtual key authentication
 			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 				tokens := int64(100) // Approximate token usage for audio transcription
-				calculatedCost := cost.CalculateChatCost(audioRequest.Model, openai.Usage{PromptTokens: int32(tokens)})
+				calculatedCost := cost.CalculateChatCost(audioRequest.Model, openai.Usage{PromptTokens: clampInt32(tokens)})
 				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
 					s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
 				}
@@ -465,9 +466,10 @@ func (s *ModelProxy) HandleAudioTranslations(httpResponse http.ResponseWriter, h
 		return
 	}
 	httpRequest.Body = http.MaxBytesReader(httpResponse, httpRequest.Body, maxInferenceBodyBytes)
-	defer httpRequest.Body.Close()
+	defer func() { _ = httpRequest.Body.Close() }()
 
 	// Parse multipart form with hard request body cap
+	// #nosec G120 -- request body bounded by http.MaxBytesReader above
 	err := httpRequest.ParseMultipartForm(maxInferenceBodyBytes)
 	if err != nil {
 		s.logger.Warnw("Failed to parse multipart form", "error", err)
@@ -475,7 +477,7 @@ func (s *ModelProxy) HandleAudioTranslations(httpResponse http.ResponseWriter, h
 		return
 	}
 	if httpRequest.MultipartForm != nil {
-		defer httpRequest.MultipartForm.RemoveAll()
+		defer func() { _ = httpRequest.MultipartForm.RemoveAll() }()
 	}
 
 	// Extract form values
@@ -503,7 +505,7 @@ func (s *ModelProxy) HandleAudioTranslations(httpResponse http.ResponseWriter, h
 		http.Error(httpResponse, "File required", http.StatusBadRequest)
 		return
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	audioRequest.File = handler.Filename
 
 	// Set default model if not specified
@@ -550,7 +552,7 @@ func (s *ModelProxy) translateAudio(ctx context.Context, audioRequest *openai.Au
 	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, audioRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", audioRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
+			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
 		}
 	}
 
@@ -593,7 +595,7 @@ func (s *ModelProxy) translateAudio(ctx context.Context, audioRequest *openai.Au
 			audioResponse, err := endpoint.endpoint.TranslateAudio(ctx, audioRequest)
 			if err != nil {
 				if isRateLimitError(err) {
-					s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, 1*time.Minute)
+					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
 					continue
 				}
 				s.logger.Warnw("Failed to translate audio", "error", err, "request", audioRequest, "response", audioResponse)
@@ -603,7 +605,7 @@ func (s *ModelProxy) translateAudio(ctx context.Context, audioRequest *openai.Au
 			// Update virtual key usage if using virtual key authentication
 			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 				tokens := int64(100) // Approximate token usage for audio translation
-				calculatedCost := cost.CalculateChatCost(audioRequest.Model, openai.Usage{PromptTokens: int32(tokens)})
+				calculatedCost := cost.CalculateChatCost(audioRequest.Model, openai.Usage{PromptTokens: clampInt32(tokens)})
 				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
 					s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
 				}
@@ -626,7 +628,7 @@ func (s *ModelProxy) translateAudio(ctx context.Context, audioRequest *openai.Au
 
 func (s *ModelProxy) HandleAudioSpeech(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body != nil {
-		defer httpRequest.Body.Close()
+		defer func() { _ = httpRequest.Body.Close() }()
 	}
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxInferenceBodyBytes)
@@ -672,7 +674,9 @@ func (s *ModelProxy) HandleAudioSpeech(httpResponse http.ResponseWriter, httpReq
 
 	// Return raw audio data
 	httpResponse.Header().Set("Content-Type", "audio/mpeg")
-	httpResponse.Write(speechResponse.Data)
+	if _, err := httpResponse.Write(speechResponse.Data); err != nil {
+		s.logger.Warnw("Failed to write speech response", "error", err)
+	}
 }
 
 func (s *ModelProxy) generateSpeech(ctx context.Context, speechRequest *openai.TextToSpeechRequest, keepRetry bool) (*openai.TextToSpeechResponse, error) {
@@ -686,7 +690,7 @@ func (s *ModelProxy) generateSpeech(ctx context.Context, speechRequest *openai.T
 	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, speechRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", speechRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
+			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
 		}
 	}
 
@@ -729,7 +733,7 @@ func (s *ModelProxy) generateSpeech(ctx context.Context, speechRequest *openai.T
 			speechResponse, err := endpoint.endpoint.GenerateSpeech(ctx, speechRequest)
 			if err != nil {
 				if isRateLimitError(err) {
-					s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, 1*time.Minute)
+					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
 					continue
 				}
 				s.logger.Warnw("Failed to generate speech", "error", err, "request", speechRequest, "response", speechResponse)
@@ -741,7 +745,7 @@ func (s *ModelProxy) generateSpeech(ctx context.Context, speechRequest *openai.T
 				// Estimate token usage based on input text length
 				inputLength := len(speechRequest.Input)
 				tokens := int64(inputLength) // Approximate token usage
-				calculatedCost := cost.CalculateChatCost(speechRequest.Model, openai.Usage{PromptTokens: int32(tokens)})
+				calculatedCost := cost.CalculateChatCost(speechRequest.Model, openai.Usage{PromptTokens: clampInt32(tokens)})
 				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
 					s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
 				}
@@ -764,7 +768,7 @@ func (s *ModelProxy) generateSpeech(ctx context.Context, speechRequest *openai.T
 
 func (s *ModelProxy) HandleModerations(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body != nil {
-		defer httpRequest.Body.Close()
+		defer func() { _ = httpRequest.Body.Close() }()
 	}
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxInferenceBodyBytes)
@@ -826,7 +830,7 @@ func (s *ModelProxy) moderateContent(ctx context.Context, moderationRequest *ope
 	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, *moderationRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", *moderationRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
+			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
 		}
 	}
 
@@ -869,7 +873,7 @@ func (s *ModelProxy) moderateContent(ctx context.Context, moderationRequest *ope
 			moderationResponse, err := endpoint.endpoint.ModerateContent(ctx, moderationRequest)
 			if err != nil {
 				if isRateLimitError(err) {
-					s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, 1*time.Minute)
+					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
 					continue
 				}
 				s.logger.Warnw("Failed to moderate content", "error", err, "request", moderationRequest, "response", moderationResponse)
@@ -884,7 +888,7 @@ func (s *ModelProxy) moderateContent(ctx context.Context, moderationRequest *ope
 					totalInputLength += len(input)
 				}
 				tokens := int64(totalInputLength / 4) // Rough token estimate (4 chars per token)
-				calculatedCost := cost.CalculateChatCost(*moderationRequest.Model, openai.Usage{PromptTokens: int32(tokens)})
+				calculatedCost := cost.CalculateChatCost(*moderationRequest.Model, openai.Usage{PromptTokens: clampInt32(tokens)})
 				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
 					s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
 				}
@@ -907,7 +911,7 @@ func (s *ModelProxy) moderateContent(ctx context.Context, moderationRequest *ope
 
 func (s *ModelProxy) HandleCostEstimate(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body != nil {
-		defer httpRequest.Body.Close()
+		defer func() { _ = httpRequest.Body.Close() }()
 	}
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxEstimateBodyBytes)

@@ -23,25 +23,25 @@ type RoutingStrategy string
 const (
 	// StrategyLatency routes to the endpoint with lowest latency (default)
 	StrategyLatency RoutingStrategy = "latency"
-	
+
 	// StrategyCost routes to the endpoint with lowest cost
 	StrategyCost RoutingStrategy = "cost"
-	
+
 	// StrategyRoundRobin distributes requests evenly across endpoints
 	StrategyRoundRobin RoutingStrategy = "round_robin"
-	
+
 	// StrategyWeightedRoundRobin distributes requests based on endpoint weights
 	StrategyWeightedRoundRobin RoutingStrategy = "weighted_round_robin"
-	
+
 	// StrategyLeastConnections routes to endpoint with fewest active connections
 	StrategyLeastConnections RoutingStrategy = "least_connections"
-	
+
 	// StrategyRandomWeighted randomly selects endpoint based on weights
 	StrategyRandomWeighted RoutingStrategy = "random_weighted"
-	
+
 	// StrategyPerformanceBased routes based on combined performance metrics
 	StrategyPerformanceBased RoutingStrategy = "performance_based"
-	
+
 	// StrategyAdaptive dynamically adapts strategy based on conditions
 	StrategyAdaptive RoutingStrategy = "adaptive"
 )
@@ -50,31 +50,31 @@ const (
 type RoutingConfig struct {
 	// Primary routing strategy
 	Strategy RoutingStrategy `yaml:"strategy"`
-	
+
 	// Fallback strategy if primary fails
 	FallbackStrategy RoutingStrategy `yaml:"fallback_strategy"`
-	
+
 	// Cost weight factor (0.0 to 1.0) for performance-based routing
 	CostWeight float64 `yaml:"cost_weight"`
-	
+
 	// Latency weight factor (0.0 to 1.0) for performance-based routing
 	LatencyWeight float64 `yaml:"latency_weight"`
-	
+
 	// Success rate weight factor (0.0 to 1.0) for performance-based routing
 	SuccessRateWeight float64 `yaml:"success_rate_weight"`
-	
+
 	// Load weight factor (0.0 to 1.0) for performance-based routing
 	LoadWeight float64 `yaml:"load_weight"`
-	
+
 	// Adaptive thresholds
 	AdaptiveConfig *AdaptiveConfig `yaml:"adaptive,omitempty"`
-	
+
 	// Endpoint weights for weighted strategies
 	EndpointWeights map[string]float64 `yaml:"endpoint_weights,omitempty"`
-	
+
 	// Circuit breaker configuration
 	CircuitBreaker *CircuitBreakerConfig `yaml:"circuit_breaker,omitempty"`
-	
+
 	// Enable request routing metrics collection
 	EnableMetrics bool `yaml:"enable_metrics"`
 }
@@ -83,16 +83,16 @@ type RoutingConfig struct {
 type AdaptiveConfig struct {
 	// Switch to cost-based routing when cost difference exceeds threshold
 	CostThreshold float64 `yaml:"cost_threshold"`
-	
+
 	// Switch to latency-based routing when latency difference exceeds threshold (ms)
 	LatencyThreshold time.Duration `yaml:"latency_threshold"`
-	
+
 	// Switch to least-connections when load difference exceeds threshold
 	LoadThreshold float64 `yaml:"load_threshold"`
-	
+
 	// Evaluation interval for strategy adaptation
 	EvaluationInterval time.Duration `yaml:"evaluation_interval"`
-	
+
 	// Minimum samples before switching strategies
 	MinSamples int `yaml:"min_samples"`
 }
@@ -101,10 +101,10 @@ type AdaptiveConfig struct {
 type CircuitBreakerConfig struct {
 	// Failure threshold to open circuit
 	FailureThreshold int `yaml:"failure_threshold"`
-	
+
 	// Success threshold to close circuit
 	SuccessThreshold int `yaml:"success_threshold"`
-	
+
 	// Timeout before attempting to close circuit
 	Timeout time.Duration `yaml:"timeout"`
 }
@@ -112,30 +112,30 @@ type CircuitBreakerConfig struct {
 // EndpointMetrics tracks performance metrics for an endpoint
 type EndpointMetrics struct {
 	// Basic metrics
-	TotalRequests     int64         `json:"total_requests"`
-	SuccessfulRequests int64        `json:"successful_requests"`
-	FailedRequests    int64         `json:"failed_requests"`
-	ActiveConnections int64         `json:"active_connections"`
-	
+	TotalRequests      int64 `json:"total_requests"`
+	SuccessfulRequests int64 `json:"successful_requests"`
+	FailedRequests     int64 `json:"failed_requests"`
+	ActiveConnections  int64 `json:"active_connections"`
+
 	// Performance metrics
-	AverageLatency    time.Duration `json:"average_latency"`
-	AverageCost      float64       `json:"average_cost"`
-	ThroughputRPM    float64       `json:"throughput_rpm"`
-	
+	AverageLatency time.Duration `json:"average_latency"`
+	AverageCost    float64       `json:"average_cost"`
+	ThroughputRPM  float64       `json:"throughput_rpm"`
+
 	// Time-windowed metrics (last 5 minutes)
 	RecentLatency     time.Duration `json:"recent_latency"`
 	RecentSuccessRate float64       `json:"recent_success_rate"`
-	RecentCost       float64       `json:"recent_cost"`
-	
+	RecentCost        float64       `json:"recent_cost"`
+
 	// Circuit breaker state
-	CircuitState      CircuitState  `json:"circuit_state"`
-	LastFailureTime  time.Time     `json:"last_failure_time"`
-	ConsecutiveFailures int         `json:"consecutive_failures"`
-	ConsecutiveSuccesses int        `json:"consecutive_successes"`
-	
+	CircuitState         CircuitState `json:"circuit_state"`
+	LastFailureTime      time.Time    `json:"last_failure_time"`
+	ConsecutiveFailures  int          `json:"consecutive_failures"`
+	ConsecutiveSuccesses int          `json:"consecutive_successes"`
+
 	// Internal tracking
-	lastUpdated      time.Time
-	mutex           sync.RWMutex
+	lastUpdated time.Time
+	mutex       sync.RWMutex
 }
 
 // CircuitState represents circuit breaker state
@@ -154,26 +154,26 @@ type Router struct {
 	roundRobinIndex int
 	adaptiveState   *AdaptiveState
 	// costCalculator removed as cost package has standalone functions
-	monitor         *monitoring.MonitoringManager
-	logger          *zap.SugaredLogger
-	mutex           sync.RWMutex
+	monitor *monitoring.MonitoringManager
+	logger  *zap.SugaredLogger
+	mutex   sync.RWMutex
 }
 
 // AdaptiveState tracks adaptive routing decisions
 type AdaptiveState struct {
-	CurrentStrategy  RoutingStrategy
+	CurrentStrategy RoutingStrategy
 	LastEvaluation  time.Time
 	SampleCount     int
 	StrategyHistory []StrategyChange
-	mutex          sync.RWMutex
+	mutex           sync.RWMutex
 }
 
 // StrategyChange records when and why routing strategy changed
 type StrategyChange struct {
-	Timestamp    time.Time       `json:"timestamp"`
-	FromStrategy RoutingStrategy `json:"from_strategy"`
-	ToStrategy   RoutingStrategy `json:"to_strategy"`
-	Reason       string          `json:"reason"`
+	Timestamp    time.Time              `json:"timestamp"`
+	FromStrategy RoutingStrategy        `json:"from_strategy"`
+	ToStrategy   RoutingStrategy        `json:"to_strategy"`
+	Reason       string                 `json:"reason"`
 	Metrics      map[string]interface{} `json:"metrics"`
 }
 
@@ -422,16 +422,16 @@ func DefaultRoutingConfig() *RoutingConfig {
 		SuccessRateWeight: 0.2,
 		LoadWeight:        0.1,
 		AdaptiveConfig: &AdaptiveConfig{
-			CostThreshold:      0.5,  // $0.50 difference
+			CostThreshold:      0.5, // $0.50 difference
 			LatencyThreshold:   500 * time.Millisecond,
-			LoadThreshold:      0.3,  // 30% load difference
+			LoadThreshold:      0.3, // 30% load difference
 			EvaluationInterval: 2 * time.Minute,
-			MinSamples:        10,
+			MinSamples:         10,
 		},
 		CircuitBreaker: &CircuitBreakerConfig{
 			FailureThreshold: 5,
 			SuccessThreshold: 3,
-			Timeout:         30 * time.Second,
+			Timeout:          30 * time.Second,
 		},
 		EnableMetrics: true,
 	}
@@ -442,7 +442,7 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
-	
+
 	cfg := r.loadConfig()
 
 	// Filter out endpoints with open circuits
@@ -498,7 +498,7 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("routing failed: %v", err)
+		return nil, fmt.Errorf("routing failed: %w", err)
 	}
 
 	// Update metrics
@@ -508,7 +508,7 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 	if cfg.EnableMetrics && r.monitor != nil {
 		r.recordRoutingMetrics(strategy, selectedEndpoint, len(availableEndpoints))
 	}
-	
+
 	return selectedEndpoint, nil
 }
 
@@ -516,7 +516,7 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Duration, cost float64, success bool, errorMsg string) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
-	
+
 	endpointKey := r.getEndpointKey(endpoint)
 	metrics, exists := r.endpointMetrics[endpointKey]
 	if !exists {
@@ -525,22 +525,22 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		}
 		r.endpointMetrics[endpointKey] = metrics
 	}
-	
+
 	metrics.mutex.Lock()
 	defer metrics.mutex.Unlock()
-	
+
 	// Update basic metrics
 	metrics.TotalRequests++
 	metrics.ActiveConnections--
 	if metrics.ActiveConnections < 0 {
 		metrics.ActiveConnections = 0
 	}
-	
+
 	if success {
 		metrics.SuccessfulRequests++
 		metrics.ConsecutiveSuccesses++
 		metrics.ConsecutiveFailures = 0
-		
+
 		// Update circuit breaker state
 		if r.config.CircuitBreaker != nil &&
 			metrics.CircuitState == CircuitHalfOpen &&
@@ -562,7 +562,7 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 			r.logger.Warnw("Circuit breaker opened", "endpoint", endpointKey, "failures", metrics.ConsecutiveFailures)
 		}
 	}
-	
+
 	// Update performance metrics
 	if metrics.TotalRequests == 1 {
 		metrics.AverageLatency = latency
@@ -573,7 +573,7 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		metrics.AverageLatency = time.Duration(float64(metrics.AverageLatency)*(1-alpha) + float64(latency)*alpha)
 		metrics.AverageCost = metrics.AverageCost*(1-alpha) + cost*alpha
 	}
-	
+
 	// Update recent metrics (5-minute window)
 	now := time.Now()
 	if now.Sub(metrics.lastUpdated) > 5*time.Minute {
@@ -587,16 +587,16 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		windowAlpha := 0.2
 		metrics.RecentLatency = time.Duration(float64(metrics.RecentLatency)*(1-windowAlpha) + float64(latency)*windowAlpha)
 		metrics.RecentCost = metrics.RecentCost*(1-windowAlpha) + cost*windowAlpha
-		
+
 		recentSuccessRate := 1.0
 		if !success {
 			recentSuccessRate = 0.0
 		}
 		metrics.RecentSuccessRate = metrics.RecentSuccessRate*(1-windowAlpha) + recentSuccessRate*windowAlpha
 	}
-	
+
 	metrics.lastUpdated = now
-	
+
 	// Update throughput (requests per minute)
 	if metrics.TotalRequests > 1 {
 		minutes := now.Sub(metrics.lastUpdated).Minutes()
@@ -611,11 +611,11 @@ func (r *Router) routeByLatency(endpoints []*EndpointStatus) (*EndpointStatus, e
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
-	
+
 	sort.Slice(endpoints, func(i, j int) bool {
 		return endpoints[i].Latency < endpoints[j].Latency
 	})
-	
+
 	return endpoints[0], nil
 }
 
@@ -624,14 +624,14 @@ func (r *Router) routeByCost(endpoints []*EndpointStatus, request *openai.ChatCo
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
-	
+
 	type endpointCost struct {
 		endpoint *EndpointStatus
 		cost     float64
 	}
-	
+
 	var endpointCosts []endpointCost
-	
+
 	for _, endpoint := range endpoints {
 		// Estimate cost for this endpoint
 		estimatedCost, err := r.estimateRequestCost(endpoint, request)
@@ -650,18 +650,18 @@ func (r *Router) routeByCost(endpoints []*EndpointStatus, request *openai.ChatCo
 				estimatedCost = 0.001 // Default fallback cost
 			}
 		}
-		
+
 		endpointCosts = append(endpointCosts, endpointCost{
 			endpoint: endpoint,
 			cost:     estimatedCost,
 		})
 	}
-	
+
 	// Sort by cost (ascending)
 	sort.Slice(endpointCosts, func(i, j int) bool {
 		return endpointCosts[i].cost < endpointCosts[j].cost
 	})
-	
+
 	return endpointCosts[0].endpoint, nil
 }
 
@@ -670,10 +670,10 @@ func (r *Router) routeRoundRobin(endpoints []*EndpointStatus) (*EndpointStatus, 
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
-	
+
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
-	
+
 	r.roundRobinIndex = (r.roundRobinIndex + 1) % len(endpoints)
 	return endpoints[r.roundRobinIndex], nil
 }
@@ -723,13 +723,13 @@ func (r *Router) routeLeastConnections(endpoints []*EndpointStatus) (*EndpointSt
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
-	
+
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
-	
+
 	minConnections := int64(math.MaxInt64)
 	var selectedEndpoint *EndpointStatus
-	
+
 	for _, endpoint := range endpoints {
 		endpointKey := r.getEndpointKey(endpoint)
 		metrics, exists := r.endpointMetrics[endpointKey]
@@ -739,17 +739,17 @@ func (r *Router) routeLeastConnections(endpoints []*EndpointStatus) (*EndpointSt
 			connections = metrics.ActiveConnections
 			metrics.mutex.RUnlock()
 		}
-		
+
 		if connections < minConnections {
 			minConnections = connections
 			selectedEndpoint = endpoint
 		}
 	}
-	
+
 	if selectedEndpoint == nil {
 		return endpoints[0], nil
 	}
-	
+
 	return selectedEndpoint, nil
 }
 
@@ -758,32 +758,32 @@ func (r *Router) routeRandomWeighted(endpoints []*EndpointStatus) (*EndpointStat
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
-	
+
 	// Calculate weights based on performance metrics
 	var totalWeight float64
 	weights := make([]float64, len(endpoints))
-	
+
 	for i, endpoint := range endpoints {
 		weight := r.calculateDynamicWeight(endpoint)
 		weights[i] = weight
 		totalWeight += weight
 	}
-	
+
 	if totalWeight == 0 {
 		return endpoints[0], nil
 	}
-	
+
 	// Random selection based on weights
 	target := totalWeight * (float64(time.Now().UnixNano()%1000000) / 1000000.0)
 	var currentWeight float64
-	
+
 	for i, weight := range weights {
 		currentWeight += weight
 		if currentWeight >= target {
 			return endpoints[i], nil
 		}
 	}
-	
+
 	return endpoints[len(endpoints)-1], nil
 }
 
@@ -881,7 +881,7 @@ func (r *Router) filterAvailableEndpointsWithConfig(endpoints []*EndpointStatus,
 func (r *Router) incrementActiveConnections(endpoint *EndpointStatus) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
-	
+
 	endpointKey := r.getEndpointKey(endpoint)
 	metrics, exists := r.endpointMetrics[endpointKey]
 	if !exists {
@@ -890,7 +890,7 @@ func (r *Router) incrementActiveConnections(endpoint *EndpointStatus) {
 		}
 		r.endpointMetrics[endpointKey] = metrics
 	}
-	
+
 	metrics.mutex.Lock()
 	metrics.ActiveConnections++
 	metrics.mutex.Unlock()
@@ -898,33 +898,33 @@ func (r *Router) incrementActiveConnections(endpoint *EndpointStatus) {
 
 func (r *Router) calculateDynamicWeight(endpoint *EndpointStatus) float64 {
 	endpointKey := r.getEndpointKey(endpoint)
-	
+
 	r.mutex.RLock()
 	metrics, exists := r.endpointMetrics[endpointKey]
 	r.mutex.RUnlock()
-	
+
 	if !exists {
 		return 1.0 // Default weight for new endpoints
 	}
-	
+
 	metrics.mutex.RLock()
 	defer metrics.mutex.RUnlock()
-	
+
 	// Base weight on success rate and inverse of latency
 	successRate := metrics.RecentSuccessRate
 	if metrics.TotalRequests > 0 {
 		successRate = float64(metrics.SuccessfulRequests) / float64(metrics.TotalRequests)
 	}
-	
+
 	latencyMs := float64(metrics.RecentLatency.Milliseconds())
 	if latencyMs == 0 {
 		latencyMs = 1 // Avoid division by zero
 	}
-	
+
 	// Weight = success_rate * (1 / latency_factor)
 	latencyFactor := math.Log(latencyMs + 1) // Logarithmic scaling
 	weight := successRate * (1.0 / latencyFactor)
-	
+
 	return math.Max(weight, 0.01) // Minimum weight
 }
 
@@ -1004,19 +1004,19 @@ func (r *Router) estimateRequestCost(endpoint *EndpointStatus, request *openai.C
 			}
 		}
 	}
-	
-	// Estimate output tokens based on max_tokens or default
+
+	// Estimate output tokens based on max_completion_tokens or default
 	outputTokens := 100 // Default estimation
-	if request.MaxTokens != nil {
-		outputTokens = int(*request.MaxTokens)
+	if request.MaxCompletionTokens != nil {
+		outputTokens = int(*request.MaxCompletionTokens)
 	}
-	
+
 	usage := openai.Usage{
 		PromptTokens:     int32(inputTokens),
 		CompletionTokens: int32(outputTokens),
 		TotalTokens:      int32(inputTokens + outputTokens),
 	}
-	
+
 	return cost.CalculateChatCost(request.Model, usage), nil
 }
 
@@ -1127,14 +1127,14 @@ func (r *Router) recordRoutingMetrics(strategy RoutingStrategy, endpoint *Endpoi
 	if r.monitor == nil {
 		return
 	}
-	
+
 	labels := map[string]string{
 		"strategy":        string(strategy),
 		"provider":        endpoint.Endpoint.Provider(),
 		"region":          endpoint.Endpoint.Region(),
 		"total_endpoints": fmt.Sprintf("%d", totalEndpoints),
 	}
-	
+
 	metric := &monitoring.Metric{
 		Name:      "routing_decisions_total",
 		Type:      monitoring.MetricTypeCounter,
@@ -1142,7 +1142,7 @@ func (r *Router) recordRoutingMetrics(strategy RoutingStrategy, endpoint *Endpoi
 		Labels:    labels,
 		Timestamp: time.Now(),
 	}
-	
+
 	if err := r.monitor.RecordMetric(metric); err != nil {
 		r.logger.Warnw("Failed to record routing metrics", "error", err)
 	}
@@ -1152,31 +1152,31 @@ func (r *Router) recordRoutingMetrics(strategy RoutingStrategy, endpoint *Endpoi
 func (r *Router) GetEndpointMetrics(endpoint *EndpointStatus) *EndpointMetrics {
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
-	
+
 	endpointKey := r.getEndpointKey(endpoint)
 	if metrics, exists := r.endpointMetrics[endpointKey]; exists {
 		// Return a copy to avoid race conditions
 		metrics.mutex.RLock()
 		defer metrics.mutex.RUnlock()
-		
+
 		return &EndpointMetrics{
 			TotalRequests:        metrics.TotalRequests,
 			SuccessfulRequests:   metrics.SuccessfulRequests,
 			FailedRequests:       metrics.FailedRequests,
 			ActiveConnections:    metrics.ActiveConnections,
 			AverageLatency:       metrics.AverageLatency,
-			AverageCost:         metrics.AverageCost,
-			ThroughputRPM:       metrics.ThroughputRPM,
-			RecentLatency:       metrics.RecentLatency,
-			RecentSuccessRate:   metrics.RecentSuccessRate,
-			RecentCost:         metrics.RecentCost,
-			CircuitState:        metrics.CircuitState,
-			LastFailureTime:     metrics.LastFailureTime,
-			ConsecutiveFailures: metrics.ConsecutiveFailures,
+			AverageCost:          metrics.AverageCost,
+			ThroughputRPM:        metrics.ThroughputRPM,
+			RecentLatency:        metrics.RecentLatency,
+			RecentSuccessRate:    metrics.RecentSuccessRate,
+			RecentCost:           metrics.RecentCost,
+			CircuitState:         metrics.CircuitState,
+			LastFailureTime:      metrics.LastFailureTime,
+			ConsecutiveFailures:  metrics.ConsecutiveFailures,
 			ConsecutiveSuccesses: metrics.ConsecutiveSuccesses,
 		}
 	}
-	
+
 	return nil
 }
 

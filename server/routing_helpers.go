@@ -145,11 +145,24 @@ func (s *ModelProxy) updateEndpointStatus(provider string, region string, latenc
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	s.endpointStatus.Update(provider, region, func(regionStatus *ogem.RegionStatus) error {
+	if err := s.endpointStatus.Update(provider, region, func(regionStatus *ogem.RegionStatus) error {
 		regionStatus.Latency = latency
 		regionStatus.LastChecked = time.Now()
 		return nil
-	})
+	}); err != nil {
+		s.logger.Warnw("Failed to update endpoint status", "provider", provider, "region", region, "error", err)
+	}
+}
+
+func (s *ModelProxy) disableRateLimitedEndpoint(ctx context.Context, endpoint *endpointStatus, modelOrAlias string) {
+	if err := s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, 1*time.Minute); err != nil {
+		s.logger.Warnw("Failed to disable rate-limited endpoint",
+			"error", err,
+			"provider", endpoint.endpoint.Provider(),
+			"region", endpoint.endpoint.Region(),
+			"model", modelOrAlias,
+		)
+	}
 }
 
 func requestInterval(modelStatus *ogem.SupportedModel) time.Duration {

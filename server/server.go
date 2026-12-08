@@ -89,6 +89,10 @@ type ModelProxy struct {
 
 	// File manager for uploads and fine-tuning support
 	fileManager *files.Manager
+
+	// Fine-tuning job ownership store for tenant isolation
+	jobOwners     *jobOwnerStore
+	jobOwnersOnce sync.Once
 }
 
 func newEndpoint(provider string, region string, config *config.Config) (provider.AiEndpoint, error) {
@@ -157,17 +161,17 @@ func newCustomEndpoint(providerName string, protocol string, baseUrl string, api
 func NewProxyServer(stateManager state.Manager, cleanup func(), config *config.Config, authManager auth.Manager, logger *zap.SugaredLogger) (*ModelProxy, error) {
 	retryInterval, err := time.ParseDuration(config.RetryInterval)
 	if err != nil {
-		return nil, fmt.Errorf("invalid retry interval: %v", err)
+		return nil, fmt.Errorf("invalid retry interval: %w", err)
 	}
 
 	pingInterval, err := time.ParseDuration(config.PingInterval)
 	if err != nil {
-		return nil, fmt.Errorf("invalid ping interval: %v", err)
+		return nil, fmt.Errorf("invalid ping interval: %w", err)
 	}
 
 	endpointStatus, err := copy.Deep(config.Providers)
 	if err != nil {
-		return nil, fmt.Errorf("failed to deep copy provider status: %v", err)
+		return nil, fmt.Errorf("failed to deep copy provider status: %w", err)
 	}
 
 	imageCache := image.NewStateCacheManager(stateManager)
@@ -255,7 +259,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), config *config.C
 	// Initialize file manager for fine-tuning support
 	fileManager, err := files.NewManager(config.FileStorageDir, logger)
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize file manager: %v", err)
+		return nil, fmt.Errorf("failed to initialize file manager: %w", err)
 	}
 
 	return &ModelProxy{
@@ -274,6 +278,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), config *config.C
 		router:          router,
 		monitor:         monitor,
 		fileManager:     fileManager,
+		jobOwners:       newJobOwnerStore(),
 	}, nil
 }
 

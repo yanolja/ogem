@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 
@@ -60,18 +61,35 @@ func handleError(w http.ResponseWriter, err error) {
 		return
 	}
 
-	switch err.(type) {
-	case BadRequestError:
+	var badReqErr BadRequestError
+	var unavailableErr UnavailableError
+	var rateLimitErr RateLimitError
+	var timeoutErr RequestTimeoutError
+	var internalErr InternalServerError
+
+	switch {
+	case errors.As(err, &badReqErr):
 		http.Error(w, "Invalid request", http.StatusBadRequest)
-	case UnavailableError:
+	case errors.As(err, &unavailableErr):
 		http.Error(w, "No available endpoints", http.StatusServiceUnavailable)
-	case RateLimitError:
+	case errors.As(err, &rateLimitErr):
 		http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
-	case RequestTimeoutError:
+	case errors.As(err, &timeoutErr):
 		http.Error(w, "Request timed out", http.StatusRequestTimeout)
-	case InternalServerError:
+	case errors.As(err, &internalErr):
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 	default:
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 	}
+}
+
+// clampInt32 saturates n into the signed 32-bit integer range without overflow.
+func clampInt32(n int64) int32 {
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if n < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(n)
 }

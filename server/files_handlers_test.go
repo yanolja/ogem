@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,6 +22,7 @@ import (
 	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/files"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/state"
 )
 
@@ -40,11 +45,11 @@ func setupTestServer(t *testing.T) *ModelProxy {
 	require.NoError(t, err)
 
 	server := &ModelProxy{
-		config:      cfg,
-		logger:      logger,
+		config:       cfg,
+		logger:       logger,
 		stateManager: stateManager,
-		cleanup:     cleanup,
-		fileManager: fileManager,
+		cleanup:      cleanup,
+		fileManager:  fileManager,
 	}
 
 	return server
@@ -60,10 +65,11 @@ func TestHandleFilesUpload(t *testing.T) {
 
 		part, err := writer.CreateFormFile("file", "test.jsonl")
 		require.NoError(t, err)
-		part.Write([]byte("test content"))
+		_, err = part.Write([]byte("test content"))
+		require.NoError(t, err)
 
-		writer.WriteField("purpose", "fine-tune")
-		writer.Close()
+		require.NoError(t, writer.WriteField("purpose", "fine-tune"))
+		require.NoError(t, writer.Close())
 
 		req := httptest.NewRequest(http.MethodPost, "/v1/files", body)
 		req.Header.Set("Content-Type", writer.FormDataContentType())
@@ -87,8 +93,9 @@ func TestHandleFilesUpload(t *testing.T) {
 
 		part, err := writer.CreateFormFile("file", "test.txt")
 		require.NoError(t, err)
-		part.Write([]byte("test"))
-		writer.Close()
+		_, err = part.Write([]byte("test"))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
 
 		req := httptest.NewRequest(http.MethodPost, "/v1/files", body)
 		req.Header.Set("Content-Type", writer.FormDataContentType())
@@ -107,8 +114,8 @@ func TestHandleFilesUpload(t *testing.T) {
 	t.Run("fails on missing file", func(t *testing.T) {
 		body := &bytes.Buffer{}
 		writer := multipart.NewWriter(body)
-		writer.WriteField("purpose", "fine-tune")
-		writer.Close()
+		require.NoError(t, writer.WriteField("purpose", "fine-tune"))
+		require.NoError(t, writer.Close())
 
 		req := httptest.NewRequest(http.MethodPost, "/v1/files", body)
 		req.Header.Set("Content-Type", writer.FormDataContentType())
@@ -125,10 +132,11 @@ func TestHandleFilesUpload(t *testing.T) {
 
 		part, err := writer.CreateFormFile("file", "test.txt")
 		require.NoError(t, err)
-		part.Write([]byte("test"))
+		_, err = part.Write([]byte("test"))
+		require.NoError(t, err)
 
-		writer.WriteField("purpose", "invalid-purpose")
-		writer.Close()
+		require.NoError(t, writer.WriteField("purpose", "invalid-purpose"))
+		require.NoError(t, writer.Close())
 
 		req := httptest.NewRequest(http.MethodPost, "/v1/files", body)
 		req.Header.Set("Content-Type", writer.FormDataContentType())
@@ -296,6 +304,8 @@ func TestHandleFilesContent(t *testing.T) {
 
 		assert.Equal(t, http.StatusOK, w.Code)
 		assert.Equal(t, "application/octet-stream", w.Header().Get("Content-Type"))
+		assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"))
+		assert.Equal(t, "attachment", w.Header().Get("Content-Disposition"))
 		assert.Equal(t, expectedContent, w.Body.String())
 	})
 
@@ -475,4 +485,360 @@ func TestFilesHandlers_CrossTenantIsolation(t *testing.T) {
 	authGate.Middleware(proxy.HandleFilesContent)(masterW, masterReq)
 	assert.Equal(t, http.StatusOK, masterW.Code)
 	assert.Equal(t, "tenant-a-secret", masterW.Body.String())
+}
+
+type mockFineTuningEndpoint struct {
+	mu          sync.Mutex
+	nextID      int
+	jobs        map[string]*openai.FineTuningJob
+	getCalls    map[string]int
+	cancelCalls map[string]int
+}
+
+func newMockFineTuningEndpoint() *mockFineTuningEndpoint {
+	return &mockFineTuningEndpoint{
+		jobs:        make(map[string]*openai.FineTuningJob),
+		getCalls:    make(map[string]int),
+		cancelCalls: make(map[string]int),
+	}
+}
+
+func (m *mockFineTuningEndpoint) Provider() string { return "openai" }
+func (m *mockFineTuningEndpoint) Region() string   { return "openai" }
+func (m *mockFineTuningEndpoint) Ping(ctx context.Context) (time.Duration, error) {
+	return time.Millisecond, nil
+}
+func (m *mockFineTuningEndpoint) Shutdown() error { return nil }
+func (m *mockFineTuningEndpoint) GenerateChatCompletion(ctx context.Context, req *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+	return nil, nil
+}
+func (m *mockFineTuningEndpoint) GenerateChatCompletionStream(ctx context.Context, req *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
+	return nil, nil
+}
+func (m *mockFineTuningEndpoint) GenerateEmbedding(ctx context.Context, req *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
+	return nil, nil
+}
+func (m *mockFineTuningEndpoint) GenerateImage(ctx context.Context, req *openai.ImageGenerationRequest) (*openai.ImageGenerationResponse, error) {
+	return nil, nil
+}
+func (m *mockFineTuningEndpoint) TranscribeAudio(ctx context.Context, req *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {
+	return nil, nil
+}
+func (m *mockFineTuningEndpoint) TranslateAudio(ctx context.Context, req *openai.AudioTranslationRequest) (*openai.AudioTranslationResponse, error) {
+	return nil, nil
+}
+func (m *mockFineTuningEndpoint) GenerateSpeech(ctx context.Context, req *openai.TextToSpeechRequest) (*openai.TextToSpeechResponse, error) {
+	return nil, nil
+}
+func (m *mockFineTuningEndpoint) ModerateContent(ctx context.Context, req *openai.ModerationRequest) (*openai.ModerationResponse, error) {
+	return nil, nil
+}
+
+func (m *mockFineTuningEndpoint) CreateFineTuningJob(ctx context.Context, req *openai.FineTuningJobRequest) (*openai.FineTuningJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextID++
+	job := &openai.FineTuningJob{
+		ID:           fmt.Sprintf("ftjob-%d", m.nextID),
+		Object:       "fine_tuning.job",
+		Model:        req.Model,
+		TrainingFile: req.TrainingFile,
+		Status:       "running",
+	}
+	m.jobs[job.ID] = job
+	copied := *job
+	return &copied, nil
+}
+
+func (m *mockFineTuningEndpoint) GetFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.getCalls[jobID]++
+	job, ok := m.jobs[jobID]
+	if !ok {
+		return nil, fmt.Errorf("job not found: %s", jobID)
+	}
+	copied := *job
+	return &copied, nil
+}
+
+func (m *mockFineTuningEndpoint) ListFineTuningJobs(ctx context.Context, after *string, limit *int32) (*openai.FineTuningJobList, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := make([]string, 0, len(m.jobs))
+	for id := range m.jobs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	data := make([]openai.FineTuningJob, 0, len(ids))
+	for _, id := range ids {
+		data = append(data, *m.jobs[id])
+	}
+	return &openai.FineTuningJobList{
+		Object: "list",
+		Data:   data,
+	}, nil
+}
+
+func (m *mockFineTuningEndpoint) CancelFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cancelCalls[jobID]++
+	job, ok := m.jobs[jobID]
+	if !ok {
+		return nil, fmt.Errorf("job not found: %s", jobID)
+	}
+	job.Status = "cancelled"
+	copied := *job
+	return &copied, nil
+}
+
+func TestFineTuningJobs_CrossTenantIsolation(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	tmpDir := t.TempDir()
+
+	vkm := auth.NewMemoryManager()
+	keyA, err := vkm.CreateKey(context.Background(), &auth.KeyRequest{Name: "tenant-a"})
+	require.NoError(t, err)
+	keyB, err := vkm.CreateKey(context.Background(), &auth.KeyRequest{Name: "tenant-b"})
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		FileStorageDir:    tmpDir,
+		RetryInterval:     "1m",
+		PingInterval:      "1h",
+		OgemApiKey:        "master-api-key",
+		EnableVirtualKeys: true,
+	}
+	stateManager, cleanup := state.NewMemoryManager(1000)
+	defer cleanup()
+	fileManager, err := files.NewManager(tmpDir, logger)
+	require.NoError(t, err)
+
+	mockEP := newMockFineTuningEndpoint()
+	// Pre-seed an upstream job that was not created by any virtual key.
+	mockEP.jobs["ftjob-upstream-orphan"] = &openai.FineTuningJob{
+		ID:     "ftjob-upstream-orphan",
+		Object: "fine_tuning.job",
+		Model:  "gpt-4o-mini",
+		Status: "running",
+	}
+
+	authGate := auth.NewGate(auth.GateConfig{
+		APIKey:            auth.NewSecret(cfg.OgemApiKey),
+		VirtualKeys:       vkm,
+		EnableVirtualKeys: true,
+	})
+	// Intentionally omit jobOwners to verify safe lazy initialization.
+	proxy := &ModelProxy{
+		endpoints:    []provider.AiEndpoint{mockEP},
+		config:       cfg,
+		logger:       logger,
+		stateManager: stateManager,
+		cleanup:      cleanup,
+		fileManager:  fileManager,
+		authManager:  vkm,
+		authGate:     authGate,
+	}
+
+	uploadFileAs := func(bearer, filename string) openai.File {
+		body := &bytes.Buffer{}
+		writer := multipart.NewWriter(body)
+		part, err := writer.CreateFormFile("file", filename)
+		require.NoError(t, err)
+		_, err = part.Write([]byte(`{"messages":[]}`))
+		require.NoError(t, err)
+		require.NoError(t, writer.WriteField("purpose", "fine-tune"))
+		require.NoError(t, writer.Close())
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/files", body)
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		w := httptest.NewRecorder()
+		authGate.Middleware(proxy.HandleFilesUpload)(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+
+		var out openai.File
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&out))
+		return out
+	}
+
+	createJobAs := func(bearer string, payload openai.FineTuningJobRequest) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(payload)
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		w := httptest.NewRecorder()
+		authGate.Middleware(proxy.HandleFineTuningJobCreate)(w, req)
+		return w
+	}
+
+	fileA := uploadFileAs(keyA.Key, "train-a.jsonl")
+	fileB := uploadFileAs(keyB.Key, "train-b.jsonl")
+
+	// Tenant A creates jobA
+	wCreateA := createJobAs(keyA.Key, openai.FineTuningJobRequest{
+		Model:        "gpt-4o-mini",
+		TrainingFile: fileA.ID,
+	})
+	require.Equal(t, http.StatusOK, wCreateA.Code)
+	var jobA openai.FineTuningJob
+	require.NoError(t, json.NewDecoder(wCreateA.Body).Decode(&jobA))
+	require.NotEmpty(t, jobA.ID)
+
+	// Tenant B creates jobB
+	wCreateB := createJobAs(keyB.Key, openai.FineTuningJobRequest{
+		Model:        "gpt-4o-mini",
+		TrainingFile: fileB.ID,
+	})
+	require.Equal(t, http.StatusOK, wCreateB.Code)
+	var jobB openai.FineTuningJob
+	require.NoError(t, json.NewDecoder(wCreateB.Body).Decode(&jobB))
+	require.NotEmpty(t, jobB.ID)
+
+	// Tenant B cannot create a job referencing Tenant A's training or validation file
+	wCrossTrain := createJobAs(keyB.Key, openai.FineTuningJobRequest{
+		Model:        "gpt-4o-mini",
+		TrainingFile: fileA.ID,
+	})
+	assert.Equal(t, http.StatusBadRequest, wCrossTrain.Code)
+
+	wCrossVal := createJobAs(keyB.Key, openai.FineTuningJobRequest{
+		Model:          "gpt-4o-mini",
+		TrainingFile:   fileB.ID,
+		ValidationFile: &fileA.ID,
+	})
+	assert.Equal(t, http.StatusBadRequest, wCrossVal.Code)
+
+	// Tenant B cannot GET Tenant A's job (404) and upstream must never be queried
+	getCrossReq := httptest.NewRequest(http.MethodGet, "/v1/fine_tuning/jobs/"+jobA.ID, nil)
+	getCrossReq.Header.Set("Authorization", "Bearer "+keyB.Key)
+	getCrossW := httptest.NewRecorder()
+	authGate.Middleware(proxy.HandleFineTuningJobGet)(getCrossW, getCrossReq)
+	assert.Equal(t, http.StatusNotFound, getCrossW.Code)
+	assert.Zero(t, mockEP.getCalls[jobA.ID], "upstream GetFineTuningJob must not be invoked for unauthorized tenant")
+
+	// Tenant B cannot CANCEL Tenant A's job (404) and upstream must never be called
+	cancelCrossReq := httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs/"+jobA.ID+"/cancel", nil)
+	cancelCrossReq.Header.Set("Authorization", "Bearer "+keyB.Key)
+	cancelCrossW := httptest.NewRecorder()
+	authGate.Middleware(proxy.HandleFineTuningJobCancel)(cancelCrossW, cancelCrossReq)
+	assert.Equal(t, http.StatusNotFound, cancelCrossW.Code)
+	assert.Zero(t, mockEP.cancelCalls[jobA.ID], "upstream CancelFineTuningJob must not be invoked for unauthorized tenant")
+
+	// Tenant B listing only sees jobB (excludes jobA and unowned orphan job)
+	listBReq := httptest.NewRequest(http.MethodGet, "/v1/fine_tuning/jobs", nil)
+	listBReq.Header.Set("Authorization", "Bearer "+keyB.Key)
+	listBW := httptest.NewRecorder()
+	authGate.Middleware(proxy.HandleFineTuningJobList)(listBW, listBReq)
+	require.Equal(t, http.StatusOK, listBW.Code)
+	var listBResp openai.FineTuningJobList
+	require.NoError(t, json.NewDecoder(listBW.Body).Decode(&listBResp))
+	require.Len(t, listBResp.Data, 1)
+	assert.Equal(t, jobB.ID, listBResp.Data[0].ID)
+
+	// Tenant A listing only sees jobA
+	listAReq := httptest.NewRequest(http.MethodGet, "/v1/fine_tuning/jobs", nil)
+	listAReq.Header.Set("Authorization", "Bearer "+keyA.Key)
+	listAW := httptest.NewRecorder()
+	authGate.Middleware(proxy.HandleFineTuningJobList)(listAW, listAReq)
+	require.Equal(t, http.StatusOK, listAW.Code)
+	var listAResp openai.FineTuningJobList
+	require.NoError(t, json.NewDecoder(listAW.Body).Decode(&listAResp))
+	require.Len(t, listAResp.Data, 1)
+	assert.Equal(t, jobA.ID, listAResp.Data[0].ID)
+
+	// Tenant A can GET its own job
+	getAReq := httptest.NewRequest(http.MethodGet, "/v1/fine_tuning/jobs/"+jobA.ID, nil)
+	getAReq.Header.Set("Authorization", "Bearer "+keyA.Key)
+	getAW := httptest.NewRecorder()
+	authGate.Middleware(proxy.HandleFineTuningJobGet)(getAW, getAReq)
+	require.Equal(t, http.StatusOK, getAW.Code)
+	var fetchedA openai.FineTuningJob
+	require.NoError(t, json.NewDecoder(getAW.Body).Decode(&fetchedA))
+	assert.Equal(t, jobA.ID, fetchedA.ID)
+
+	// Master can GET Tenant A's job and LIST all jobs including orphan
+	masterGetReq := httptest.NewRequest(http.MethodGet, "/v1/fine_tuning/jobs/"+jobA.ID, nil)
+	masterGetReq.Header.Set("Authorization", "Bearer "+cfg.OgemApiKey)
+	masterGetW := httptest.NewRecorder()
+	authGate.Middleware(proxy.HandleFineTuningJobGet)(masterGetW, masterGetReq)
+	assert.Equal(t, http.StatusOK, masterGetW.Code)
+
+	masterListReq := httptest.NewRequest(http.MethodGet, "/v1/fine_tuning/jobs", nil)
+	masterListReq.Header.Set("Authorization", "Bearer "+cfg.OgemApiKey)
+	masterListW := httptest.NewRecorder()
+	authGate.Middleware(proxy.HandleFineTuningJobList)(masterListW, masterListReq)
+	require.Equal(t, http.StatusOK, masterListW.Code)
+	var masterListResp openai.FineTuningJobList
+	require.NoError(t, json.NewDecoder(masterListW.Body).Decode(&masterListResp))
+	assert.Len(t, masterListResp.Data, 3)
+
+	// Unauthenticated direct handler calls fail closed with 403 when auth is enabled
+	for _, tc := range []struct {
+		name    string
+		method  string
+		path    string
+		body    string
+		handler http.HandlerFunc
+	}{
+		{"create", http.MethodPost, "/v1/fine_tuning/jobs", `{"model":"gpt-4o-mini","training_file":"f"}`, proxy.HandleFineTuningJobCreate},
+		{"get", http.MethodGet, "/v1/fine_tuning/jobs/" + jobA.ID, "", proxy.HandleFineTuningJobGet},
+		{"list", http.MethodGet, "/v1/fine_tuning/jobs", "", proxy.HandleFineTuningJobList},
+		{"cancel", http.MethodPost, "/v1/fine_tuning/jobs/" + jobA.ID + "/cancel", "", proxy.HandleFineTuningJobCancel},
+	} {
+		var rBody *strings.Reader
+		if tc.body != "" {
+			rBody = strings.NewReader(tc.body)
+		} else {
+			rBody = strings.NewReader("")
+		}
+		req := httptest.NewRequest(tc.method, tc.path, rBody)
+		w := httptest.NewRecorder()
+		tc.handler(w, req)
+		assert.Equal(t, http.StatusForbidden, w.Code, "unauthenticated %s must fail closed with 403", tc.name)
+	}
+
+	// Tenant A can cancel its own job
+	cancelAReq := httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs/"+jobA.ID+"/cancel", nil)
+	cancelAReq.Header.Set("Authorization", "Bearer "+keyA.Key)
+	cancelAW := httptest.NewRecorder()
+	authGate.Middleware(proxy.HandleFineTuningJobCancel)(cancelAW, cancelAReq)
+	require.Equal(t, http.StatusOK, cancelAW.Code)
+	var canceledA openai.FineTuningJob
+	require.NoError(t, json.NewDecoder(cancelAW.Body).Decode(&canceledA))
+	assert.Equal(t, "cancelled", canceledA.Status)
+
+	// Master can cancel Tenant B's job
+	cancelMasterReq := httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs/"+jobB.ID+"/cancel", nil)
+	cancelMasterReq.Header.Set("Authorization", "Bearer "+cfg.OgemApiKey)
+	cancelMasterW := httptest.NewRecorder()
+	authGate.Middleware(proxy.HandleFineTuningJobCancel)(cancelMasterW, cancelMasterReq)
+	require.Equal(t, http.StatusOK, cancelMasterW.Code)
+	var canceledB openai.FineTuningJob
+	require.NoError(t, json.NewDecoder(cancelMasterW.Body).Decode(&canceledB))
+	assert.Equal(t, "cancelled", canceledB.Status)
+}
+
+func TestJobOwnerStore_ConcurrentAccess(t *testing.T) {
+	proxy := &ModelProxy{}
+	scopeA := files.OwnerScope("vk-a")
+	scopeB := files.OwnerScope("vk-b")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			jobID := fmt.Sprintf("ftjob-conc-%d", idx)
+			store := proxy.getJobOwners()
+			store.Record(jobID, scopeA)
+			assert.True(t, store.CanAccess(jobID, scopeA))
+			assert.False(t, store.CanAccess(jobID, scopeB))
+			assert.True(t, store.CanAccess(jobID, files.AdminScope()))
+			assert.False(t, store.CanAccess(jobID, files.Scope{}))
+		}(i)
+	}
+	wg.Wait()
 }
