@@ -360,7 +360,6 @@ func (s *ModelProxy) handleStreamingChatCompletions(httpResponse http.ResponseWr
 	httpResponse.Header().Set("Content-Type", "text/event-stream")
 	httpResponse.Header().Set("Cache-Control", "no-cache")
 	httpResponse.Header().Set("Connection", "keep-alive")
-	httpResponse.Header().Set("Access-Control-Allow-Origin", "*")
 
 	flusher, ok := httpResponse.(http.Flusher)
 	if !ok {
@@ -616,8 +615,7 @@ func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *op
 	}
 
 	// Check virtual key permissions if using virtual key authentication
-	if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-		key := virtualKey.(*auth.VirtualKey)
+	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, embeddingRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", embeddingRequest.Model)
 			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
@@ -676,8 +674,7 @@ func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *op
 			}
 
 			// Update virtual key usage if using virtual key authentication
-			if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-				key := virtualKey.(*auth.VirtualKey)
+			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 				tokens := int64(embeddingResponse.Usage.TotalTokens)
 				calculatedCost := cost.CalculateEmbeddingCost(embeddingRequest.Model, embeddingResponse.Usage)
 				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
@@ -708,8 +705,7 @@ func (s *ModelProxy) generateImage(ctx context.Context, imageRequest *openai.Ima
 	}
 
 	// Check virtual key permissions if using virtual key authentication
-	if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-		key := virtualKey.(*auth.VirtualKey)
+	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, *imageRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", *imageRequest.Model)
 			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
@@ -768,8 +764,7 @@ func (s *ModelProxy) generateImage(ctx context.Context, imageRequest *openai.Ima
 			}
 
 			// Update virtual key usage if using virtual key authentication
-			if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-				key := virtualKey.(*auth.VirtualKey)
+			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 				numImages := len(imageResponse.Data)
 				tokens := int64(numImages) // Use number of images as token count for simplicity
 				calculatedCost := cost.CalculateImageCost(*imageRequest.Model, imageRequest, numImages)
@@ -801,8 +796,7 @@ func (s *ModelProxy) transcribeAudio(ctx context.Context, audioRequest *openai.A
 	}
 
 	// Check virtual key permissions if using virtual key authentication
-	if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-		key := virtualKey.(*auth.VirtualKey)
+	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, audioRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", audioRequest.Model)
 			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
@@ -861,8 +855,7 @@ func (s *ModelProxy) transcribeAudio(ctx context.Context, audioRequest *openai.A
 			}
 
 			// Update virtual key usage if using virtual key authentication
-			if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-				key := virtualKey.(*auth.VirtualKey)
+			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 				tokens := int64(100) // Approximate token usage for audio transcription
 				calculatedCost := cost.CalculateChatCost(audioRequest.Model, openai.Usage{PromptTokens: int32(tokens)})
 				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
@@ -893,8 +886,7 @@ func (s *ModelProxy) translateAudio(ctx context.Context, audioRequest *openai.Au
 	}
 
 	// Check virtual key permissions if using virtual key authentication
-	if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-		key := virtualKey.(*auth.VirtualKey)
+	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, audioRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", audioRequest.Model)
 			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
@@ -953,8 +945,7 @@ func (s *ModelProxy) translateAudio(ctx context.Context, audioRequest *openai.Au
 			}
 
 			// Update virtual key usage if using virtual key authentication
-			if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-				key := virtualKey.(*auth.VirtualKey)
+			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 				tokens := int64(100) // Approximate token usage for audio translation
 				calculatedCost := cost.CalculateChatCost(audioRequest.Model, openai.Usage{PromptTokens: int32(tokens)})
 				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
@@ -985,8 +976,7 @@ func (s *ModelProxy) generateSpeech(ctx context.Context, speechRequest *openai.T
 	}
 
 	// Check virtual key permissions if using virtual key authentication
-	if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-		key := virtualKey.(*auth.VirtualKey)
+	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, speechRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", speechRequest.Model)
 			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
@@ -1045,8 +1035,7 @@ func (s *ModelProxy) generateSpeech(ctx context.Context, speechRequest *openai.T
 			}
 
 			// Update virtual key usage if using virtual key authentication
-			if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-				key := virtualKey.(*auth.VirtualKey)
+			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 				// Estimate token usage based on input text length
 				inputLength := len(speechRequest.Input)
 				tokens := int64(inputLength) // Approximate token usage
@@ -1079,8 +1068,7 @@ func (s *ModelProxy) moderateContent(ctx context.Context, moderationRequest *ope
 	}
 
 	// Check virtual key permissions if using virtual key authentication
-	if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-		key := virtualKey.(*auth.VirtualKey)
+	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, *moderationRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", *moderationRequest.Model)
 			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
@@ -1139,8 +1127,7 @@ func (s *ModelProxy) moderateContent(ctx context.Context, moderationRequest *ope
 			}
 
 			// Update virtual key usage if using virtual key authentication
-			if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-				key := virtualKey.(*auth.VirtualKey)
+			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 				// Estimate token usage based on input text length
 				totalInputLength := 0
 				for _, input := range moderationRequest.Input {
@@ -1168,55 +1155,34 @@ func (s *ModelProxy) moderateContent(ctx context.Context, moderationRequest *ope
 	}
 }
 
-func (s *ModelProxy) HandleAuthentication(handler http.HandlerFunc) http.HandlerFunc {
-	return func(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-		// Extract authorization header
-		authHeader := httpRequest.Header.Get("Authorization")
-		if authHeader == "" {
-			if s.config.OgemApiKey == "" && !s.config.EnableVirtualKeys {
-				handler(httpResponse, httpRequest)
-				return
-			}
-			http.Error(httpResponse, "Authorization header required", http.StatusUnauthorized)
-			return
-		}
-
-		headerSplit := strings.Split(authHeader, " ")
-		if len(headerSplit) != 2 || strings.ToLower(headerSplit[0]) != "bearer" {
-			http.Error(httpResponse, "Invalid authorization header format", http.StatusUnauthorized)
-			return
-		}
-
-		token := headerSplit[1]
-
-		// If virtual keys are enabled, try to validate as virtual key first
-		if s.config.EnableVirtualKeys && s.authManager != nil {
-			virtualKey, err := s.authManager.GetKeyByValue(httpRequest.Context(), token)
-			if err == nil {
-				// Valid virtual key - add to request context
-				ctx := context.WithValue(httpRequest.Context(), "virtual_key", virtualKey)
-				httpRequest = httpRequest.WithContext(ctx)
-				handler(httpResponse, httpRequest)
-				return
-			}
-		}
-
-		// Fall back to master API key authentication
-		if s.config.OgemApiKey != "" && token == s.config.OgemApiKey {
-			handler(httpResponse, httpRequest)
-			return
-		}
-
-		http.Error(httpResponse, "Unauthorized", http.StatusUnauthorized)
+func (s *ModelProxy) getAuthGate() *auth.Gate {
+	if s.authGate != nil {
+		return s.authGate
 	}
+	var apiKey, masterKey auth.Secret
+	var enableVirtualKeys bool
+	if s.config != nil {
+		apiKey = auth.NewSecret(s.config.OgemApiKey)
+		masterKey = auth.NewSecret(s.config.MasterApiKey)
+		enableVirtualKeys = s.config.EnableVirtualKeys
+	}
+	return auth.NewGate(auth.GateConfig{
+		APIKey:            apiKey,
+		MasterKey:         masterKey,
+		VirtualKeys:       s.authManager,
+		EnableVirtualKeys: enableVirtualKeys,
+	})
+}
+
+func (s *ModelProxy) HandleAuthentication(handler http.HandlerFunc) http.HandlerFunc {
+	return s.getAuthGate().Middleware(handler)
 }
 
 func (s *ModelProxy) HandleCreateKey(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	defer httpRequest.Body.Close()
 
 	// Only allow master key to create virtual keys
-	if !s.isMasterKeyRequest(httpRequest) {
-		http.Error(httpResponse, "Master key required", http.StatusForbidden)
+	if !auth.Enforce(s.getAuthGate().MasterGuard(), httpResponse, httpRequest) {
 		return
 	}
 
@@ -1266,8 +1232,7 @@ func (s *ModelProxy) HandleCreateKey(httpResponse http.ResponseWriter, httpReque
 
 func (s *ModelProxy) HandleListKeys(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	// Only allow master key to list virtual keys
-	if !s.isMasterKeyRequest(httpRequest) {
-		http.Error(httpResponse, "Master key required", http.StatusForbidden)
+	if !auth.Enforce(s.getAuthGate().MasterGuard(), httpResponse, httpRequest) {
 		return
 	}
 
@@ -1282,7 +1247,7 @@ func (s *ModelProxy) HandleListKeys(httpResponse http.ResponseWriter, httpReques
 	for i, key := range keys {
 		responses[i] = auth.KeyResponse{
 			ID:          key.ID,
-			Key:         key.Key,
+			Key:         auth.MaskKey(key.Key),
 			Name:        key.Name,
 			Description: key.Description,
 			Models:      key.Models,
@@ -1313,25 +1278,13 @@ func (s *ModelProxy) HandleGetKey(httpResponse http.ResponseWriter, httpRequest 
 	}
 
 	// Check if it's master key or the key itself
-	isMasterKey := s.isMasterKeyRequest(httpRequest)
-	var requestKey *auth.VirtualKey
-	if !isMasterKey {
-		// Try to validate this request as the key itself
-		authHeader := httpRequest.Header.Get("Authorization")
-		if authHeader == "" {
-			http.Error(httpResponse, "Authorization required", http.StatusUnauthorized)
+	gate := s.getAuthGate()
+	if gate.AuthorizeMaster(httpRequest) != auth.DecisionAllow {
+		id, decision := gate.Authenticate(httpRequest)
+		if !decision.WriteRejection(httpResponse) {
 			return
 		}
-		headerSplit := strings.Split(authHeader, " ")
-		if len(headerSplit) != 2 || strings.ToLower(headerSplit[0]) != "bearer" {
-			http.Error(httpResponse, "Invalid authorization header format", http.StatusUnauthorized)
-			return
-		}
-		token := headerSplit[1]
-
-		var err error
-		requestKey, err = s.authManager.GetKeyByValue(httpRequest.Context(), token)
-		if err != nil || requestKey.ID != keyID {
+		if id.Role() != auth.RoleVirtualKey || id.KeyID() != keyID {
 			http.Error(httpResponse, "Forbidden", http.StatusForbidden)
 			return
 		}
@@ -1346,7 +1299,7 @@ func (s *ModelProxy) HandleGetKey(httpResponse http.ResponseWriter, httpRequest 
 
 	response := auth.KeyResponse{
 		ID:          key.ID,
-		Key:         key.Key,
+		Key:         auth.MaskKey(key.Key),
 		Name:        key.Name,
 		Description: key.Description,
 		Models:      key.Models,
@@ -1405,8 +1358,7 @@ func (s *ModelProxy) HandleCostEstimate(httpResponse http.ResponseWriter, httpRe
 
 func (s *ModelProxy) HandleDeleteKey(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	// Only allow master key to delete virtual keys
-	if !s.isMasterKeyRequest(httpRequest) {
-		http.Error(httpResponse, "Master key required", http.StatusForbidden)
+	if !auth.Enforce(s.getAuthGate().MasterGuard(), httpResponse, httpRequest) {
 		return
 	}
 
@@ -2032,21 +1984,7 @@ func (s *ModelProxy) cancelFineTuningJob(ctx context.Context, jobID string) (*op
 }
 
 func (s *ModelProxy) isMasterKeyRequest(httpRequest *http.Request) bool {
-	if s.config.MasterApiKey == "" {
-		return false
-	}
-
-	authHeader := httpRequest.Header.Get("Authorization")
-	if authHeader == "" {
-		return false
-	}
-
-	headerSplit := strings.Split(authHeader, " ")
-	if len(headerSplit) != 2 || strings.ToLower(headerSplit[0]) != "bearer" {
-		return false
-	}
-
-	return headerSplit[1] == s.config.MasterApiKey
+	return s.getAuthGate().AuthorizeMaster(httpRequest) == auth.DecisionAllow
 }
 
 func (s *ModelProxy) PingInterval() time.Duration {
@@ -2129,8 +2067,7 @@ func (s *ModelProxy) generateChatCompletion(ctx context.Context, openAiRequest *
 	}
 
 	// Check virtual key permissions if using virtual key authentication
-	if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-		key := virtualKey.(*auth.VirtualKey)
+	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 		if _, err := s.authManager.ValidateKey(ctx, key.Key, openAiRequest.Model); err != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", openAiRequest.Model)
 			return nil, BadRequestError{fmt.Errorf("key validation failed: %v", err)}
@@ -2246,8 +2183,7 @@ func (s *ModelProxy) generateChatCompletion(ctx context.Context, openAiRequest *
 			}
 
 			// Update virtual key usage if using virtual key authentication
-			if virtualKey := ctx.Value("virtual_key"); virtualKey != nil {
-				key := virtualKey.(*auth.VirtualKey)
+			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
 				tokens := int64(openAiResponse.Usage.TotalTokens)
 				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
 					s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
@@ -2460,11 +2396,7 @@ func (s *ModelProxy) RegisterAdminRoutes(mux *http.ServeMux) {
 // RegisterRoutingRoutes registers routing API routes guarded by the master key.
 func (s *ModelProxy) RegisterRoutingRoutes(mux *http.ServeMux) {
 	if s.router != nil {
-		var guard auth.Guard
-		if s.authGate != nil {
-			guard = s.authGate.MasterGuard()
-		}
-		apiHandler := routing.NewAPIHandler(s.router, guard, s.logger)
+		apiHandler := routing.NewAPIHandler(s.router, s.getAuthGate().MasterGuard(), s.logger)
 		apiHandler.RegisterRoutes(mux)
 	}
 }

@@ -76,6 +76,37 @@ type Config struct {
 
 	// Directory path for file storage (uploads, fine-tuning files)
 	FileStorageDir string `yaml:"file_storage_dir"`
+
+	// AllowedOrigins specifies explicit CORS origins for data-plane API routes.
+	// Empty by default (disables cross-origin browser requests). Control-plane
+	// routes (/admin/*, /v1/keys*, /v1/routing/*) never attach CORS headers.
+	AllowedOrigins []string `yaml:"allowed_origins"`
+}
+
+// Redacted returns a shallow copy of Config with all non-empty API secrets masked
+// so startup logging cannot leak credentials.
+func (c *Config) Redacted() Config {
+	if c == nil {
+		return Config{}
+	}
+	cp := *c
+	redact := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		return "[REDACTED]"
+	}
+	cp.OgemApiKey = redact(cp.OgemApiKey)
+	cp.MasterApiKey = redact(cp.MasterApiKey)
+	cp.GenaiStudioApiKey = redact(cp.GenaiStudioApiKey)
+	cp.OpenAiApiKey = redact(cp.OpenAiApiKey)
+	cp.ClaudeApiKey = redact(cp.ClaudeApiKey)
+	cp.MistralApiKey = redact(cp.MistralApiKey)
+	cp.XAIApiKey = redact(cp.XAIApiKey)
+	cp.GroqApiKey = redact(cp.GroqApiKey)
+	cp.OpenRouterApiKey = redact(cp.OpenRouterApiKey)
+	cp.CohereApiKey = redact(cp.CohereApiKey)
+	return cp
 }
 
 // LoadConfig loads the configuration from the specified path
@@ -132,6 +163,16 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	config.EnableVirtualKeys = env.OptionalBoolVariable("ENABLE_VIRTUAL_KEYS", config.EnableVirtualKeys)
 	config.MasterApiKey = env.OptionalStringVariable("MASTER_API_KEY", config.MasterApiKey)
 	config.FileStorageDir = env.OptionalStringVariable("FILE_STORAGE_DIR", config.FileStorageDir)
+	if originsEnv := env.OptionalStringVariable("CORS_ALLOWED_ORIGINS", ""); originsEnv != "" {
+		rawOrigins := strings.Split(originsEnv, ",")
+		origins := make([]string, 0, len(rawOrigins))
+		for _, o := range rawOrigins {
+			if trimmed := strings.TrimSpace(o); trimmed != "" {
+				origins = append(origins, trimmed)
+			}
+		}
+		config.AllowedOrigins = origins
+	}
 
 	return &config, nil
 }
