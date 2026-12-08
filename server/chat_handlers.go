@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,11 +21,44 @@ import (
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/protocol"
+	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/security"
+	deepcopy "github.com/yanolja/ogem/utils/copy"
 )
 
 const cacheStoreTimeout = 2 * time.Second
+
+type explicitPriceLimitContextKey struct{}
+
+func withExplicitPriceLimit(ctx context.Context, pl *routing.PriceLimit) context.Context {
+	if pl == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, explicitPriceLimitContextKey{}, pl)
+}
+
+func explicitPriceLimitFromContext(ctx context.Context) *routing.PriceLimit {
+	if ctx == nil {
+		return nil
+	}
+	if pl, ok := ctx.Value(explicitPriceLimitContextKey{}).(*routing.PriceLimit); ok {
+		return pl
+	}
+	return nil
+}
+
+func extractExplicitPriceLimit(bodyBytes []byte) *routing.PriceLimit {
+	var env struct {
+		Provider *struct {
+			MaxPrice *routing.PriceLimit `json:"max_price"`
+		} `json:"provider"`
+	}
+	if err := json.Unmarshal(bodyBytes, &env); err == nil && env.Provider != nil && env.Provider.MaxPrice != nil {
+		return env.Provider.MaxPrice
+	}
+	return nil
+}
 
 // streamSink abstracts wire-level SSE serialization across OpenAI Chat Completions,
 // Anthropic Messages API, and OpenAI Responses API so all streaming endpoints share
@@ -41,6 +76,7 @@ type openAIChatStreamSink struct {
 }
 
 func (s *openAIChatStreamSink) WriteStart(meta executionMeta) error {
+	clearStreamDeadlines(s.w)
 	s.w.Header().Set("Content-Type", "text/event-stream")
 	s.w.Header().Set("Cache-Control", "no-cache, no-store")
 	s.w.Header().Set("Connection", "keep-alive")
@@ -89,7 +125,6 @@ func (s *openAIChatStreamSink) WriteMidStreamError(err error) {
 		payload = []byte(`{"error":{"message":"Internal server error","type":"server_error","param":null,"code":"internal_error"}}`)
 	}
 	_, _ = fmt.Fprintf(s.w, "data: %s\n\n", payload)
-	_, _ = fmt.Fprintf(s.w, "data: [DONE]\n\n")
 	s.flusher.Flush()
 }
 
@@ -107,9 +142,16 @@ func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, htt
 
 	var openAiRequest openai.ChatCompletionRequest
 	if err := json.Unmarshal(bodyBytes, &openAiRequest); err != nil {
-		s.logger.Warnw("Invalid chat completions request JSON", "error", err)
+		s.logger.Warnw("Invalid chat completions request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
+	}
+
+	reqCtx := httpRequest.Context()
+	if openAiRequest.Provider != nil && openAiRequest.Provider.MaxPrice != nil {
+		if pl := extractExplicitPriceLimit(bodyBytes); pl != nil {
+			reqCtx = withExplicitPriceLimit(reqCtx, pl)
+		}
 	}
 
 	if openAiRequest.Stream != nil && *openAiRequest.Stream {
@@ -119,14 +161,14 @@ func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, htt
 			return
 		}
 		sink := &openAIChatStreamSink{w: httpResponse, flusher: flusher}
-		committed, streamErr := s.executeChatStream(httpRequest.Context(), &openAiRequest, "/v1/chat/completions", sink)
+		committed, streamErr := s.executeChatStream(reqCtx, &openAiRequest, "/v1/chat/completions", sink)
 		if streamErr != nil && !committed {
 			handleError(httpResponse, streamErr)
 		}
 		return
 	}
 
-	openAiResponse, meta, err := s.executeChatCompletion(httpRequest.Context(), &openAiRequest, "/v1/chat/completions")
+	openAiResponse, meta, err := s.executeChatCompletion(reqCtx, &openAiRequest, "/v1/chat/completions")
 	if err != nil {
 		handleError(httpResponse, err)
 		return
@@ -199,7 +241,7 @@ func (s *ModelProxy) prepareChatRequest(
 		return nil, BadRequestError{fmt.Errorf("model is required")}
 	}
 
-	providerPrefs, err := parseProviderPreferences(openAiRequest.Provider)
+	providerPrefs, err := parseProviderPreferencesWithPriceLimit(openAiRequest.Provider, explicitPriceLimitFromContext(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -240,9 +282,9 @@ func (s *ModelProxy) prepareChatRequest(
 	}
 	effectiveReq = guardedReq
 
-	// Apply OpenRouter-compatible middle-out context compression when requested.
+	// Apply OpenRouter-compatible middle-out context compression with fail-closed context validation.
 	if hasMiddleOutTransform(effectiveReq.Transforms) {
-		provHint, _, bareModel, parseErr := parseModelIdentifier(effectiveReq.Model)
+		provHint, _, bareModel, parseErr := s.resolveModelIdentifier(effectiveReq.Model)
 		if parseErr != nil {
 			bareModel = effectiveReq.Model
 		}
@@ -256,10 +298,11 @@ func (s *ModelProxy) prepareChatRequest(
 		} else if effectiveReq.MaxTokens != nil && *effectiveReq.MaxTokens > 0 {
 			reserveOutput = int(*effectiveReq.MaxTokens)
 		}
-		if ctxWindow > 0 && reserveOutput >= ctxWindow {
-			reserveOutput = ctxWindow / 4
+		transformed, applied, trErr := protocol.ApplyMiddleOutTransformStrict(effectiveReq, ctxWindow, reserveOutput)
+		if trErr != nil {
+			return nil, BadRequestError{trErr}
 		}
-		if transformed, applied := protocol.ApplyMiddleOutTransform(effectiveReq, ctxWindow, reserveOutput); applied && transformed != nil {
+		if applied && transformed != nil {
 			effectiveReq = transformed
 		}
 	}
@@ -300,6 +343,25 @@ func maskChatResponsePII(masker *security.PIIMasker, resp *openai.ChatCompletion
 	}
 }
 
+func cloneChatCompletionResponse(src *openai.ChatCompletionResponse) (*openai.ChatCompletionResponse, error) {
+	if src == nil {
+		return nil, nil
+	}
+	copied, err := deepcopy.Deep(src)
+	if err == nil && copied != nil {
+		return copied, nil
+	}
+	raw, marshalErr := json.Marshal(src)
+	if marshalErr != nil {
+		return nil, marshalErr
+	}
+	var out openai.ChatCompletionResponse
+	if unmarshalErr := json.Unmarshal(raw, &out); unmarshalErr != nil {
+		return nil, unmarshalErr
+	}
+	return &out, nil
+}
+
 func (s *ModelProxy) executeChatCompletion(
 	ctx context.Context,
 	openAiRequest *openai.ChatCompletionRequest,
@@ -315,10 +377,11 @@ func (s *ModelProxy) executeChatCompletion(
 	maskPII := prepared.maskPII
 
 	cacheMgr := s.getCacheManager()
-	deterministicCacheable := isDeterministicCacheable(effectiveReq)
-	useCache := deterministicCacheable || cacheMgr != nil
+	cacheEnabled := s.isCacheEnabled()
+	deterministicCacheable := cacheEnabled && isDeterministicCacheable(effectiveReq)
+	useCache := cacheMgr != nil || deterministicCacheable
 
-	// Check cache before upstream execution (enforcing virtual key permissions first!).
+	// Check cache before upstream execution (enforcing virtual key & tenant admission first!).
 	if useCache {
 		models := s.resolveModelChainWithExtra(effectiveReq.Model, prepared.extraModels)
 		primaryModel := effectiveReq.Model
@@ -328,27 +391,15 @@ func (s *ModelProxy) executeChatCompletion(
 		if err := s.validateVirtualKeyForModel(ctx, primaryModel); err != nil {
 			return nil, executionMeta{Model: primaryModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, err
 		}
+		if err := s.admitTenantRequest(ctx, primaryModel, 0, 0); err != nil {
+			return nil, executionMeta{Model: primaryModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, err
+		}
 
+		var rawCachedResp *openai.ChatCompletionResponse
 		if cacheMgr != nil {
 			tenantID := cacheTenantPrefix(ctx)
 			if lookupRes, err := cacheMgr.Lookup(ctx, effectiveReq, tenantID); err == nil && lookupRes != nil && lookupRes.Found && lookupRes.Entry != nil && lookupRes.Entry.Response != nil {
-				s.totalRequests.Add(1)
-				meta := executionMeta{
-					Provider:     "cache",
-					Region:       "local",
-					Model:        lookupRes.Entry.Response.Model,
-					ResponseID:   lookupRes.Entry.Response.Id,
-					TotalLatency: time.Since(reqStart),
-					CostUSD:      0,
-					Cache:        cacheStatusHit,
-					Hedged:       false,
-				}
-				if meta.Model == "" {
-					meta.Model = primaryModel
-				}
-				s.recordInferenceOutcome(ctx, endpointPath, "POST", 200, meta, "")
-				s.recordGeneration(ctx, lookupRes.Entry.Response.Id, meta)
-				return lookupRes.Entry.Response, meta, nil
+				rawCachedResp = lookupRes.Entry.Response
 			}
 		} else if deterministicCacheable && s.stateManager != nil {
 			cachedResp, err := s.cachedResponse(ctx, effectiveReq)
@@ -357,28 +408,59 @@ func (s *ModelProxy) executeChatCompletion(
 					s.logger.Warnw("Failed to get cached response", "error", err)
 				}
 			} else if cachedResp != nil {
-				s.totalRequests.Add(1)
-				meta := executionMeta{
-					Provider:     "cache",
-					Region:       "local",
-					Model:        cachedResp.Model,
-					ResponseID:   cachedResp.Id,
-					TotalLatency: time.Since(reqStart),
-					CostUSD:      0,
-					Cache:        cacheStatusHit,
-					Hedged:       false,
-				}
-				if meta.Model == "" {
-					meta.Model = primaryModel
-				}
-				s.recordInferenceOutcome(ctx, endpointPath, "POST", 200, meta, "")
-				s.recordGeneration(ctx, cachedResp.Id, meta)
-				return cachedResp, meta, nil
+				rawCachedResp = cachedResp
 			}
+		}
+
+		if rawCachedResp != nil {
+			respCopy, cloneErr := cloneChatCompletionResponse(rawCachedResp)
+			if cloneErr != nil {
+				return nil, executionMeta{Model: primaryModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, InternalServerError{fmt.Errorf("failed to clone cached response")}
+			}
+			// Always enforce current outbound PII masking and PhasePostCall guardrails on cache hits.
+			if maskPII && piiMasker != nil {
+				maskChatResponsePII(piiMasker, respCopy)
+			}
+			hitModel := respCopy.Model
+			if hitModel == "" {
+				hitModel = primaryModel
+			}
+			if postErr := s.applyPostCallGuardrails(ctx, hitModel, respCopy); postErr != nil {
+				return nil, executionMeta{Model: hitModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, postErr
+			}
+
+			hitLease, admitErr := s.admitAndReserveInference(ctx, endpointPath, primaryModel, 0)
+			if admitErr != nil {
+				return nil, executionMeta{Model: primaryModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, admitErr
+			}
+			s.totalRequests.Add(1)
+			meta := executionMeta{
+				Provider:     "cache",
+				Region:       "local",
+				Model:        hitModel,
+				ResponseID:   respCopy.Id,
+				TotalLatency: time.Since(reqStart),
+				CostUSD:      0,
+				Cache:        cacheStatusHit,
+				Hedged:       false,
+			}
+			hitLease.Settle(meta.Model, 0, 0)
+			s.recordInferenceOutcome(ctx, endpointPath, "POST", 200, meta, "")
+			s.recordGeneration(ctx, respCopy.Id, meta)
+			return respCopy, meta, nil
 		}
 	}
 
 	estTokens := protocol.EstimateChatTokens(effectiveReq)
+
+	var (
+		filterEndpoint  func(ep *endpointStatus) bool
+		filterRejectErr error
+	)
+	if len(effectiveReq.SafetySettings) > 0 {
+		filterEndpoint = isNativeGeminiEndpoint
+		filterRejectErr = BadRequestError{fmt.Errorf("explicit safety_settings require a native Gemini backend (studio or vertex)")}
+	}
 
 	resp, meta, err := executeModelOperation(ctx, s, modelExecOptions[*openai.ChatCompletionResponse]{
 		EndpointPath:    endpointPath,
@@ -386,6 +468,8 @@ func (s *ModelProxy) executeChatCompletion(
 		ExtraModels:     prepared.extraModels,
 		ProviderPrefs:   prepared.providerPrefs,
 		EstimatedTokens: estTokens,
+		FilterEndpoint:  filterEndpoint,
+		FilterRejectErr: filterRejectErr,
 		ChatRequest:     effectiveReq,
 		AllowHedge:      true,
 		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ChatCompletionResponse], error) {
@@ -403,7 +487,7 @@ func (s *ModelProxy) executeChatCompletion(
 				maskChatResponsePII(piiMasker, out)
 			}
 
-			calculatedCost := cost.CalculateChatCost(resolvedModel, out.Usage)
+			calculatedCost := cost.CalculateChatCostForProvider(ep.endpoint.Provider(), resolvedModel, out.Usage)
 			totalToks := int64(out.Usage.TotalTokens)
 			if totalToks == 0 {
 				totalToks = int64(out.Usage.PromptTokens + out.Usage.CompletionTokens)
@@ -490,18 +574,23 @@ func (s *ModelProxy) executeChatStream(
 		return false, err
 	}
 
-	// Enforce virtual key permissions on primary model before trying any upstream endpoint.
-	if err := s.validateVirtualKeyForModel(ctx, models[0]); err != nil {
-		ce := classifyError(err)
-		s.recordInferenceOutcome(ctx, endpointPath, "POST", ce.status, executionMeta{Model: models[0], TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, ce.message)
-		return false, err
-	}
-
 	estInputTokens := protocol.EstimateChatTokens(effectiveReq)
+
+	// Atomically reserve virtual-key quota and verify tenant admission before dispatching upstream.
+	lease, admitErr := s.admitAndReserveInference(ctx, endpointPath, models[0], int64(estInputTokens))
+	if admitErr != nil {
+		ce := classifyError(admitErr)
+		s.recordInferenceOutcome(ctx, endpointPath, "POST", ce.status, executionMeta{Model: models[0], TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, ce.message)
+		return false, admitErr
+	}
+	defer lease.Release()
+
 	if err := s.enforceInboundTokenRateLimit(ctx, endpointPath, models[0], int64(estInputTokens)); err != nil {
 		s.recordInferenceOutcome(ctx, endpointPath, "POST", 429, executionMeta{Model: models[0], TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, "token_rate_limit_exceeded")
 		return false, err
 	}
+
+	requireNativeGemini := len(effectiveReq.SafetySettings) > 0
 
 	var lastError error
 	for modelIdx, candidateModel := range models {
@@ -513,9 +602,13 @@ func (s *ModelProxy) executeChatStream(
 			if err := s.validateVirtualKeyForModel(ctx, candidateModel); err != nil {
 				continue
 			}
+			estCost := s.estimateOperationCost(endpointPath, candidateModel, estInputTokens)
+			if err := s.admitTenantRequest(ctx, candidateModel, int64(estInputTokens), estCost); err != nil {
+				continue
+			}
 		}
 
-		desiredProvider, desiredRegion, modelOrAlias, err := parseModelIdentifier(candidateModel)
+		desiredProvider, desiredRegion, modelOrAlias, err := s.resolveModelIdentifier(candidateModel)
 		if err != nil {
 			if s.logger != nil {
 				s.logger.Warnw("Invalid model name", "error", err, "model", candidateModel)
@@ -560,6 +653,28 @@ func (s *ModelProxy) executeChatStream(
 			continue
 		}
 
+		if requireNativeGemini {
+			filtered := make([]*endpointStatus, 0, len(endpoints))
+			selectedKept := false
+			for _, ep := range endpoints {
+				if isNativeGeminiEndpoint(ep) {
+					filtered = append(filtered, ep)
+					if ep == selectedEP {
+						selectedKept = true
+					}
+				}
+			}
+			if routerSelected && !selectedKept && selectedEP != nil && s.router != nil {
+				s.router.ReleaseConnection(selectedEP.endpoint.Provider(), selectedEP.endpoint.Region())
+				routerSelected = false
+			}
+			endpoints = filtered
+			if len(endpoints) == 0 {
+				lastError = BadRequestError{fmt.Errorf("explicit safety_settings require a native Gemini backend (studio or vertex)")}
+				continue
+			}
+		}
+
 		committed, succeeded, streamErr := s.streamAcrossEndpoints(
 			ctx,
 			endpoints,
@@ -572,6 +687,7 @@ func (s *ModelProxy) executeChatStream(
 			reqStart,
 			streamPIIRedact,
 			piiMasker,
+			lease,
 			sink,
 		)
 		if succeeded {
@@ -579,7 +695,7 @@ func (s *ModelProxy) executeChatStream(
 			return true, nil
 		}
 		if committed {
-			// Error occurred after headers & chunks were already sent; emit safe SSE error frame.
+			// Error occurred after headers & chunks were already sent; emit safe SSE error frame without fake [DONE].
 			sink.WriteMidStreamError(streamErr)
 			return true, streamErr
 		}
@@ -618,6 +734,7 @@ func (s *ModelProxy) streamAcrossEndpoints(
 	reqStart time.Time,
 	streamPIIRedact bool,
 	piiMasker *security.PIIMasker,
+	lease *inferenceQuotaLease,
 	sink streamSink,
 ) (committed bool, succeeded bool, err error) {
 	var routerRecorded atomic.Bool
@@ -639,20 +756,37 @@ func (s *ModelProxy) streamAcrossEndpoints(
 				return false, false, RequestTimeoutError{fmt.Errorf("request canceled")}
 			}
 
-			if s.circuitBreakers != nil && !s.circuitBreakers.Allow(ep.endpoint.Provider(), ep.endpoint.Region()) {
+			prov, reg := ep.endpoint.Provider(), ep.endpoint.Region()
+			if s.circuitBreakers != nil && !s.circuitBreakers.Allow(prov, reg) {
 				continue
 			}
 
 			accepted, waiting, tpmReserved, rlErr := s.checkEndpointRateLimits(ctx, ep, modelOrAlias, estInputTokens)
 			if rlErr != nil {
+				if s.circuitBreakers != nil {
+					s.circuitBreakers.ReleaseProbe(prov, reg)
+				}
 				return false, false, rlErr
 			}
 			if !accepted {
+				if s.circuitBreakers != nil {
+					s.circuitBreakers.ReleaseProbe(prov, reg)
+				}
 				if waiting > 0 && (bestEndpoint == nil || waiting < shortestWaiting) {
 					bestEndpoint = ep
 					shortestWaiting = waiting
 				}
 				continue
+			}
+
+			if ctx.Err() != nil {
+				if tpmReserved {
+					s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), estInputTokens, 0)
+				}
+				if s.circuitBreakers != nil {
+					s.circuitBreakers.ReleaseProbe(prov, reg)
+				}
+				return false, false, RequestTimeoutError{fmt.Errorf("request canceled")}
 			}
 
 			epCommitted, epErr := s.streamFromSingleEndpoint(
@@ -668,6 +802,7 @@ func (s *ModelProxy) streamAcrossEndpoints(
 				reqStart,
 				streamPIIRedact,
 				piiMasker,
+				lease,
 				sink,
 			)
 			if epErr == nil {
@@ -706,6 +841,18 @@ func (s *ModelProxy) streamAcrossEndpoints(
 	return false, false, UnavailableError{fmt.Errorf("no available endpoints")}
 }
 
+func choiceDeltaHasNonContentPayload(c *openai.ChoiceDelta) bool {
+	if c == nil {
+		return false
+	}
+	return (c.FinishReason != nil && *c.FinishReason != "") ||
+		c.Delta.Role != nil ||
+		c.Delta.ReasoningContent != nil ||
+		c.Delta.Refusal != nil ||
+		len(c.Delta.ToolCalls) > 0 ||
+		c.Delta.FunctionCall != nil
+}
+
 func (s *ModelProxy) streamFromSingleEndpoint(
 	ctx context.Context,
 	ep *endpointStatus,
@@ -719,12 +866,24 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 	reqStart time.Time,
 	streamPIIRedact bool,
 	piiMasker *security.PIIMasker,
+	lease *inferenceQuotaLease,
 	sink streamSink,
 ) (committed bool, err error) {
+	prov, reg := ep.endpoint.Provider(), ep.endpoint.Region()
+
+	// Guarantee any acquired HalfOpen circuit-breaker probe slot is settled cleanly
+	// (either RecordSuccess, RecordFailure, or neutral ReleaseProbe) on every exit.
+	probeSettled := false
+	defer func() {
+		if !probeSettled && s.circuitBreakers != nil {
+			s.circuitBreakers.ReleaseProbe(prov, reg)
+		}
+	}()
+
 	attemptCtx, attemptCancel := context.WithCancel(ctx)
 	defer attemptCancel()
 
-	spanCtx, span := monitoring.StartGenAISpan(attemptCtx, operationNameFromEndpointPath(endpointPath), ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name)
+	spanCtx, span := monitoring.StartGenAISpan(attemptCtx, operationNameFromEndpointPath(endpointPath), prov, reg, ep.modelStatus.Name)
 	defer span.End()
 
 	reqCopy := cloneChatRequestWithModel(effectiveReq, ep.modelStatus.Name)
@@ -734,19 +893,86 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 	callStart := time.Now()
 	responseCh, errorCh := ep.endpoint.GenerateChatCompletionStream(spanCtx, reqCopy)
 	guardrailPipeline := s.getGuardrails()
+	ownerID := cacheTenantPrefix(ctx)
 
-	var redactor *security.StreamPIIRedactor
-	if streamPIIRedact && piiMasker != nil {
-		redactor = security.NewStreamPIIRedactor(piiMasker, security.DefaultStreamLookaheadBytes)
+	choiceStates := make(map[int]*choiceStreamPolicyState)
+	getChoiceState := func(choiceIdx int) *choiceStreamPolicyState {
+		st, ok := choiceStates[choiceIdx]
+		if !ok {
+			var redactor *security.StreamPIIRedactor
+			if streamPIIRedact && piiMasker != nil {
+				redactor = security.NewStreamPIIRedactor(piiMasker, security.DefaultStreamLookaheadBytes)
+			}
+			st = &choiceStreamPolicyState{redactor: redactor}
+			choiceStates[choiceIdx] = st
+		}
+		return st
 	}
 
 	var (
-		usageSeen     bool
-		observedUsage openai.Usage
-		emittedText   strings.Builder
-		lastChunkID   string
-		lastCreated   int64
+		receivedAnyChunk bool
+		usageSeen        bool
+		observedUsage    openai.Usage
+		emittedText      strings.Builder
+		lastChunkID      string
+		lastCreated      int64
 	)
+
+	// Settle usage ONCE for any stream that performed upstream work (normal completion,
+	// client disconnect, mid-stream error, or post-generation guardrail abort).
+	var settleOnce sync.Once
+	settleConsumedUsage := func(statusCode int, upstreamLatency time.Duration, errMsg string) executionMeta {
+		finalUsage := observedUsage
+		if !usageSeen {
+			finalUsage.PromptTokens = clampInt32(int64(estInputTokens))
+			finalUsage.CompletionTokens = clampInt32(int64(protocol.EstimateTextTokens(emittedText.String())))
+			finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
+		} else if finalUsage.TotalTokens == 0 {
+			finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
+		}
+
+		var cachedToks, reasoningToks int64
+		if finalUsage.PromptTokensDetails != nil {
+			cachedToks = int64(finalUsage.PromptTokensDetails.CachedTokens)
+		}
+		if finalUsage.CompletionTokensDetails != nil {
+			reasoningToks = int64(finalUsage.CompletionTokensDetails.ReasoningTokens)
+		}
+
+		calculatedCost := cost.CalculateChatCostForProvider(prov, ep.modelStatus.Name, finalUsage)
+		streamMeta := executionMeta{
+			Provider:        prov,
+			Region:          reg,
+			Model:           ep.modelStatus.Name,
+			ResponseID:      lastChunkID,
+			TotalLatency:    time.Since(reqStart),
+			UpstreamLatency: upstreamLatency,
+			CostUSD:         calculatedCost,
+			Cache:           cacheStatusBypass,
+			Hedged:          false,
+			Streamed:        true,
+			InputTokens:     int64(finalUsage.PromptTokens),
+			OutputTokens:    int64(finalUsage.CompletionTokens),
+			CachedTokens:    cachedToks,
+			ReasoningTokens: reasoningToks,
+			TotalTokens:     int64(finalUsage.TotalTokens),
+		}
+
+		settleOnce.Do(func() {
+			if tpmReserved {
+				s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), estInputTokens, int(finalUsage.TotalTokens))
+			}
+			lease.Settle(ep.modelStatus.Name, int64(finalUsage.TotalTokens), calculatedCost)
+			if s.router != nil && finalUsage.CompletionTokens > 0 && upstreamLatency > 0 {
+				s.router.RecordOutputTokens(prov, reg, int(finalUsage.CompletionTokens), upstreamLatency)
+			}
+			s.recordInferenceOutcome(ctx, endpointPath, "POST", statusCode, streamMeta, errMsg)
+			if statusCode < 400 {
+				s.recordGeneration(ctx, lastChunkID, streamMeta)
+			}
+		})
+		return streamMeta
+	}
 
 	commitStart := func() error {
 		if committed {
@@ -754,8 +980,8 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 		}
 		committed = true
 		return sink.WriteStart(executionMeta{
-			Provider:        ep.endpoint.Provider(),
-			Region:          ep.endpoint.Region(),
+			Provider:        prov,
+			Region:          reg,
 			Model:           ep.modelStatus.Name,
 			TotalLatency:    time.Since(reqStart),
 			UpstreamLatency: time.Since(callStart),
@@ -765,24 +991,35 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 		})
 	}
 
-	flushRedactor := func() error {
-		if redactor == nil {
+	// flushChoice flushes a single choice's redactor lookahead buffer and routes the
+	// flushed tail through the exact same unified applyStreamOutputPolicy guardrail check
+	// BEFORE committing headers or emitting bytes to the client.
+	flushChoice := func(choiceIdx int, st *choiceStreamPolicyState) error {
+		if st == nil || st.redactor == nil || st.flushed {
 			return nil
 		}
-		remaining := redactor.Flush()
+		st.flushed = true
+		remaining := st.redactor.Flush()
 		if remaining == "" {
+			return nil
+		}
+		safeTail, gErr := applyStreamOutputPolicy(ctx, guardrailPipeline, ep.modelStatus.Name, ownerID, st, remaining)
+		if gErr != nil {
+			return gErr
+		}
+		if safeTail == "" {
 			return nil
 		}
 		if err := commitStart(); err != nil {
 			return err
 		}
-		remCopy := remaining
-		chunk := openai.FinalizeStreamResponse(ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name, &openai.ChatCompletionStreamResponse{
+		remCopy := safeTail
+		chunk := openai.FinalizeStreamResponse(prov, reg, ep.modelStatus.Name, &openai.ChatCompletionStreamResponse{
 			Id:      lastChunkID,
 			Created: lastCreated,
 			Choices: []openai.ChoiceDelta{
 				{
-					Index: 0,
+					Index: clampInt32(int64(choiceIdx)),
 					Delta: openai.MessageDelta{
 						Content: &remCopy,
 					},
@@ -790,6 +1027,23 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 			},
 		})
 		return sink.WriteChunk(chunk)
+	}
+
+	flushAllChoices := func() error {
+		if len(choiceStates) == 0 {
+			return nil
+		}
+		indices := make([]int, 0, len(choiceStates))
+		for idx := range choiceStates {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		for _, idx := range indices {
+			if flushErr := flushChoice(idx, choiceStates[idx]); flushErr != nil {
+				return flushErr
+			}
+		}
+		return nil
 	}
 
 	var streamErr error
@@ -807,6 +1061,7 @@ streamLoop:
 			if chunk == nil {
 				continue
 			}
+			receivedAnyChunk = true
 
 			if chunk.Usage != nil {
 				usageSeen = true
@@ -818,57 +1073,62 @@ streamLoop:
 			if len(chunk.Choices) > 0 {
 				chunkCopy.Choices = make([]openai.ChoiceDelta, len(chunk.Choices))
 				copy(chunkCopy.Choices, chunk.Choices)
-				if chunkCopy.Choices[0].Delta.Content != nil && *chunkCopy.Choices[0].Delta.Content != "" {
-					emittedText.WriteString(*chunkCopy.Choices[0].Delta.Content)
+				for i := range chunkCopy.Choices {
+					if chunkCopy.Choices[i].Delta.Content != nil && *chunkCopy.Choices[i].Delta.Content != "" {
+						emittedText.WriteString(*chunkCopy.Choices[i].Delta.Content)
+					}
 				}
 			}
 
-			finalized := openai.FinalizeStreamResponse(ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name, &chunkCopy)
+			finalized := openai.FinalizeStreamResponse(prov, reg, ep.modelStatus.Name, &chunkCopy)
 			lastChunkID = finalized.Id
 			lastCreated = finalized.Created
 
-			if redactor != nil && len(finalized.Choices) > 0 {
-				c0 := &finalized.Choices[0]
-				hasFinish := c0.FinishReason != nil && *c0.FinishReason != ""
-				if c0.Delta.Content != nil && *c0.Delta.Content != "" {
-					safe := redactor.Push(*c0.Delta.Content)
-					if safe == "" {
-						c0.Delta.Content = nil
-						if !hasFinish &&
-							c0.Delta.Role == nil &&
-							c0.Delta.ReasoningContent == nil &&
-							c0.Delta.Refusal == nil &&
-							len(c0.Delta.ToolCalls) == 0 &&
-							c0.Delta.FunctionCall == nil &&
-							finalized.Usage == nil {
-							// Held in lookahead window; emit once safe or on flush.
-							continue
-						}
-					} else {
-						safeCopy := safe
-						c0.Delta.Content = &safeCopy
-					}
-				}
-				// Flush buffered lookahead bytes BEFORE emitting finish_reason chunk.
-				if hasFinish {
-					if flushErr := flushRedactor(); flushErr != nil {
-						streamErr = flushErr
-						attemptCancel()
-						break streamLoop
-					}
-				}
-			}
+			if len(finalized.Choices) > 0 {
+				keptChoices := make([]openai.ChoiceDelta, 0, len(finalized.Choices))
+				for i := range finalized.Choices {
+					c := finalized.Choices[i]
+					choiceIdx := int(c.Index)
+					st := getChoiceState(choiceIdx)
+					hasFinish := c.FinishReason != nil && *c.FinishReason != ""
 
-			// Evaluate PhaseStream guardrails on streaming text chunks cleanly.
-			if guardrailPipeline != nil && len(finalized.Choices) > 0 && finalized.Choices[0].Delta.Content != nil && *finalized.Choices[0].Delta.Content != "" {
-				safeText, gErr := evaluateStreamGuardrail(ctx, guardrailPipeline, ep.modelStatus.Name, *finalized.Choices[0].Delta.Content)
-				if gErr != nil {
-					streamErr = gErr
-					attemptCancel()
-					break streamLoop
+					if c.Delta.Content != nil && *c.Delta.Content != "" {
+						deltaText := *c.Delta.Content
+						if st.redactor != nil {
+							deltaText = st.redactor.Push(deltaText)
+						}
+						if deltaText == "" {
+							c.Delta.Content = nil
+						} else {
+							safeText, gErr := applyStreamOutputPolicy(ctx, guardrailPipeline, ep.modelStatus.Name, ownerID, st, deltaText)
+							if gErr != nil {
+								streamErr = gErr
+								attemptCancel()
+								break streamLoop
+							}
+							safeCopy := safeText
+							c.Delta.Content = &safeCopy
+						}
+					}
+
+					// Flush buffered lookahead bytes through unified output policy BEFORE emitting finish_reason.
+					if hasFinish {
+						if flushErr := flushChoice(choiceIdx, st); flushErr != nil {
+							streamErr = flushErr
+							attemptCancel()
+							break streamLoop
+						}
+					}
+
+					if (c.Delta.Content != nil && *c.Delta.Content != "") || choiceDeltaHasNonContentPayload(&c) {
+						keptChoices = append(keptChoices, c)
+					}
 				}
-				safeCopy := safeText
-				finalized.Choices[0].Delta.Content = &safeCopy
+				if len(keptChoices) == 0 && finalized.Usage == nil {
+					// All choices were buffered in lookahead windows with no other metadata; wait for next delta or flush.
+					continue
+				}
+				finalized.Choices = keptChoices
 			}
 
 			if startErr := commitStart(); startErr != nil {
@@ -906,29 +1166,52 @@ streamLoop:
 	}
 
 	if streamErr != nil {
-		if tpmReserved {
-			s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), estInputTokens, 0)
-		}
-		monitoring.RecordGenAISpanResult(span, 0, 0, 0, 0, streamErr)
 		var gbErr GuardrailBlockedError
-		if errors.As(streamErr, &gbErr) {
+		isGuardrailBlock := errors.As(streamErr, &gbErr)
+		isClientCancel := ctx.Err() != nil
+
+		// Always settle consumed usage if upstream work started (chunks received, bytes committed,
+		// guardrail abort, or client disconnect after upstream dispatch). Only skip settlement on
+		// pre-commit upstream failure when failing over to another candidate endpoint/model.
+		if receivedAnyChunk || committed || isGuardrailBlock || isClientCancel {
+			ce := classifyError(streamErr)
+			meta := settleConsumedUsage(ce.status, upstreamLatency, ce.message)
+			monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, streamErr)
+		} else {
+			if tpmReserved {
+				s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), estInputTokens, 0)
+			}
+			monitoring.RecordGenAISpanResult(span, 0, 0, 0, 0, streamErr)
+		}
+
+		if isGuardrailBlock {
 			return committed, streamErr
 		}
+
 		s.recordRouterOutcome(ep, upstreamLatency, 0, false, streamErr.Error())
 		if s.circuitBreakers != nil && isCircuitBreakerFailure(streamErr) {
-			s.circuitBreakers.RecordFailure(ep.endpoint.Provider(), ep.endpoint.Region())
+			s.circuitBreakers.RecordFailure(prov, reg)
+			probeSettled = true
 		}
-		if isRateLimitError(streamErr) {
-			s.disableRateLimitedEndpoint(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias))
+
+		if retryAfter, isRL := classifyRateLimitError(streamErr); isRL {
+			s.disableRateLimitedEndpointFor(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias), retryAfter)
 			return committed, RateLimitError{fmt.Errorf("upstream rate limit exceeded")}
 		}
-		if ctx.Err() != nil {
+		if isClientCancel {
 			return committed, RequestTimeoutError{fmt.Errorf("request canceled")}
+		}
+		var httpErr *provider.HTTPStatusError
+		if errors.As(streamErr, &httpErr) && httpErr != nil && httpErr.IsClientError() {
+			return committed, mapUpstreamClientError(httpErr)
+		}
+		if errors.Is(streamErr, provider.ErrStreamTruncated) || errors.Is(streamErr, provider.ErrStreamIdleTimeout) {
+			return committed, streamErr
 		}
 		if s.logger != nil {
 			s.logger.Warnw("Streaming endpoint failed",
-				"provider", ep.endpoint.Provider(),
-				"region", ep.endpoint.Region(),
+				"provider", prov,
+				"region", reg,
 				"model", ep.modelStatus.Name,
 				"error", streamErr,
 			)
@@ -936,84 +1219,49 @@ streamLoop:
 		return committed, InternalServerError{fmt.Errorf("failed to generate streaming completion")}
 	}
 
-	// Flush any remaining buffered text in the streaming PII redactor before terminating.
-	if flushErr := flushRedactor(); flushErr != nil {
-		if tpmReserved {
-			s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), estInputTokens, 0)
+	// Flush all remaining buffered text across all choices through unified output policy before terminating.
+	if flushErr := flushAllChoices(); flushErr != nil {
+		ce := classifyError(flushErr)
+		meta := settleConsumedUsage(ce.status, upstreamLatency, ce.message)
+		monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, flushErr)
+		var gbErr GuardrailBlockedError
+		if errors.As(flushErr, &gbErr) {
+			return committed, flushErr
 		}
-		monitoring.RecordGenAISpanResult(span, 0, 0, 0, 0, flushErr)
-		s.recordRouterOutcome(ep, upstreamLatency, 0, false, flushErr.Error())
+		s.recordRouterOutcome(ep, upstreamLatency, meta.CostUSD, false, flushErr.Error())
 		return committed, InternalServerError{fmt.Errorf("failed to flush streaming response")}
 	}
 
 	if !committed {
 		if startErr := commitStart(); startErr != nil {
-			monitoring.RecordGenAISpanResult(span, 0, 0, 0, 0, startErr)
-			s.recordRouterOutcome(ep, upstreamLatency, 0, false, startErr.Error())
+			meta := settleConsumedUsage(http.StatusInternalServerError, upstreamLatency, startErr.Error())
+			monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, startErr)
+			s.recordRouterOutcome(ep, upstreamLatency, meta.CostUSD, false, startErr.Error())
 			return committed, startErr
 		}
 	}
 
 	if finishErr := sink.WriteFinish(); finishErr != nil {
-		monitoring.RecordGenAISpanResult(span, 0, 0, 0, 0, finishErr)
-		s.recordRouterOutcome(ep, upstreamLatency, 0, false, finishErr.Error())
+		meta := settleConsumedUsage(http.StatusInternalServerError, upstreamLatency, finishErr.Error())
+		monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, finishErr)
+		s.recordRouterOutcome(ep, upstreamLatency, meta.CostUSD, false, finishErr.Error())
 		return committed, finishErr
 	}
 
-	// Compute actual or estimated token usage and cost for billing, router, stats, and Prometheus.
-	finalUsage := observedUsage
-	if !usageSeen {
-		finalUsage.PromptTokens = clampInt32(int64(estInputTokens))
-		finalUsage.CompletionTokens = clampInt32(int64(protocol.EstimateTextTokens(emittedText.String())))
-		finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
-	} else if finalUsage.TotalTokens == 0 {
-		finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
-	}
-
-	var cachedToks, reasoningToks int64
-	if finalUsage.PromptTokensDetails != nil {
-		cachedToks = int64(finalUsage.PromptTokensDetails.CachedTokens)
-	}
-	if finalUsage.CompletionTokensDetails != nil {
-		reasoningToks = int64(finalUsage.CompletionTokensDetails.ReasoningTokens)
-	}
-
-	calculatedCost := cost.CalculateChatCost(ep.modelStatus.Name, finalUsage)
-	if tpmReserved {
-		s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), estInputTokens, int(finalUsage.TotalTokens))
-	}
-
 	if s.circuitBreakers != nil {
-		s.circuitBreakers.RecordSuccess(ep.endpoint.Provider(), ep.endpoint.Region())
+		s.circuitBreakers.RecordSuccess(prov, reg)
+		probeSettled = true
 	}
-	monitoring.RecordGenAISpanResult(span, finalUsage.PromptTokens, finalUsage.CompletionTokens, clampInt32(cachedToks), calculatedCost, nil)
 
-	streamMeta := executionMeta{
-		Provider:        ep.endpoint.Provider(),
-		Region:          ep.endpoint.Region(),
-		Model:           ep.modelStatus.Name,
-		ResponseID:      lastChunkID,
-		TotalLatency:    time.Since(reqStart),
-		UpstreamLatency: upstreamLatency,
-		CostUSD:         calculatedCost,
-		Cache:           cacheStatusBypass,
-		Hedged:          false,
-		Streamed:        true,
-		InputTokens:     int64(finalUsage.PromptTokens),
-		OutputTokens:    int64(finalUsage.CompletionTokens),
-		CachedTokens:    cachedToks,
-		ReasoningTokens: reasoningToks,
-		TotalTokens:     int64(finalUsage.TotalTokens),
-	}
-	s.recordRouterOutcome(ep, upstreamLatency, calculatedCost, true, "")
-	s.recordInferenceOutcome(ctx, endpointPath, "POST", 200, streamMeta, "")
-	s.recordGeneration(ctx, lastChunkID, streamMeta)
+	streamMeta := settleConsumedUsage(http.StatusOK, upstreamLatency, "")
+	monitoring.RecordGenAISpanResult(span, clampInt32(streamMeta.InputTokens), clampInt32(streamMeta.OutputTokens), clampInt32(streamMeta.CachedTokens), streamMeta.CostUSD, nil)
+	s.recordRouterOutcome(ep, upstreamLatency, streamMeta.CostUSD, true, "")
 
 	return true, nil
 }
 
 func (s *ModelProxy) cachedResponse(ctx context.Context, request *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
-	cacheKey, err := generateCacheKey(ctx, request)
+	cacheKey, err := generateCacheKeyWithPolicy(ctx, request, s.policyVersion())
 	if err != nil {
 		return nil, fmt.Errorf("failed to build cache key: %w", err)
 	}
@@ -1034,7 +1282,7 @@ func (s *ModelProxy) cachedResponse(ctx context.Context, request *openai.ChatCom
 }
 
 func (s *ModelProxy) storeResponseInCache(ctx context.Context, request *openai.ChatCompletionRequest, response *openai.ChatCompletionResponse) error {
-	cacheKey, err := generateCacheKey(ctx, request)
+	cacheKey, err := generateCacheKeyWithPolicy(ctx, request, s.policyVersion())
 	if err != nil {
 		return fmt.Errorf("failed to build cache key: %w", err)
 	}
@@ -1059,9 +1307,42 @@ func cacheTenantPrefix(ctx context.Context) string {
 	}
 }
 
+type deterministicCacheKeyEnvelope struct {
+	PolicyVersion  string                        `json:"policy_version,omitempty"`
+	Model          string                        `json:"model"`
+	Messages       []openai.Message              `json:"messages"`
+	Tools          []openai.Tool                 `json:"tools,omitempty"`
+	ToolChoice     *openai.ToolChoice            `json:"tool_choice,omitempty"`
+	ResponseFormat *openai.ResponseFormat        `json:"response_format,omitempty"`
+	Seed           *int32                        `json:"seed,omitempty"`
+	Stop           *openai.StopSequences         `json:"stop,omitempty"`
+	ProviderPrefs  *openai.ProviderRoutingPrefs  `json:"provider_prefs,omitempty"`
+	SafetySettings []openai.SafetySetting        `json:"safety_settings,omitempty"`
+	Request        *openai.ChatCompletionRequest `json:"request"`
+}
+
 func generateCacheKey(ctx context.Context, request *openai.ChatCompletionRequest) (string, error) {
+	return generateCacheKeyWithPolicy(ctx, request, "")
+}
+
+func generateCacheKeyWithPolicy(ctx context.Context, request *openai.ChatCompletionRequest, policyVersion string) (string, error) {
 	hasher := sha256.New()
-	requestBytes, err := json.Marshal(request)
+	env := deterministicCacheKeyEnvelope{
+		PolicyVersion: policyVersion,
+		Request:       request,
+	}
+	if request != nil {
+		env.Model = request.Model
+		env.Messages = request.Messages
+		env.Tools = request.Tools
+		env.ToolChoice = request.ToolChoice
+		env.ResponseFormat = request.ResponseFormat
+		env.Seed = request.Seed
+		env.Stop = request.StopSequences
+		env.ProviderPrefs = request.Provider
+		env.SafetySettings = request.SafetySettings
+	}
+	requestBytes, err := json.Marshal(env)
 	if err != nil {
 		return "", err
 	}

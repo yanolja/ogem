@@ -7,18 +7,27 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/goccy/go-json"
 	"go.uber.org/zap"
 
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/config"
+	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/guardrails"
+	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/protocol"
+	"github.com/yanolja/ogem/security"
 )
 
-const defaultRealtimeUpstreamURL = "wss://api.openai.com/v1/realtime"
+const (
+	defaultRealtimeUpstreamURL  = "wss://api.openai.com/v1/realtime"
+	streamGuardrailOverlapBytes = 128
+)
+
+type realtimeAuthorizedContextKey struct{}
 
 // proxyCacheEmbedder adapts ModelProxy.generateEmbedding to cache.Embedder so
 // semantic response caching uses the proxy's real configured embedding providers.
@@ -326,16 +335,70 @@ func (s *ModelProxy) applyPostCallGuardrails(ctx context.Context, model string, 
 	return nil
 }
 
-// evaluateStreamGuardrail evaluates a single streaming text delta under PhaseStream.
-func evaluateStreamGuardrail(ctx context.Context, pipeline *guardrails.Pipeline, model, text string) (string, error) {
-	if pipeline == nil || text == "" {
+// choiceStreamPolicyState holds isolated per-choice streaming output policy state
+// (its own PII redactor lookahead buffer and rolling UTF-8-safe guardrail overlap tail)
+// so multi-choice streams (n > 1) never bypass redaction or guardrails on Choices[1+].
+type choiceStreamPolicyState struct {
+	redactor *security.StreamPIIRedactor
+	tail     string
+	flushed  bool
+}
+
+func trimOverlapTail(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+func commonUTF8PrefixLen(a, b string) int {
+	limit := len(a)
+	if len(b) < limit {
+		limit = len(b)
+	}
+	i := 0
+	for i < limit && a[i] == b[i] {
+		i++
+	}
+	for i > 0 && !utf8.RuneStart(a[i]) {
+		i--
+	}
+	return i
+}
+
+// applyStreamOutputPolicy is the single unified PhaseStream guardrail evaluator used for
+// BOTH incremental redacted deltas AND final redactor.Flush() tails. It evaluates both the
+// current delta and a rolling boundary overlap window with previously emitted text so banned
+// keywords split across chunk boundaries and short responses held entirely in lookahead
+// buffers are always enforced.
+func applyStreamOutputPolicy(
+	ctx context.Context,
+	pipeline *guardrails.Pipeline,
+	model string,
+	ownerID string,
+	state *choiceStreamPolicyState,
+	text string,
+) (string, error) {
+	if text == "" {
+		return "", nil
+	}
+	if pipeline == nil {
+		if state != nil {
+			state.tail = trimOverlapTail(state.tail+text, streamGuardrailOverlapBytes)
+		}
 		return text, nil
 	}
+
+	outText := text
 	res, err := pipeline.Evaluate(ctx, guardrails.EvaluationInput{
 		Phase:    guardrails.PhaseStream,
 		Model:    model,
-		TenantID: cacheTenantPrefix(ctx),
-		Content:  text,
+		TenantID: ownerID,
+		Content:  outText,
 	})
 	if err != nil || res.Action == guardrails.ActionBlock {
 		reason := res.Reason
@@ -345,9 +408,43 @@ func evaluateStreamGuardrail(ctx context.Context, pipeline *guardrails.Pipeline,
 		return "", GuardrailBlockedError{Status: http.StatusUnprocessableEntity, Reason: reason}
 	}
 	if res.Action == guardrails.ActionMask {
-		return res.ModifiedContent, nil
+		outText = res.ModifiedContent
 	}
-	return text, nil
+
+	if state != nil && state.tail != "" && outText != "" {
+		combined := state.tail + outText
+		winRes, winErr := pipeline.Evaluate(ctx, guardrails.EvaluationInput{
+			Phase:    guardrails.PhaseStream,
+			Model:    model,
+			TenantID: ownerID,
+			Content:  combined,
+		})
+		if winErr != nil || winRes.Action == guardrails.ActionBlock {
+			reason := winRes.Reason
+			if reason == "" {
+				reason = "stream blocked by guardrail policy"
+			}
+			return "", GuardrailBlockedError{Status: http.StatusUnprocessableEntity, Reason: reason}
+		}
+		if winRes.Action == guardrails.ActionMask {
+			if strings.HasPrefix(winRes.ModifiedContent, state.tail) {
+				outText = winRes.ModifiedContent[len(state.tail):]
+			} else {
+				prefixLen := commonUTF8PrefixLen(state.tail, winRes.ModifiedContent)
+				outText = winRes.ModifiedContent[prefixLen:]
+			}
+		}
+	}
+
+	if state != nil {
+		state.tail = trimOverlapTail(state.tail+outText, streamGuardrailOverlapBytes)
+	}
+	return outText, nil
+}
+
+// evaluateStreamGuardrail evaluates a single streaming text delta under PhaseStream.
+func evaluateStreamGuardrail(ctx context.Context, pipeline *guardrails.Pipeline, model, text string) (string, error) {
+	return applyStreamOutputPolicy(ctx, pipeline, model, cacheTenantPrefix(ctx), nil, text)
 }
 
 // callerStoreScope maps the verified auth Identity in ctx to the tenant ownerID
@@ -410,9 +507,77 @@ func (s *ModelProxy) recordGeneration(ctx context.Context, primaryID string, met
 	}
 }
 
+func (s *ModelProxy) authorizeRealtimeModel(ctx context.Context, model string) error {
+	if err := s.validateVirtualKeyForModel(ctx, model); err != nil {
+		return err
+	}
+	return s.admitTenantRequest(ctx, model, 0, 0)
+}
+
+func (s *ModelProxy) settleRealtimeUsage(hookCtx context.Context, model string, usage protocol.RealtimeUsage) {
+	totalTokens := int64(usage.TotalTokens)
+	if totalTokens <= 0 {
+		totalTokens = int64(usage.InputTokens) + int64(usage.OutputTokens)
+	}
+	if totalTokens < 0 {
+		totalTokens = 0
+	}
+
+	oaUsage := openai.Usage{
+		PromptTokens:     usage.InputTokens,
+		CompletionTokens: usage.OutputTokens,
+		TotalTokens:      clampInt32(totalTokens),
+	}
+	if usage.CachedTokens > 0 {
+		oaUsage.PromptTokensDetails = &openai.PromptTokensDetails{
+			CachedTokens: usage.CachedTokens,
+		}
+	}
+
+	costUSD := cost.CalculateChatCostForProvider("openai", model, oaUsage)
+	settleCtx, cancel := context.WithTimeout(context.Background(), usageSettleTimeout)
+	defer cancel()
+
+	s.recordCompletedStats(totalTokens, costUSD)
+
+	if key, ok := auth.IdentityFromContext(hookCtx).VirtualKey(); ok && key != nil && s.authManager != nil {
+		if err := s.authManager.UpdateUsage(settleCtx, key.Key, totalTokens, costUSD); err != nil && s.logger != nil {
+			s.logger.Warnw("Failed to settle realtime virtual key usage", "error", err, "key_id", key.ID)
+		}
+	}
+	if tenantID := s.resolveTenantID(hookCtx); tenantID != "" {
+		if tm := s.getTenantManager(); tm != nil {
+			if err := tm.RecordInferenceUsage(settleCtx, tenantID, model, totalTokens, costUSD); err != nil && s.logger != nil {
+				s.logger.Warnw("Failed to settle realtime tenant usage", "error", err, "tenant_id", tenantID)
+			}
+		}
+	}
+
+	if s.monitor != nil {
+		userID := ""
+		if key, ok := auth.IdentityFromContext(hookCtx).VirtualKey(); ok {
+			userID = key.ID
+		} else if auth.IdentityFromContext(hookCtx).IsMaster() {
+			userID = "master"
+		}
+		_ = s.monitor.RecordRequestMetrics(&monitoring.RequestMetrics{
+			Provider:     "openai",
+			Model:        model,
+			Endpoint:     "/v1/realtime",
+			Method:       http.MethodGet,
+			StatusCode:   http.StatusOK,
+			InputTokens:  int64(usage.InputTokens),
+			OutputTokens: int64(usage.OutputTokens),
+			TotalTokens:  totalTokens,
+			Cost:         costUSD,
+			UserID:       userID,
+		})
+	}
+}
+
 // buildRealtimeProxy constructs the fail-closed WebSocket Realtime API proxy
-// resolving the configured upstream OpenAI Realtime endpoint and enforcing
-// virtual-key model allowlists before dialing.
+// using GA handshake defaults (optional operator RealtimeHeaders), authorizing
+// the effective target model, and settling real token/cost usage on response.done.
 func (s *ModelProxy) buildRealtimeProxy(cfg *config.Config) *protocol.RealtimeProxy {
 	upstreamURL := strings.TrimSpace(cfg.RealtimeUpstreamURL)
 	if upstreamURL == "" {
@@ -420,9 +585,23 @@ func (s *ModelProxy) buildRealtimeProxy(cfg *config.Config) *protocol.RealtimePr
 	}
 	isDefaultOpenAI := upstreamURL == defaultRealtimeUpstreamURL
 
+	var configuredHeaders map[string]string
+	if len(cfg.RealtimeHeaders) > 0 {
+		configuredHeaders = make(map[string]string, len(cfg.RealtimeHeaders))
+		for k, v := range cfg.RealtimeHeaders {
+			trimmedK := strings.TrimSpace(k)
+			trimmedV := strings.TrimSpace(v)
+			if trimmedK != "" && trimmedV != "" {
+				configuredHeaders[trimmedK] = trimmedV
+			}
+		}
+	}
+
 	resolver := func(ctx context.Context, model string) (protocol.RealtimeUpstream, error) {
-		if err := s.validateVirtualKeyForModel(ctx, model); err != nil {
-			return protocol.RealtimeUpstream{}, err
+		if authorized, _ := ctx.Value(realtimeAuthorizedContextKey{}).(bool); !authorized {
+			if err := s.authorizeRealtimeModel(ctx, model); err != nil {
+				return protocol.RealtimeUpstream{}, err
+			}
 		}
 
 		s.mutex.RLock()
@@ -441,7 +620,9 @@ func (s *ModelProxy) buildRealtimeProxy(cfg *config.Config) *protocol.RealtimePr
 		if apiKey != "" {
 			headers.Set("Authorization", "Bearer "+apiKey)
 		}
-		headers.Set("OpenAI-Beta", "realtime=v1")
+		for k, v := range configuredHeaders {
+			headers.Set(k, v)
+		}
 
 		return protocol.RealtimeUpstream{
 			URL:     upstreamURL,
@@ -451,24 +632,30 @@ func (s *ModelProxy) buildRealtimeProxy(cfg *config.Config) *protocol.RealtimePr
 
 	return protocol.NewRealtimeProxy(resolver, protocol.RealtimeConfig{
 		AllowedOrigins: cfg.RealtimeAllowedOrigins,
+		UsageHook: func(hookCtx context.Context, model string, usage protocol.RealtimeUsage) {
+			s.settleRealtimeUsage(hookCtx, model, usage)
+		},
 	})
 }
 
-// HandleRealtime implements GET /v1/realtime WebSocket proxying with virtual-key
-// model allowlist enforcement prior to upstream dial and client upgrade.
+// HandleRealtime implements GET /v1/realtime WebSocket proxying with single-pass
+// virtual-key and tenant model authorization prior to upstream dial and upgrade.
 func (s *ModelProxy) HandleRealtime(w http.ResponseWriter, r *http.Request) {
 	rt := s.getRealtimeProxy()
 	if rt == nil {
 		protocol.WriteOpenAIError(w, http.StatusServiceUnavailable, "server_error", "realtime_disabled", "Realtime API proxy is disabled")
 		return
 	}
+	reqToServe := r
 	if model := strings.TrimSpace(r.URL.Query().Get("model")); model != "" {
-		if err := s.validateVirtualKeyForModel(r.Context(), model); err != nil {
+		if err := s.authorizeRealtimeModel(r.Context(), model); err != nil {
 			handleError(w, err)
 			return
 		}
+		reqToServe = r.WithContext(context.WithValue(r.Context(), realtimeAuthorizedContextKey{}, true))
 	}
-	rt.ServeHTTP(w, r)
+	clearStreamDeadlines(w)
+	rt.ServeHTTP(w, reqToServe)
 }
 
 // HandleMCP implements POST /v1/mcp Streamable-HTTP JSON-RPC 2.0 MCP Gateway.
@@ -541,6 +728,7 @@ func (g *geminiStreamSink) writeFrames(frames [][]byte) error {
 }
 
 func (g *geminiStreamSink) WriteStart(meta executionMeta) error {
+	clearStreamDeadlines(g.w)
 	g.w.Header().Set("Content-Type", "text/event-stream")
 	g.w.Header().Set("Cache-Control", "no-cache, no-store")
 	g.w.Header().Set("Connection", "keep-alive")
@@ -607,6 +795,7 @@ func (s *ModelProxy) HandleGeminiModelAction(w http.ResponseWriter, r *http.Requ
 	case "countTokens":
 		var countReq protocol.GeminiCountTokensRequest
 		if err := json.Unmarshal(bodyBytes, &countReq); err != nil {
+			s.logger.Warnw("Invalid Gemini countTokens request JSON", "reason", classifyDecodeError(err))
 			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid request body")
 			return
 		}
@@ -622,6 +811,7 @@ func (s *ModelProxy) HandleGeminiModelAction(w http.ResponseWriter, r *http.Requ
 	case "generateContent":
 		var genReq protocol.GeminiGenerateContentRequest
 		if err := json.Unmarshal(bodyBytes, &genReq); err != nil {
+			s.logger.Warnw("Invalid Gemini generateContent request JSON", "reason", classifyDecodeError(err))
 			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid request body")
 			return
 		}
@@ -644,6 +834,7 @@ func (s *ModelProxy) HandleGeminiModelAction(w http.ResponseWriter, r *http.Requ
 	case "streamGenerateContent":
 		var genReq protocol.GeminiGenerateContentRequest
 		if err := json.Unmarshal(bodyBytes, &genReq); err != nil {
+			s.logger.Warnw("Invalid Gemini streamGenerateContent request JSON", "reason", classifyDecodeError(err))
 			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid request body")
 			return
 		}

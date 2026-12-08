@@ -16,9 +16,12 @@ import (
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/files"
+	"github.com/yanolja/ogem/guardrails"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/routing"
+	"github.com/yanolja/ogem/security"
 )
 
 // HandleListModels implements GET /v1/models with tenant-scoped model allowlist filtering.
@@ -202,6 +205,7 @@ func (s *anthropicStreamSink) writeFrames(frames [][]byte) error {
 }
 
 func (s *anthropicStreamSink) WriteStart(meta executionMeta) error {
+	clearStreamDeadlines(s.w)
 	s.w.Header().Set("Content-Type", "text/event-stream")
 	s.w.Header().Set("Cache-Control", "no-cache, no-store")
 	s.w.Header().Set("Connection", "keep-alive")
@@ -258,7 +262,7 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 
 	var anthReq protocol.AnthropicMessagesRequest
 	if err := json.Unmarshal(bodyBytes, &anthReq); err != nil {
-		s.logger.Warnw("Invalid Anthropic messages request JSON", "error", err)
+		s.logger.Warnw("Invalid Anthropic messages request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteAnthropicError(httpResponse, http.StatusBadRequest, "invalid_request_error", "Invalid request body")
 		return
 	}
@@ -323,7 +327,7 @@ func (s *ModelProxy) HandleMessagesCountTokens(httpResponse http.ResponseWriter,
 
 	var req protocol.AnthropicCountTokensRequest
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
-		s.logger.Warnw("Invalid Anthropic count_tokens request JSON", "error", err)
+		s.logger.Warnw("Invalid Anthropic count_tokens request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteAnthropicError(httpResponse, http.StatusBadRequest, "invalid_request_error", "Invalid request body")
 		return
 	}
@@ -361,6 +365,7 @@ func (s *responsesStreamSink) writeFrames(frames [][]byte) error {
 }
 
 func (s *responsesStreamSink) WriteStart(meta executionMeta) error {
+	clearStreamDeadlines(s.w)
 	s.w.Header().Set("Content-Type", "text/event-stream")
 	s.w.Header().Set("Cache-Control", "no-cache, no-store")
 	s.w.Header().Set("Connection", "keep-alive")
@@ -400,7 +405,8 @@ func extractCompletedResponsesPayload(frames [][]byte) *protocol.ResponsesRespon
 				Type     string                      `json:"type"`
 				Response *protocol.ResponsesResponse `json:"response"`
 			}
-			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &env); err == nil && env.Response != nil && env.Type == "response.completed" {
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &env); err == nil && env.Response != nil &&
+				(env.Type == "response.completed" || env.Type == "response.incomplete") {
 				return env.Response
 			}
 		}
@@ -472,22 +478,35 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 
 	var respReq protocol.ResponsesRequest
 	if err := json.Unmarshal(bodyBytes, &respReq); err != nil {
-		s.logger.Warnw("Invalid Responses API request JSON", "error", err)
+		s.logger.Warnw("Invalid Responses API request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
 
 	ownerID, isMaster := callerStoreScope(httpRequest.Context())
 	shouldStore := respReq.Store == nil || *respReq.Store
+	prevID := strings.TrimSpace(respReq.PreviousResponseID)
+
+	// Extract ONLY turn input items (excluding top-level Instructions) for durable
+	// delta conversation chains.
+	turnInputs, turnErr := protocol.ResponsesInputMessages(&respReq)
+	if turnErr != nil {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", sanitizePublicErrorMessage(turnErr.Error(), "Invalid request"))
+		return
+	}
 
 	var chatReq *openai.ChatCompletionRequest
-	if prevID := strings.TrimSpace(respReq.PreviousResponseID); prevID != "" {
-		prior, ok := s.getResponseStore().GetResponse(prevID, ownerID, isMaster)
-		if !ok || prior == nil {
-			protocol.WriteOpenAIError(httpResponse, http.StatusNotFound, "not_found_error", "response_not_found", "Previous response not found")
+	if prevID != "" {
+		priorHistory, histErr := s.getResponseStore().GetConversationHistory(prevID, ownerID, isMaster)
+		if histErr != nil {
+			if errors.Is(histErr, protocol.ErrResponseNotFound) {
+				protocol.WriteOpenAIError(httpResponse, http.StatusNotFound, "not_found_error", "response_not_found", "Previous response not found")
+				return
+			}
+			protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_previous_response_id", sanitizePublicErrorMessage(histErr.Error(), "Invalid conversation history"))
 			return
 		}
-		chatReq, err = protocol.ResponsesToChatWithHistory(&respReq, prior.Messages)
+		chatReq, err = protocol.ResponsesToChatWithHistory(&respReq, priorHistory)
 	} else {
 		chatReq, err = protocol.ResponsesToChat(&respReq)
 	}
@@ -510,16 +529,17 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 				if !shouldStore || completed == nil {
 					return
 				}
-				history := make([]openai.Message, 0, len(chatReq.Messages)+1)
-				history = append(history, chatReq.Messages...)
+				turnMsgs := make([]openai.Message, 0, len(turnInputs)+1)
+				turnMsgs = append(turnMsgs, turnInputs...)
 				if assistantMsg, ok := assistantMessageFromResponsesResponse(completed); ok {
-					history = append(history, assistantMsg)
+					turnMsgs = append(turnMsgs, assistantMsg)
 				}
 				s.getResponseStore().SaveResponse(protocol.StoredResponse{
-					Response:  completed,
-					Messages:  history,
-					OwnerID:   ownerID,
-					CreatedAt: time.Now(),
+					Response:         completed,
+					ParentResponseID: prevID,
+					TurnMessages:     turnMsgs,
+					OwnerID:          ownerID,
+					CreatedAt:        time.Now(),
 				})
 			},
 		}
@@ -538,16 +558,17 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 
 	responsesResp := protocol.ChatToResponses(chatResp, &respReq)
 	if shouldStore && responsesResp != nil {
-		history := make([]openai.Message, 0, len(chatReq.Messages)+1)
-		history = append(history, chatReq.Messages...)
+		turnMsgs := make([]openai.Message, 0, len(turnInputs)+1)
+		turnMsgs = append(turnMsgs, turnInputs...)
 		if len(chatResp.Choices) > 0 {
-			history = append(history, chatResp.Choices[0].Message)
+			turnMsgs = append(turnMsgs, chatResp.Choices[0].Message)
 		}
 		s.getResponseStore().SaveResponse(protocol.StoredResponse{
-			Response:  responsesResp,
-			Messages:  history,
-			OwnerID:   ownerID,
-			CreatedAt: time.Now(),
+			Response:         responsesResp,
+			ParentResponseID: prevID,
+			TurnMessages:     turnMsgs,
+			OwnerID:          ownerID,
+			CreatedAt:        time.Now(),
 		})
 	}
 	if responsesResp != nil && responsesResp.ID != "" {
@@ -631,14 +652,148 @@ func (s *ModelProxy) HandleGetGeneration(httpResponse http.ResponseWriter, httpR
 		return
 	}
 
-	if err := writeJSON(httpResponse, rec); err != nil {
+	if err := writeJSON(httpResponse, protocol.ToOpenRouterGeneration(rec)); err != nil {
 		s.logger.Errorw("Failed to encode generation record response", "error", err)
 	}
 }
 
+func (s *ModelProxy) applyLegacyTextPreCallPolicy(
+	ctx context.Context,
+	model string,
+	piiMasker *security.PIIMasker,
+	maskPII bool,
+	pipeline *guardrails.Pipeline,
+	text string,
+) (string, error) {
+	if text == "" {
+		return text, nil
+	}
+	out := text
+	if maskPII && piiMasker != nil {
+		if masked, _, err := piiMasker.MaskText(out); err == nil {
+			out = masked
+		}
+	}
+	if pipeline != nil && out != "" {
+		res, err := pipeline.Evaluate(ctx, guardrails.EvaluationInput{
+			Phase:    guardrails.PhasePreCall,
+			Model:    model,
+			TenantID: cacheTenantPrefix(ctx),
+			Content:  out,
+		})
+		if err != nil || res.Action == guardrails.ActionBlock {
+			reason := res.Reason
+			if reason == "" {
+				reason = "request blocked by guardrail policy"
+			}
+			return "", GuardrailBlockedError{Status: http.StatusBadRequest, Reason: reason}
+		}
+		if res.Action == guardrails.ActionMask {
+			out = res.ModifiedContent
+		}
+	}
+	return out, nil
+}
+
+func (s *ModelProxy) applyLegacyCompletionPreCallPolicy(
+	ctx context.Context,
+	req *openai.LegacyCompletionRequest,
+	piiMasker *security.PIIMasker,
+	maskPII bool,
+	pipeline *guardrails.Pipeline,
+) (string, error) {
+	switch v := req.Prompt.(type) {
+	case string:
+		sanitized, err := s.applyLegacyTextPreCallPolicy(ctx, req.Model, piiMasker, maskPII, pipeline, v)
+		if err != nil {
+			return "", err
+		}
+		req.Prompt = sanitized
+	case []string:
+		sanitized := make([]string, len(v))
+		for i, item := range v {
+			sItem, err := s.applyLegacyTextPreCallPolicy(ctx, req.Model, piiMasker, maskPII, pipeline, item)
+			if err != nil {
+				return "", err
+			}
+			sanitized[i] = sItem
+		}
+		req.Prompt = sanitized
+	case []any:
+		sanitized := make([]any, len(v))
+		for i, raw := range v {
+			str, ok := raw.(string)
+			if !ok {
+				return "", BadRequestError{fmt.Errorf("unsupported prompt element type")}
+			}
+			sItem, err := s.applyLegacyTextPreCallPolicy(ctx, req.Model, piiMasker, maskPII, pipeline, str)
+			if err != nil {
+				return "", err
+			}
+			sanitized[i] = sItem
+		}
+		req.Prompt = sanitized
+	}
+
+	if req.Suffix != nil && *req.Suffix != "" {
+		sanitizedSuffix, err := s.applyLegacyTextPreCallPolicy(ctx, req.Model, piiMasker, maskPII, pipeline, *req.Suffix)
+		if err != nil {
+			return "", err
+		}
+		req.Suffix = &sanitizedSuffix
+	}
+
+	return req.PromptText()
+}
+
+func (s *ModelProxy) applyLegacyCompletionPostCallPolicy(
+	ctx context.Context,
+	model string,
+	piiMasker *security.PIIMasker,
+	maskPII bool,
+	pipeline *guardrails.Pipeline,
+	resp *openai.LegacyCompletionResponse,
+) error {
+	if resp == nil {
+		return nil
+	}
+	tenantID := cacheTenantPrefix(ctx)
+	for i := range resp.Choices {
+		text := resp.Choices[i].Text
+		if text == "" {
+			continue
+		}
+		if maskPII && piiMasker != nil {
+			if masked, _, err := piiMasker.MaskText(text); err == nil {
+				text = masked
+			}
+		}
+		if pipeline != nil && text != "" {
+			res, err := pipeline.Evaluate(ctx, guardrails.EvaluationInput{
+				Phase:    guardrails.PhasePostCall,
+				Model:    model,
+				TenantID: tenantID,
+				Content:  text,
+			})
+			if err != nil || res.Action == guardrails.ActionBlock {
+				reason := res.Reason
+				if reason == "" {
+					reason = "response blocked by guardrail policy"
+				}
+				return GuardrailBlockedError{Status: http.StatusUnprocessableEntity, Reason: reason}
+			}
+			if res.Action == guardrails.ActionMask {
+				text = res.ModifiedContent
+			}
+		}
+		resp.Choices[i].Text = text
+	}
+	return nil
+}
+
 // HandleCompletions implements the legacy OpenAI Text Completions API (POST /v1/completions).
-// When the selected endpoint implements provider.TextCompletionEndpoint, it is invoked natively;
-// otherwise the prompt is seamlessly adapted through GenerateChatCompletion.
+// Pre-call and post-call PII masking and content guardrails are enforced symmetrically
+// across BOTH native TextCompletionEndpoint and chat-adapter branches.
 func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Method != http.MethodPost {
 		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -657,7 +812,7 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 
 	var req openai.LegacyCompletionRequest
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
-		s.logger.Warnw("Invalid completions request JSON", "error", err)
+		s.logger.Warnw("Invalid completions request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
@@ -667,9 +822,17 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 		return
 	}
 
-	promptText, err := req.PromptText()
-	if err != nil {
+	if _, err := req.PromptText(); err != nil {
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_prompt", sanitizePublicErrorMessage(err.Error(), "Prompt is required"))
+		return
+	}
+
+	piiMasker, maskPII, _ := s.getPIIMasker()
+	pipeline := s.getGuardrails()
+
+	promptText, policyErr := s.applyLegacyCompletionPreCallPolicy(httpRequest.Context(), &req, piiMasker, maskPII, pipeline)
+	if policyErr != nil {
+		handleError(httpResponse, policyErr)
 		return
 	}
 
@@ -699,11 +862,11 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 					InputTokens:  int64(resp.Usage.PromptTokens),
 					OutputTokens: int64(resp.Usage.CompletionTokens),
 					TotalTokens:  totalTokens,
-					CostUSD:      cost.CalculateChatCost(resolvedModel, resp.Usage),
+					CostUSD:      cost.CalculateChatCostForProvider(ep.endpoint.Provider(), resolvedModel, resp.Usage),
 				}, nil
 			}
 
-			// Transparently adapt prompt to ChatCompletionRequest for chat-only providers.
+			// Transparently adapt sanitized prompt to ChatCompletionRequest for chat-only providers.
 			promptCopy := promptText
 			chatReq := &openai.ChatCompletionRequest{
 				Model: resolvedModel,
@@ -744,12 +907,18 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 				InputTokens:  int64(adapted.Usage.PromptTokens),
 				OutputTokens: int64(adapted.Usage.CompletionTokens),
 				TotalTokens:  totalTokens,
-				CostUSD:      cost.CalculateChatCost(resolvedModel, adapted.Usage),
+				CostUSD:      cost.CalculateChatCostForProvider(ep.endpoint.Provider(), resolvedModel, adapted.Usage),
 			}, nil
 		},
 	})
 	if err != nil {
 		handleError(httpResponse, err)
+		return
+	}
+
+	// Apply post-call PII masking and PhasePostCall guardrails across BOTH native and adapted completions.
+	if postErr := s.applyLegacyCompletionPostCallPolicy(httpRequest.Context(), meta.Model, piiMasker, maskPII, pipeline, completionResp); postErr != nil {
+		handleError(httpResponse, postErr)
 		return
 	}
 
@@ -834,7 +1003,7 @@ func (s *ModelProxy) HandleRerank(httpResponse http.ResponseWriter, httpRequest 
 
 	var req openai.RerankRequest
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
-		s.logger.Warnw("Invalid rerank request JSON", "error", err)
+		s.logger.Warnw("Invalid rerank request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
@@ -907,18 +1076,24 @@ func (s *ModelProxy) HandleRerank(httpResponse http.ResponseWriter, httpRequest 
 
 // Batch API handlers (/v1/batches) with tenant isolation via files.Scope + persisted batchOwners.
 
-func (s *ModelProxy) selectBatchEndpoints() []provider.BatchEndpoint {
+type batchEndpointHandle struct {
+	ep    provider.AiEndpoint
+	batch provider.BatchEndpoint
+}
+
+func (s *ModelProxy) selectBatchEndpoints() []batchEndpointHandle {
 	endpoints := s.snapshotEndpoints()
-	batchEPs := make([]provider.BatchEndpoint, 0, len(endpoints))
+	batchEPs := make([]batchEndpointHandle, 0, len(endpoints))
 	for _, ep := range endpoints {
 		if batchEP, ok := ep.(provider.BatchEndpoint); ok {
-			batchEPs = append(batchEPs, batchEP)
+			batchEPs = append(batchEPs, batchEndpointHandle{ep: ep, batch: batchEP})
 		}
 	}
 	return batchEPs
 }
 
-// HandleBatchesCreate implements POST /v1/batches with tenant-scoped input file validation.
+// HandleBatchesCreate implements POST /v1/batches with tenant-scoped input file validation
+// and automatic upstream file staging when supported by the selected endpoint.
 func (s *ModelProxy) HandleBatchesCreate(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body != nil {
 		defer func() { _ = httpRequest.Body.Close() }()
@@ -939,7 +1114,7 @@ func (s *ModelProxy) HandleBatchesCreate(httpResponse http.ResponseWriter, httpR
 
 	var req openai.CreateBatchRequest
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
-		s.logger.Warnw("Invalid batch create request JSON", "error", err)
+		s.logger.Warnw("Invalid batch create request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
@@ -963,7 +1138,17 @@ func (s *ModelProxy) HandleBatchesCreate(httpResponse http.ResponseWriter, httpR
 		return
 	}
 
-	batch, err := batchEPs[0].CreateBatch(httpRequest.Context(), &req)
+	target := batchEPs[0]
+	upstreamReq := req
+	stagedInputID, stageErr := s.stageLocalFileToUpstream(httpRequest.Context(), scope, ownerID, target.ep, req.InputFileID, "batch")
+	if stageErr != nil {
+		s.logger.Warnw("Failed to stage batch input file to upstream", "error", stageErr)
+		handleError(httpResponse, stageErr)
+		return
+	}
+	upstreamReq.InputFileID = stagedInputID
+
+	batch, err := target.batch.CreateBatch(httpRequest.Context(), &upstreamReq)
 	if err != nil {
 		s.logger.Warnw("Failed to create batch job", "error", err)
 		handleError(httpResponse, err)
@@ -972,6 +1157,7 @@ func (s *ModelProxy) HandleBatchesCreate(httpResponse http.ResponseWriter, httpR
 
 	if batch != nil {
 		s.getBatchOwners().RecordWithOwner(batch.ID, scope, ownerID)
+		batch = s.rewriteBatchObjectFiles(httpRequest.Context(), scope, ownerID, target.ep, batch)
 	}
 
 	if err := writeJSON(httpResponse, batch); err != nil {
@@ -981,7 +1167,7 @@ func (s *ModelProxy) HandleBatchesCreate(httpResponse http.ResponseWriter, httpR
 
 // HandleBatchesList implements GET /v1/batches filtered strictly to caller's tenant scope.
 func (s *ModelProxy) HandleBatchesList(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	scope := s.fileScope(httpRequest.Context())
+	scope, ownerID := s.fileScopeAndOwner(httpRequest.Context())
 	if scope == (files.Scope{}) {
 		handleError(httpResponse, files.ErrAccessDenied)
 		return
@@ -1006,7 +1192,8 @@ func (s *ModelProxy) HandleBatchesList(httpResponse http.ResponseWriter, httpReq
 		return
 	}
 
-	listResp, err := batchEPs[0].ListBatches(httpRequest.Context(), after, limit)
+	target := batchEPs[0]
+	listResp, err := target.batch.ListBatches(httpRequest.Context(), after, limit)
 	if err != nil {
 		s.logger.Warnw("Failed to list batches", "error", err)
 		handleError(httpResponse, err)
@@ -1014,7 +1201,14 @@ func (s *ModelProxy) HandleBatchesList(httpResponse http.ResponseWriter, httpReq
 	}
 
 	filtered := *listResp
-	filtered.Data = s.getBatchOwners().FilterBatches(listResp.Data, scope)
+	owned := s.getBatchOwners().FilterBatches(listResp.Data, scope)
+	rewritten := make([]openai.BatchObject, len(owned))
+	for i := range owned {
+		if b := s.rewriteBatchObjectFiles(httpRequest.Context(), scope, ownerID, target.ep, &owned[i]); b != nil {
+			rewritten[i] = *b
+		}
+	}
+	filtered.Data = rewritten
 
 	if err := writeJSON(httpResponse, &filtered); err != nil {
 		s.logger.Errorw("Failed to encode batch list response", "error", err)
@@ -1023,7 +1217,7 @@ func (s *ModelProxy) HandleBatchesList(httpResponse http.ResponseWriter, httpReq
 
 // HandleBatchesGet implements GET /v1/batches/{id} with tenant ownership enforcement.
 func (s *ModelProxy) HandleBatchesGet(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	scope := s.fileScope(httpRequest.Context())
+	scope, ownerID := s.fileScopeAndOwner(httpRequest.Context())
 	if scope == (files.Scope{}) {
 		handleError(httpResponse, files.ErrAccessDenied)
 		return
@@ -1047,9 +1241,10 @@ func (s *ModelProxy) HandleBatchesGet(httpResponse http.ResponseWriter, httpRequ
 		return
 	}
 
-	for _, ep := range batchEPs {
-		batch, err := ep.GetBatch(httpRequest.Context(), batchID)
+	for _, handle := range batchEPs {
+		batch, err := handle.batch.GetBatch(httpRequest.Context(), batchID)
 		if err == nil {
+			batch = s.rewriteBatchObjectFiles(httpRequest.Context(), scope, ownerID, handle.ep, batch)
 			if writeErr := writeJSON(httpResponse, batch); writeErr != nil {
 				s.logger.Errorw("Failed to encode batch response", "error", writeErr)
 			}
@@ -1066,7 +1261,7 @@ func (s *ModelProxy) HandleBatchesGet(httpResponse http.ResponseWriter, httpRequ
 
 // HandleBatchesCancel implements POST /v1/batches/{id}/cancel with tenant ownership enforcement.
 func (s *ModelProxy) HandleBatchesCancel(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	scope := s.fileScope(httpRequest.Context())
+	scope, ownerID := s.fileScopeAndOwner(httpRequest.Context())
 	if scope == (files.Scope{}) {
 		handleError(httpResponse, files.ErrAccessDenied)
 		return
@@ -1090,9 +1285,10 @@ func (s *ModelProxy) HandleBatchesCancel(httpResponse http.ResponseWriter, httpR
 		return
 	}
 
-	for _, ep := range batchEPs {
-		batch, err := ep.CancelBatch(httpRequest.Context(), batchID)
+	for _, handle := range batchEPs {
+		batch, err := handle.batch.CancelBatch(httpRequest.Context(), batchID)
 		if err == nil {
+			batch = s.rewriteBatchObjectFiles(httpRequest.Context(), scope, ownerID, handle.ep, batch)
 			if writeErr := writeJSON(httpResponse, batch); writeErr != nil {
 				s.logger.Errorw("Failed to encode batch cancel response", "error", writeErr)
 			}
@@ -1134,7 +1330,7 @@ func (s *ModelProxy) HandleCountTokens(httpResponse http.ResponseWriter, httpReq
 
 	var req openai.TokenCountRequest
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
-		s.logger.Warnw("Invalid token count request JSON", "error", err)
+		s.logger.Warnw("Invalid token count request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
@@ -1145,7 +1341,7 @@ func (s *ModelProxy) HandleCountTokens(httpResponse http.ResponseWriter, httpReq
 		return
 	}
 
-	prov, _, bareModel, parseErr := parseModelIdentifier(res.Model)
+	prov, _, bareModel, parseErr := s.resolveModelIdentifier(res.Model)
 	if parseErr != nil {
 		bareModel = res.Model
 	}
@@ -1175,7 +1371,8 @@ func (s *ModelProxy) HandleHealthz(httpResponse http.ResponseWriter, httpRequest
 }
 
 // HandleReadyz implements Kubernetes readiness probe (GET /readyz).
-// Returns 200 if at least one endpoint is registered or configured; 503 otherwise.
+// Returns 200 ONLY when at least one live constructed endpoint exists AND at least
+// one endpoint is currently routable (circuit not Open and not ping-disabled); 503 otherwise.
 func (s *ModelProxy) HandleReadyz(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Method != http.MethodGet && httpRequest.Method != http.MethodHead {
 		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -1183,7 +1380,12 @@ func (s *ModelProxy) HandleReadyz(httpResponse http.ResponseWriter, httpRequest 
 	}
 
 	s.mutex.RLock()
-	activeCount := len(s.endpoints)
+	activeEndpoints := make([]provider.AiEndpoint, len(s.endpoints))
+	copy(activeEndpoints, s.endpoints)
+	unhealthy := make(map[string]bool, len(s.pingUnhealthy))
+	for k, v := range s.pingUnhealthy {
+		unhealthy[k] = v
+	}
 	configuredCount := 0
 	s.endpointStatus.ForEach(func(_ string, _ ogem.ProviderStatus, _ string, _ ogem.RegionStatus, _ []*ogem.SupportedModel) bool {
 		configuredCount++
@@ -1191,10 +1393,39 @@ func (s *ModelProxy) HandleReadyz(httpResponse http.ResponseWriter, httpRequest 
 	})
 	s.mutex.RUnlock()
 
-	if activeCount > 0 || configuredCount > 0 {
+	var breakerSnaps map[string]routing.CircuitSnapshot
+	if s.circuitBreakers != nil {
+		breakerSnaps = s.circuitBreakers.Snapshot()
+	}
+
+	now := time.Now()
+	routableCount := 0
+	for _, ep := range activeEndpoints {
+		if ep == nil {
+			continue
+		}
+		pingKey := ep.Provider() + "/" + ep.Region()
+		if unhealthy[pingKey] {
+			continue
+		}
+		cbKey := ep.Provider()
+		if ep.Region() != "" {
+			cbKey = ep.Provider() + ":" + ep.Region()
+		}
+		if snap, ok := breakerSnaps[cbKey]; ok && snap.State == routing.BreakerOpen {
+			if snap.OpenedUntil == nil || now.Before(*snap.OpenedUntil) {
+				continue
+			}
+		}
+		routableCount++
+	}
+
+	activeCount := len(activeEndpoints)
+	if activeCount > 0 && routableCount > 0 {
 		_ = writeJSON(httpResponse, map[string]any{
 			"status":               "ready",
 			"endpoints":            activeCount,
+			"routable_endpoints":   routableCount,
 			"configured_endpoints": configuredCount,
 		})
 		return
@@ -1203,8 +1434,10 @@ func (s *ModelProxy) HandleReadyz(httpResponse http.ResponseWriter, httpRequest 
 	httpResponse.Header().Set("Content-Type", "application/json")
 	httpResponse.WriteHeader(http.StatusServiceUnavailable)
 	_ = json.NewEncoder(httpResponse).Encode(map[string]any{
-		"status":    "not_ready",
-		"endpoints": 0,
+		"status":               "not_ready",
+		"endpoints":            activeCount,
+		"routable_endpoints":   routableCount,
+		"configured_endpoints": configuredCount,
 	})
 }
 

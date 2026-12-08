@@ -2,11 +2,15 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -156,10 +160,10 @@ type ModelProxy struct {
 	realtimeProxy *protocol.RealtimeProxy
 
 	// Bounded tenant-isolated Responses API & OpenRouter generation store
-	responseStore     *protocol.ResponseStore
+	responseStore     protocol.ResponseStorage
 	responseStoreOnce sync.Once
 
-	// Optional multi-tenant manager for control-plane tenancy API
+	// Optional multi-tenant manager for control-plane tenancy API and inference admission
 	tenantManager *tenancy.TenantManager
 
 	// Monitoring manager for metrics and observability
@@ -171,8 +175,15 @@ type ModelProxy struct {
 	rateLimiter      *security.AdvancedRateLimiter
 	tokenRateLimiter *security.AdvancedRateLimiter
 
-	// Intelligent response cache manager (optional, enabled via config.EnableCache)
+	// Intelligent response cache manager and control-plane API (optional, enabled via config.EnableCache)
 	cacheManager *cache.CacheManager
+	cacheAPI     *cache.CacheAPI
+
+	// Tracks endpoints whose most recent health ping failed (key: "provider/region")
+	pingUnhealthy map[string]bool
+
+	// Monotonic policy epoch bumped on runtime SetGuardrails updates for cache invalidation
+	policyEpoch atomic.Uint64
 
 	// Per-endpoint 1-minute TPM budget tracker
 	tpmTracker     *endpointTPMTracker
@@ -188,6 +199,10 @@ type ModelProxy struct {
 	// Batch job ownership store for tenant isolation
 	batchOwners     *jobOwnerStore
 	batchOwnersOnce sync.Once
+
+	// Durable bidirectional local <-> upstream file ID mapping for Batch & Fine-Tuning staging
+	upstreamFiles     *upstreamFileMappingStore
+	upstreamFilesOnce sync.Once
 
 	// Live atomic runtime statistics for AdminServer (admin.StatsProvider)
 	startedAt         time.Time
@@ -467,10 +482,72 @@ func newCustomEndpoint(providerName string, protocolName string, baseUrl string,
 	}
 }
 
+// isSharedStateManager reports whether sm is a shared multi-replica state backend
+// (such as *state.ValkeyManager or another non-local state.Manager implementation).
+func isSharedStateManager(sm state.Manager) bool {
+	if sm == nil {
+		return false
+	}
+	switch v := sm.(type) {
+	case *state.MemoryManager:
+		return false
+	case *state.ValkeyManager:
+		return v != nil
+	default:
+		return true
+	}
+}
+
+func countConfiguredEndpoints(status ogem.ProvidersStatus) int {
+	count := 0
+	status.ForEach(func(_ string, _ ogem.ProviderStatus, _ string, _ ogem.RegionStatus, _ []*ogem.SupportedModel) bool {
+		count++
+		return false
+	})
+	return count
+}
+
+// computePolicyVersion produces a deterministic hash capturing active PII masking,
+// guardrails configuration, and runtime policy overrides so policy changes cleanly
+// invalidate previously cached responses.
+func computePolicyVersion(cfg *config.Config, hasPipeline bool, epoch uint64) string {
+	h := sha256.New()
+	writeField := func(k, v string) {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(v))
+		_, _ = h.Write([]byte{1})
+	}
+	if cfg != nil {
+		writeField("pii", fmt.Sprintf("%t:%t", cfg.EnablePIIMasking, cfg.EnableStreamPIIRedaction))
+		if cfg.Guardrails != nil && cfg.Guardrails.Enabled {
+			g := cfg.Guardrails
+			writeField("guardrails_enabled", "true")
+			writeField("failure_mode", strings.ToLower(strings.TrimSpace(g.FailureMode)))
+			writeField("prompt_injection", fmt.Sprintf("%t", g.BlockPromptInjection))
+			writeField("keyword_action", strings.ToLower(strings.TrimSpace(g.KeywordAction)))
+			writeField("max_chars", fmt.Sprintf("%d:%d", g.MaxInputChars, g.MaxOutputChars))
+			writeField("webhook_url", strings.TrimSpace(g.WebhookURL))
+			if len(g.BlockedKeywords) > 0 {
+				sortedKW := make([]string, len(g.BlockedKeywords))
+				copy(sortedKW, g.BlockedKeywords)
+				sort.Strings(sortedKW)
+				writeField("blocked_keywords", strings.Join(sortedKW, "\x1f"))
+			}
+		} else {
+			writeField("guardrails_enabled", "false")
+		}
+	}
+	writeField("has_pipeline", fmt.Sprintf("%t", hasPipeline))
+	writeField("epoch", fmt.Sprintf("%d", epoch))
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
 // NewAuthManager initializes the virtual key manager according to cfg:
 //   - If EnableVirtualKeys is false, returns (nil, nil).
 //   - If KeyStorePath is set, uses atomic FileKeyStore persistence (fail-closed on error).
-//   - Else if stateManager is a *state.ValkeyManager, uses StateKeyStore persistence (falling back to memory on load error).
+//   - Else if stateManager is shared (e.g., *state.ValkeyManager), uses authoritative per-key
+//     ValkeyKeyManager with tombstones so revoked keys can never be resurrected across replicas.
 //   - Else returns an in-memory MemoryManager.
 func NewAuthManager(cfg *config.Config, stateManager state.Manager, logger *zap.SugaredLogger) (auth.Manager, error) {
 	if cfg == nil || !cfg.EnableVirtualKeys {
@@ -492,20 +569,15 @@ func NewAuthManager(cfg *config.Config, stateManager state.Manager, logger *zap.
 		return mgr, nil
 	}
 
-	if valkeyMgr, ok := stateManager.(*state.ValkeyManager); ok && valkeyMgr != nil {
-		store, err := auth.NewStateKeyStore(valkeyMgr, "", 0)
-		if err == nil {
-			mgr, loadErr := auth.NewPersistentMemoryManager(store, nil)
-			if loadErr == nil {
-				if logger != nil {
-					logger.Info("Virtual keys initialized with Valkey persistence")
-				}
-				return mgr, nil
-			}
-			if logger != nil {
-				logger.Warnw("Failed to load virtual keys from Valkey, falling back to in-memory store", "error", loadErr)
-			}
+	if isSharedStateManager(stateManager) {
+		mgr, err := auth.NewValkeyKeyManager(stateManager, slog.Default())
+		if err != nil {
+			return nil, fmt.Errorf("failed to initialize authoritative Valkey virtual key manager: %w", err)
 		}
+		if logger != nil {
+			logger.Info("Virtual keys initialized with authoritative Valkey key manager")
+		}
+		return mgr, nil
 	}
 
 	return auth.NewMemoryManager(), nil
@@ -847,9 +919,11 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		return nil, err
 	}
 
-	// Load custom pricing catalog overrides if configured (fail-closed).
+	// Build candidate custom pricing catalog if configured (fail-closed; swapped only on commit).
+	var candidatePricingCatalog *cost.PricingCatalog
 	if strings.TrimSpace(cfg.PricingFile) != "" {
-		if err := cost.LoadPricingFile(cfg.PricingFile); err != nil {
+		candidatePricingCatalog, err = cost.BuildCatalogFromFile(cfg.PricingFile)
+		if err != nil {
 			if mcpGateway != nil {
 				_ = mcpGateway.Close()
 			}
@@ -894,6 +968,9 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	var monitor *monitoring.MonitoringManager
 	if cfg.EnableMetrics || (cfg.Routing != nil && cfg.Routing.EnableMetrics) {
 		monitoringConfig := monitoring.DefaultMonitoringConfig()
+		if monitoringConfig.Prometheus != nil {
+			monitoringConfig.Prometheus.IncludeUserLabel = cfg.PrometheusIncludeUserLabel
+		}
 		monitor, err = monitoring.NewMonitoringManager(monitoringConfig, logger)
 		if err != nil {
 			logger.Warnw("Failed to initialize monitoring manager", "error", err)
@@ -997,6 +1074,13 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		return nil, fmt.Errorf("failed to initialize file manager: %w", err)
 	}
 
+	var responseStore protocol.ResponseStorage
+	if isSharedStateManager(stateManager) {
+		responseStore = protocol.NewStateResponseStore(stateManager, 24*time.Hour)
+	} else {
+		responseStore = protocol.NewResponseStore(0, 0)
+	}
+
 	proxy := &ModelProxy{
 		endpoints:        endpoints,
 		endpointStatus:   endpointStatus,
@@ -1017,13 +1101,14 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		guardrails:       guardrailPipeline,
 		guardrailsCloser: guardrailCloser,
 		mcpGateway:       mcpGateway,
-		responseStore:    protocol.NewResponseStore(0, 0),
+		responseStore:    responseStore,
 		tenantManager:    tenantManager,
 		monitor:          monitor,
 		piiMasker:        piiMasker,
 		rateLimiter:      rateLimiter,
 		tokenRateLimiter: tokenRateLimiter,
 		cacheManager:     cacheManager,
+		pingUnhealthy:    make(map[string]bool),
 		tpmTracker:       newEndpointTPMTracker(),
 		fileManager:      fileManager,
 		startedAt:        time.Now(),
@@ -1031,6 +1116,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 
 	if cacheManager != nil {
 		cacheManager.SetEmbedder(&proxyCacheEmbedder{proxy: proxy})
+		cacheManager.SetPolicyVersion(proxy.policyVersion())
 	}
 	if cfg.EnableRealtime {
 		proxy.realtimeProxy = proxy.buildRealtimeProxy(cfg)
@@ -1038,6 +1124,12 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 
 	proxy.jobOwners = newJobOwnerStore(proxy.ownerStorePath("fine_tuning_owners.json"))
 	proxy.batchOwners = newJobOwnerStore(proxy.ownerStorePath("batch_owners.json"))
+	proxy.upstreamFiles = newUpstreamFileMappingStore(proxy.ownerStorePath("upstream_file_mappings.json"))
+
+	// Commit custom pricing catalog atomically only after full proxy initialization succeeded.
+	if candidatePricingCatalog != nil {
+		cost.SwapDefaultCatalog(candidatePricingCatalog)
+	}
 
 	// Dynamic master guard delegates to current authGate so hot-reloads update master auth immediately.
 	dynamicMasterGuard := proxy.MasterGuard()
@@ -1074,6 +1166,10 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	currentAuthManager := s.authManager
 	currentMonitor := s.monitor
 	currentDownloader := s.imageDownloader
+	prevPricingFile := ""
+	if s.config != nil {
+		prevPricingFile = strings.TrimSpace(s.config.PricingFile)
+	}
 	s.mutex.RUnlock()
 
 	if cfgPath == "" {
@@ -1135,8 +1231,11 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		newStatus = ogem.ProvidersStatus{}
 	}
 
-	if strings.TrimSpace(newCfg.PricingFile) != "" {
-		if err := cost.LoadPricingFile(newCfg.PricingFile); err != nil {
+	var candidatePricingCatalog *cost.PricingCatalog
+	newPricingFile := strings.TrimSpace(newCfg.PricingFile)
+	if newPricingFile != "" {
+		candidatePricingCatalog, err = cost.BuildCatalogFromFile(newPricingFile)
+		if err != nil {
 			if newMCPGateway != nil {
 				_ = newMCPGateway.Close()
 			}
@@ -1176,6 +1275,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	}
 	if newCacheManager != nil {
 		newCacheManager.SetEmbedder(&proxyCacheEmbedder{proxy: s})
+		newCacheManager.SetPolicyVersion(computePolicyVersion(newCfg, newGuardrails != nil, s.policyEpoch.Load()))
 	}
 
 	var newRealtimeProxy *protocol.RealtimeProxy
@@ -1183,7 +1283,27 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		newRealtimeProxy = s.buildRealtimeProxy(newCfg)
 	}
 
+	declaredEndpoints := countConfiguredEndpoints(newStatus)
 	newEndpoints := buildEndpoints(newStatus, newCfg, newDownloader, s.logger)
+	if declaredEndpoints > 0 && len(newEndpoints) == 0 {
+		if newCacheManager != nil {
+			newCacheManager.Stop()
+		}
+		if newRateLimiter != nil {
+			_ = newRateLimiter.Close()
+		}
+		if newTokenRateLimiter != nil {
+			_ = newTokenRateLimiter.Close()
+		}
+		if newMCPGateway != nil {
+			_ = newMCPGateway.Close()
+		}
+		if newGuardrailsCloser != nil {
+			_ = newGuardrailsCloser.Close()
+		}
+		return fmt.Errorf("reload aborted: 0 of %d configured endpoints constructed successfully", declaredEndpoints)
+	}
+
 	newAuthGate := buildAuthGate(newCfg, currentAuthManager)
 	newFallbacks := cloneFallbackModels(newCfg.FallbackModels)
 
@@ -1213,6 +1333,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	oldCacheManager := s.cacheManager
 	oldGuardrailsCloser := s.guardrailsCloser
 	oldMCPGateway := s.mcpGateway
+	activeCacheAPI := s.cacheAPI
 
 	s.endpoints = newEndpoints
 	s.endpointStatus = newStatus
@@ -1231,7 +1352,18 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.guardrailsCloser = newGuardrailsCloser
 	s.mcpGateway = newMCPGateway
 	s.realtimeProxy = newRealtimeProxy
+	s.pingUnhealthy = make(map[string]bool)
 	s.mutex.Unlock()
+
+	// Commit pricing catalog and live CacheAPI target only after atomic state swap.
+	if candidatePricingCatalog != nil {
+		cost.SwapDefaultCatalog(candidatePricingCatalog)
+	} else if prevPricingFile != "" {
+		cost.ResetDefaultCatalog()
+	}
+	if activeCacheAPI != nil {
+		activeCacheAPI.SetManager(newCacheManager)
+	}
 
 	if s.hedgeExecutor != nil {
 		s.hedgeExecutor.UpdatePolicy(newHedgePolicy)
@@ -1406,10 +1538,12 @@ func (s *ModelProxy) RegisterAdminRoutes(mux *http.ServeMux) {
 	}
 }
 
-// RegisterRoutingRoutes registers routing API routes guarded by the master key.
+// RegisterRoutingRoutes registers routing API routes guarded by the master key
+// and wired to the proxy's live dispatch CircuitBreakerRegistry.
 func (s *ModelProxy) RegisterRoutingRoutes(mux *http.ServeMux) {
 	if s.router != nil {
 		apiHandler := routing.NewAPIHandler(s.router, s.MasterGuard(), s.logger)
+		apiHandler.SetCircuitBreakers(s.circuitBreakers)
 		apiHandler.RegisterRoutes(mux)
 	}
 }
@@ -1420,9 +1554,7 @@ func (s *ModelProxy) RegisterTenancyRoutes(controlMux *http.ServeMux) {
 	if s == nil || controlMux == nil {
 		return
 	}
-	s.mutex.RLock()
-	tm := s.tenantManager
-	s.mutex.RUnlock()
+	tm := s.getTenantManager()
 	if tm == nil {
 		return
 	}
@@ -1433,27 +1565,78 @@ func (s *ModelProxy) RegisterTenancyRoutes(controlMux *http.ServeMux) {
 	controlMux.Handle("/tenants/", router)
 }
 
+// SetCacheAPI binds api so hot-reloads atomically swap its active CacheManager.
+func (s *ModelProxy) SetCacheAPI(api *cache.CacheAPI) {
+	s.mutex.Lock()
+	s.cacheAPI = api
+	cm := s.cacheManager
+	s.mutex.Unlock()
+	if api != nil {
+		api.SetManager(cm)
+	}
+}
+
 // RegisterCacheRoutes mounts the master-guarded cache management control-plane API
-// on controlMux when cacheManager is initialized (config.EnableCache && config.EnableCacheAPI).
+// on controlMux and registers it for live hot-reload CacheManager swaps.
 func (s *ModelProxy) RegisterCacheRoutes(controlMux *http.ServeMux) {
 	if s == nil || controlMux == nil {
 		return
 	}
 	cm := s.getCacheManager()
-	if cm == nil {
-		return
-	}
 	router := mux.NewRouter()
 	api := cache.NewCacheAPI(cm, s.MasterGuard(), s.logger)
+	s.SetCacheAPI(api)
 	api.RegisterRoutes(router)
 	controlMux.Handle("/cache/", router)
 }
 
-// SetGuardrails replaces the active guardrails pipeline atomically.
+// TenantManager returns the active multi-tenant manager, or nil when disabled.
+func (s *ModelProxy) TenantManager() *tenancy.TenantManager {
+	return s.getTenantManager()
+}
+
+// SetTenantManager replaces the active multi-tenant manager atomically.
+func (s *ModelProxy) SetTenantManager(tm *tenancy.TenantManager) {
+	s.mutex.Lock()
+	s.tenantManager = tm
+	s.mutex.Unlock()
+}
+
+func (s *ModelProxy) getTenantManager() *tenancy.TenantManager {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.tenantManager
+}
+
+// SetGuardrails replaces the active guardrails pipeline atomically and bumps
+// the cache policy version so prior cached entries are cleanly invalidated.
 func (s *ModelProxy) SetGuardrails(pipeline *guardrails.Pipeline) {
+	epoch := s.policyEpoch.Add(1)
 	s.mutex.Lock()
 	s.guardrails = pipeline
+	cm := s.cacheManager
+	cfg := s.config
 	s.mutex.Unlock()
+	if cm != nil {
+		cm.SetPolicyVersion(computePolicyVersion(cfg, pipeline != nil, epoch))
+	}
+}
+
+func (s *ModelProxy) policyVersion() string {
+	s.mutex.RLock()
+	cfg := s.config
+	hasPipeline := s.guardrails != nil
+	s.mutex.RUnlock()
+	return computePolicyVersion(cfg, hasPipeline, s.policyEpoch.Load())
+}
+
+func (s *ModelProxy) isCacheEnabled() bool {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	if s.cacheManager != nil {
+		return true
+	}
+	return s.config != nil && s.config.EnableCache
 }
 
 // CircuitBreakers returns the active 3-state circuit breaker registry.
@@ -1479,10 +1662,14 @@ func (s *ModelProxy) getRealtimeProxy() *protocol.RealtimeProxy {
 	return s.realtimeProxy
 }
 
-func (s *ModelProxy) getResponseStore() *protocol.ResponseStore {
+func (s *ModelProxy) getResponseStore() protocol.ResponseStorage {
 	s.responseStoreOnce.Do(func() {
 		if s.responseStore == nil {
-			s.responseStore = protocol.NewResponseStore(0, 0)
+			if isSharedStateManager(s.stateManager) {
+				s.responseStore = protocol.NewStateResponseStore(s.stateManager, 24*time.Hour)
+			} else {
+				s.responseStore = protocol.NewResponseStore(0, 0)
+			}
 		}
 	})
 	return s.responseStore

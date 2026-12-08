@@ -173,19 +173,72 @@ func RecoveryMiddleware(logger *zap.SugaredLogger) func(http.Handler) http.Handl
 	}
 }
 
-// rateLimitSubject derives the rate-limiting identity key from verified auth Identity or client IP.
-func rateLimitSubject(r *http.Request) string {
-	id := auth.IdentityFromContext(r.Context())
+// normalizeRouteTemplate collapses dynamic path parameters (IDs, model names)
+// into bounded route templates so rate-limit buckets cannot be bypassed or
+// cardinality-exploded by varying resource identifiers.
+func normalizeRouteTemplate(rawPath string) string {
+	path := rawPath
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	if len(path) > 1 {
+		path = strings.TrimRight(path, "/")
+	}
+	switch {
+	case strings.HasPrefix(path, "/v1/files/"):
+		if strings.HasSuffix(path, "/content") {
+			return "/v1/files/{id}/content"
+		}
+		return "/v1/files/{id}"
+	case strings.HasPrefix(path, "/v1/batches/"):
+		if strings.HasSuffix(path, "/cancel") {
+			return "/v1/batches/{id}/cancel"
+		}
+		return "/v1/batches/{id}"
+	case strings.HasPrefix(path, "/v1/fine_tuning/jobs/"):
+		if strings.HasSuffix(path, "/cancel") {
+			return "/v1/fine_tuning/jobs/{id}/cancel"
+		}
+		return "/v1/fine_tuning/jobs/{id}"
+	case strings.HasPrefix(path, "/v1/responses/"):
+		return "/v1/responses/{id}"
+	case strings.HasPrefix(path, "/v1/models/"):
+		return "/v1/models/{id}"
+	case strings.HasPrefix(path, "/v1beta/models/"):
+		return "/v1beta/models/{model}"
+	case strings.HasPrefix(path, "/v1/keys/"):
+		return "/v1/keys/{id}"
+	case strings.HasPrefix(path, "/tenants/"):
+		rest := strings.TrimPrefix(path, "/tenants/")
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			return "/tenants/{id}" + rest[slash:]
+		}
+		return "/tenants/{id}"
+	case strings.HasPrefix(path, "/cache/stats/tenant/"):
+		return "/cache/stats/tenant/{tenant_id}"
+	case strings.HasPrefix(path, "/cache/clear/tenant/"):
+		return "/cache/clear/tenant/{tenant_id}"
+	case strings.HasPrefix(path, "/v1/routing/circuit-breakers/"):
+		if strings.HasSuffix(path, "/reset") {
+			return "/v1/routing/circuit-breakers/{provider}/{region}/reset"
+		}
+		return "/v1/routing/circuit-breakers/{provider}/{region}"
+	default:
+		return path
+	}
+}
+
+// rateLimitUserID derives the authenticated caller subject for rate limiting:
+// virtual key ID, "master", or "" for unauthenticated callers (which fall back to ClientIP).
+func rateLimitUserID(ctx context.Context) string {
+	id := auth.IdentityFromContext(ctx)
 	switch id.Role() {
 	case auth.RoleVirtualKey:
-		return "vk:" + id.KeyID()
+		return id.KeyID()
 	case auth.RoleMaster:
 		return "master"
 	default:
-		if ip := security.ExtractClientIP(r, false); ip != "" {
-			return "ip:" + ip
-		}
-		return "anonymous"
+		return ""
 	}
 }
 
@@ -213,11 +266,23 @@ func (s *ModelProxy) enforceInboundRateLimitWithProtocol(w http.ResponseWriter, 
 		return true
 	}
 
-	subject := rateLimitSubject(r)
-	res, err := rl.CheckRateLimit(r.Context(), subject, r.URL.Path, "", 0, 0)
+	userID := rateLimitUserID(r.Context())
+	clientIP := security.ExtractClientIP(r, false)
+	if userID == "" && clientIP == "" {
+		clientIP = "unknown"
+	}
+	tenantID := s.resolveTenantID(r.Context())
+	routeTemplate := normalizeRouteTemplate(r.URL.Path)
+
+	res, err := rl.CheckRateLimitRequest(r.Context(), security.RateLimitRequest{
+		UserID:   userID,
+		ClientIP: clientIP,
+		TenantID: tenantID,
+		Endpoint: routeTemplate,
+	})
 	if err != nil {
 		if s.logger != nil {
-			s.logger.Warnw("Inbound rate limit check failed", "error", err, "path", r.URL.Path)
+			s.logger.Warnw("Inbound rate limit check failed", "error", err, "route", routeTemplate)
 		}
 		return true
 	}
@@ -252,17 +317,17 @@ func (s *ModelProxy) enforceInboundTokenRateLimit(ctx context.Context, endpointP
 	if trl == nil {
 		return nil
 	}
-	id := auth.IdentityFromContext(ctx)
-	var subject string
-	switch id.Role() {
-	case auth.RoleVirtualKey:
-		subject = "vk:" + id.KeyID()
-	case auth.RoleMaster:
-		subject = "master"
-	default:
-		subject = "anonymous"
+	userID := rateLimitUserID(ctx)
+	if userID == "" {
+		userID = "anonymous"
 	}
-	res, err := trl.CheckRateLimit(ctx, subject, endpointPath, model, tokens, 0)
+	res, err := trl.CheckRateLimitRequest(ctx, security.RateLimitRequest{
+		UserID:     userID,
+		TenantID:   s.resolveTenantID(ctx),
+		Endpoint:   normalizeRouteTemplate(endpointPath),
+		Model:      model,
+		TokenCount: tokens,
+	})
 	if err != nil || res == nil || res.Allowed {
 		return nil
 	}

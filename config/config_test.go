@@ -689,4 +689,32 @@ auto_router:
 		assert.True(t, cfg.EnableTenancyAPI)
 		assert.True(t, cfg.EnableCacheAPI)
 	})
+
+	t.Run("PrometheusIncludeUserLabel defaults false and RealtimeHeaders are redacted", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "rt_metrics.yaml")
+		yamlBody := `
+enable_realtime: true
+realtime_headers:
+  X-Custom-Realtime: secret-rt-token
+  OpenAI-Beta: realtime=v1
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+		assert.False(t, cfg.PrometheusIncludeUserLabel)
+		assert.Equal(t, "secret-rt-token", cfg.RealtimeHeaders["X-Custom-Realtime"])
+
+		redacted := cfg.Redacted()
+		assert.Equal(t, "[REDACTED]", redacted.RealtimeHeaders["X-Custom-Realtime"])
+		assert.Equal(t, "[REDACTED]", redacted.RealtimeHeaders["OpenAI-Beta"])
+		// Original config remains unmutated
+		assert.Equal(t, "secret-rt-token", cfg.RealtimeHeaders["X-Custom-Realtime"])
+
+		t.Setenv("PROMETHEUS_INCLUDE_USER_LABEL", "true")
+		cfg2, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+		assert.True(t, cfg2.PrometheusIncludeUserLabel)
+	})
 }

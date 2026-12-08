@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"math"
 	"net/http"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/protocol"
+	"github.com/yanolja/ogem/tenancy"
 )
 
 func (s *ModelProxy) getAuthGate() *auth.Gate {
@@ -25,13 +27,41 @@ func (s *ModelProxy) getAuthGate() *auth.Gate {
 	return buildAuthGate(cfg, authMgr)
 }
 
+// withCallerTenantContext attaches a verified tenancy.TenantContext to ctx whenever
+// the authenticated virtual key carries a tenant binding (e.g., Metadata["tenant_id"]
+// or a matching managed tenant ID). Untrusted client headers are never consulted.
+func (s *ModelProxy) withCallerTenantContext(ctx context.Context) context.Context {
+	tenantID := s.resolveTenantID(ctx)
+	if tenantID == "" {
+		return ctx
+	}
+	userID := ""
+	if vk, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok && vk != nil {
+		userID = vk.ID
+	}
+	var tenantObj *tenancy.Tenant
+	if tm := s.getTenantManager(); tm != nil {
+		if fetched, err := tm.GetTenant(ctx, tenantID); err == nil && fetched != nil {
+			tenantObj = fetched
+		}
+	}
+	if tenantObj == nil {
+		tenantObj = &tenancy.Tenant{ID: tenantID}
+	}
+	return tenancy.WithTenantContext(ctx, &tenancy.TenantContext{
+		Tenant: tenantObj,
+		UserID: userID,
+	})
+}
+
 func (s *ModelProxy) HandleAuthentication(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id, decision := s.getAuthGate().Authenticate(r)
 		if !decision.WriteRejection(w) {
 			return
 		}
-		authedReq := r.WithContext(auth.WithIdentity(r.Context(), id))
+		ctx := s.withCallerTenantContext(auth.WithIdentity(r.Context(), id))
+		authedReq := r.WithContext(ctx)
 		if !s.enforceInboundRateLimit(w, authedReq, false) {
 			return
 		}
@@ -52,7 +82,8 @@ func (s *ModelProxy) HandleAnthropicAuthentication(handler http.HandlerFunc) htt
 			}
 			return
 		}
-		authedReq := r.WithContext(auth.WithIdentity(r.Context(), id))
+		ctx := s.withCallerTenantContext(auth.WithIdentity(r.Context(), id))
+		authedReq := r.WithContext(ctx)
 		if !s.enforceInboundRateLimit(w, authedReq, true) {
 			return
 		}
@@ -88,7 +119,8 @@ func (s *ModelProxy) HandleGeminiAuthentication(handler http.HandlerFunc) http.H
 			return
 		}
 
-		authedReq := r.WithContext(auth.WithIdentity(r.Context(), id))
+		ctx := s.withCallerTenantContext(auth.WithIdentity(r.Context(), id))
+		authedReq := r.WithContext(ctx)
 		if !s.enforceInboundRateLimitWithProtocol(w, authedReq, errorProtocolGemini) {
 			return
 		}
@@ -101,6 +133,7 @@ type authKeyInfoResponse struct {
 	Role            string           `json:"role"`
 	ID              string           `json:"id,omitempty"`
 	Name            string           `json:"name,omitempty"`
+	TenantID        string           `json:"tenant_id,omitempty"`
 	MaskedKey       string           `json:"masked_key,omitempty"`
 	Models          []string         `json:"models,omitempty"`
 	MaxBudget       *float64         `json:"max_budget,omitempty"`
@@ -159,6 +192,7 @@ func (s *ModelProxy) HandleAuthKeyInfo(httpResponse http.ResponseWriter, httpReq
 			Role:            "virtual_key",
 			ID:              vk.ID,
 			Name:            vk.Name,
+			TenantID:        s.resolveTenantID(httpRequest.Context()),
 			MaskedKey:       auth.MaskKey(vk.Key),
 			Models:          vk.Models,
 			MaxBudget:       vk.Budget,
@@ -232,7 +266,7 @@ func (s *ModelProxy) HandleCreateKey(httpResponse http.ResponseWriter, httpReque
 
 	var keyRequest auth.KeyRequest
 	if err := json.Unmarshal(bodyBytes, &keyRequest); err != nil {
-		s.logger.Warnw("Invalid create key request JSON", "error", err)
+		s.logger.Warnw("Invalid create key request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
