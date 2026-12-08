@@ -1,0 +1,261 @@
+package image
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// Minimal valid 1x1 PNG bytes.
+var validPNG = []byte{
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+	0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+	0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+	0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+	0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+	0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+	0x42, 0x60, 0x82,
+}
+
+func TestIsBlockedAddr(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1",
+		"127.255.255.254",
+		"::1",
+		"::ffff:127.0.0.1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.10",
+		"169.254.169.254",
+		"::ffff:169.254.169.254",
+		"100.64.0.1",
+		"100.100.100.200",
+		"0.0.0.0",
+		"0.1.2.3",
+		"::",
+		"fe80::1",
+		"fc00::1",
+		"fd00:ec2::254",
+		"224.0.0.1",
+		"ff02::1",
+		"64:ff9b::169.254.169.254",
+		"203.0.113.5",
+	}
+	for _, s := range blocked {
+		addr := netip.MustParseAddr(s)
+		assert.True(t, isBlockedAddr(addr), "expected %s to be blocked", s)
+	}
+
+	allowed := []string{
+		"8.8.8.8",
+		"1.1.1.1",
+		"93.184.216.34",
+		"2606:2800:220:1:248:1893:25c8:1946",
+	}
+	for _, s := range allowed {
+		addr := netip.MustParseAddr(s)
+		assert.False(t, isBlockedAddr(addr), "expected %s to be allowed", s)
+	}
+}
+
+func TestDownloader_DefaultPolicyBlocksSSRF(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(validPNG)
+	}))
+	defer srv.Close()
+
+	d := NewDownloader(nil)
+
+	blockedURLs := []string{
+		srv.URL,
+		"http://127.0.0.1/secret",
+		"https://127.0.0.1/secret",
+		"https://[::1]/secret",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://metadata.google.internal/computeMetadata/v1/",
+		"https://localhost/admin/api/keys",
+		"https://10.0.0.1/internal",
+		"https://192.168.1.1/router",
+		"http://example.com/image.png", // non-HTTPS blocked by default
+		"file:///etc/passwd",
+		"https://user:pass@example.com/image.png",
+	}
+
+	for _, u := range blockedURLs {
+		_, err := d.ProcessImageURL(context.Background(), u)
+		require.Error(t, err, "URL %q must be rejected", u)
+		assert.ErrorIs(t, err, ErrBlockedURL, "URL %q should fail with ErrBlockedURL", u)
+	}
+}
+
+func TestDownloader_BlocksLoopbackEvenWithHTTPSAndDialControl(t *testing.T) {
+	// Even with HTTPS TLS test server on 127.0.0.1, default policy blocks loopback both at URL and dialer layer.
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(validPNG)
+	}))
+	defer tlsSrv.Close()
+
+	d := NewDownloader(nil)
+	_, err := d.ProcessImageURL(context.Background(), tlsSrv.URL)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrBlockedURL)
+}
+
+func TestDownloader_EnforcesContentTypeAndSniffing(t *testing.T) {
+	testPolicy := Policy{
+		Scheme:   SchemeHTTPAndHTTPS,
+		Network:  NetworkAllowPrivate,
+		MaxBytes: 1024,
+	}
+
+	t.Run("accepts valid raster image", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "image/png; charset=binary")
+			w.Write(validPNG)
+		}))
+		defer srv.Close()
+
+		d := NewDownloaderWithPolicy(nil, testPolicy)
+		img, err := d.ProcessImageURL(context.Background(), srv.URL)
+		require.NoError(t, err)
+		assert.Equal(t, "image/png", img.MimeType)
+		assert.Equal(t, validPNG, img.Data)
+	})
+
+	t.Run("rejects non-image Content-Type and SVG", func(t *testing.T) {
+		for _, ct := range []string{"application/json", "text/html", "text/plain", "image/svg+xml", ""} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if ct != "" {
+					w.Header().Set("Content-Type", ct)
+				}
+				w.Write([]byte(`{"secret":"token"}`))
+			}))
+
+			d := NewDownloaderWithPolicy(nil, testPolicy)
+			_, err := d.ProcessImageURL(context.Background(), srv.URL)
+			srv.Close()
+			require.Error(t, err, "Content-Type %q must be rejected", ct)
+			assert.ErrorIs(t, err, ErrUnsupportedMediaType)
+		}
+	})
+
+	t.Run("rejects HTML/JSON/arbitrary binary body spoofed with image/png header", func(t *testing.T) {
+		bodies := [][]byte{
+			[]byte("<html><body>internal dashboard</body></html>"),
+			{0x7f, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00}, // ELF binary
+		}
+		for _, body := range bodies {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "image/png")
+				w.Write(body)
+			}))
+
+			d := NewDownloaderWithPolicy(nil, testPolicy)
+			_, err := d.ProcessImageURL(context.Background(), srv.URL)
+			srv.Close()
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrUnsupportedMediaType)
+		}
+	})
+}
+
+func TestSafeDialControl(t *testing.T) {
+	assert.ErrorIs(t, safeDialControl("tcp4", "169.254.169.254:80", nil), ErrBlockedURL)
+	assert.ErrorIs(t, safeDialControl("tcp4", "127.0.0.1:8080", nil), ErrBlockedURL)
+	assert.ErrorIs(t, safeDialControl("tcp6", "[::ffff:127.0.0.1]:443", nil), ErrBlockedURL)
+	assert.ErrorIs(t, safeDialControl("tcp4", "10.0.0.5:443", nil), ErrBlockedURL)
+	assert.NoError(t, safeDialControl("tcp4", "93.184.216.34:443", nil))
+}
+
+func TestDownloader_EnforcesSizeLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		// Stream more than MaxBytes without setting Content-Length (chunked)
+		payload := append(append([]byte{}, validPNG...), bytes.Repeat([]byte{0x00}, 2048)...)
+		w.Write(payload)
+	}))
+	defer srv.Close()
+
+	d := NewDownloaderWithPolicy(nil, Policy{
+		Scheme:   SchemeHTTPAndHTTPS,
+		Network:  NetworkAllowPrivate,
+		MaxBytes: 512,
+	})
+
+	_, err := d.ProcessImageURL(context.Background(), srv.URL)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrImageTooLarge)
+}
+
+func TestDownloader_EnforcesRedirectPolicy(t *testing.T) {
+	// Redirect target on forbidden scheme/host must be blocked by CheckRedirect.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	// Allow HTTP + private on first hop? Even better: test redirect loop limit & scheme downgrade!
+	d := NewDownloaderWithPolicy(nil, Policy{
+		Scheme:       SchemeHTTPAndHTTPS,
+		Network:      NetworkAllowPrivate,
+		MaxRedirects: 2,
+	})
+
+	var hopCount int
+	loopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hopCount++
+		http.Redirect(w, r, "/next", http.StatusFound)
+	}))
+	defer loopSrv.Close()
+
+	_, err := d.ProcessImageURL(context.Background(), loopSrv.URL)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrBlockedURL)
+	assert.LessOrEqual(t, hopCount, 3)
+
+	// Redirect to non-HTTP scheme (file://) rejected
+	fileRedirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "file:///etc/passwd", http.StatusFound)
+	}))
+	defer fileRedirSrv.Close()
+
+	_, err = d.ProcessImageURL(context.Background(), fileRedirSrv.URL)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrBlockedURL)
+}
+
+func TestDownloader_DataURLValidationAndBounds(t *testing.T) {
+	d := NewDownloaderWithPolicy(nil, Policy{MaxBytes: 128})
+
+	t.Run("accepts valid raster data URL within limit", func(t *testing.T) {
+		dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(validPNG)
+		img, err := d.ProcessImageURL(context.Background(), dataURL)
+		require.NoError(t, err)
+		assert.Equal(t, "image/png", img.MimeType)
+		assert.Equal(t, validPNG, img.Data)
+	})
+
+	t.Run("rejects non-image data URL", func(t *testing.T) {
+		_, err := d.ProcessImageURL(context.Background(), "data:text/html;base64,PGgxPmhpPC9oMT4=")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrUnsupportedMediaType)
+	})
+
+	t.Run("rejects oversized data URL", func(t *testing.T) {
+		big := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x41}, 256))
+		_, err := d.ProcessImageURL(context.Background(), "data:image/png;base64,"+big)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrImageTooLarge)
+	})
+}
