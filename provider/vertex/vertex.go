@@ -24,11 +24,18 @@ type Endpoint struct {
 }
 
 func NewEndpoint(projectId string, region string) (*Endpoint, error) {
+	if strings.TrimSpace(projectId) == "" {
+		return nil, fmt.Errorf("vertex project ID is required")
+	}
+	if strings.TrimSpace(region) == "" {
+		return nil, fmt.Errorf("vertex region is required")
+	}
+
 	ctx := context.Background()
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		Project: projectId,
+		Project:  projectId,
 		Location: region,
-		Backend: genai.BackendVertexAI,
+		Backend:  genai.BackendVertexAI,
 	})
 	if err != nil {
 		return nil, err

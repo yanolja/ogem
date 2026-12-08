@@ -2,6 +2,7 @@ package vertex
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -14,10 +15,11 @@ import (
 
 func TestNewEndpoint(t *testing.T) {
 	tests := []struct {
-		name      string
-		projectID string
-		region    string
-		wantErr   bool
+		name        string
+		projectID   string
+		region      string
+		wantErr     bool
+		errContains string
 	}{
 		{
 			name:      "valid configuration",
@@ -26,10 +28,39 @@ func TestNewEndpoint(t *testing.T) {
 			wantErr:   false,
 		},
 		{
-			name:      "empty project ID",
-			projectID: "",
-			region:    "us-central1",
-			wantErr:   false, // genai.NewClient accepts empty projectID
+			name:        "empty project ID",
+			projectID:   "",
+			region:      "us-central1",
+			wantErr:     true,
+			errContains: "project ID",
+		},
+		{
+			name:        "whitespace project ID",
+			projectID:   "   ",
+			region:      "us-central1",
+			wantErr:     true,
+			errContains: "project ID",
+		},
+		{
+			name:        "empty region",
+			projectID:   "test-project",
+			region:      "",
+			wantErr:     true,
+			errContains: "region",
+		},
+		{
+			name:        "whitespace region",
+			projectID:   "test-project",
+			region:      "   ",
+			wantErr:     true,
+			errContains: "region",
+		},
+		{
+			name:        "empty project ID and region",
+			projectID:   "",
+			region:      "",
+			wantErr:     true,
+			errContains: "project ID",
 		},
 	}
 
@@ -37,14 +68,21 @@ func TestNewEndpoint(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			endpoint, err := NewEndpoint(tt.projectID, tt.region)
 			if tt.wantErr {
-				assert.Error(t, err)
+				if tt.errContains != "" {
+					require.ErrorContains(t, err, tt.errContains)
+				} else {
+					require.Error(t, err)
+				}
 				assert.Nil(t, endpoint)
-			} else {
-				assert.NoError(t, err)
-				assert.NotNil(t, endpoint)
-				assert.Equal(t, tt.region, endpoint.Region())
-				assert.Equal(t, "vertex", endpoint.Provider())
+				return
 			}
+			if err != nil && strings.Contains(err.Error(), "failed to find default credentials") {
+				t.Skipf("skipping test without GCP application default credentials: %v", err)
+			}
+			require.NoError(t, err)
+			require.NotNil(t, endpoint)
+			assert.Equal(t, tt.region, endpoint.Region())
+			assert.Equal(t, "vertex", endpoint.Provider())
 		})
 	}
 }
