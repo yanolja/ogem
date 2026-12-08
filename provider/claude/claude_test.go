@@ -4,22 +4,33 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/utils"
 )
 
 type mockAnthropicClient struct {
 	resultFunc func(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) (*anthropic.Message, error)
+	streamFunc func(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) *ssestream.Stream[anthropic.MessageStreamEventUnion]
 }
 
 func (m *mockAnthropicClient) New(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) (*anthropic.Message, error) {
 	return m.resultFunc(ctx, params, opts...)
+}
+
+func (m *mockAnthropicClient) NewStreaming(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) *ssestream.Stream[anthropic.MessageStreamEventUnion] {
+	return m.streamFunc(ctx, params, opts...)
 }
 
 func mockNewRequestReturnsValidResponse(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) (*anthropic.Message, error) {
@@ -31,8 +42,13 @@ func mockNewRequestReturnsValidResponse(ctx context.Context, params anthropic.Me
 	return &anthropic.Message{
 		ID:      "msg_abc123",
 		Content: []anthropic.ContentBlockUnion{block},
-		Model:   "claude-3.5-haiku-20241022",
+		Model:   "claude-haiku-5-5",
 		Role:    "assistant",
+		Usage: anthropic.Usage{
+			InputTokens:          100,
+			OutputTokens:         20,
+			CacheReadInputTokens: 60,
+		},
 	}, nil
 }
 
@@ -51,46 +67,192 @@ func TestEndpoint(t *testing.T) {
 		assert.NotNil(t, endpoint)
 	})
 
-	t.Run("generate chat completion should return valid response", func(t *testing.T) {
+	t.Run("assistant role maps to assistant not model and caches tokens", func(t *testing.T) {
 		ctx := context.Background()
-		client := &mockAnthropicClient{resultFunc: mockNewRequestReturnsValidResponse}
+		var capturedParams anthropic.MessageNewParams
+		client := &mockAnthropicClient{
+			resultFunc: func(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) (*anthropic.Message, error) {
+				capturedParams = params
+				return mockNewRequestReturnsValidResponse(ctx, params, opts...)
+			},
+		}
 		endpoint := newMockEndpoint(client)
 		openaiRequest := &openai.ChatCompletionRequest{
-			Model: "claude-3.5-haiku-20241022",
+			Model: "claude-sonnet-5-5",
 			Messages: []openai.Message{
 				{
-					Role: "assistant",
-					Content: &openai.MessageContent{
-						String: utils.ToPtr("Ping"),
-					},
+					Role:    "user",
+					Content: &openai.MessageContent{String: utils.ToPtr("Hi")},
+				},
+				{
+					Role:    "assistant",
+					Content: &openai.MessageContent{String: utils.ToPtr("Hello")},
+				},
+				{
+					Role:    "user",
+					Content: &openai.MessageContent{String: utils.ToPtr("Ping")},
 				},
 			},
 		}
 
 		resp, err := endpoint.GenerateChatCompletion(ctx, openaiRequest)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
 
-		assert.NoError(t, err)
-		assert.NotNil(t, resp)
-		assert.Contains(t, resp.Model, "claude-3.5-haiku")
+		// Verify CRITICAL bug fix: assistant role MUST be "assistant", NEVER "model".
+		require.Len(t, capturedParams.Messages, 3)
+		assert.Equal(t, anthropic.MessageParamRoleUser, capturedParams.Messages[0].Role)
+		assert.Equal(t, anthropic.MessageParamRoleAssistant, capturedParams.Messages[1].Role)
+		assert.Equal(t, anthropic.MessageParamRoleUser, capturedParams.Messages[2].Role)
+
+		assert.Equal(t, "claude-sonnet-5-5", resp.Model)
 		assert.Len(t, resp.Choices, 1)
 		assert.Equal(t, "assistant", resp.Choices[0].Message.Role)
 		assert.Equal(t, "Pong", *resp.Choices[0].Message.Content.String)
+		require.NotNil(t, resp.Usage.PromptTokensDetails)
+		assert.Equal(t, int32(60), resp.Usage.PromptTokensDetails.CachedTokens)
 	})
 
-	t.Run("evaluate handling error from toClaudeParams", func(t *testing.T) {
+	t.Run("thinking and cache_control forwarded to Anthropic params", func(t *testing.T) {
 		ctx := context.Background()
-		// Empty messages should be allowed by toClaudeMessages (method version)
-		// The Claude API will handle validation
+		var capturedParams anthropic.MessageNewParams
+		client := &mockAnthropicClient{
+			resultFunc: func(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) (*anthropic.Message, error) {
+				capturedParams = params
+				return mockNewRequestReturnsValidResponse(ctx, params, opts...)
+			},
+		}
+		endpoint := newMockEndpoint(client)
+		budget := int32(2048)
+		req := &openai.ChatCompletionRequest{
+			Model:        "claude-opus-5-5",
+			Thinking:     &openai.ThinkingConfig{Type: "enabled", BudgetTokens: &budget},
+			CacheControl: &openai.CacheControl{Type: "ephemeral"},
+			Messages: []openai.Message{
+				{Role: "system", Content: &openai.MessageContent{String: utils.ToPtr("You are concise.")}},
+				{
+					Role: "user",
+					Content: &openai.MessageContent{
+						Parts: []openai.Part{
+							{Type: "text", Text: utils.ToPtr("Solve this"), CacheControl: &openai.CacheControl{Type: "ephemeral"}},
+						},
+					},
+				},
+			},
+		}
+
+		_, err := endpoint.GenerateChatCompletion(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, capturedParams.Thinking.OfEnabled)
+		assert.Equal(t, int64(2048), capturedParams.Thinking.OfEnabled.BudgetTokens)
+		assert.Greater(t, capturedParams.MaxTokens, int64(2048))
+		require.Len(t, capturedParams.System, 1)
+		assert.NotEmpty(t, capturedParams.System[0].CacheControl.Type)
+		require.Len(t, capturedParams.Messages, 1)
+		require.NotNil(t, capturedParams.Messages[0].Content[0].OfText)
+		assert.NotEmpty(t, capturedParams.Messages[0].Content[0].OfText.CacheControl.Type)
+	})
+
+	t.Run("real SSE streaming with thinking, text, tool_use, and cached usage", func(t *testing.T) {
+		ssePayload := strings.Join([]string{
+			"event: message_start",
+			`data: {"type":"message_start","message":{"id":"msg_stream_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5-5","usage":{"input_tokens":50,"output_tokens":0,"cache_read_input_tokens":40,"cache_creation_input_tokens":0}}}`,
+			"",
+			"event: content_block_start",
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+			"",
+			"event: content_block_delta",
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"let me think"}}`,
+			"",
+			"event: content_block_start",
+			`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+			"",
+			"event: content_block_delta",
+			`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"42"}}`,
+			"",
+			"event: content_block_start",
+			`data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{}}}`,
+			"",
+			"event: content_block_delta",
+			`data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"Seoul\"}"}}`,
+			"",
+			"event: message_delta",
+			`data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":""},"usage":{"output_tokens":15}}`,
+			"",
+			"event: message_stop",
+			`data: {"type":"message_stop"}`,
+			"",
+		}, "\n")
+
+		client := &mockAnthropicClient{
+			streamFunc: func(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) *ssestream.Stream[anthropic.MessageStreamEventUnion] {
+				httpResp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(ssePayload)),
+				}
+				return ssestream.NewStream[anthropic.MessageStreamEventUnion](ssestream.NewDecoder(httpResp), nil)
+			},
+		}
+		endpoint := newMockEndpoint(client)
+
+		respCh, errCh := endpoint.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+			Model: "claude-sonnet-5-5",
+			Messages: []openai.Message{
+				{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("Weather?")}},
+			},
+		})
+
+		var text, thinking, toolName, toolArgs, finishReason string
+		var finalUsage *openai.Usage
+		for chunk := range respCh {
+			assert.Equal(t, "msg_stream_1", chunk.Id)
+			for _, ch := range chunk.Choices {
+				if ch.Delta.Content != nil {
+					text += *ch.Delta.Content
+				}
+				if ch.Delta.ReasoningContent != nil {
+					thinking += *ch.Delta.ReasoningContent
+				}
+				for _, tc := range ch.Delta.ToolCalls {
+					if tc.Function != nil {
+						if tc.Function.Name != "" {
+							toolName = tc.Function.Name
+						}
+						toolArgs += tc.Function.Arguments
+					}
+				}
+				if ch.FinishReason != nil {
+					finishReason = *ch.FinishReason
+				}
+			}
+			if chunk.Usage != nil {
+				finalUsage = chunk.Usage
+			}
+		}
+		assert.NoError(t, <-errCh)
+		assert.Equal(t, "let me think", thinking)
+		assert.Equal(t, "42", text)
+		assert.Equal(t, "get_weather", toolName)
+		assert.Equal(t, `{"city":"Seoul"}`, toolArgs)
+		assert.Equal(t, "tool_calls", finishReason)
+		require.NotNil(t, finalUsage)
+		assert.Equal(t, int32(50), finalUsage.PromptTokens)
+		assert.Equal(t, int32(15), finalUsage.CompletionTokens)
+		require.NotNil(t, finalUsage.PromptTokensDetails)
+		assert.Equal(t, int32(40), finalUsage.PromptTokensDetails.CachedTokens)
+	})
+
+	t.Run("evaluate handling empty messages", func(t *testing.T) {
+		ctx := context.Background()
 		client := &mockAnthropicClient{resultFunc: mockNewRequestReturnsValidResponse}
 		endpoint := newMockEndpoint(client)
 		openaiRequest := &openai.ChatCompletionRequest{
-			Model:    "claude-3-haiku",
+			Model:    "claude-haiku-5-5",
 			Messages: []openai.Message{},
 		}
 
 		resp, err := endpoint.GenerateChatCompletion(ctx, openaiRequest)
-
-		// Should succeed with empty messages (API validates)
 		assert.NoError(t, err)
 		assert.NotNil(t, resp)
 	})
@@ -100,7 +262,7 @@ func TestEndpoint(t *testing.T) {
 		client := &mockAnthropicClient{resultFunc: mockNewRequestReturnsError}
 		endpoint := newMockEndpoint(client)
 		openaiRequest := &openai.ChatCompletionRequest{
-			Model: "claude-3.5-haiku-20241022",
+			Model: "claude-haiku-5-5",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -112,47 +274,43 @@ func TestEndpoint(t *testing.T) {
 		}
 
 		resp, err := endpoint.GenerateChatCompletion(ctx, openaiRequest)
-
 		assert.Error(t, err)
 		assert.Nil(t, resp)
 		assert.Equal(t, "claude api call error", err.Error())
 	})
 
-	t.Run("provider should return claude provider", func(t *testing.T) {
-		endpoint := newMockEndpoint(&mockAnthropicClient{})
-		assert.Equal(t, "claude", endpoint.Provider())
-	})
-
-	t.Run("region should return correct region", func(t *testing.T) {
-		endpoint := newMockEndpoint(&mockAnthropicClient{})
-		assert.Equal(t, REGION, endpoint.Region())
-	})
-
-	t.Run("ping should succeed with valid response", func(t *testing.T) {
+	t.Run("ping uses claude-haiku-5-5", func(t *testing.T) {
 		ctx := context.Background()
-		client := &mockAnthropicClient{resultFunc: mockNewRequestReturnsValidResponse}
+		var pingedModel anthropic.Model
+		client := &mockAnthropicClient{
+			resultFunc: func(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) (*anthropic.Message, error) {
+				pingedModel = params.Model
+				return mockNewRequestReturnsValidResponse(ctx, params, opts...)
+			},
+		}
 		endpoint := newMockEndpoint(client)
 
 		duration, err := endpoint.Ping(ctx)
-
 		assert.NoError(t, err)
 		assert.Greater(t, duration, time.Duration(0))
+		assert.Equal(t, anthropic.Model("claude-haiku-5-5"), pingedModel)
 	})
 
-	t.Run("ping should fail on api error", func(t *testing.T) {
+	t.Run("ping fails on api error", func(t *testing.T) {
 		ctx := context.Background()
 		client := &mockAnthropicClient{resultFunc: mockNewRequestReturnsError}
 		endpoint := newMockEndpoint(client)
 
 		duration, err := endpoint.Ping(ctx)
-
 		assert.Error(t, err)
 		assert.Equal(t, "claude api call error", err.Error())
 		assert.Equal(t, time.Duration(0), duration)
 	})
 
-	t.Run("shutdown should succeed", func(t *testing.T) {
+	t.Run("provider region shutdown", func(t *testing.T) {
 		endpoint := newMockEndpoint(&mockAnthropicClient{})
+		assert.Equal(t, "claude", endpoint.Provider())
+		assert.Equal(t, REGION, endpoint.Region())
 		assert.NoError(t, endpoint.Shutdown())
 	})
 }

@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,11 +9,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/provider"
 )
 
 func TestNewEndpoint(t *testing.T) {
@@ -60,10 +65,10 @@ func TestNewEndpoint(t *testing.T) {
 }
 
 func TestGenerateChatCompletion(t *testing.T) {
-	// Create a test server
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer test-key", r.Header.Get("Authorization"))
 		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
 
 		var req openai.ChatCompletionRequest
 		err := json.NewDecoder(r.Body).Decode(&req)
@@ -73,6 +78,7 @@ func TestGenerateChatCompletion(t *testing.T) {
 			Id:      "test-id",
 			Object:  "chat.completion",
 			Created: time.Now().Unix(),
+			Model:   req.Model,
 			Choices: []openai.Choice{
 				{
 					Message: openai.Message{
@@ -89,12 +95,12 @@ func TestGenerateChatCompletion(t *testing.T) {
 	}))
 	defer server.Close()
 
-	endpoint, err := NewEndpoint("openai", "us", server.URL, "test-key")
-	assert.NoError(t, err)
+	endpoint, err := NewEndpoint("openai", "us", server.URL+"/v1", "test-key")
+	require.NoError(t, err)
 	defer func() { _ = endpoint.Shutdown() }()
 
 	req := &openai.ChatCompletionRequest{
-		Model: "gpt-3.5-turbo",
+		Model: "gpt-6.2-astra",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -106,67 +112,148 @@ func TestGenerateChatCompletion(t *testing.T) {
 	}
 
 	resp, err := endpoint.GenerateChatCompletion(context.Background(), req)
-	assert.NoError(t, err)
-	assert.NotNil(t, resp)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
 	assert.Equal(t, "Test response", *resp.Choices[0].Message.Content.String)
 }
 
+func TestGenerateChatCompletion_VisionWireFormat(t *testing.T) {
+	var capturedBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		capturedBody, err = io.ReadAll(r.Body)
+		require.NoError(t, err)
+		_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+			Id:     "vis-1",
+			Object: "chat.completion",
+			Model:  "gpt-6.2-astra",
+			Choices: []openai.Choice{
+				{Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{String: stringPtr("a cat")}}, FinishReason: "stop"},
+			},
+		})
+	}))
+	defer server.Close()
+
+	endpoint, err := NewEndpoint("openai", "us", server.URL+"/v1", "test-key")
+	require.NoError(t, err)
+	defer func() { _ = endpoint.Shutdown() }()
+
+	req := &openai.ChatCompletionRequest{
+		Model: "gpt-6.2-astra",
+		Messages: []openai.Message{
+			{
+				Role: "user",
+				Content: &openai.MessageContent{
+					Parts: []openai.Part{
+						{Type: "text", Text: stringPtr("describe")},
+						{Type: "image_url", ImageURL: &openai.ImageURL{URL: "https://example.com/a.png", Detail: "auto"}},
+						{Type: "image", Content: openai.Content{ImageContent: &openai.ImageContent{Url: "https://example.com/b.png", Detail: "high"}}},
+					},
+				},
+			},
+		},
+	}
+
+	_, err = endpoint.GenerateChatCompletion(context.Background(), req)
+	require.NoError(t, err)
+
+	var wire map[string]any
+	require.NoError(t, json.Unmarshal(capturedBody, &wire))
+	msgs := wire["messages"].([]any)
+	parts := msgs[0].(map[string]any)["content"].([]any)
+	require.Len(t, parts, 3)
+
+	p1 := parts[1].(map[string]any)
+	assert.Equal(t, "image_url", p1["type"])
+	assert.Equal(t, "https://example.com/a.png", p1["image_url"].(map[string]any)["url"])
+
+	p2 := parts[2].(map[string]any)
+	assert.Equal(t, "image_url", p2["type"])
+	assert.Equal(t, "https://example.com/b.png", p2["image_url"].(map[string]any)["url"])
+}
+
+func TestGenerateChatCompletionStream(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "text/event-stream", r.Header.Get("Accept"))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			"data: {\"id\":\"cmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-6.2-sol\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello \"}}]}\n\n" +
+				"data: {\"id\":\"cmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-6.2-sol\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"}}]}\n\n" +
+				"data: [DONE]\n\n",
+		))
+	}))
+	defer server.Close()
+
+	endpoint, err := NewEndpoint("openai", "us", server.URL+"/v1", "test-key")
+	require.NoError(t, err)
+	defer func() { _ = endpoint.Shutdown() }()
+
+	respCh, errCh := endpoint.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+		Model: "gpt-6.2-sol",
+		Messages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: stringPtr("Hi")}},
+		},
+	})
+
+	var content strings.Builder
+	for chunk := range respCh {
+		if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != nil {
+			content.WriteString(*chunk.Choices[0].Delta.Content)
+		}
+	}
+	assert.NoError(t, <-errCh)
+	assert.Equal(t, "Hello world", content.String())
+}
+
 func TestGenerateBatchChatCompletion(t *testing.T) {
-	// Create a test server
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
 
-		// Verify auth header for all requests
+		// Verify no double /v1/v1 prefix ever happens!
+		assert.False(t, strings.Contains(r.URL.Path, "/v1/v1/"), "unexpected double /v1/v1 path: %s", r.URL.Path)
+
 		if r.Header.Get("Authorization") != "Bearer test-key" {
 			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"error": map[string]interface{}{
-					"message": "Incorrect API key provided",
-					"type":    "invalid_request_error",
-					"code":    "invalid_api_key",
-				},
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"message": "Incorrect API key provided"},
 			})
 			return
 		}
 
-		// For file upload
-		if strings.HasPrefix(r.URL.Path, "/v1/files") && r.Method == "POST" {
+		if r.URL.Path == "/v1/files" && r.Method == http.MethodPost {
 			handleBatchFileUpload(w, r)
 			return
 		}
 
-		if strings.HasPrefix(r.URL.Path, "/v1/batches") && r.Method == "POST" {
-			// Verify batch creation request
-			var requestBody map[string]interface{}
+		if r.URL.Path == "/v1/batches" && r.Method == http.MethodPost {
+			var requestBody map[string]any
 			err := json.NewDecoder(r.Body).Decode(&requestBody)
 			assert.NoError(t, err)
 			assert.Equal(t, "test-file-id", requestBody["input_file_id"])
 			assert.Equal(t, "/v1/chat/completions", requestBody["endpoint"])
 			assert.Equal(t, "24h", requestBody["completion_window"])
 
-			// Mock batch job creation response
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]string{"id": "test-batch-id"})
 			return
 		}
 
-		if strings.HasPrefix(r.URL.Path, "/v1/batches/test-batch-id") && r.Method == "GET" {
-			// Mock batch status check response
+		if r.URL.Path == "/v1/batches/test-batch-id" && r.Method == http.MethodGet {
 			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             "test-batch-id",
 				"status":         "completed",
 				"output_file_id": "test-output-file-id",
 			})
 			return
 		}
 
-		if strings.HasPrefix(r.URL.Path, "/v1/files/test-output-file-id/content") && r.Method == "GET" {
-			// Mock file download response
+		if r.URL.Path == "/v1/files/test-output-file-id/content" && r.Method == http.MethodGet {
 			result := openai.ChatCompletionResponse{
 				Id:      "test-batch-response-id",
 				Object:  "chat.completion",
 				Created: time.Now().Unix(),
-				Model:   "gpt-3.5-turbo",
+				Model:   "gpt-5.4-mini",
 				Choices: []openai.Choice{
 					{
 						Message: openai.Message{
@@ -179,33 +266,32 @@ func TestGenerateBatchChatCompletion(t *testing.T) {
 					},
 				},
 			}
-
 			responseBytes, err := json.Marshal(result)
 			if err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
-
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(responseBytes)
 			return
 		}
 
-		// Default case
 		t.Errorf("Unexpected path: %s", r.URL.Path)
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer server.Close()
 
-	endpoint, err := NewEndpoint("openai", "us", server.URL, "test-key")
-	assert.NoError(t, err)
+	// Test with trailing slash too to verify URL normalization avoids /v1/v1.
+	endpoint, err := NewEndpoint("openai", "us", server.URL+"/v1/", "test-key")
+	require.NoError(t, err)
+	endpoint.batchFlushInterval = 20 * time.Millisecond
+	endpoint.batchPollInterval = 20 * time.Millisecond
 
-	// Create a context that will be cancelled after the test
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	req := &openai.ChatCompletionRequest{
-		Model: "gpt-3.5-turbo@batch",
+		Model: "gpt-5.4-mini@batch",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -216,50 +302,206 @@ func TestGenerateBatchChatCompletion(t *testing.T) {
 		},
 	}
 
-	resp, err := endpoint.GenerateBatchChatCompletion(ctx, req)
-	if !assert.NoError(t, err) {
-		return
-	}
-	if !assert.NotNil(t, resp) {
-		return
-	}
-	if !assert.NotNil(t, resp.Choices) {
-		return
-	}
-	if !assert.Greater(t, len(resp.Choices), 0) {
-		return
-	}
-	if !assert.NotNil(t, resp.Choices[0].Message.Content) {
-		return
-	}
-	if !assert.NotNil(t, resp.Choices[0].Message.Content.String) {
-		return
-	}
+	resp, err := endpoint.GenerateChatCompletion(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.NotEmpty(t, resp.Choices)
+	require.NotNil(t, resp.Choices[0].Message.Content)
+	require.NotNil(t, resp.Choices[0].Message.Content.String)
 	assert.Equal(t, "Batch response", *resp.Choices[0].Message.Content.String)
+	// Ensure caller's request model was not mutated in place.
+	assert.Equal(t, "gpt-5.4-mini@batch", req.Model)
 
-	// Clean up
 	assert.NoError(t, endpoint.Shutdown())
 }
 
+func TestBatchMonitorStopsOnCancelledAndExpired(t *testing.T) {
+	for _, terminalStatus := range []string{"cancelled", "expired"} {
+		t.Run(terminalStatus, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/files" && r.Method == http.MethodPost:
+					_ = json.NewEncoder(w).Encode(map[string]string{"id": "file-1"})
+				case r.URL.Path == "/v1/batches" && r.Method == http.MethodPost:
+					_ = json.NewEncoder(w).Encode(map[string]string{"id": "batch-1"})
+				case r.URL.Path == "/v1/batches/batch-1" && r.Method == http.MethodGet:
+					_ = json.NewEncoder(w).Encode(map[string]string{"id": "batch-1", "status": terminalStatus})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			endpoint, err := NewEndpoint("openai", "us", server.URL+"/v1", "test-key")
+			require.NoError(t, err)
+			endpoint.batchFlushInterval = 10 * time.Millisecond
+			endpoint.batchPollInterval = 10 * time.Millisecond
+			defer func() { _ = endpoint.Shutdown() }()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			_, err = endpoint.GenerateBatchChatCompletion(ctx, &openai.ChatCompletionRequest{
+				Model: "gpt-5.4-mini",
+				Messages: []openai.Message{
+					{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}},
+				},
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), terminalStatus)
+		})
+	}
+}
+
+func TestShutdownIdempotentAndRaceFree(t *testing.T) {
+	endpoint, err := NewEndpoint("openai", "us", "https://api.openai.com/v1", "test-key")
+	require.NoError(t, err)
+
+	// Concurrently submit batch jobs while shutting down: must never panic or deadlock.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			_, _ = endpoint.GenerateBatchChatCompletion(ctx, &openai.ChatCompletionRequest{
+				Model: "gpt-5.4-mini",
+				Messages: []openai.Message{
+					{Role: "user", Content: &openai.MessageContent{String: stringPtr(strings.Repeat("x", idx+1))}},
+				},
+			})
+		}(i)
+	}
+
+	assert.NoError(t, endpoint.Shutdown())
+	assert.NoError(t, endpoint.Shutdown()) // Idempotent second call.
+	wg.Wait()
+}
+
+func TestBatchEndpointCRUD(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/batches":
+			_ = json.NewEncoder(w).Encode(openai.BatchObject{ID: "batch_123", Object: "batch", Status: "validating"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/batches/batch_123":
+			_ = json.NewEncoder(w).Encode(openai.BatchObject{ID: "batch_123", Object: "batch", Status: "in_progress"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/batches":
+			assert.Equal(t, "10", r.URL.Query().Get("limit"))
+			_ = json.NewEncoder(w).Encode(openai.BatchListResponse{Object: "list", Data: []openai.BatchObject{{ID: "batch_123"}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/batches/batch_123/cancel":
+			_ = json.NewEncoder(w).Encode(openai.BatchObject{ID: "batch_123", Object: "batch", Status: "cancelling"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	ep, err := NewEndpoint("openai", "us", server.URL+"/v1", "test-key")
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	var batchEp provider.BatchEndpoint = ep
+	created, err := batchEp.CreateBatch(context.Background(), &openai.CreateBatchRequest{
+		InputFileID:      "file-abc",
+		Endpoint:         "/v1/chat/completions",
+		CompletionWindow: "24h",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "batch_123", created.ID)
+
+	got, err := batchEp.GetBatch(context.Background(), "batch_123")
+	require.NoError(t, err)
+	assert.Equal(t, "in_progress", got.Status)
+
+	limit := int32(10)
+	list, err := batchEp.ListBatches(context.Background(), nil, &limit)
+	require.NoError(t, err)
+	require.Len(t, list.Data, 1)
+
+	cancelled, err := batchEp.CancelBatch(context.Background(), "batch_123")
+	require.NoError(t, err)
+	assert.Equal(t, "cancelling", cancelled.Status)
+
+	_, err = batchEp.GetBatch(context.Background(), "../bad")
+	assert.Error(t, err)
+}
+
+func TestAudioTranscriptionAndTranslation(t *testing.T) {
+	expectedBytes := []byte{0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x01, 0x02}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		require.NoError(t, err)
+		var gotBytes []byte
+		var gotFilename string
+		var gotModel string
+		for {
+			part, err := mr.NextPart()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			require.NoError(t, err)
+			data, err := io.ReadAll(part)
+			require.NoError(t, err)
+			if part.FormName() == "file" {
+				gotBytes = data
+				gotFilename = part.FileName()
+			} else if part.FormName() == "model" {
+				gotModel = string(data)
+			}
+		}
+		assert.True(t, bytes.Equal(expectedBytes, gotBytes), "must transmit real binary audio bytes")
+		assert.Equal(t, "voice.wav", gotFilename)
+		assert.Equal(t, "gpt-4o-transcribe", gotModel)
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": "hello audio"})
+	}))
+	defer server.Close()
+
+	ep, err := NewEndpoint("openai", "us", server.URL+"/v1", "test-key")
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	// Empty AudioData must fail closed.
+	_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+		File:  "voice.wav",
+		Model: "gpt-4o-transcribe",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "audio data is required")
+
+	trResp, err := ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+		Filename:    "voice.wav",
+		AudioData:   expectedBytes,
+		ContentType: "audio/wav",
+		Model:       "gpt-4o-transcribe",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "hello audio", trResp.Text)
+
+	tlResp, err := ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{
+		Filename:    "voice.wav",
+		AudioData:   expectedBytes,
+		ContentType: "audio/wav",
+		Model:       "gpt-4o-transcribe",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "hello audio", tlResp.Text)
+}
+
 func handleBatchFileUpload(w http.ResponseWriter, r *http.Request) {
-	// Check Content-Type
 	contentType := r.Header.Get("Content-Type")
 	if !strings.HasPrefix(contentType, "multipart/form-data") {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": "request Content-Type isn't multipart/form-data",
-		})
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "request Content-Type isn't multipart/form-data"})
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
-
 	mr, err := r.MultipartReader()
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": err.Error(),
-		})
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 		return
 	}
 
@@ -272,18 +514,14 @@ func handleBatchFileUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"error": err.Error(),
-			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 			return
 		}
 		data, err := io.ReadAll(io.LimitReader(part, 10<<20))
 		_ = part.Close()
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"error": err.Error(),
-			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 			return
 		}
 		switch part.FormName() {
@@ -294,23 +532,17 @@ func handleBatchFileUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Verify the file purpose
 	if purpose != "batch" {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": "invalid purpose",
-		})
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid purpose"})
 		return
 	}
 	if len(content) == 0 {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": "missing file",
-		})
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "missing file"})
 		return
 	}
 
-	// Split content into lines and decode each line as JSON
 	lines := strings.Split(string(content), "\n")
 	for _, line := range lines {
 		if line == "" {
@@ -320,75 +552,82 @@ func handleBatchFileUpload(w http.ResponseWriter, r *http.Request) {
 		err = json.NewDecoder(strings.NewReader(line)).Decode(&job)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"error": err.Error(),
-			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 			return
 		}
-
-		// Verify job fields
 		if job.Id == "" || job.Method != "POST" || job.Url != "/v1/chat/completions" || job.Body == nil {
 			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"error": "invalid job fields",
-			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid job fields"})
 			return
 		}
 	}
 
-	// Mock file upload response
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]string{"id": "test-file-id"})
 }
 
 func TestPing(t *testing.T) {
-	// Create a test server that responds after a short delay
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(10 * time.Millisecond) // Add a small delay to ensure measurable duration
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
+	t.Run("success", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/v1/models", r.URL.Path)
+			assert.Equal(t, "Bearer test-key", r.Header.Get("Authorization"))
+			time.Sleep(5 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+		}))
+		defer server.Close()
 
-	endpoint, err := NewEndpoint("openai", "us", server.URL, "test-key")
-	assert.NoError(t, err)
-	defer func() { _ = endpoint.Shutdown() }()
+		endpoint, err := NewEndpoint("openai", "us", server.URL+"/v1", "test-key")
+		require.NoError(t, err)
+		defer func() { _ = endpoint.Shutdown() }()
 
-	duration, err := endpoint.Ping(context.Background())
-	assert.NoError(t, err)
-	assert.True(t, duration > 0)
+		duration, err := endpoint.Ping(context.Background())
+		assert.NoError(t, err)
+		assert.True(t, duration > 0)
+	})
+
+	t.Run("non-2xx fails ping", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"invalid api key"}}`))
+		}))
+		defer server.Close()
+
+		endpoint, err := NewEndpoint("openai", "us", server.URL+"/v1", "bad-key")
+		require.NoError(t, err)
+		defer func() { _ = endpoint.Shutdown() }()
+
+		_, err = endpoint.Ping(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "401")
+	})
 }
 
 func TestGenerateJobId(t *testing.T) {
 	req1 := &openai.ChatCompletionRequest{
-		Model: "gpt-3.5-turbo",
+		Model: "gpt-5.4-mini",
 		Messages: []openai.Message{
 			{
-				Role: "user",
-				Content: &openai.MessageContent{
-					String: stringPtr("Hello"),
-				},
+				Role:    "user",
+				Content: &openai.MessageContent{String: stringPtr("Hello")},
 			},
 		},
 	}
 
 	req2 := &openai.ChatCompletionRequest{
-		Model: "gpt-3.5-turbo",
+		Model: "gpt-5.4-mini",
 		Messages: []openai.Message{
 			{
-				Role: "user",
-				Content: &openai.MessageContent{
-					String: stringPtr("Hello"),
-				},
+				Role:    "user",
+				Content: &openai.MessageContent{String: stringPtr("Hello")},
 			},
 		},
 	}
 
-	// Same content should generate same ID
 	id1 := generateJobId(req1)
 	id2 := generateJobId(req2)
 	assert.Equal(t, id1, id2)
 
-	// Different content should generate different ID
 	req2.Messages[0].Content.String = stringPtr("Different")
 	id3 := generateJobId(req2)
 	assert.NotEqual(t, id1, id3)
@@ -410,7 +649,7 @@ func TestFineTuningJobIDValidation(t *testing.T) {
 	defer server.Close()
 
 	endpoint, err := NewEndpoint("openai", "us", server.URL, "test-key")
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	defer func() { _ = endpoint.Shutdown() }()
 
 	invalidIDs := []string{"", "   ", ".", "..", "../models", "a/b", `a\b`}
@@ -423,11 +662,11 @@ func TestFineTuningJobIDValidation(t *testing.T) {
 	}
 
 	job, err := endpoint.GetFineTuningJob(context.Background(), "ftjob-123")
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, "ftjob-123", job.ID)
 
 	cancelled, err := endpoint.CancelFineTuningJob(context.Background(), "ftjob-123")
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, "cancelled", cancelled.Status)
 }
 
