@@ -18,21 +18,28 @@ import (
 type PricingTier string
 
 const (
-	TierGPT6      PricingTier = "gpt-6"
-	TierGPT5      PricingTier = "gpt-5"
-	TierClaude5   PricingTier = "claude-5"
-	TierClaude4   PricingTier = "claude-4"
-	TierGemini4   PricingTier = "gemini-4"
-	TierGemini3   PricingTier = "gemini-3"
-	TierGrok4     PricingTier = "grok-4"
-	TierMistral   PricingTier = "mistral"
-	TierCohere    PricingTier = "cohere"
-	TierGroq      PricingTier = "groq"
-	TierImage     PricingTier = "image"
-	TierAudio     PricingTier = "audio"
-	TierEmbedding PricingTier = "embedding"
-	TierRerank    PricingTier = "rerank"
-	TierUnknown   PricingTier = "unknown"
+	TierGPT6       PricingTier = "gpt-6"
+	TierGPT5       PricingTier = "gpt-5"
+	TierClaude5    PricingTier = "claude-5"
+	TierClaude4    PricingTier = "claude-4"
+	TierGemini4    PricingTier = "gemini-4"
+	TierGemini3    PricingTier = "gemini-3"
+	TierGrok4      PricingTier = "grok-4"
+	TierMistral    PricingTier = "mistral"
+	TierCohere     PricingTier = "cohere"
+	TierGroq       PricingTier = "groq"
+	TierDeepSeek   PricingTier = "deepseek"
+	TierPerplexity PricingTier = "perplexity"
+	TierLlama4     PricingTier = "llama-4"
+	TierQwen       PricingTier = "qwen"
+	TierMoonshot   PricingTier = "moonshot"
+	TierZhipu      PricingTier = "zhipu"
+	TierLocal      PricingTier = "local"
+	TierImage      PricingTier = "image"
+	TierAudio      PricingTier = "audio"
+	TierEmbedding  PricingTier = "embedding"
+	TierRerank     PricingTier = "rerank"
+	TierUnknown    PricingTier = "unknown"
 )
 
 const (
@@ -85,14 +92,52 @@ func cloneModelPricing(p ModelPricing) ModelPricing {
 var (
 	pricingMu       sync.RWMutex
 	modelPricing    = defaultModelPricingCatalog()
-	providerPricing = make(map[string]map[string]ModelPricing)
+	providerPricing = defaultProviderPricingCatalog()
 )
 
 func resetDefaultPricing() {
 	pricingMu.Lock()
 	defer pricingMu.Unlock()
 	modelPricing = defaultModelPricingCatalog()
-	providerPricing = make(map[string]map[string]ModelPricing)
+	providerPricing = defaultProviderPricingCatalog()
+}
+
+func defaultProviderPricingCatalog() map[string]map[string]ModelPricing {
+	qwenOpenWeight := ModelPricing{
+		InputTokenPrice:  0.40,
+		OutputTokenPrice: 1.60,
+		ContextWindow:    131072,
+		MaxOutputTokens:  32768,
+	}
+	qwenGroq := ModelPricing{
+		InputTokenPrice:  0.80,
+		OutputTokenPrice: 4.00,
+		ContextWindow:    131072,
+		MaxOutputTokens:  32768,
+	}
+	catalog := map[string]map[string]ModelPricing{
+		"groq": {
+			"qwen/qwen3.8-27b": qwenGroq,
+		},
+	}
+	for _, prov := range []string{
+		"dashscope",
+		"together",
+		"fireworks",
+		"cerebras",
+		"sambanova",
+		"deepinfra",
+		"nebius",
+		"novita",
+		"nvidia",
+		"cloudflare",
+		"modelgarden",
+	} {
+		catalog[prov] = map[string]ModelPricing{
+			"qwen/qwen3.8-27b": qwenOpenWeight,
+		}
+	}
+	return catalog
 }
 
 // defaultModelPricingCatalog returns the verified Dec 2026 frontier model catalog
@@ -284,6 +329,16 @@ func defaultModelPricingCatalog() map[string]ModelPricing {
 				StandardPrice: 0.039,
 			},
 		},
+		"imagen-4.0-generate-001": {
+			ImagePricing: &ImagePricing{
+				StandardPrice: 0.04,
+			},
+		},
+		"imagen-4.0-fast-generate-001": {
+			ImagePricing: &ImagePricing{
+				StandardPrice: 0.02,
+			},
+		},
 
 		// xAI
 		"grok-4.7": {
@@ -425,6 +480,131 @@ func defaultModelPricingCatalog() map[string]ModelPricing {
 				CostPerMinute: 0.00185,
 			},
 		},
+
+		// DeepSeek
+		"deepseek-chat": {
+			InputTokenPrice:      0.28,
+			OutputTokenPrice:     0.42,
+			CachedInputTokenCost: 0.028,
+			ContextWindow:        128000,
+			MaxOutputTokens:      8192,
+		},
+		"deepseek-reasoner": {
+			InputTokenPrice:      0.55,
+			OutputTokenPrice:     2.19,
+			CachedInputTokenCost: 0.14,
+			ContextWindow:        128000,
+			MaxOutputTokens:      65536,
+		},
+		"deepseek-v3": {
+			InputTokenPrice:  0.28,
+			OutputTokenPrice: 0.42,
+			ContextWindow:    128000,
+			MaxOutputTokens:  8192,
+		},
+		"deepseek-r1": {
+			InputTokenPrice:  0.55,
+			OutputTokenPrice: 2.19,
+			ContextWindow:    128000,
+			MaxOutputTokens:  65536,
+		},
+
+		// Perplexity
+		"sonar": {
+			InputTokenPrice:  1.00,
+			OutputTokenPrice: 1.00,
+			ContextWindow:    128000,
+			MaxOutputTokens:  8192,
+		},
+		"sonar-pro": {
+			InputTokenPrice:  3.00,
+			OutputTokenPrice: 15.00,
+			ContextWindow:    200000,
+			MaxOutputTokens:  8192,
+		},
+		"sonar-reasoning-pro": {
+			InputTokenPrice:  2.00,
+			OutputTokenPrice: 8.00,
+			ContextWindow:    128000,
+			MaxOutputTokens:  8192,
+		},
+
+		// Llama 4 & Open-Weight Cloud Hosts (Together, Fireworks, Cerebras, SambaNova,
+		// DeepInfra, Nebius, Novita, NVIDIA, Cloudflare, Vertex Model Garden)
+		"llama-4-scout-17b-16e-instruct": {
+			InputTokenPrice:  0.18,
+			OutputTokenPrice: 0.59,
+			ContextWindow:    1000000,
+			MaxOutputTokens:  16384,
+		},
+		"llama-4-maverick-17b-128e-instruct": {
+			InputTokenPrice:  0.27,
+			OutputTokenPrice: 0.85,
+			ContextWindow:    1000000,
+			MaxOutputTokens:  16384,
+		},
+		"deepseek-ai/deepseek-r1-0528-maas": {
+			InputTokenPrice:  0.55,
+			OutputTokenPrice: 2.19,
+			ContextWindow:    128000,
+			MaxOutputTokens:  65536,
+		},
+
+		// Moonshot / Kimi
+		"kimi-k2.5": {
+			InputTokenPrice:      0.60,
+			OutputTokenPrice:     2.50,
+			CachedInputTokenCost: 0.15,
+			ContextWindow:        256000,
+			MaxOutputTokens:      32768,
+		},
+
+		// Zhipu / GLM
+		"glm-5": {
+			InputTokenPrice:  0.50,
+			OutputTokenPrice: 2.00,
+			ContextWindow:    128000,
+			MaxOutputTokens:  16384,
+		},
+
+		// DashScope / Qwen
+		"qwen3.8-27b": {
+			InputTokenPrice:  0.40,
+			OutputTokenPrice: 1.60,
+			ContextWindow:    131072,
+			MaxOutputTokens:  32768,
+		},
+		"qwen-max": {
+			InputTokenPrice:  1.60,
+			OutputTokenPrice: 6.40,
+			ContextWindow:    131072,
+			MaxOutputTokens:  32768,
+		},
+
+		// Voyage AI
+		"voyage-4": {
+			InputTokenPrice:  0.06,
+			OutputTokenPrice: 0.00,
+			ContextWindow:    32000,
+		},
+		"voyage-4-lite": {
+			InputTokenPrice:  0.02,
+			OutputTokenPrice: 0.00,
+			ContextWindow:    32000,
+		},
+		"rerank-2.5": {
+			RerankCostPer1K: 0.05,
+		},
+
+		// Jina AI
+		"jina-embeddings-v4": {
+			InputTokenPrice:  0.02,
+			OutputTokenPrice: 0.00,
+			ContextWindow:    32000,
+		},
+		"jina-reranker-v2": {
+			RerankCostPer1K: 0.05,
+		},
 	}
 }
 
@@ -452,9 +632,68 @@ func effectiveCachedInputRate(pricing ModelPricing) float64 {
 	return pricing.InputTokenPrice
 }
 
+var providerPrefixMappings = []struct {
+	prefix   string
+	provider string
+}{
+	{"accounts/fireworks/models/", "fireworks"},
+	{"@cf/meta/", "cloudflare"},
+	{"ollama/", "ollama"},
+	{"vllm/", "vllm"},
+	{"lmstudio/", "lmstudio"},
+	{"groq/", "groq"},
+	{"dashscope/", "dashscope"},
+	{"together/", "together"},
+	{"together_ai/", "together"},
+	{"fireworks/", "fireworks"},
+	{"fireworks_ai/", "fireworks"},
+	{"cerebras/", "cerebras"},
+	{"sambanova/", "sambanova"},
+	{"deepinfra/", "deepinfra"},
+	{"nebius/", "nebius"},
+	{"novita/", "novita"},
+	{"nvidia/", "nvidia"},
+	{"cloudflare/", "cloudflare"},
+	{"modelgarden/", "modelgarden"},
+	{"vertex_ai/", "vertex"},
+	{"vertex/", "vertex"},
+	{"studio/", "studio"},
+	{"bedrock/", "bedrock"},
+	{"deepseek/", "deepseek"},
+	{"perplexity/", "perplexity"},
+	{"moonshot/", "moonshot"},
+	{"zhipu/", "zhipu"},
+	{"voyage/", "voyage"},
+	{"jina/", "jina"},
+}
+
+func isLocalZeroCostProvider(provider string) bool {
+	switch provider {
+	case "ollama", "vllm", "lmstudio":
+		return true
+	default:
+		return false
+	}
+}
+
+func inferProviderFromModel(raw string) string {
+	for _, mapping := range providerPrefixMappings {
+		if strings.HasPrefix(raw, mapping.prefix) {
+			return mapping.provider
+		}
+	}
+	return ""
+}
+
 func lookupPricing(provider, model string) (ModelPricing, bool) {
 	prov := strings.ToLower(strings.TrimSpace(provider))
 	raw := strings.ToLower(strings.TrimSpace(model))
+	if raw == "" {
+		return ModelPricing{}, false
+	}
+	if prov == "" {
+		prov = inferProviderFromModel(raw)
+	}
 	normalized := normalizeModelName(raw)
 
 	pricingMu.RLock()
@@ -474,6 +713,17 @@ func lookupPricing(provider, model string) (ModelPricing, bool) {
 					return cloneModelPricing(p), true
 				}
 			}
+		}
+		if isLocalZeroCostProvider(prov) {
+			var local ModelPricing
+			if base, exists := modelPricing[raw]; exists {
+				local.ContextWindow = base.ContextWindow
+				local.MaxOutputTokens = base.MaxOutputTokens
+			} else if base, exists := modelPricing[normalized]; exists {
+				local.ContextWindow = base.ContextWindow
+				local.MaxOutputTokens = base.MaxOutputTokens
+			}
+			return local, true
 		}
 		if prov == "azure" && !strings.HasPrefix(normalized, "azure-") {
 			if p, exists := modelPricing["azure-"+normalized]; exists {
@@ -602,10 +852,19 @@ func CalculateImageCost(model string, request *openai.ImageGenerationRequest, nu
 		return 0
 	}
 	pricing, exists := lookupPricing("", model)
-	if !exists || pricing.ImagePricing == nil {
+	if !exists {
 		return float64(numImages) * 0.04 // Default modern image generation price
 	}
+	if pricing.ImagePricing == nil {
+		if isLocalZeroCostProvider(inferProviderFromModel(strings.ToLower(strings.TrimSpace(model)))) {
+			return 0
+		}
+		return float64(numImages) * 0.04 // Default modern image generation price
+	}
+	return calculateImageCostFromPricing(pricing, request, numImages)
+}
 
+func calculateImageCostFromPricing(pricing ModelPricing, request *openai.ImageGenerationRequest, numImages int) float64 {
 	baseCost := pricing.ImagePricing.StandardPrice
 
 	if request != nil {
@@ -702,61 +961,168 @@ func normalizeModelName(model string) string {
 	return normalizeBaseModelName(lower)
 }
 
-func normalizeBaseModelName(lower string) string {
-	// Strip outer router/provider wrappers cleanly without losing Groq's canonical
-	// "openai/gpt-oss-*" or "qwen/qwen3.8-27b" identifiers.
+var outerProviderPrefixes = []string{
+	"accounts/fireworks/models/",
+	"@cf/meta/",
+	"openrouter/",
+	"bedrock/",
+	"vertex_ai/",
+	"vertex/",
+	"studio/",
+	"modelgarden/",
+	"groq/",
+	"deepseek/",
+	"together_ai/",
+	"together/",
+	"fireworks_ai/",
+	"fireworks/",
+	"perplexity/",
+	"cerebras/",
+	"sambanova/",
+	"deepinfra/",
+	"nebius/",
+	"novita/",
+	"nvidia/",
+	"cloudflare/",
+	"dashscope/",
+	"moonshot/",
+	"zhipu/",
+	"voyage/",
+	"jina/",
+	"ollama/",
+	"vllm/",
+	"lmstudio/",
+	"models/",
+}
+
+var innerVendorPrefixes = []string{
+	"us.anthropic.",
+	"eu.anthropic.",
+	"apac.anthropic.",
+	"global.anthropic.",
+	"anthropic.",
+	"anthropic/",
+	"openai/",
+	"google/",
+	"x-ai/",
+	"xai/",
+	"mistralai/",
+	"mistral/",
+	"cohere/",
+	"meta-llama/",
+	"meta/",
+	"deepseek-ai/",
+	"moonshotai/",
+	"zhipuai/",
+	"qwen/",
+}
+
+func stripOuterProviderPrefixes(lower string) string {
 	for {
-		switch {
-		case strings.HasPrefix(lower, "openrouter/"):
-			lower = strings.TrimPrefix(lower, "openrouter/")
-		case strings.HasPrefix(lower, "bedrock/"):
-			lower = strings.TrimPrefix(lower, "bedrock/")
-		case strings.HasPrefix(lower, "vertex_ai/"):
-			lower = strings.TrimPrefix(lower, "vertex_ai/")
-		case strings.HasPrefix(lower, "vertex/"):
-			lower = strings.TrimPrefix(lower, "vertex/")
-		case strings.HasPrefix(lower, "groq/"):
-			lower = strings.TrimPrefix(lower, "groq/")
-		case strings.HasPrefix(lower, "models/"):
-			lower = strings.TrimPrefix(lower, "models/")
-		default:
-			goto strippedOuter
+		stripped := false
+		for _, prefix := range outerProviderPrefixes {
+			if strings.HasPrefix(lower, prefix) {
+				lower = strings.TrimPrefix(lower, prefix)
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
+			return lower
 		}
 	}
-strippedOuter:
+}
 
-	// Check Groq-hosted slash-qualified open-weight models before stripping "openai/".
-	if strings.Contains(lower, "gpt-oss-120b") {
-		return "openai/gpt-oss-120b"
-	}
-	if strings.Contains(lower, "gpt-oss-20b") {
-		return "openai/gpt-oss-20b"
-	}
-	if strings.Contains(lower, "qwen3.8-27b") {
-		return "qwen/qwen3.8-27b"
-	}
-
-	// Strip Bedrock cross-region / Anthropic / OpenRouter provider prefixes.
-	for _, prefix := range []string{
-		"us.anthropic.",
-		"eu.anthropic.",
-		"apac.anthropic.",
-		"global.anthropic.",
-		"anthropic.",
-		"anthropic/",
-		"openai/",
-		"google/",
-		"x-ai/",
-		"xai/",
-		"mistralai/",
-		"mistral/",
-		"cohere/",
-	} {
+func stripInnerVendorPrefix(lower string) string {
+	for _, prefix := range innerVendorPrefixes {
 		if strings.HasPrefix(lower, prefix) {
-			lower = strings.TrimPrefix(lower, prefix)
-			break
+			return strings.TrimPrefix(lower, prefix)
 		}
 	}
+	return lower
+}
+
+func normalizeExtendedProviderModel(clean string) (string, bool) {
+	switch {
+	// Google Imagen 4
+	case strings.Contains(clean, "imagen-4.0-fast-generate-001"):
+		return "imagen-4.0-fast-generate-001", true
+	case strings.Contains(clean, "imagen-4.0-generate-001"):
+		return "imagen-4.0-generate-001", true
+
+	// DeepSeek
+	case strings.Contains(clean, "deepseek-chat"):
+		return "deepseek-chat", true
+	case strings.Contains(clean, "deepseek-reasoner"):
+		return "deepseek-reasoner", true
+	case strings.Contains(clean, "deepseek-v3"):
+		return "deepseek-v3", true
+	case strings.Contains(clean, "deepseek-r1"):
+		return "deepseek-r1", true
+
+	// Perplexity
+	case strings.Contains(clean, "sonar-reasoning-pro"):
+		return "sonar-reasoning-pro", true
+	case strings.Contains(clean, "sonar-pro"):
+		return "sonar-pro", true
+	case clean == "sonar":
+		return "sonar", true
+
+	// Llama 4 / Open-Weight Cloud Hosts
+	case strings.Contains(clean, "llama-4-scout-17b-16e-instruct"):
+		return "llama-4-scout-17b-16e-instruct", true
+	case strings.Contains(clean, "llama-4-maverick-17b-128e-instruct"):
+		return "llama-4-maverick-17b-128e-instruct", true
+
+	// Moonshot / Kimi
+	case strings.Contains(clean, "kimi-k2.5"), strings.Contains(clean, "kimi-k2-5"):
+		return "kimi-k2.5", true
+
+	// Zhipu / GLM
+	case clean == "glm-5":
+		return "glm-5", true
+
+	// DashScope / Qwen
+	case strings.Contains(clean, "qwen-max"):
+		return "qwen-max", true
+
+	// Voyage AI
+	case strings.Contains(clean, "voyage-4-lite"):
+		return "voyage-4-lite", true
+	case clean == "voyage-4":
+		return "voyage-4", true
+	case strings.Contains(clean, "rerank-2.5"), strings.Contains(clean, "rerank-2-5"):
+		return "rerank-2.5", true
+
+	// Jina AI
+	case strings.Contains(clean, "jina-embeddings-v4"):
+		return "jina-embeddings-v4", true
+	case strings.Contains(clean, "jina-reranker-v2"):
+		return "jina-reranker-v2", true
+	}
+	return "", false
+}
+
+func normalizeBaseModelName(lower string) string {
+	// Strip outer router/provider wrappers cleanly without losing slash-qualified
+	// canonical identifiers such as "openai/gpt-oss-*", "qwen/qwen3.8-27b", or
+	// "deepseek-ai/deepseek-r1-0528-maas".
+	lower = stripOuterProviderPrefixes(lower)
+
+	// Check slash-qualified open-weight models before stripping vendor prefixes.
+	switch {
+	case strings.Contains(lower, "gpt-oss-120b"):
+		return "openai/gpt-oss-120b"
+	case strings.Contains(lower, "gpt-oss-20b"):
+		return "openai/gpt-oss-20b"
+	case strings.Contains(lower, "qwen3.8-27b"):
+		return "qwen/qwen3.8-27b"
+	case strings.Contains(lower, "deepseek-r1-0528-maas"):
+		return "deepseek-ai/deepseek-r1-0528-maas"
+	}
+
+	// Strip Bedrock cross-region / Anthropic / OpenRouter / vendor org prefixes.
+	lower = stripInnerVendorPrefix(lower)
 
 	// Strip Bedrock version suffixes (-v1:0), batch tags (@batch), and date pins.
 	clean := strings.TrimSuffix(lower, "@batch")
@@ -886,6 +1252,10 @@ strippedOuter:
 		return "whisper-large-v3"
 	}
 
+	if canonical, ok := normalizeExtendedProviderModel(clean); ok {
+		return canonical
+	}
+
 	return clean
 }
 
@@ -998,6 +1368,10 @@ func (e pricingFileEntry) toModelPricing(modelName string) (ModelPricing, error)
 	return p, nil
 }
 
+func isInvalidPrice(v float64) bool {
+	return math.IsNaN(v) || math.IsInf(v, 0) || v < 0
+}
+
 func validateModelPricing(modelName string, p ModelPricing) error {
 	for _, pair := range []struct {
 		name string
@@ -1010,7 +1384,7 @@ func validateModelPricing(modelName string, p ModelPricing) error {
 		{"reasoning_token_price", p.ReasoningTokenPrice},
 		{"rerank_cost_per_1k", p.RerankCostPer1K},
 	} {
-		if math.IsNaN(pair.val) || math.IsInf(pair.val, 0) || pair.val < 0 {
+		if isInvalidPrice(pair.val) {
 			return fmt.Errorf("invalid %s for model %q: %v", pair.name, modelName, pair.val)
 		}
 	}
@@ -1021,12 +1395,12 @@ func validateModelPricing(modelName string, p ModelPricing) error {
 		return fmt.Errorf("invalid max_output_tokens for model %q: %d", modelName, p.MaxOutputTokens)
 	}
 	if p.ImagePricing != nil {
-		if p.ImagePricing.StandardPrice < 0 || p.ImagePricing.HDPrice < 0 {
+		if isInvalidPrice(p.ImagePricing.StandardPrice) || isInvalidPrice(p.ImagePricing.HDPrice) {
 			return fmt.Errorf("invalid image_pricing for model %q", modelName)
 		}
 	}
 	if p.AudioPricing != nil {
-		if p.AudioPricing.CostPerMinute < 0 || p.AudioPricing.CostPer1KChars < 0 {
+		if isInvalidPrice(p.AudioPricing.CostPerMinute) || isInvalidPrice(p.AudioPricing.CostPer1KChars) {
 			return fmt.Errorf("invalid audio_pricing for model %q", modelName)
 		}
 	}
@@ -1164,9 +1538,14 @@ func parsePricingUpdates(topLevel map[string]json.RawMessage) ([]pricingUpdate, 
 		// Record global entry unless key carries an explicit non-default provider prefix
 		// (except azure-* which has its own distinct normalized key space).
 		lowerKey := strings.ToLower(strings.TrimSpace(key))
+		inferredProv := inferProviderFromModel(lowerKey)
+		if prov == "" {
+			prov = inferredProv
+		}
 		isPrefixedNonGlobal := strings.HasPrefix(lowerKey, "vertex_ai/") ||
 			strings.HasPrefix(lowerKey, "bedrock/") ||
-			strings.HasPrefix(lowerKey, "openrouter/")
+			strings.HasPrefix(lowerKey, "openrouter/") ||
+			isLocalZeroCostProvider(inferredProv)
 		if !isPrefixedNonGlobal {
 			updates = append(updates, pricingUpdate{
 				provider: "",
@@ -1185,6 +1564,12 @@ func parsePricingUpdates(topLevel map[string]json.RawMessage) ([]pricingUpdate, 
 				updates = append(updates, pricingUpdate{provider: "bedrock", model: key, pricing: p})
 			case strings.HasPrefix(prov, "vertex_ai"):
 				updates = append(updates, pricingUpdate{provider: "vertex", model: key, pricing: p})
+			case strings.HasPrefix(prov, "ollama") && prov != "ollama":
+				updates = append(updates, pricingUpdate{provider: "ollama", model: key, pricing: p})
+			case prov == "together_ai":
+				updates = append(updates, pricingUpdate{provider: "together", model: key, pricing: p})
+			case prov == "fireworks_ai":
+				updates = append(updates, pricingUpdate{provider: "fireworks", model: key, pricing: p})
 			}
 		}
 	}
@@ -1300,7 +1685,7 @@ func EstimateCost(req CostEstimateRequest) (CostEstimateResponse, error) {
 			imageReq.Quality = &req.ImageQuality
 		}
 
-		imageCost := CalculateImageCost(req.Model, imageReq, int(req.ImageCount))
+		imageCost := calculateImageCostFromPricing(pricing, imageReq, int(req.ImageCount))
 		breakdown.ImageCost = imageCost
 		totalCost += imageCost
 	}
