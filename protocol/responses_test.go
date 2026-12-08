@@ -91,7 +91,6 @@ func TestResponsesToChat_ValidConversions(t *testing.T) {
 	topP := float32(0.95)
 	strict := true
 	store := false
-	choiceAuto := openai.ToolChoiceAuto
 
 	t.Run("string input with instructions, reasoning, flat tool, metadata, stream", func(t *testing.T) {
 		req := &ResponsesRequest{
@@ -114,7 +113,7 @@ func TestResponsesToChat_ValidConversions(t *testing.T) {
 					Type: "web_search_preview",
 				},
 			},
-			ToolChoice: &openai.ToolChoice{Value: &choiceAuto},
+			ToolChoice: &ResponseToolChoice{Mode: "auto"},
 			Stream:     true,
 			Metadata:   map[string]string{"tenant": "acme", "env": "prod"},
 			Store:      &store,
@@ -542,11 +541,9 @@ func TestResponsesEdgeCases_NestedToolsLegacyFnAndUnindexedStreamTool(t *testing
 				},
 			},
 		},
-		ToolChoice: &openai.ToolChoice{
-			Struct: &openai.ToolChoiceStruct{
-				Type:     "function",
-				Function: &openai.Function{Name: "nested_fn"},
-			},
+		ToolChoice: &ResponseToolChoice{
+			Type: "function",
+			Name: "nested_fn",
 		},
 	})
 	require.NoError(t, err)
@@ -642,9 +639,9 @@ func TestResponsesToChatWithHistory(t *testing.T) {
 		assert.Equal(t, "What is 2+2?", *prior[1].Content.String)
 	})
 
-	t.Run("places new instructions at index 0 replacing prior leading system message", func(t *testing.T) {
+	t.Run("places new instructions at index 0 while preserving prior explicit system/developer messages", func(t *testing.T) {
 		prior := []openai.Message{
-			{Role: "system", Content: &openai.MessageContent{String: strPtr("Old instructions")}},
+			{Role: "system", Content: &openai.MessageContent{String: strPtr("Explicit system input message")}},
 			{Role: "user", Content: &openai.MessageContent{String: strPtr("Hello")}},
 			{Role: "assistant", Content: &openai.MessageContent{String: strPtr("Hi there")}},
 		}
@@ -657,15 +654,51 @@ func TestResponsesToChatWithHistory(t *testing.T) {
 
 		chat, err := ResponsesToChatWithHistory(req, prior)
 		require.NoError(t, err)
-		require.Len(t, chat.Messages, 4)
+		require.Len(t, chat.Messages, 5)
 		assert.Equal(t, "system", chat.Messages[0].Role)
 		assert.Equal(t, "Respond in French.", *chat.Messages[0].Content.String)
-		assert.Equal(t, "user", chat.Messages[1].Role)
-		assert.Equal(t, "Hello", *chat.Messages[1].Content.String)
-		assert.Equal(t, "assistant", chat.Messages[2].Role)
-		assert.Equal(t, "Hi there", *chat.Messages[2].Content.String)
-		assert.Equal(t, "user", chat.Messages[3].Role)
-		assert.Equal(t, "How are you?", *chat.Messages[3].Content.String)
+		assert.Equal(t, "system", chat.Messages[1].Role)
+		assert.Equal(t, "Explicit system input message", *chat.Messages[1].Content.String)
+		assert.Equal(t, "user", chat.Messages[2].Role)
+		assert.Equal(t, "Hello", *chat.Messages[2].Content.String)
+		assert.Equal(t, "assistant", chat.Messages[3].Role)
+		assert.Equal(t, "Hi there", *chat.Messages[3].Content.String)
+		assert.Equal(t, "user", chat.Messages[4].Role)
+		assert.Equal(t, "How are you?", *chat.Messages[4].Content.String)
+	})
+
+	t.Run("ResponsesInputMessages excludes top-level Instructions so turn 2 never replays turn 1 instructions", func(t *testing.T) {
+		turn1Req := &ResponsesRequest{
+			Model:        "gpt-6.2-sol",
+			Instructions: "Turn 1 ephemeral instructions",
+			Input:        ResponsesTextInput("Hi"),
+		}
+		turn1Durable, err := ResponsesInputMessages(turn1Req)
+		require.NoError(t, err)
+		require.Len(t, turn1Durable, 1)
+		assert.Equal(t, "user", turn1Durable[0].Role)
+		assert.Equal(t, "Hi", *turn1Durable[0].Content.String)
+
+		// Persist durable input + assistant reply (without top-level Instructions).
+		prior := append(turn1Durable, openai.Message{
+			Role:    "assistant",
+			Content: &openai.MessageContent{String: strPtr("Hello!")},
+		})
+
+		// Turn 2 omits Instructions -> Turn 1 instructions must NOT appear.
+		turn2Req := &ResponsesRequest{
+			Model:              "gpt-6.2-sol",
+			PreviousResponseID: "resp_turn1",
+			Input:              ResponsesTextInput("Next question"),
+		}
+		chat2, err := ResponsesToChatWithHistory(turn2Req, prior)
+		require.NoError(t, err)
+		require.Len(t, chat2.Messages, 3)
+		for _, m := range chat2.Messages {
+			if m.Content != nil && m.Content.String != nil {
+				assert.NotContains(t, *m.Content.String, "Turn 1 ephemeral instructions")
+			}
+		}
 	})
 
 	t.Run("empty prior history delegates directly and invalid request fails closed", func(t *testing.T) {
@@ -679,5 +712,174 @@ func TestResponsesToChatWithHistory(t *testing.T) {
 
 		_, err = ResponsesToChatWithHistory(nil, nil)
 		assert.Error(t, err)
+	})
+}
+
+func TestResponsesTextFormatAndToolChoice(t *testing.T) {
+	t.Run("text.format translates text, json_object, and json_schema", func(t *testing.T) {
+		var reqJSONSchema ResponsesRequest
+		err := json.Unmarshal([]byte(`{
+			"model": "gpt-6.2-sol",
+			"input": "Extract user info",
+			"text": {
+				"format": {
+					"type": "json_schema",
+					"name": "user_profile",
+					"schema": {"type": "object", "properties": {"name": {"type": "string"}}},
+					"strict": true
+				}
+			}
+		}`), &reqJSONSchema)
+		require.NoError(t, err)
+		chatReq, err := ResponsesToChat(&reqJSONSchema)
+		require.NoError(t, err)
+		require.NotNil(t, chatReq.ResponseFormat)
+		assert.Equal(t, "json_schema", chatReq.ResponseFormat.Type)
+		require.NotNil(t, chatReq.ResponseFormat.JsonSchema)
+		assert.Equal(t, "user_profile", chatReq.ResponseFormat.JsonSchema.Name)
+		require.NotNil(t, chatReq.ResponseFormat.JsonSchema.Strict)
+		assert.True(t, *chatReq.ResponseFormat.JsonSchema.Strict)
+		require.NotNil(t, chatReq.ResponseFormat.JsonSchema.Schema)
+
+		for _, fmtType := range []string{"text", "json_object"} {
+			chat, err := ResponsesToChat(&ResponsesRequest{
+				Model: "gpt-6.2-sol",
+				Input: ResponsesTextInput("hi"),
+				Text:  &ResponseTextConfig{Format: &ResponseTextFormat{Type: fmtType}},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, chat.ResponseFormat)
+			assert.Equal(t, fmtType, chat.ResponseFormat.Type)
+		}
+
+		// Fail closed on unsupported text.format type or missing json_schema fields.
+		for _, badFmt := range []*ResponseTextFormat{
+			{Type: "xml"},
+			{Type: "json_schema", Schema: json.RawMessage(`{"type":"object"}`)},
+			{Type: "json_schema", Name: "missing_schema"},
+			{Type: "json_schema", Name: "bad_schema", Schema: json.RawMessage(`"not-object"`)},
+		} {
+			_, err := ResponsesToChat(&ResponsesRequest{
+				Model: "gpt-6.2-sol",
+				Input: ResponsesTextInput("hi"),
+				Text:  &ResponseTextConfig{Format: badFmt},
+			})
+			require.Error(t, err)
+		}
+	})
+
+	t.Run("tool_choice accepts string modes, flat Responses object, and nested Chat object", func(t *testing.T) {
+		for _, mode := range []string{"auto", "none", "required"} {
+			var req ResponsesRequest
+			err := json.Unmarshal([]byte(`{"model":"gpt-6.2-sol","input":"hi","tool_choice":"`+mode+`"}`), &req)
+			require.NoError(t, err)
+			chat, err := ResponsesToChat(&req)
+			require.NoError(t, err)
+			require.NotNil(t, chat.ToolChoice)
+			require.NotNil(t, chat.ToolChoice.Value)
+			assert.Equal(t, openai.ToolChoiceValue(mode), *chat.ToolChoice.Value)
+
+			marshaled, err := json.Marshal(req.ToolChoice)
+			require.NoError(t, err)
+			assert.Equal(t, `"`+mode+`"`, string(marshaled))
+		}
+
+		// Flat Responses object: {"type":"function","name":"get_weather"}
+		var flatReq ResponsesRequest
+		err := json.Unmarshal([]byte(`{"model":"gpt-6.2-sol","input":"hi","tool_choice":{"type":"function","name":"get_weather"}}`), &flatReq)
+		require.NoError(t, err)
+		flatChat, err := ResponsesToChat(&flatReq)
+		require.NoError(t, err)
+		require.NotNil(t, flatChat.ToolChoice)
+		require.NotNil(t, flatChat.ToolChoice.Struct)
+		assert.Equal(t, "function", flatChat.ToolChoice.Struct.Type)
+		assert.Equal(t, "get_weather", flatChat.ToolChoice.Struct.Function.Name)
+
+		flatMarshaled, err := json.Marshal(flatReq.ToolChoice)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"type":"function","name":"get_weather"}`, string(flatMarshaled))
+
+		// Nested Chat object: {"type":"function","function":{"name":"get_weather"}}
+		var nestedReq ResponsesRequest
+		err = json.Unmarshal([]byte(`{"model":"gpt-6.2-sol","input":"hi","tool_choice":{"type":"function","function":{"name":"get_weather"}}}`), &nestedReq)
+		require.NoError(t, err)
+		nestedChat, err := ResponsesToChat(&nestedReq)
+		require.NoError(t, err)
+		require.NotNil(t, nestedChat.ToolChoice.Struct)
+		assert.Equal(t, "get_weather", nestedChat.ToolChoice.Struct.Function.Name)
+
+		// Fail closed on unsupported modes/types or missing name.
+		for _, badTC := range []string{
+			`"bogus"`,
+			`{"type":"file_search"}`,
+			`{"type":"function"}`,
+			`{"type":"function","function":{"name":"   "}}`,
+			`123`,
+		} {
+			var req ResponsesRequest
+			err := json.Unmarshal([]byte(`{"model":"gpt-6.2-sol","input":"hi","tool_choice":`+badTC+`}`), &req)
+			require.Error(t, err, "badTC=%s", badTC)
+		}
+	})
+}
+
+func TestResponsesIncompleteDetailsAndStreamEvent(t *testing.T) {
+	t.Run("non-streaming incomplete_details for length and content_filter", func(t *testing.T) {
+		partial := "cut off"
+		for _, tc := range []struct {
+			finish string
+			reason string
+		}{
+			{"length", "max_output_tokens"},
+			{"content_filter", "content_filter"},
+		} {
+			resp := ChatToResponses(&openai.ChatCompletionResponse{
+				Model: "gpt-6.2-sol",
+				Choices: []openai.Choice{{
+					Message:      openai.Message{Role: "assistant", Content: &openai.MessageContent{String: &partial}},
+					FinishReason: tc.finish,
+				}},
+			}, nil)
+			assert.Equal(t, "incomplete", resp.Status)
+			require.NotNil(t, resp.IncompleteDetails)
+			assert.Equal(t, tc.reason, resp.IncompleteDetails.Reason)
+		}
+	})
+
+	t.Run("streaming FinishFrames emits response.incomplete with incomplete_details", func(t *testing.T) {
+		for _, tc := range []struct {
+			finish string
+			reason string
+		}{
+			{"length", "max_output_tokens"},
+			{"content_filter", "content_filter"},
+		} {
+			tr := NewResponsesStreamTranslator("resp_inc_1", "gpt-6.2-sol")
+			var frames [][]byte
+			frames = append(frames, tr.StartFrames()...)
+			part := "partial output"
+			finish := tc.finish
+			frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+				Choices: []openai.ChoiceDelta{{Delta: openai.MessageDelta{Content: &part}}},
+			})...)
+			frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+				Choices: []openai.ChoiceDelta{{FinishReason: &finish}},
+			})...)
+			frames = append(frames, tr.FinishFrames()...)
+
+			parsed := parseSSEFrames(t, frames)
+			last := parsed[len(parsed)-1]
+			assert.Equal(t, "response.incomplete", last.Event)
+
+			var ev struct {
+				Type     string            `json:"type"`
+				Response ResponsesResponse `json:"response"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(last.Raw), &ev))
+			assert.Equal(t, "response.incomplete", ev.Type)
+			assert.Equal(t, "incomplete", ev.Response.Status)
+			require.NotNil(t, ev.Response.IncompleteDetails)
+			assert.Equal(t, tc.reason, ev.Response.IncompleteDetails.Reason)
+		}
 	})
 }

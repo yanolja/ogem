@@ -46,15 +46,35 @@ func NewDownloaderWithPolicy(cache CacheManager, policy Policy) *Downloader {
 	}
 }
 
+// NewRequestBudget returns a fresh per-request *Budget initialized from d's policy.
+func (d *Downloader) NewRequestBudget() *Budget {
+	if d == nil {
+		return NewBudget(DefaultMaxImagesPerRequest, DefaultMaxTotalImageBytes)
+	}
+	return NewBudget(d.policy.MaxImagesPerRequest, d.policy.MaxTotalBytes)
+}
+
+// Download fetches, validates, and budgets imageURL (alias of ProcessImageURL).
+func (d *Downloader) Download(ctx context.Context, imageURL string) (*ImageData, error) {
+	return d.ProcessImageURL(ctx, imageURL)
+}
+
 func (d *Downloader) ProcessImageURL(ctx context.Context, imageURL string) (*ImageData, error) {
 	if strings.HasPrefix(imageURL, "data:") {
-		return d.processDataURL(imageURL)
+		return d.processDataURL(ctx, imageURL)
 	}
 
 	return d.downloadAndCache(ctx, imageURL)
 }
 
-func (d *Downloader) processDataURL(dataURL string) (*ImageData, error) {
+func (d *Downloader) processDataURL(ctx context.Context, dataURL string) (*ImageData, error) {
+	budget := BudgetFromContext(ctx)
+	if budget != nil {
+		if remImages, _ := budget.Remaining(); remImages <= 0 {
+			return nil, fmt.Errorf("%w: image count limit exceeded", ErrImageBudgetExceeded)
+		}
+	}
+
 	parts := strings.SplitN(dataURL, ",", 2)
 	if len(parts) != 2 {
 		return nil, fmt.Errorf("invalid data URL format")
@@ -99,6 +119,12 @@ func (d *Downloader) processDataURL(dataURL string) (*ImageData, error) {
 		return nil, fmt.Errorf("%w: limit is %d bytes", ErrImageTooLarge, maxBytes)
 	}
 
+	if budget != nil {
+		if err := budget.Consume(int64(len(imageData))); err != nil {
+			return nil, err
+		}
+	}
+
 	return &ImageData{
 		Data:     imageData,
 		MimeType: mimeType,
@@ -111,13 +137,25 @@ func (d *Downloader) downloadAndCache(ctx context.Context, imageURL string) (*Im
 		return nil, err
 	}
 
+	budget := BudgetFromContext(ctx)
 	cacheKey := d.generateCacheKey(imageURL)
 
 	if d.cache != nil {
 		if cached, err := d.cache.Get(ctx, cacheKey); err == nil {
 			if img, err := d.deserializeImageData(cached); err == nil {
+				if budget != nil {
+					if err := budget.Consume(img.Size); err != nil {
+						return nil, err
+					}
+				}
 				return img, nil
 			}
+		}
+	}
+
+	if budget != nil {
+		if remImages, _ := budget.Remaining(); remImages <= 0 {
+			return nil, fmt.Errorf("%w: image count limit exceeded", ErrImageBudgetExceeded)
 		}
 	}
 
@@ -146,7 +184,23 @@ func (d *Downloader) downloadAndCache(ctx context.Context, imageURL string) (*Im
 		return nil, fmt.Errorf("%w: content length %d exceeds limit %d", ErrImageTooLarge, resp.ContentLength, maxBytes)
 	}
 
-	limited := io.LimitReader(resp.Body, maxBytes+1)
+	readLimit := maxBytes
+	cappedByBudget := false
+	if budget != nil {
+		remImages, remBytes := budget.Remaining()
+		if remImages <= 0 {
+			return nil, fmt.Errorf("%w: image count limit exceeded", ErrImageBudgetExceeded)
+		}
+		if resp.ContentLength >= 0 && resp.ContentLength > remBytes {
+			return nil, fmt.Errorf("%w: content length %d exceeds remaining budget %d", ErrImageBudgetExceeded, resp.ContentLength, remBytes)
+		}
+		if remBytes < readLimit {
+			readLimit = remBytes
+			cappedByBudget = true
+		}
+	}
+
+	limited := io.LimitReader(resp.Body, readLimit+1)
 	imageData, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read image data: %w", err)
@@ -154,9 +208,18 @@ func (d *Downloader) downloadAndCache(ctx context.Context, imageURL string) (*Im
 	if int64(len(imageData)) > maxBytes {
 		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrImageTooLarge, maxBytes)
 	}
+	if cappedByBudget && int64(len(imageData)) > readLimit {
+		return nil, fmt.Errorf("%w: response exceeds remaining byte budget %d", ErrImageBudgetExceeded, readLimit)
+	}
 
 	if err := validateSniffedContent(imageData, mimeType); err != nil {
 		return nil, err
+	}
+
+	if budget != nil {
+		if err := budget.Consume(int64(len(imageData))); err != nil {
+			return nil, err
+		}
 	}
 
 	result := &ImageData{

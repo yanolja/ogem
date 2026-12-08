@@ -151,7 +151,8 @@ func TestRealtimeProxyBidirectionalTextAndBinary(t *testing.T) {
 
 	assert.Equal(t, "gpt-4o-realtime preview", gotModel.Load())
 	assert.Equal(t, "Bearer upstream-secret", gotAuthHeader.Load())
-	assert.Equal(t, "realtime=v1", gotBetaHeader.Load())
+	// GA handshake by default: untrusted client OpenAI-Beta header is NOT forwarded.
+	assert.Equal(t, "", gotBetaHeader.Load())
 
 	stats := proxy.Stats()
 	assert.Equal(t, int64(0), stats.ActiveSessions)
@@ -163,46 +164,158 @@ func TestRealtimeProxyBidirectionalTextAndBinary(t *testing.T) {
 	assert.Equal(t, int64(0), stats.Errors)
 }
 
-func TestRealtimeProxyModelQueryPreservation(t *testing.T) {
+func TestRealtimeProxyModelQueryOverrideAndUsageHook(t *testing.T) {
 	gotQuery := make(chan string, 1)
+	gotHeader := make(chan string, 1)
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotQuery <- r.URL.RawQuery
+		gotHeader <- r.Header.Get("X-Upstream-Custom")
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer func() { _ = conn.Close() }()
+
+		// Read one client message, then emit a response.done event with usage + follow-up text frame.
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		doneEvent := `{
+			"type": "response.done",
+			"response": {
+				"id": "resp_rt_1",
+				"status": "completed",
+				"usage": {
+					"input_tokens": 120,
+					"output_tokens": 80,
+					"total_tokens": 200,
+					"input_token_details": {
+						"cached_tokens": 30,
+						"audio_tokens": 90
+					},
+					"output_token_details": {
+						"audio_tokens": 65
+					}
+				}
+			}
+		}`
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(doneEvent))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"after.done","ok":true}`))
 		_, _, _ = conn.ReadMessage()
 	}))
 	defer upstreamSrv.Close()
 
+	type capturedUsage struct {
+		model string
+		usage RealtimeUsage
+	}
+	usageCh := make(chan capturedUsage, 2)
+
 	proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
-		// Upstream URL already provides model and extra query parameters.
+		// Upstream URL carries a mismatched model query param and an extra api-version param.
 		return RealtimeUpstream{
-			URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime?api-version=2025-04-01&model=pinned-deployment",
+			URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime?api-version=2025-04-01&model=mismatched-old-model",
+			Headers: http.Header{
+				"X-Upstream-Custom": []string{"explicit-only"},
+			},
 		}, nil
-	}, RealtimeConfig{})
+	}, RealtimeConfig{
+		UsageHook: func(_ context.Context, model string, usage RealtimeUsage) {
+			usageCh <- capturedUsage{model: model, usage: usage}
+		},
+	})
 
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 
-	conn, resp, err := websocket.DefaultDialer.Dial(httpToWSURL(proxySrv.URL)+"/v1/realtime?model=client-alias", nil)
+	conn, resp, err := websocket.DefaultDialer.Dial(httpToWSURL(proxySrv.URL)+"/v1/realtime?model=gpt-realtime", nil)
 	require.NoError(t, err)
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
+
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create"}`)))
+	_, msg1, err := conn.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(msg1), "response.done")
+	_, msg2, err := conn.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(msg2), "after.done")
+
 	_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 	_ = conn.Close()
 
 	select {
 	case q := <-gotQuery:
-		assert.Contains(t, q, "model=pinned-deployment")
+		// Requested model MUST overwrite any mismatched model param while preserving other params.
+		assert.Contains(t, q, "model=gpt-realtime")
+		assert.NotContains(t, q, "mismatched-old-model")
 		assert.Contains(t, q, "api-version=2025-04-01")
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for upstream request")
 	}
+	assert.Equal(t, "explicit-only", <-gotHeader)
+
+	select {
+	case got := <-usageCh:
+		assert.Equal(t, "gpt-realtime", got.model)
+		assert.Equal(t, int32(120), got.usage.InputTokens)
+		assert.Equal(t, int32(80), got.usage.OutputTokens)
+		assert.Equal(t, int32(200), got.usage.TotalTokens)
+		assert.Equal(t, int32(30), got.usage.CachedTokens)
+		assert.Equal(t, int32(90), got.usage.AudioInputTokens)
+		assert.Equal(t, int32(65), got.usage.AudioOutputTokens)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for UsageHook callback")
+	}
+
 	waitForZeroActiveSessions(t, proxy)
+}
+
+func TestRealtimeProxyUsageHookPanicIsolated(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.done","response":{"usage":{"input_tokens":10,"output_tokens":5}}}`))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"still.alive"}`))
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer upstreamSrv.Close()
+
+	var hookCalled atomic.Bool
+	proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
+		return RealtimeUpstream{URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime"}, nil
+	}, RealtimeConfig{
+		UsageHook: func(_ context.Context, _ string, _ RealtimeUsage) {
+			hookCalled.Store(true)
+			panic("boom in usage hook")
+		},
+	})
+	proxySrv := httptest.NewServer(proxy)
+	defer proxySrv.Close()
+
+	conn, resp, err := websocket.DefaultDialer.Dial(httpToWSURL(proxySrv.URL)+"/v1/realtime?model=gpt-realtime", nil)
+	require.NoError(t, err)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	_, m1, err := conn.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(m1), "response.done")
+	_, m2, err := conn.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(m2), "still.alive")
+
+	_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+	_ = conn.Close()
+	waitForZeroActiveSessions(t, proxy)
+	assert.True(t, hookCalled.Load())
 }
 
 func TestRealtimeProxyOriginPolicy(t *testing.T) {

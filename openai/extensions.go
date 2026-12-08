@@ -132,7 +132,7 @@ func (d *RerankDocument) UnmarshalJSON(data []byte) error {
 		Text string `json:"text"`
 	}
 	if err := json.Unmarshal(data, &obj); err != nil {
-		return fmt.Errorf("invalid rerank document: %w", err)
+		return fmt.Errorf("invalid rerank document: expected string or object")
 	}
 	d.Text = obj.Text
 	return nil

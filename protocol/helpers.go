@@ -96,25 +96,6 @@ func cloneBoolPtr(v *bool) *bool {
 	return &cp
 }
 
-func cloneToolChoice(tc *openai.ToolChoice) *openai.ToolChoice {
-	if tc == nil {
-		return nil
-	}
-	out := &openai.ToolChoice{}
-	if tc.Value != nil {
-		v := *tc.Value
-		out.Value = &v
-	}
-	if tc.Struct != nil {
-		s := &openai.ToolChoiceStruct{Type: tc.Struct.Type}
-		if tc.Struct.Function != nil {
-			s.Function = &openai.Function{Name: tc.Struct.Function.Name}
-		}
-		out.Struct = s
-	}
-	return out
-}
-
 func newTextPart(text string, cc *openai.CacheControl) openai.Part {
 	t := text
 	return openai.Part{

@@ -1610,3 +1610,143 @@ func TestWriteGeminiError(t *testing.T) {
 		})
 	}
 }
+
+func TestGeminiSafetySettingsAndThoughtSignatures(t *testing.T) {
+	t.Run("safetySettings forwarded and validated fail-closed", func(t *testing.T) {
+		var req GeminiGenerateContentRequest
+		err := json.Unmarshal([]byte(`{
+			"contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+			"safetySettings": [
+				{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_ONLY_HIGH"},
+				{"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_MEDIUM_AND_ABOVE"}
+			]
+		}`), &req)
+		require.NoError(t, err)
+
+		chatReq, err := GeminiToOpenAI("gemini-3.8-flash", &req)
+		require.NoError(t, err)
+		require.Len(t, chatReq.SafetySettings, 2)
+		assert.Equal(t, "HARM_CATEGORY_HATE_SPEECH", chatReq.SafetySettings[0].Category)
+		assert.Equal(t, "BLOCK_ONLY_HIGH", chatReq.SafetySettings[0].Threshold)
+		assert.Equal(t, "HARM_CATEGORY_DANGEROUS_CONTENT", chatReq.SafetySettings[1].Category)
+		assert.Equal(t, "BLOCK_MEDIUM_AND_ABOVE", chatReq.SafetySettings[1].Threshold)
+
+		// Missing category or threshold fails closed.
+		_, err = GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
+			Contents:       []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}},
+			SafetySettings: []GeminiSafetySetting{{Category: "", Threshold: "BLOCK_NONE"}},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "category is required")
+
+		_, err = GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
+			Contents:       []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}},
+			SafetySettings: []GeminiSafetySetting{{Category: "HARM_CATEGORY_HATE_SPEECH", Threshold: "   "}},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "threshold is required")
+	})
+
+	t.Run("thoughtSignature preserved through GeminiToOpenAI and OpenAIToGemini", func(t *testing.T) {
+		var req GeminiGenerateContentRequest
+		err := json.Unmarshal([]byte(`{
+			"contents": [
+				{"role": "user", "parts": [{"text": "Check weather in Seoul"}]},
+				{"role": "model", "parts": [
+					{"text": "Let me look that up.", "thought": true},
+					{"text": "Checking now.", "thoughtSignature": "sig_text_part_1"},
+					{"functionCall": {"name": "get_weather", "args": {"city": "Seoul"}}, "thoughtSignature": "sig_fc_part_2"}
+				]},
+				{"role": "function", "parts": [
+					{"functionResponse": {"name": "get_weather", "response": {"temp_c": 22}}}
+				]}
+			]
+		}`), &req)
+		require.NoError(t, err)
+
+		chatReq, err := GeminiToOpenAI("gemini-3.8-flash", &req)
+		require.NoError(t, err)
+		require.Len(t, chatReq.Messages, 3)
+
+		modelMsg := chatReq.Messages[1]
+		require.NotNil(t, modelMsg.Content)
+		require.Len(t, modelMsg.Content.Parts, 1)
+		assert.Equal(t, "Checking now.", modelMsg.Content.Parts[0].GetText())
+		assert.Equal(t, "sig_text_part_1", modelMsg.Content.Parts[0].ThoughtSignature)
+
+		require.Len(t, modelMsg.ToolCalls, 1)
+		assert.Equal(t, "get_weather", modelMsg.ToolCalls[0].Function.Name)
+		assert.Equal(t, "sig_fc_part_2", modelMsg.ToolCalls[0].ThoughtSignature)
+
+		// Round-trip back via OpenAIToGemini preserves both signatures.
+		gemResp := OpenAIToGemini(&openai.ChatCompletionResponse{
+			Model: "gemini-3.8-flash",
+			Choices: []openai.Choice{{
+				Index:        0,
+				Message:      modelMsg,
+				FinishReason: "tool_calls",
+			}},
+		}, "gemini-3.8-flash")
+		require.Len(t, gemResp.Candidates, 1)
+		parts := gemResp.Candidates[0].Content.Parts
+		require.Len(t, parts, 3)
+		assert.True(t, parts[0].Thought)
+		assert.Equal(t, "Checking now.", parts[1].Text)
+		assert.Equal(t, "sig_text_part_1", parts[1].ThoughtSignature)
+		require.NotNil(t, parts[2].FunctionCall)
+		assert.Equal(t, "sig_fc_part_2", parts[2].ThoughtSignature)
+	})
+
+	t.Run("thoughtSignature preserved through GeminiStreamTranslator", func(t *testing.T) {
+		tr := NewGeminiStreamTranslator("gemini-3.8-flash")
+		textDelta := "Answer"
+		textSig := "sig_stream_text"
+		tcIdx := int32(0)
+		finish := "tool_calls"
+
+		var frames [][]byte
+		frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+			Choices: []openai.ChoiceDelta{{
+				Index: 0,
+				Delta: openai.MessageDelta{
+					Content:          &textDelta,
+					ThoughtSignature: &textSig,
+				},
+			}},
+		})...)
+		frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+			Choices: []openai.ChoiceDelta{{
+				Index: 0,
+				Delta: openai.MessageDelta{
+					ToolCalls: []openai.ToolCallDelta{{
+						Index:            &tcIdx,
+						Function:         &openai.FunctionCall{Name: "lookup", Arguments: `{"id":`},
+						ThoughtSignature: "sig_stream_tool",
+					}},
+				},
+			}},
+		})...)
+		frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+			Choices: []openai.ChoiceDelta{{
+				Index: 0,
+				Delta: openai.MessageDelta{
+					ToolCalls: []openai.ToolCallDelta{{
+						Index:    &tcIdx,
+						Function: &openai.FunctionCall{Arguments: `42}`},
+					}},
+				},
+				FinishReason: &finish,
+			}},
+		})...)
+		frames = append(frames, tr.FinishFrames()...)
+
+		parsed := parseGeminiSSEFrames(t, frames)
+		require.Len(t, parsed, 2)
+		assert.Equal(t, "Answer", parsed[0].Candidates[0].Content.Parts[0].Text)
+		assert.Equal(t, "sig_stream_text", parsed[0].Candidates[0].Content.Parts[0].ThoughtSignature)
+
+		require.NotNil(t, parsed[1].Candidates[0].Content.Parts[0].FunctionCall)
+		assert.Equal(t, "lookup", parsed[1].Candidates[0].Content.Parts[0].FunctionCall.Name)
+		assert.Equal(t, "sig_stream_tool", parsed[1].Candidates[0].Content.Parts[0].ThoughtSignature)
+	})
+}

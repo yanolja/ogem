@@ -249,6 +249,9 @@ func NewWebhookGuardrail(cfg WebhookConfig) (*WebhookGuardrail, error) {
 			if _, err := ValidateWebhookURL(req.URL.String(), allowPrivate); err != nil {
 				return err
 			}
+			if len(via) == 0 || !sameOrigin(via[0].URL, req.URL) {
+				return fmt.Errorf("%w: cross-origin redirect is not permitted", ErrBlockedURL)
+			}
 			return nil
 		},
 	}
@@ -382,6 +385,41 @@ func (w *WebhookGuardrail) handleFailure(reason string, err error) (EvaluationRe
 		Reason:    sanitizeReason(reason),
 		Score:     1.0,
 	}, fmt.Errorf("%w: %s: %w", ErrGuardrailFailed, w.name, err)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+// sameOrigin reports whether two URLs share identical scheme, lowercase
+// hostname, and effective port (defaulting 80 for http and 443 for https).
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	schemeA := strings.ToLower(a.Scheme)
+	schemeB := strings.ToLower(b.Scheme)
+	if schemeA == "" || schemeA != schemeB {
+		return false
+	}
+	hostA := strings.ToLower(a.Hostname())
+	hostB := strings.ToLower(b.Hostname())
+	if hostA == "" || hostA != hostB {
+		return false
+	}
+	portA := effectivePort(a)
+	portB := effectivePort(b)
+	return portA != "" && portA == portB
 }
 
 func readBoundedBody(r io.Reader, maxBytes int64) ([]byte, error) {

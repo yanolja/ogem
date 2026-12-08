@@ -45,25 +45,30 @@ const (
 )
 
 // Policy configures SSRF and resource bounds for Downloader.
-// The zero value is safe by default (HTTPS-only, public IPs only, 20 MiB cap, 3 redirects, 30s timeout, 1h cache TTL).
+// The zero value is safe by default (HTTPS-only, public IPs only, 20 MiB cap,
+// 16 images / 40 MiB per-request budget defaults, 3 redirects, 30s timeout, 1h cache TTL).
 type Policy struct {
-	Scheme       SchemePolicy
-	Network      NetworkPolicy
-	MaxBytes     int64
-	MaxRedirects int
-	Timeout      time.Duration
-	CacheTTL     time.Duration
+	Scheme              SchemePolicy
+	Network             NetworkPolicy
+	MaxBytes            int64
+	MaxImagesPerRequest int
+	MaxTotalBytes       int64
+	MaxRedirects        int
+	Timeout             time.Duration
+	CacheTTL            time.Duration
 }
 
 // DefaultPolicy returns the fail-safe production Policy.
 func DefaultPolicy() Policy {
 	return Policy{
-		Scheme:       SchemeHTTPSOnly,
-		Network:      NetworkPublicOnly,
-		MaxBytes:     DefaultMaxImageBytes,
-		MaxRedirects: DefaultMaxRedirects,
-		Timeout:      DefaultFetchTimeout,
-		CacheTTL:     DefaultCacheTTL,
+		Scheme:              SchemeHTTPSOnly,
+		Network:             NetworkPublicOnly,
+		MaxBytes:            DefaultMaxImageBytes,
+		MaxImagesPerRequest: DefaultMaxImagesPerRequest,
+		MaxTotalBytes:       DefaultMaxTotalImageBytes,
+		MaxRedirects:        DefaultMaxRedirects,
+		Timeout:             DefaultFetchTimeout,
+		CacheTTL:            DefaultCacheTTL,
 	}
 }
 
@@ -84,6 +89,12 @@ func (p Policy) effectiveCacheTTL() time.Duration {
 func (p Policy) normalized() Policy {
 	if p.MaxBytes <= 0 {
 		p.MaxBytes = DefaultMaxImageBytes
+	}
+	if p.MaxImagesPerRequest <= 0 {
+		p.MaxImagesPerRequest = DefaultMaxImagesPerRequest
+	}
+	if p.MaxTotalBytes <= 0 {
+		p.MaxTotalBytes = DefaultMaxTotalImageBytes
 	}
 	if p.MaxRedirects == 0 {
 		p.MaxRedirects = DefaultMaxRedirects

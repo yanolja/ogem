@@ -641,6 +641,278 @@ func TestChatCompletionRequest_StripGatewayExtensions(t *testing.T) {
 	assert.NotContains(t, string(raw), `"models"`)
 	assert.NotContains(t, string(raw), `"provider"`)
 	assert.NotContains(t, string(raw), `"transforms"`)
+	assert.NotContains(t, string(raw), `"safety_settings"`)
+}
+
+func TestPart_SetTextAndThoughtSignature(t *testing.T) {
+	// SetText on nil receiver is safe no-op.
+	var nilPart *Part
+	nilPart.SetText("ignored")
+
+	// SetText updates both Text and Content.TextContent so masking/JSON never diverge.
+	legacyPart := Part{
+		Type: "text",
+		Content: Content{
+			TextContent: &TextContent{Text: "secret-pii@example.com"},
+		},
+	}
+	legacyPart.SetText("[REDACTED]")
+	assert.NotNil(t, legacyPart.Text)
+	assert.Equal(t, "[REDACTED]", *legacyPart.Text)
+	assert.NotNil(t, legacyPart.Content.TextContent)
+	assert.Equal(t, "[REDACTED]", legacyPart.Content.TextContent.Text)
+	assert.Equal(t, "[REDACTED]", legacyPart.GetText())
+
+	raw, err := json.Marshal(legacyPart)
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{"type":"text","text":"[REDACTED]"}`, string(raw))
+
+	// ThoughtSignature round-trip on Part, ToolCall, ToolCallDelta, MessageDelta.
+	sigPart := Part{
+		Type:             "text",
+		ThoughtSignature: "sig_opaque_abc123",
+	}
+	sigPart.SetText("final answer")
+	rawPart, err := json.Marshal(sigPart)
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{"type":"text","text":"final answer","thought_signature":"sig_opaque_abc123"}`, string(rawPart))
+
+	var decPart Part
+	assert.NoError(t, json.Unmarshal(rawPart, &decPart))
+	assert.Equal(t, "sig_opaque_abc123", decPart.ThoughtSignature)
+	assert.Equal(t, "final answer", decPart.GetText())
+
+	tc := ToolCall{
+		Id:               "call_1",
+		Type:             "function",
+		Function:         &FunctionCall{Name: "lookup", Arguments: `{"k":"v"}`},
+		ThoughtSignature: "sig_tc_xyz",
+	}
+	rawTC, err := json.Marshal(tc)
+	assert.NoError(t, err)
+	var decTC ToolCall
+	assert.NoError(t, json.Unmarshal(rawTC, &decTC))
+	assert.Equal(t, "sig_tc_xyz", decTC.ThoughtSignature)
+
+	sigStr := "sig_delta"
+	delta := MessageDelta{
+		ThoughtSignature: &sigStr,
+		ToolCalls:        []ToolCallDelta{{ThoughtSignature: "sig_tcd"}},
+	}
+	rawDelta, err := json.Marshal(delta)
+	assert.NoError(t, err)
+	var decDelta MessageDelta
+	assert.NoError(t, json.Unmarshal(rawDelta, &decDelta))
+	assert.NotNil(t, decDelta.ThoughtSignature)
+	assert.Equal(t, "sig_delta", *decDelta.ThoughtSignature)
+	assert.Len(t, decDelta.ToolCalls, 1)
+	assert.Equal(t, "sig_tcd", decDelta.ToolCalls[0].ThoughtSignature)
+}
+
+func TestUnmarshalErrorsNeverLeakRawPayload(t *testing.T) {
+	const secret = "TOP_SECRET_PROMPT_TOKEN_98765"
+
+	var mc MessageContent
+	err := json.Unmarshal([]byte(`{"leak":"`+secret+`"}`), &mc)
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+	assert.Contains(t, err.Error(), "expected string or array of parts")
+
+	var p Part
+	err = json.Unmarshal([]byte(`{"type":"`+secret+`"}`), &p)
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+
+	var ss StopSequences
+	err = json.Unmarshal([]byte(`{"secret":"`+secret+`"}`), &ss)
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+
+	var tc ToolChoice
+	err = json.Unmarshal([]byte(`["`+secret+`"]`), &tc)
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+
+	var fc LegacyFunctionChoice
+	err = json.Unmarshal([]byte(`["`+secret+`"]`), &fc)
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+
+	var rd RerankDocument
+	err = json.Unmarshal([]byte(`["`+secret+`"]`), &rd)
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+
+	var er EmbeddingRequest
+	err = json.Unmarshal([]byte(`{"model":"m","input":{"secret":"`+secret+`"}}`), &er)
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+
+	var eo EmbeddingObject
+	err = json.Unmarshal([]byte(`{"object":"embedding","embedding":{"secret":"`+secret+`"}}`), &eo)
+	assert.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+}
+
+func TestSafetySettingsAndCacheCreationTokens(t *testing.T) {
+	req := &ChatCompletionRequest{
+		Model: "gemini-3.8-flash",
+		Messages: []Message{
+			{Role: "user", Content: &MessageContent{String: stringPtrForTest("hi")}},
+		},
+		SafetySettings: []SafetySetting{
+			{Category: "HARM_CATEGORY_HATE_SPEECH", Threshold: "BLOCK_MEDIUM_AND_ABOVE"},
+		},
+	}
+	raw, err := json.Marshal(req)
+	assert.NoError(t, err)
+	assert.Contains(t, string(raw), `"safety_settings"`)
+
+	var dec ChatCompletionRequest
+	assert.NoError(t, json.Unmarshal(raw, &dec))
+	assert.Len(t, dec.SafetySettings, 1)
+	assert.Equal(t, "HARM_CATEGORY_HATE_SPEECH", dec.SafetySettings[0].Category)
+	assert.Equal(t, "BLOCK_MEDIUM_AND_ABOVE", dec.SafetySettings[0].Threshold)
+
+	stripped := req.StripGatewayExtensions()
+	assert.Nil(t, stripped.SafetySettings)
+	assert.Len(t, req.SafetySettings, 1)
+
+	usage := Usage{
+		PromptTokens: 200,
+		PromptTokensDetails: &PromptTokensDetails{
+			CachedTokens:        50,
+			CacheCreationTokens: 120,
+		},
+	}
+	uRaw, err := json.Marshal(usage)
+	assert.NoError(t, err)
+	assert.Contains(t, string(uRaw), `"cache_creation_tokens":120`)
+	var uDec Usage
+	assert.NoError(t, json.Unmarshal(uRaw, &uDec))
+	assert.Equal(t, int32(120), uDec.PromptTokensDetails.CacheCreationTokens)
+}
+
+func TestEmbeddingWireUnions(t *testing.T) {
+	t.Run("scalar string input", func(t *testing.T) {
+		var req EmbeddingRequest
+		err := json.Unmarshal([]byte(`{"model":"text-embedding-3-small","input":"hello"}`), &req)
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"hello"}, req.Input)
+		assert.Equal(t, []string{"hello"}, req.InputStrings())
+		assert.Empty(t, req.InputTokens)
+		assert.True(t, req.HasInput())
+		assert.Equal(t, 0, req.TokenInputCount())
+	})
+
+	t.Run("string array input", func(t *testing.T) {
+		var req EmbeddingRequest
+		err := json.Unmarshal([]byte(`{"model":"text-embedding-3-small","input":["a","b"]}`), &req)
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"a", "b"}, req.Input)
+		assert.Empty(t, req.InputTokens)
+		assert.True(t, req.HasInput())
+
+		out, err := json.Marshal(req)
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"model":"text-embedding-3-small","input":["a","b"]}`, string(out))
+	})
+
+	t.Run("single token array input round-trips", func(t *testing.T) {
+		var req EmbeddingRequest
+		err := json.Unmarshal([]byte(`{"model":"text-embedding-3-small","input":[1,2,3]}`), &req)
+		assert.NoError(t, err)
+		assert.Nil(t, req.Input)
+		assert.Equal(t, [][]int{{1, 2, 3}}, req.InputTokens)
+		assert.True(t, req.HasInput())
+		assert.Equal(t, 3, req.TokenInputCount())
+
+		out, err := json.Marshal(req)
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"model":"text-embedding-3-small","input":[1,2,3]}`, string(out))
+	})
+
+	t.Run("nested token arrays input round-trips", func(t *testing.T) {
+		var req EmbeddingRequest
+		err := json.Unmarshal([]byte(`{"model":"text-embedding-3-small","input":[[1,2],[3,4]]}`), &req)
+		assert.NoError(t, err)
+		assert.Nil(t, req.Input)
+		assert.Equal(t, [][]int{{1, 2}, {3, 4}}, req.InputTokens)
+		assert.True(t, req.HasInput())
+		assert.Equal(t, 4, req.TokenInputCount())
+
+		out, err := json.Marshal(req)
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"model":"text-embedding-3-small","input":[[1,2],[3,4]]}`, string(out))
+	})
+
+	t.Run("invalid embedding inputs rejected", func(t *testing.T) {
+		for _, payload := range []string{
+			`{"model":"m","input":123}`,
+			`{"model":"m","input":{"a":1}}`,
+			`{"model":"m","input":["a",2]}`,
+			`{"model":"m","input":[1.5,2.5]}`,
+			`{"model":"m","input":[-1,2]}`,
+			`{"model":"m","input":[[-1]]}`,
+		} {
+			var req EmbeddingRequest
+			assert.Error(t, json.Unmarshal([]byte(payload), &req), "payload=%s", payload)
+		}
+		var nilReq *EmbeddingRequest
+		assert.False(t, nilReq.HasInput())
+		assert.Nil(t, nilReq.InputStrings())
+		assert.Equal(t, 0, nilReq.TokenInputCount())
+	})
+
+	t.Run("embedding object float and IEEE-754 little-endian base64", func(t *testing.T) {
+		wantVec := []float32{0.5, -1.25, 3.0}
+		encoded := EncodeBase64Embedding(wantVec)
+
+		// Decode upstream base64 embedding string into []float32 + RawBase64.
+		rawResp := `{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":"` + encoded + `"}],"usage":{"prompt_tokens":5,"total_tokens":5}}`
+		var resp EmbeddingResponse
+		assert.NoError(t, json.Unmarshal([]byte(rawResp), &resp))
+		assert.Len(t, resp.Data, 1)
+		assert.Equal(t, wantVec, resp.Data[0].Embedding)
+		assert.Equal(t, encoded, resp.Data[0].RawBase64)
+		assert.Equal(t, encoded, resp.Data[0].EncodeBase64())
+
+		// Marshaling back preserves base64 format on the wire.
+		marshaledB64, err := json.Marshal(resp)
+		assert.NoError(t, err)
+		assert.Contains(t, string(marshaledB64), `"`+encoded+`"`)
+
+		// Transcoding to float format marshals JSON float array.
+		resp.ApplyEncodingFormat("float")
+		marshaledFloat, err := json.Marshal(resp)
+		assert.NoError(t, err)
+		assert.Contains(t, string(marshaledFloat), `[0.5,-1.25,3]`)
+
+		// Transcoding back to base64 marshals base64 string.
+		resp.ApplyEncodingFormat("base64")
+		marshaledB64Again, err := json.Marshal(resp)
+		assert.NoError(t, err)
+		assert.Contains(t, string(marshaledB64Again), `"`+encoded+`"`)
+	})
+
+	t.Run("invalid base64 embeddings rejected fail-closed", func(t *testing.T) {
+		// Invalid base64
+		_, err := DecodeBase64Embedding("%%%not-base64%%%")
+		assert.Error(t, err)
+		// Misaligned byte length (3 bytes, not multiple of 4)
+		_, err = DecodeBase64Embedding("YWJj")
+		assert.Error(t, err)
+		// NaN and +Inf IEEE-754 float32 values rejected fail-closed.
+		var obj EmbeddingObject
+		assert.Error(t, json.Unmarshal([]byte(`{"object":"embedding","index":0,"embedding":"YWJj"}`), &obj))
+		// 0x7f800000 (+Inf) LE bytes: 00 00 80 7f -> "AACAfw=="
+		_, err = DecodeBase64Embedding("AACAfw==")
+		assert.Error(t, err)
+		// 0x7fc00000 (qNaN) LE bytes: 00 00 c0 7f -> "AADAfw=="
+		_, err = DecodeBase64Embedding("AADAfw==")
+		assert.Error(t, err)
+		assert.Error(t, json.Unmarshal([]byte(`{"object":"embedding","index":0,"embedding":"AADAfw=="}`), &obj))
+	})
 }
 
 func stringPtrForTest(s string) *string { return &s }

@@ -21,8 +21,16 @@ type GeminiGenerateContentRequest struct {
 	Contents          []GeminiContent         `json:"contents"`
 	SystemInstruction *GeminiContent          `json:"systemInstruction,omitempty"`
 	GenerationConfig  *GeminiGenerationConfig `json:"generationConfig,omitempty"`
+	SafetySettings    []GeminiSafetySetting   `json:"safetySettings,omitempty"`
 	Tools             []GeminiTool            `json:"tools,omitempty"`
 	ToolConfig        *GeminiToolConfig       `json:"toolConfig,omitempty"`
+}
+
+// GeminiSafetySetting configures content safety blocking thresholds on
+// Gemini generateContent requests.
+type GeminiSafetySetting struct {
+	Category  string `json:"category"`
+	Threshold string `json:"threshold"`
 }
 
 // GeminiGenerationConfig configures sampling, output limits, structured output,
@@ -80,6 +88,7 @@ type GeminiContent struct {
 type GeminiPart struct {
 	Text             string                  `json:"text,omitempty"`
 	Thought          bool                    `json:"thought,omitempty"`
+	ThoughtSignature string                  `json:"thoughtSignature,omitempty"`
 	InlineData       *GeminiBlob             `json:"inlineData,omitempty"`
 	FileData         *GeminiFileData         `json:"fileData,omitempty"`
 	FunctionCall     *GeminiFunctionCall     `json:"functionCall,omitempty"`
@@ -284,6 +293,14 @@ func GeminiToOpenAI(model string, req *GeminiGenerateContentRequest) (*openai.Ch
 		if err := applyGeminiGenerationConfig(out, req.GenerationConfig); err != nil {
 			return nil, err
 		}
+	}
+
+	if len(req.SafetySettings) > 0 {
+		settings, err := translateGeminiSafetySettings(req.SafetySettings)
+		if err != nil {
+			return nil, err
+		}
+		out.SafetySettings = settings
 	}
 
 	if len(req.Tools) > 0 {
@@ -494,12 +511,19 @@ func translateGeminiUserParts(parts []GeminiPart, msgIdx int, tracker *geminiCal
 
 func translateGeminiModelParts(parts []GeminiPart, msgIdx int, tracker *geminiCallTracker) ([]openai.Message, error) {
 	var thinkingParts []string
+	var thoughtSigs []string
 	var textParts []openai.Part
 	var toolCalls []openai.ToolCall
 
 	for i, part := range parts {
 		fieldCount := countGeminiPartFields(part)
 		if fieldCount == 0 {
+			if part.ThoughtSignature != "" {
+				tp := newTextPart("", nil)
+				tp.ThoughtSignature = part.ThoughtSignature
+				textParts = append(textParts, tp)
+				continue
+			}
 			return nil, fmt.Errorf("contents[%d].parts[%d] has no content", msgIdx, i)
 		}
 		if fieldCount > 1 {
@@ -510,8 +534,13 @@ func translateGeminiModelParts(parts []GeminiPart, msgIdx int, tracker *geminiCa
 		case part.Text != "":
 			if part.Thought {
 				thinkingParts = append(thinkingParts, part.Text)
+				if part.ThoughtSignature != "" {
+					thoughtSigs = append(thoughtSigs, part.ThoughtSignature)
+				}
 			} else {
-				textParts = append(textParts, newTextPart(part.Text, nil))
+				tp := newTextPart(part.Text, nil)
+				tp.ThoughtSignature = part.ThoughtSignature
+				textParts = append(textParts, tp)
 			}
 
 		case part.FunctionCall != nil:
@@ -531,6 +560,7 @@ func translateGeminiModelParts(parts []GeminiPart, msgIdx int, tracker *geminiCa
 					Name:      name,
 					Arguments: args,
 				},
+				ThoughtSignature: part.ThoughtSignature,
 			})
 
 		case part.FunctionResponse != nil:
@@ -538,6 +568,32 @@ func translateGeminiModelParts(parts []GeminiPart, msgIdx int, tracker *geminiCa
 
 		default:
 			return nil, fmt.Errorf("contents[%d].parts[%d] unsupported media part in model content", msgIdx, i)
+		}
+	}
+
+	// Preserve any thoughtSignature that appeared directly on a thought:true part.
+	for _, sig := range thoughtSigs {
+		attached := false
+		for idx := range toolCalls {
+			if toolCalls[idx].ThoughtSignature == "" {
+				toolCalls[idx].ThoughtSignature = sig
+				attached = true
+				break
+			}
+		}
+		if !attached {
+			for idx := range textParts {
+				if textParts[idx].ThoughtSignature == "" {
+					textParts[idx].ThoughtSignature = sig
+					attached = true
+					break
+				}
+			}
+		}
+		if !attached {
+			tp := newTextPart("", nil)
+			tp.ThoughtSignature = sig
+			textParts = append(textParts, tp)
 		}
 	}
 
@@ -549,7 +605,7 @@ func translateGeminiModelParts(parts []GeminiPart, msgIdx int, tracker *geminiCa
 		reasoning := strings.Join(thinkingParts, "\n")
 		msg.ReasoningContent = &reasoning
 	}
-	if len(textParts) == 1 {
+	if len(textParts) == 1 && textParts[0].ThoughtSignature == "" {
 		text := textParts[0].GetText()
 		msg.Content = &openai.MessageContent{String: &text}
 	} else if len(textParts) > 0 {
@@ -557,6 +613,25 @@ func translateGeminiModelParts(parts []GeminiPart, msgIdx int, tracker *geminiCa
 	}
 
 	return []openai.Message{msg}, nil
+}
+
+func translateGeminiSafetySettings(in []GeminiSafetySetting) ([]openai.SafetySetting, error) {
+	out := make([]openai.SafetySetting, 0, len(in))
+	for i, s := range in {
+		cat := strings.TrimSpace(s.Category)
+		thr := strings.TrimSpace(s.Threshold)
+		if cat == "" {
+			return nil, fmt.Errorf("safetySettings[%d] category is required", i)
+		}
+		if thr == "" {
+			return nil, fmt.Errorf("safetySettings[%d] threshold is required", i)
+		}
+		out = append(out, openai.SafetySetting{
+			Category:  cat,
+			Threshold: thr,
+		})
+	}
+	return out, nil
 }
 
 func compactJSONPayload(raw json.RawMessage, requireObject bool) (string, error) {
@@ -918,9 +993,31 @@ func extractGeminiPartsFromMessage(msg openai.Message) []GeminiPart {
 		})
 	}
 
-	if text := extractMessageText(msg); text != "" {
+	emittedContent := false
+	if msg.Content != nil {
+		if msg.Content.String != nil {
+			if *msg.Content.String != "" {
+				parts = append(parts, GeminiPart{
+					Text: *msg.Content.String,
+				})
+				emittedContent = true
+			}
+		} else if len(msg.Content.Parts) > 0 {
+			for _, part := range msg.Content.Parts {
+				text := part.GetText()
+				if text != "" || part.ThoughtSignature != "" {
+					parts = append(parts, GeminiPart{
+						Text:             text,
+						ThoughtSignature: part.ThoughtSignature,
+					})
+					emittedContent = true
+				}
+			}
+		}
+	}
+	if !emittedContent && msg.Refusal != nil && *msg.Refusal != "" {
 		parts = append(parts, GeminiPart{
-			Text: text,
+			Text: *msg.Refusal,
 		})
 	}
 
@@ -936,6 +1033,7 @@ func extractGeminiPartsFromMessage(msg openai.Message) []GeminiPart {
 				Name: name,
 				Args: normalizeJSONObject(rawArgs),
 			},
+			ThoughtSignature: tc.ThoughtSignature,
 		})
 	}
 
@@ -989,9 +1087,10 @@ func mapFinishReasonToGemini(finishReason string) string {
 }
 
 type geminiPendingToolCall struct {
-	name    string
-	args    strings.Builder
-	emitted bool
+	name             string
+	args             strings.Builder
+	thoughtSignature string
+	emitted          bool
 }
 
 // GeminiStreamTranslator translates a sequence of OpenAI ChatCompletionStreamResponse
@@ -1051,18 +1150,32 @@ func (t *GeminiStreamTranslator) TranslateChunk(chunk *openai.ChatCompletionStre
 	delta := choice.Delta
 
 	parts := make([]GeminiPart, 0)
+	deltaSig := ""
+	if delta.ThoughtSignature != nil {
+		deltaSig = *delta.ThoughtSignature
+	}
 
 	if delta.ReasoningContent != nil && *delta.ReasoningContent != "" {
-		parts = append(parts, GeminiPart{
+		gp := GeminiPart{
 			Text:    *delta.ReasoningContent,
 			Thought: true,
-		})
+		}
+		if deltaSig != "" && (delta.Content == nil || *delta.Content == "") && len(delta.ToolCalls) == 0 {
+			gp.ThoughtSignature = deltaSig
+			deltaSig = ""
+		}
+		parts = append(parts, gp)
 	}
 
 	if delta.Content != nil && *delta.Content != "" {
-		parts = append(parts, GeminiPart{
+		gp := GeminiPart{
 			Text: *delta.Content,
-		})
+		}
+		if deltaSig != "" {
+			gp.ThoughtSignature = deltaSig
+			deltaSig = ""
+		}
+		parts = append(parts, gp)
 	}
 
 	if delta.Refusal != nil && *delta.Refusal != "" {
@@ -1079,7 +1192,12 @@ func (t *GeminiStreamTranslator) TranslateChunk(chunk *openai.ChatCompletionStre
 			name = tc.Function.Name
 			argsDelta = tc.Function.Arguments
 		}
-		if part, ready := t.accumulateToolCall(callIdx, name, argsDelta); ready {
+		tcSig := tc.ThoughtSignature
+		if tcSig == "" && deltaSig != "" {
+			tcSig = deltaSig
+			deltaSig = ""
+		}
+		if part, ready := t.accumulateToolCall(callIdx, name, argsDelta, tcSig); ready {
 			parts = append(parts, part)
 		}
 	}
@@ -1091,9 +1209,17 @@ func (t *GeminiStreamTranslator) TranslateChunk(chunk *openai.ChatCompletionStre
 			t.nextAutoToolIdx++
 			t.activeToolIdx = callIdx
 		}
-		if part, ready := t.accumulateToolCall(callIdx, delta.FunctionCall.Name, delta.FunctionCall.Arguments); ready {
+		fnSig := deltaSig
+		deltaSig = ""
+		if part, ready := t.accumulateToolCall(callIdx, delta.FunctionCall.Name, delta.FunctionCall.Arguments, fnSig); ready {
 			parts = append(parts, part)
 		}
+	}
+
+	if deltaSig != "" {
+		parts = append(parts, GeminiPart{
+			ThoughtSignature: deltaSig,
+		})
 	}
 
 	finishReason := ""
@@ -1191,7 +1317,7 @@ func (t *GeminiStreamTranslator) resolveToolIndex(tc openai.ToolCallDelta) int32
 	return t.activeToolIdx
 }
 
-func (t *GeminiStreamTranslator) accumulateToolCall(callIdx int32, name, argsDelta string) (GeminiPart, bool) {
+func (t *GeminiStreamTranslator) accumulateToolCall(callIdx int32, name, argsDelta, thoughtSig string) (GeminiPart, bool) {
 	pending, exists := t.pendingTools[callIdx]
 	if !exists {
 		pending = &geminiPendingToolCall{}
@@ -1207,6 +1333,9 @@ func (t *GeminiStreamTranslator) accumulateToolCall(callIdx int32, name, argsDel
 	if argsDelta != "" {
 		pending.args.WriteString(argsDelta)
 	}
+	if thoughtSig != "" {
+		pending.thoughtSignature = thoughtSig
+	}
 	if pending.name == "" {
 		return GeminiPart{}, false
 	}
@@ -1217,6 +1346,7 @@ func (t *GeminiStreamTranslator) accumulateToolCall(callIdx int32, name, argsDel
 				Name: pending.name,
 				Args: argsJSON,
 			},
+			ThoughtSignature: pending.thoughtSignature,
 		}, true
 	}
 	return GeminiPart{}, false
@@ -1238,6 +1368,7 @@ func (t *GeminiStreamTranslator) flushPendingTools() []GeminiPart {
 				Name: pending.name,
 				Args: normalizeJSONObject(pending.args.String()),
 			},
+			ThoughtSignature: pending.thoughtSignature,
 		})
 	}
 	return flushed
