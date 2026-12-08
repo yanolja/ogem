@@ -648,3 +648,207 @@ func TestAdminServer_handleReload(t *testing.T) {
 		assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
 	})
 }
+
+type failingResponseWriter struct {
+	header http.Header
+	status int
+}
+
+func (f *failingResponseWriter) Header() http.Header {
+	if f.header == nil {
+		f.header = make(http.Header)
+	}
+	return f.header
+}
+
+func (f *failingResponseWriter) WriteHeader(statusCode int) {
+	f.status = statusCode
+}
+
+func (f *failingResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("write failed")
+}
+
+func TestAdminServer_NilReceiverAndNilManagerAndErrorPaths(t *testing.T) {
+	t.Run("nil receiver guards on setters", func(t *testing.T) {
+		var nilServer *AdminServer
+		assert.NotPanics(t, func() {
+			nilServer.SetStatsProvider(&stubStatsProvider{})
+			nilServer.SetReloader(&stubReloader{})
+		})
+	})
+
+	t.Run("direct handler calls enforce guard", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), nil) // DenyAllGuard
+
+		tests := []struct {
+			name    string
+			method  string
+			path    string
+			handler func(http.ResponseWriter, *http.Request)
+		}{
+			{"dashboard", http.MethodGet, "/admin", server.handleDashboard},
+			{"stats", http.MethodGet, "/admin/api/stats", server.handleAPIStats},
+			{"keys", http.MethodGet, "/admin/api/keys", server.handleAPIKeys},
+			{"create", http.MethodPost, "/admin/api/keys/create", server.handleCreateKey},
+			{"delete", http.MethodDelete, "/admin/api/keys/delete?key=k1", server.handleDeleteKey},
+			{"reload", http.MethodPost, "/admin/api/reload", server.handleReload},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(tc.method, tc.path, nil)
+				w := httptest.NewRecorder()
+				tc.handler(w, req)
+				assert.Equal(t, http.StatusForbidden, w.Code)
+			})
+		}
+	})
+
+	t.Run("nil virtualKeyManager returns 503 on key endpoints", func(t *testing.T) {
+		server := NewAdminServer(nil, allowGuard())
+
+		t.Run("list keys", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
+			w := httptest.NewRecorder()
+			server.handleAPIKeys(w, req)
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		})
+
+		t.Run("create key", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", strings.NewReader(`{}`))
+			w := httptest.NewRecorder()
+			server.handleCreateKey(w, req)
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		})
+
+		t.Run("delete key", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodDelete, "/admin/api/keys/delete?key=id1", nil)
+			w := httptest.NewRecorder()
+			server.handleDeleteKey(w, req)
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		})
+	})
+
+	t.Run("handleDashboard 404, data error, and template write error", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+
+		// Unknown subpath -> 404
+		req404 := httptest.NewRequest(http.MethodGet, "/admin/unknown", nil)
+		w404 := httptest.NewRecorder()
+		server.handleDashboard(w404, req404)
+		assert.Equal(t, http.StatusNotFound, w404.Code)
+
+		// Canceled context -> ListKeys fails -> 500
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		reqErr := httptest.NewRequest(http.MethodGet, "/admin/", nil).WithContext(ctx)
+		wErr := httptest.NewRecorder()
+		server.handleDashboard(wErr, reqErr)
+		assert.Equal(t, http.StatusInternalServerError, wErr.Code)
+
+		// Failing writer during template execution
+		reqWrite := httptest.NewRequest(http.MethodGet, "/admin", nil)
+		fw := &failingResponseWriter{}
+		server.handleDashboard(fw, reqWrite)
+		assert.Equal(t, http.StatusInternalServerError, fw.status)
+	})
+
+	t.Run("handleAPIStats method not allowed, data error, and encode error", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+
+		reqPost := httptest.NewRequest(http.MethodPost, "/admin/api/stats", nil)
+		wPost := httptest.NewRecorder()
+		server.handleAPIStats(wPost, reqPost)
+		assert.Equal(t, http.StatusMethodNotAllowed, wPost.Code)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		reqErr := httptest.NewRequest(http.MethodGet, "/admin/api/stats", nil).WithContext(ctx)
+		wErr := httptest.NewRecorder()
+		server.handleAPIStats(wErr, reqErr)
+		assert.Equal(t, http.StatusInternalServerError, wErr.Code)
+
+		reqWrite := httptest.NewRequest(http.MethodGet, "/admin/api/stats", nil)
+		fw := &failingResponseWriter{}
+		server.handleAPIStats(fw, reqWrite)
+		assert.Equal(t, http.StatusInternalServerError, fw.status)
+	})
+
+	t.Run("handleAPIKeys usage stats, list error, and encode error", func(t *testing.T) {
+		manager := newMockManager()
+		lastUsed := time.Now().UTC().Truncate(time.Second)
+		k, err := manager.CreateKey(context.Background(), &auth.KeyRequest{Name: "Used Key"})
+		require.NoError(t, err)
+		k.UsageStats = &auth.UsageStats{
+			TotalCost: 12.34,
+			LastUsed:  &lastUsed,
+		}
+		server := NewAdminServer(manager, allowGuard())
+
+		reqOK := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
+		wOK := httptest.NewRecorder()
+		server.handleAPIKeys(wOK, reqOK)
+		assert.Equal(t, http.StatusOK, wOK.Code)
+		var keys []KeyInfo
+		require.NoError(t, json.NewDecoder(wOK.Body).Decode(&keys))
+		require.Len(t, keys, 1)
+		assert.InDelta(t, 12.34, keys[0].Used, 1e-9)
+		require.NotNil(t, keys[0].LastUsed)
+		assert.True(t, lastUsed.Equal(*keys[0].LastUsed))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		reqErr := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil).WithContext(ctx)
+		wErr := httptest.NewRecorder()
+		server.handleAPIKeys(wErr, reqErr)
+		assert.Equal(t, http.StatusInternalServerError, wErr.Code)
+
+		reqWrite := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
+		fw := &failingResponseWriter{}
+		server.handleAPIKeys(fw, reqWrite)
+		assert.Equal(t, http.StatusInternalServerError, fw.status)
+	})
+
+	t.Run("handleCreateKey manager error and encode error", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		reqErr := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", strings.NewReader(`{"name":"k"}`)).WithContext(ctx)
+		wErr := httptest.NewRecorder()
+		server.handleCreateKey(wErr, reqErr)
+		assert.Equal(t, http.StatusInternalServerError, wErr.Code)
+
+		reqWrite := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", strings.NewReader(`{"name":"k","description":"desc"}`))
+		fw := &failingResponseWriter{}
+		server.handleCreateKey(fw, reqWrite)
+		assert.Equal(t, http.StatusInternalServerError, fw.status)
+	})
+
+	t.Run("handleDeleteKey and handleReload encode error", func(t *testing.T) {
+		manager := newMockManager()
+		k, err := manager.CreateKey(context.Background(), &auth.KeyRequest{Name: "Del"})
+		require.NoError(t, err)
+		server := NewAdminServer(manager, allowGuard())
+		server.SetReloader(&stubReloader{})
+
+		reqDel := httptest.NewRequest(http.MethodDelete, "/admin/api/keys/delete?key="+k.ID, nil)
+		fwDel := &failingResponseWriter{}
+		server.handleDeleteKey(fwDel, reqDel)
+		assert.Equal(t, http.StatusInternalServerError, fwDel.status)
+
+		reqReload := httptest.NewRequest(http.MethodPost, "/admin/api/reload", nil)
+		fwReload := &failingResponseWriter{}
+		server.handleReload(fwReload, reqReload)
+		assert.Equal(t, http.StatusInternalServerError, fwReload.status)
+	})
+
+	t.Run("getDashboardData clamps negative uptime to zero", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+		server.startTime = time.Now().Add(time.Hour)
+		data, err := server.getDashboardData(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, "0s", data.SystemStatus.Uptime)
+	})
+}
