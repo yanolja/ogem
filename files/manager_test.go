@@ -23,7 +23,6 @@ func TestNewManager(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, manager)
 
-		// Verify directory was created
 		info, err := os.Stat(storageDir)
 		require.NoError(t, err)
 		assert.True(t, info.IsDir())
@@ -37,7 +36,6 @@ func TestNewManager(t *testing.T) {
 	})
 
 	t.Run("fails on invalid directory", func(t *testing.T) {
-		// Try to create in a file (not a directory)
 		tmpFile := filepath.Join(t.TempDir(), "file")
 		err := os.WriteFile(tmpFile, []byte("test"), 0644)
 		require.NoError(t, err)
@@ -47,16 +45,92 @@ func TestNewManager(t *testing.T) {
 	})
 }
 
-func TestManager_Upload(t *testing.T) {
+func TestManager_ScopeFailClosedAndTenantIsolation(t *testing.T) {
 	logger := zap.NewNop().Sugar()
-	tmpDir := t.TempDir()
-	manager, err := NewManager(tmpDir, logger)
+	manager, err := NewManager(t.TempDir(), logger)
 	require.NoError(t, err)
 
-	t.Run("uploads file successfully", func(t *testing.T) {
-		content := strings.NewReader("test content")
-		file, err := manager.Upload(context.Background(), "test.txt", content, "fine-tune")
+	ctx := context.Background()
+	tenantA := OwnerScope("key_tenant_a")
+	tenantB := OwnerScope("key_tenant_b")
+	admin := AdminScope()
+	var zeroScope Scope
+	emptyOwner := OwnerScope("")
 
+	t.Run("zero value and empty owner scope fail closed", func(t *testing.T) {
+		for _, denied := range []Scope{zeroScope, emptyOwner} {
+			_, err := manager.Upload(ctx, denied, "a.jsonl", strings.NewReader("data"), "fine-tune")
+			assert.ErrorIs(t, err, ErrAccessDenied)
+
+			_, err = manager.List(ctx, denied)
+			assert.ErrorIs(t, err, ErrAccessDenied)
+
+			_, err = manager.Retrieve(ctx, denied, "file-1")
+			assert.ErrorIs(t, err, ErrAccessDenied)
+
+			_, err = manager.GetContent(ctx, denied, "file-1")
+			assert.ErrorIs(t, err, ErrAccessDenied)
+
+			_, err = manager.Delete(ctx, denied, "file-1")
+			assert.ErrorIs(t, err, ErrAccessDenied)
+		}
+	})
+
+	t.Run("isolates files strictly across virtual keys while allowing admin access", func(t *testing.T) {
+		fileA, err := manager.Upload(ctx, tenantA, "a.jsonl", strings.NewReader("secret-a"), "fine-tune")
+		require.NoError(t, err)
+
+		fileB, err := manager.Upload(ctx, tenantB, "b.jsonl", strings.NewReader("secret-b"), "fine-tune")
+		require.NoError(t, err)
+
+		fileMaster, err := manager.Upload(ctx, admin, "master.jsonl", strings.NewReader("secret-master"), "fine-tune")
+		require.NoError(t, err)
+
+		// Tenant A only sees fileA
+		listA, err := manager.List(ctx, tenantA)
+		require.NoError(t, err)
+		require.Len(t, listA.Data, 1)
+		assert.Equal(t, fileA.ID, listA.Data[0].ID)
+
+		// Tenant B cannot retrieve, read, checksum, or delete Tenant A's or Master's files
+		for _, forbiddenID := range []string{fileA.ID, fileMaster.ID} {
+			_, err = manager.Retrieve(ctx, tenantB, forbiddenID)
+			assert.ErrorIs(t, err, ErrNotFound)
+
+			_, err = manager.GetContent(ctx, tenantB, forbiddenID)
+			assert.ErrorIs(t, err, ErrNotFound)
+
+			_, err = manager.ComputeChecksum(ctx, tenantB, forbiddenID)
+			assert.ErrorIs(t, err, ErrNotFound)
+
+			_, err = manager.Delete(ctx, tenantB, forbiddenID)
+			assert.ErrorIs(t, err, ErrNotFound)
+		}
+
+		// Tenant B can access its own file
+		contentB, err := manager.GetContent(ctx, tenantB, fileB.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "secret-b", string(contentB))
+
+		// Admin sees and can read all 3 files
+		listAll, err := manager.List(ctx, admin)
+		require.NoError(t, err)
+		assert.Len(t, listAll.Data, 3)
+
+		contentA, err := manager.GetContent(ctx, admin, fileA.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "secret-a", string(contentA))
+	})
+}
+
+func TestManager_Upload(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	manager, err := NewManager(t.TempDir(), logger)
+	require.NoError(t, err)
+	scope := AdminScope()
+
+	t.Run("uploads file successfully", func(t *testing.T) {
+		file, err := manager.Upload(context.Background(), scope, "test.txt", strings.NewReader("test content"), "fine-tune")
 		require.NoError(t, err)
 		assert.NotEmpty(t, file.ID)
 		assert.Equal(t, "test.txt", file.Filename)
@@ -67,18 +141,13 @@ func TestManager_Upload(t *testing.T) {
 	})
 
 	t.Run("validates purpose", func(t *testing.T) {
-		content := strings.NewReader("test")
-		_, err := manager.Upload(context.Background(), "test.txt", content, "invalid")
-
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid purpose")
+		_, err := manager.Upload(context.Background(), scope, "test.txt", strings.NewReader("test"), "invalid")
+		assert.ErrorIs(t, err, ErrInvalidPurpose)
 	})
 
 	t.Run("accepts valid purposes", func(t *testing.T) {
-		purposes := []string{"fine-tune", "assistants", "batch"}
-		for _, purpose := range purposes {
-			content := strings.NewReader("test")
-			file, err := manager.Upload(context.Background(), "test.txt", content, purpose)
+		for _, purpose := range []string{"fine-tune", "assistants", "batch"} {
+			file, err := manager.Upload(context.Background(), scope, "test.txt", strings.NewReader("test"), purpose)
 			require.NoError(t, err)
 			assert.Equal(t, purpose, file.Purpose)
 		}
@@ -87,12 +156,12 @@ func TestManager_Upload(t *testing.T) {
 
 func TestManager_List(t *testing.T) {
 	logger := zap.NewNop().Sugar()
-	tmpDir := t.TempDir()
-	manager, err := NewManager(tmpDir, logger)
+	manager, err := NewManager(t.TempDir(), logger)
 	require.NoError(t, err)
+	scope := AdminScope()
 
 	t.Run("lists empty files", func(t *testing.T) {
-		fileList, err := manager.List(context.Background())
+		fileList, err := manager.List(context.Background(), scope)
 		require.NoError(t, err)
 		assert.Equal(t, "list", fileList.Object)
 		assert.Empty(t, fileList.Data)
@@ -100,21 +169,15 @@ func TestManager_List(t *testing.T) {
 	})
 
 	t.Run("lists uploaded files", func(t *testing.T) {
-		// Upload some files
-		content1 := strings.NewReader("content1")
-		file1, err := manager.Upload(context.Background(), "file1.txt", content1, "fine-tune")
+		file1, err := manager.Upload(context.Background(), scope, "file1.txt", strings.NewReader("content1"), "fine-tune")
+		require.NoError(t, err)
+		file2, err := manager.Upload(context.Background(), scope, "file2.txt", strings.NewReader("content2"), "assistants")
 		require.NoError(t, err)
 
-		content2 := strings.NewReader("content2")
-		file2, err := manager.Upload(context.Background(), "file2.txt", content2, "assistants")
-		require.NoError(t, err)
-
-		// List files
-		fileList, err := manager.List(context.Background())
+		fileList, err := manager.List(context.Background(), scope)
 		require.NoError(t, err)
 		assert.Len(t, fileList.Data, 2)
 
-		// Check files are in list
 		fileIDs := []string{fileList.Data[0].ID, fileList.Data[1].ID}
 		assert.Contains(t, fileIDs, file1.ID)
 		assert.Contains(t, fileIDs, file2.ID)
@@ -123,16 +186,15 @@ func TestManager_List(t *testing.T) {
 
 func TestManager_Retrieve(t *testing.T) {
 	logger := zap.NewNop().Sugar()
-	tmpDir := t.TempDir()
-	manager, err := NewManager(tmpDir, logger)
+	manager, err := NewManager(t.TempDir(), logger)
 	require.NoError(t, err)
+	scope := AdminScope()
 
 	t.Run("retrieves existing file", func(t *testing.T) {
-		content := strings.NewReader("test content")
-		uploaded, err := manager.Upload(context.Background(), "test.txt", content, "fine-tune")
+		uploaded, err := manager.Upload(context.Background(), scope, "test.txt", strings.NewReader("test content"), "fine-tune")
 		require.NoError(t, err)
 
-		retrieved, err := manager.Retrieve(context.Background(), uploaded.ID)
+		retrieved, err := manager.Retrieve(context.Background(), scope, uploaded.ID)
 		require.NoError(t, err)
 		assert.Equal(t, uploaded.ID, retrieved.ID)
 		assert.Equal(t, uploaded.Filename, retrieved.Filename)
@@ -140,9 +202,8 @@ func TestManager_Retrieve(t *testing.T) {
 	})
 
 	t.Run("fails on non-existent file", func(t *testing.T) {
-		_, err := manager.Retrieve(context.Background(), "non-existent-id")
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "file not found")
+		_, err := manager.Retrieve(context.Background(), scope, "non-existent-id")
+		assert.ErrorIs(t, err, ErrNotFound)
 	})
 }
 
@@ -151,112 +212,101 @@ func TestManager_Delete(t *testing.T) {
 	tmpDir := t.TempDir()
 	manager, err := NewManager(tmpDir, logger)
 	require.NoError(t, err)
+	scope := AdminScope()
 
 	t.Run("deletes existing file", func(t *testing.T) {
-		content := strings.NewReader("test content")
-		uploaded, err := manager.Upload(context.Background(), "test.txt", content, "fine-tune")
+		uploaded, err := manager.Upload(context.Background(), scope, "test.txt", strings.NewReader("test content"), "fine-tune")
 		require.NoError(t, err)
 
-		response, err := manager.Delete(context.Background(), uploaded.ID)
+		response, err := manager.Delete(context.Background(), scope, uploaded.ID)
 		require.NoError(t, err)
 		assert.Equal(t, uploaded.ID, response.ID)
 		assert.Equal(t, "file", response.Object)
 		assert.True(t, response.Deleted)
 
-		// Verify file is gone
-		_, err = manager.Retrieve(context.Background(), uploaded.ID)
-		assert.Error(t, err)
+		_, err = manager.Retrieve(context.Background(), scope, uploaded.ID)
+		assert.ErrorIs(t, err, ErrNotFound)
 
-		// Verify physical file is gone
 		storagePath := filepath.Join(tmpDir, uploaded.ID)
 		_, err = os.Stat(storagePath)
 		assert.True(t, os.IsNotExist(err))
 	})
 
 	t.Run("fails on non-existent file", func(t *testing.T) {
-		_, err := manager.Delete(context.Background(), "non-existent-id")
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "file not found")
+		_, err := manager.Delete(context.Background(), scope, "non-existent-id")
+		assert.ErrorIs(t, err, ErrNotFound)
 	})
 }
 
 func TestManager_GetContent(t *testing.T) {
 	logger := zap.NewNop().Sugar()
-	tmpDir := t.TempDir()
-	manager, err := NewManager(tmpDir, logger)
+	manager, err := NewManager(t.TempDir(), logger)
 	require.NoError(t, err)
+	scope := AdminScope()
 
 	t.Run("gets file content", func(t *testing.T) {
 		expectedContent := "test file content"
-		content := strings.NewReader(expectedContent)
-		uploaded, err := manager.Upload(context.Background(), "test.txt", content, "fine-tune")
+		uploaded, err := manager.Upload(context.Background(), scope, "test.txt", strings.NewReader(expectedContent), "fine-tune")
 		require.NoError(t, err)
 
-		retrievedContent, err := manager.GetContent(context.Background(), uploaded.ID)
+		retrievedContent, err := manager.GetContent(context.Background(), scope, uploaded.ID)
 		require.NoError(t, err)
 		assert.Equal(t, expectedContent, string(retrievedContent))
 	})
 
 	t.Run("fails on non-existent file", func(t *testing.T) {
-		_, err := manager.GetContent(context.Background(), "non-existent-id")
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "file not found")
+		_, err := manager.GetContent(context.Background(), scope, "non-existent-id")
+		assert.ErrorIs(t, err, ErrNotFound)
 	})
 }
 
 func TestManager_ComputeChecksum(t *testing.T) {
 	logger := zap.NewNop().Sugar()
-	tmpDir := t.TempDir()
-	manager, err := NewManager(tmpDir, logger)
+	manager, err := NewManager(t.TempDir(), logger)
 	require.NoError(t, err)
+	scope := AdminScope()
 
 	t.Run("computes SHA-256 checksum", func(t *testing.T) {
-		content := strings.NewReader("test content")
-		uploaded, err := manager.Upload(context.Background(), "test.txt", content, "fine-tune")
+		uploaded, err := manager.Upload(context.Background(), scope, "test.txt", strings.NewReader("test content"), "fine-tune")
 		require.NoError(t, err)
 
-		checksum, err := manager.ComputeChecksum(context.Background(), uploaded.ID)
+		checksum, err := manager.ComputeChecksum(context.Background(), scope, uploaded.ID)
 		require.NoError(t, err)
-		assert.NotEmpty(t, checksum)
-		assert.Len(t, checksum, 64) // SHA-256 produces 64 hex characters
+		assert.Len(t, checksum, 64)
 
-		// Verify checksum is consistent
-		checksum2, err := manager.ComputeChecksum(context.Background(), uploaded.ID)
+		checksum2, err := manager.ComputeChecksum(context.Background(), scope, uploaded.ID)
 		require.NoError(t, err)
 		assert.Equal(t, checksum, checksum2)
 	})
 
 	t.Run("fails on non-existent file", func(t *testing.T) {
-		_, err := manager.ComputeChecksum(context.Background(), "non-existent-id")
-		assert.Error(t, err)
+		_, err := manager.ComputeChecksum(context.Background(), scope, "non-existent-id")
+		assert.ErrorIs(t, err, ErrNotFound)
 	})
 }
 
 func TestManager_ConcurrentAccess(t *testing.T) {
 	logger := zap.NewNop().Sugar()
-	tmpDir := t.TempDir()
-	manager, err := NewManager(tmpDir, logger)
+	manager, err := NewManager(t.TempDir(), logger)
 	require.NoError(t, err)
+	scope := AdminScope()
 
-	t.Run("handles concurrent uploads", func(t *testing.T) {
-		done := make(chan bool, 10)
-		for i := 0; i < 10; i++ {
-			go func(n int) {
-				content := strings.NewReader("concurrent content")
-				_, err := manager.Upload(context.Background(), "concurrent.txt", content, "fine-tune")
-				assert.NoError(t, err)
-				done <- true
-			}(i)
-		}
+	done := make(chan bool, 10)
+	for i := 0; i < 10; i++ {
+		go func() {
+			_, err := manager.Upload(context.Background(), scope, "concurrent.txt", strings.NewReader("concurrent content"), "fine-tune")
+			assert.NoError(t, err)
+			done <- true
+		}()
+	}
 
-		for i := 0; i < 10; i++ {
-			<-done
-		}
+	for i := 0; i < 10; i++ {
+		<-done
+	}
 
-		fileList, err := manager.List(context.Background())
-		require.NoError(t, err)
-		assert.Len(t, fileList.Data, 10)
-	})
+	fileList, err := manager.List(context.Background(), scope)
+	require.NoError(t, err)
+	assert.Len(t, fileList.Data, 10)
 }
 
 func TestManager_DeleteWithMissingPhysicalFile(t *testing.T) {
@@ -264,26 +314,19 @@ func TestManager_DeleteWithMissingPhysicalFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	manager, err := NewManager(tmpDir, logger)
 	require.NoError(t, err)
+	scope := AdminScope()
 
-	t.Run("deletes metadata even if physical file is gone", func(t *testing.T) {
-		content := strings.NewReader("test content")
-		uploaded, err := manager.Upload(context.Background(), "test.txt", content, "fine-tune")
-		require.NoError(t, err)
+	uploaded, err := manager.Upload(context.Background(), scope, "test.txt", strings.NewReader("test content"), "fine-tune")
+	require.NoError(t, err)
 
-		// Manually delete the physical file
-		storagePath := filepath.Join(tmpDir, uploaded.ID)
-		err = os.Remove(storagePath)
-		require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(tmpDir, uploaded.ID)))
 
-		// Delete should still succeed
-		response, err := manager.Delete(context.Background(), uploaded.ID)
-		require.NoError(t, err)
-		assert.True(t, response.Deleted)
+	response, err := manager.Delete(context.Background(), scope, uploaded.ID)
+	require.NoError(t, err)
+	assert.True(t, response.Deleted)
 
-		// Verify metadata is gone
-		_, err = manager.Retrieve(context.Background(), uploaded.ID)
-		assert.Error(t, err)
-	})
+	_, err = manager.Retrieve(context.Background(), scope, uploaded.ID)
+	assert.ErrorIs(t, err, ErrNotFound)
 }
 
 func TestManager_GetContentWithMissingFile(t *testing.T) {
@@ -291,22 +334,16 @@ func TestManager_GetContentWithMissingFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	manager, err := NewManager(tmpDir, logger)
 	require.NoError(t, err)
+	scope := AdminScope()
 
-	t.Run("fails when physical file is missing", func(t *testing.T) {
-		content := strings.NewReader("test content")
-		uploaded, err := manager.Upload(context.Background(), "test.txt", content, "fine-tune")
-		require.NoError(t, err)
+	uploaded, err := manager.Upload(context.Background(), scope, "test.txt", strings.NewReader("test content"), "fine-tune")
+	require.NoError(t, err)
 
-		// Manually delete the physical file
-		storagePath := filepath.Join(tmpDir, uploaded.ID)
-		err = os.Remove(storagePath)
-		require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(tmpDir, uploaded.ID)))
 
-		// GetContent should fail
-		_, err = manager.GetContent(context.Background(), uploaded.ID)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to read file")
-	})
+	_, err = manager.GetContent(context.Background(), scope, uploaded.ID)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to read file")
 }
 
 func Test_isValidPurpose(t *testing.T) {
@@ -319,13 +356,12 @@ func Test_isValidPurpose(t *testing.T) {
 		{"batch", true},
 		{"invalid", false},
 		{"", false},
-		{"FINE-TUNE", false}, // Case-sensitive
+		{"FINE-TUNE", false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.purpose, func(t *testing.T) {
-			result := isValidPurpose(tt.purpose)
-			assert.Equal(t, tt.valid, result)
+			assert.Equal(t, tt.valid, isValidPurpose(tt.purpose))
 		})
 	}
 }
