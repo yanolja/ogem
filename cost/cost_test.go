@@ -194,10 +194,10 @@ func TestCalculateChatCostAndBackwardCompat(t *testing.T) {
 		usage := openai.Usage{
 			PromptTokens:     1_000_000,
 			CompletionTokens: 500_000,
-			PromptTokensDetails: openai.PromptTokensDetails{
+			PromptTokensDetails: &openai.PromptTokensDetails{
 				CachedTokens: 400_000,
 			},
-			CompletionTokensDetails: openai.CompletionTokensDetails{
+			CompletionTokensDetails: &openai.CompletionTokensDetails{
 				ReasoningTokens: 200_000,
 			},
 		}
@@ -530,7 +530,7 @@ func TestPricingConcurrencyUnderRace(t *testing.T) {
 					c := CalculateChatCost("gemini-4-carbon", openai.Usage{
 						PromptTokens:     1000,
 						CompletionTokens: 500,
-						PromptTokensDetails: openai.PromptTokensDetails{
+						PromptTokensDetails: &openai.PromptTokensDetails{
 							CachedTokens: 200,
 						},
 					})
