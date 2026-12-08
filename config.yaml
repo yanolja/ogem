@@ -14,6 +14,10 @@ enable_virtual_keys: false
 # Optional JSON pricing override catalog (ogem or LiteLLM format; or set PRICING_FILE)
 # pricing_file: "./pricing.json"
 
+# Multimodal image download policy bounds (SSRF dial-control is always active)
+image_timeout: 30s
+image_cache_ttl: 1h
+
 # Observability, PII protection, rate limiting, and response caching
 enable_metrics: true
 enable_pii_masking: false
@@ -24,12 +28,79 @@ enable_rate_limiting: false
 enable_cache: false
 cache_ttl: 5m
 
-# Speculative request hedging for tail-latency reduction
+# OpenTelemetry distributed tracing (gen_ai.* semantic conventions)
+enable_otel_tracing: false
+# otel_endpoint: "http://localhost:4318"
+# otel_service_name: "ogem"
+# otel_insecure: true
+
+# Realtime WebSocket proxy (/v1/realtime)
+enable_realtime: false
+# realtime_upstream_url: "wss://api.openai.com/v1/realtime"
+# realtime_allowed_origins:
+#   - "https://app.example.com"
+
+# Optional control-plane management APIs (master-key protected)
+enable_tenancy_api: false
+enable_cache_api: false
+
+# Speculative multi-region request hedging for tail-latency reduction
 hedge:
   enabled: false
   delay: 150ms
   max_hedge_rate: 0.10
   adaptive: false
+
+# Per-endpoint 3-state circuit breakers (closed -> open -> half_open)
+circuit_breaker:
+  enabled: false
+  failure_threshold: 5
+  success_threshold: 2
+  open_timeout: 30s
+  half_open_max_in_flight: 1
+
+# Pluggable pre-call / post-call / streaming guardrails (fail-closed by default)
+guardrails:
+  enabled: false
+  block_prompt_injection: true
+  blocked_keywords: []
+  max_input_chars: 0
+  max_output_chars: 0
+  # webhook_url: "https://guardrails.example.com/v1/evaluate"
+  webhook_timeout: 5s
+  failure_mode: closed
+
+# Upstream Streamable-HTTP MCP servers exposed at /v1/mcp and /v1/mcp/tools
+# Fail-closed: enabled and allow_private_networks default to false.
+# mcp_servers:
+#   - name: "docs"
+#     url: "https://mcp.example.com/v1/mcp"
+#     headers:
+#       Authorization: "Bearer your-mcp-token"
+#     timeout: 30s
+#     enabled: false
+#     allow_private_networks: false
+
+# Dynamic complexity-based routing for "ogem/auto" (and "openrouter/auto" / "auto")
+auto_router:
+  fast_models:
+    - gpt-6-luna
+    - gemini-3.5-flash-lite
+    - claude-haiku-5-5
+    - mistral-small-2603
+    - openai/gpt-oss-20b
+  balanced_models:
+    - gpt-6.2-sol
+    - gemini-3.8-flash
+    - claude-sonnet-5-5
+    - grok-4.20-non-reasoning
+    - mistral-large-4-0
+  frontier_models:
+    - gpt-6.2-astra
+    - claude-opus-5-5
+    - gemini-4-carbon
+    - claude-fable-5-2
+    - grok-4.7
 
 # Ordered cross-model fallback chains when a primary model is unavailable or rate-limited
 fallback_models:
@@ -60,6 +131,20 @@ fallback_models:
 #   gpt-5.4: "gpt-54-prod"
 # bedrock_region: "us-east-1"
 # huggingface_base_url: "https://router.huggingface.co/v1"
+# model_garden_project: "my-gcp-project"
+# model_garden_region: "global"
+
+# Optional multi-account API key pools (CLIProxyAPI-style KeyPool rotation with per-key 429 cooldowns)
+# and per-provider base URL overrides. In production, prefer environment variables (comma-separated keys).
+# provider_api_keys:
+#   deepseek:
+#     - "sk-deepseek-account-1"
+#     - "sk-deepseek-account-2"
+#   perplexity:
+#     - "pplx-account-1"
+#     - "pplx-account-2"
+# provider_base_urls:
+#   ollama: "http://localhost:11434/v1"
 
 providers:
   openai:
@@ -219,6 +304,26 @@ providers:
             rate_key: "gemini-nano-banana-2.1"
             rpm: 500
             tpm: 2_000_000
+
+  modelgarden:
+    regions:
+      global:
+        models:
+          # Google Vertex AI Model Garden MaaS (Dec 2026)
+          - name: "meta/llama-4-scout-17b-16e-instruct-maas"
+            other_names:
+              - "llama-4-scout"
+            rate_key: "modelgarden-llama-4-scout"
+            rpm: 1_000
+            tpm: 10_000_000
+          - name: "deepseek-ai/deepseek-v3.2-maas"
+            rate_key: "modelgarden-deepseek-v3.2"
+            rpm: 500
+            tpm: 5_000_000
+          - name: "qwen/qwen3.8-27b-maas"
+            rate_key: "modelgarden-qwen3.8-27b"
+            rpm: 1_000
+            tpm: 10_000_000
 
   claude:
     regions:
@@ -470,4 +575,52 @@ providers:
               - "claude-sonnet-4-6"
             rate_key: "bedrock-claude-sonnet-4-6"
             rpm: 1_000
+            tpm: 1_000_000
+
+  # Representative built-in OpenAI-compatible presets (19 presets available in provider/compat)
+  deepseek:
+    regions:
+      deepseek:
+        models:
+          - name: "deepseek-chat"
+            rate_key: "deepseek-chat"
+            rpm: 2_000
+            tpm: 10_000_000
+          - name: "deepseek-reasoner"
+            rate_key: "deepseek-reasoner"
+            rpm: 1_000
+            tpm: 5_000_000
+
+  perplexity:
+    regions:
+      perplexity:
+        models:
+          - name: "sonar-pro"
+            rate_key: "perplexity-sonar-pro"
+            rpm: 1_000
+            tpm: 5_000_000
+          - name: "sonar-reasoning-pro"
+            rate_key: "perplexity-sonar-reasoning-pro"
+            rpm: 500
+            tpm: 2_000_000
+          - name: "sonar"
+            rate_key: "perplexity-sonar"
+            rpm: 2_000
+            tpm: 10_000_000
+
+  ollama:
+    regions:
+      ollama:
+        models:
+          - name: "qwen3.8:27b"
+            rate_key: "ollama-qwen3.8-27b"
+            rpm: 120
+            tpm: 1_000_000
+          - name: "gpt-oss:20b"
+            rate_key: "ollama-gpt-oss-20b"
+            rpm: 120
+            tpm: 1_000_000
+          - name: "llama4:scout"
+            rate_key: "ollama-llama4-scout"
+            rpm: 120
             tpm: 1_000_000
