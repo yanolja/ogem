@@ -2428,10 +2428,14 @@ func (s *ModelProxy) RegisterAdminRoutes(mux *http.ServeMux) {
 	}
 }
 
-// RegisterRoutingRoutes registers routing API routes if router is available
+// RegisterRoutingRoutes registers routing API routes guarded by the master key.
 func (s *ModelProxy) RegisterRoutingRoutes(mux *http.ServeMux) {
 	if s.router != nil {
-		apiHandler := routing.NewAPIHandler(s.router, s.logger)
+		var guard auth.Guard
+		if s.authGate != nil {
+			guard = s.authGate.MasterGuard()
+		}
+		apiHandler := routing.NewAPIHandler(s.router, guard, s.logger)
 		apiHandler.RegisterRoutes(mux)
 	}
 }

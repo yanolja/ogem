@@ -177,38 +177,239 @@ type StrategyChange struct {
 	Metrics      map[string]interface{} `json:"metrics"`
 }
 
+// IsValidStrategy reports whether s is one of the closed set of supported routing strategies.
+func IsValidStrategy(s RoutingStrategy) bool {
+	switch s {
+	case StrategyLatency,
+		StrategyCost,
+		StrategyRoundRobin,
+		StrategyWeightedRoundRobin,
+		StrategyLeastConnections,
+		StrategyRandomWeighted,
+		StrategyPerformanceBased,
+		StrategyAdaptive:
+		return true
+	default:
+		return false
+	}
+}
+
+// ConfigPatch describes validated, partial updates to Router configuration.
+type ConfigPatch struct {
+	Strategy          *RoutingStrategy   `json:"strategy,omitempty"`
+	FallbackStrategy  *RoutingStrategy   `json:"fallback_strategy,omitempty"`
+	CostWeight        *float64           `json:"cost_weight,omitempty"`
+	LatencyWeight     *float64           `json:"latency_weight,omitempty"`
+	SuccessRateWeight *float64           `json:"success_rate_weight,omitempty"`
+	LoadWeight        *float64           `json:"load_weight,omitempty"`
+	EndpointWeights   map[string]float64 `json:"endpoint_weights,omitempty"`
+}
+
+// HealthSnapshot is a thread-safe value view of router health.
+type HealthSnapshot struct {
+	Initialized       bool
+	Strategy          RoutingStrategy
+	MonitoringEnabled bool
+	HasAdaptive       bool
+	AdaptiveStrategy  RoutingStrategy
+	LastEvaluation    time.Time
+	StrategyChanges   int
+}
+
+func cloneRoutingConfig(src *RoutingConfig) *RoutingConfig {
+	if src == nil {
+		return DefaultRoutingConfig()
+	}
+	cp := *src
+	if src.AdaptiveConfig != nil {
+		ac := *src.AdaptiveConfig
+		cp.AdaptiveConfig = &ac
+	}
+	if src.CircuitBreaker != nil {
+		cb := *src.CircuitBreaker
+		cp.CircuitBreaker = &cb
+	}
+	if src.EndpointWeights != nil {
+		cp.EndpointWeights = make(map[string]float64, len(src.EndpointWeights))
+		for k, v := range src.EndpointWeights {
+			cp.EndpointWeights[k] = v
+		}
+	}
+	return &cp
+}
+
+func isValidWeight(w float64) bool {
+	return !math.IsNaN(w) && !math.IsInf(w, 0) && w >= 0
+}
+
 // NewRouter creates a new intelligent router
 func NewRouter(config *RoutingConfig, monitor *monitoring.MonitoringManager, logger *zap.SugaredLogger) *Router {
-	if config == nil {
-		config = DefaultRoutingConfig()
-	}
-	
+	cfg := cloneRoutingConfig(config)
+
 	// Normalize weights for performance-based routing
-	totalWeight := config.CostWeight + config.LatencyWeight + config.SuccessRateWeight + config.LoadWeight
+	totalWeight := cfg.CostWeight + cfg.LatencyWeight + cfg.SuccessRateWeight + cfg.LoadWeight
 	if totalWeight > 0 {
-		config.CostWeight /= totalWeight
-		config.LatencyWeight /= totalWeight
-		config.SuccessRateWeight /= totalWeight
-		config.LoadWeight /= totalWeight
+		cfg.CostWeight /= totalWeight
+		cfg.LatencyWeight /= totalWeight
+		cfg.SuccessRateWeight /= totalWeight
+		cfg.LoadWeight /= totalWeight
 	}
-	
+
 	router := &Router{
-		config:          config,
+		config:          cfg,
 		endpointMetrics: make(map[string]*EndpointMetrics),
 		monitor:         monitor,
 		logger:          logger,
 	}
-	
+
 	// Initialize adaptive state if using adaptive routing
-	if config.Strategy == StrategyAdaptive {
+	if cfg.Strategy == StrategyAdaptive {
 		router.adaptiveState = &AdaptiveState{
-			CurrentStrategy:  StrategyLatency, // Start with latency-based
+			CurrentStrategy: StrategyLatency, // Start with latency-based
 			LastEvaluation:  time.Now(),
 			StrategyHistory: make([]StrategyChange, 0),
 		}
 	}
-	
+
 	return router
+}
+
+// loadConfig returns the current immutable RoutingConfig snapshot.
+func (r *Router) loadConfig() *RoutingConfig {
+	r.mutex.RLock()
+	cfg := r.config
+	r.mutex.RUnlock()
+	return cfg
+}
+
+// loadAdaptiveState returns the adaptive state pointer safely.
+func (r *Router) loadAdaptiveState() *AdaptiveState {
+	r.mutex.RLock()
+	state := r.adaptiveState
+	r.mutex.RUnlock()
+	return state
+}
+
+// UpdateConfig validates and atomically applies a ConfigPatch using copy-on-write.
+// Returns a value copy of the updated RoutingConfig.
+func (r *Router) UpdateConfig(patch ConfigPatch) (RoutingConfig, error) {
+	if patch.Strategy != nil && !IsValidStrategy(*patch.Strategy) {
+		return RoutingConfig{}, fmt.Errorf("invalid routing strategy: %q", *patch.Strategy)
+	}
+	if patch.FallbackStrategy != nil && !IsValidStrategy(*patch.FallbackStrategy) {
+		return RoutingConfig{}, fmt.Errorf("invalid fallback strategy: %q", *patch.FallbackStrategy)
+	}
+	if patch.CostWeight != nil && !isValidWeight(*patch.CostWeight) {
+		return RoutingConfig{}, fmt.Errorf("invalid cost_weight")
+	}
+	if patch.LatencyWeight != nil && !isValidWeight(*patch.LatencyWeight) {
+		return RoutingConfig{}, fmt.Errorf("invalid latency_weight")
+	}
+	if patch.SuccessRateWeight != nil && !isValidWeight(*patch.SuccessRateWeight) {
+		return RoutingConfig{}, fmt.Errorf("invalid success_rate_weight")
+	}
+	if patch.LoadWeight != nil && !isValidWeight(*patch.LoadWeight) {
+		return RoutingConfig{}, fmt.Errorf("invalid load_weight")
+	}
+	for endpoint, weight := range patch.EndpointWeights {
+		if endpoint == "" || !isValidWeight(weight) {
+			return RoutingConfig{}, fmt.Errorf("invalid endpoint weight for %q", endpoint)
+		}
+	}
+
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+
+	next := cloneRoutingConfig(r.config)
+	if patch.Strategy != nil {
+		next.Strategy = *patch.Strategy
+	}
+	if patch.FallbackStrategy != nil {
+		next.FallbackStrategy = *patch.FallbackStrategy
+	}
+	if patch.CostWeight != nil {
+		next.CostWeight = *patch.CostWeight
+	}
+	if patch.LatencyWeight != nil {
+		next.LatencyWeight = *patch.LatencyWeight
+	}
+	if patch.SuccessRateWeight != nil {
+		next.SuccessRateWeight = *patch.SuccessRateWeight
+	}
+	if patch.LoadWeight != nil {
+		next.LoadWeight = *patch.LoadWeight
+	}
+	if patch.EndpointWeights != nil {
+		if next.EndpointWeights == nil {
+			next.EndpointWeights = make(map[string]float64, len(patch.EndpointWeights))
+		}
+		for k, v := range patch.EndpointWeights {
+			next.EndpointWeights[k] = v
+		}
+	}
+
+	if patch.CostWeight != nil || patch.LatencyWeight != nil ||
+		patch.SuccessRateWeight != nil || patch.LoadWeight != nil {
+		totalWeight := next.CostWeight + next.LatencyWeight + next.SuccessRateWeight + next.LoadWeight
+		if totalWeight > 0 {
+			next.CostWeight /= totalWeight
+			next.LatencyWeight /= totalWeight
+			next.SuccessRateWeight /= totalWeight
+			next.LoadWeight /= totalWeight
+		}
+	}
+
+	if next.Strategy == StrategyAdaptive && r.adaptiveState == nil {
+		r.adaptiveState = &AdaptiveState{
+			CurrentStrategy: StrategyLatency,
+			LastEvaluation:  time.Now(),
+			StrategyHistory: make([]StrategyChange, 0),
+		}
+	}
+
+	r.config = next
+	return *cloneRoutingConfig(next), nil
+}
+
+// ResetCircuitBreaker resets circuit breaker counters for provider/region.
+// Returns true iff the endpoint existed in metrics (2-state output).
+func (r *Router) ResetCircuitBreaker(provider, region string) bool {
+	endpointKey := fmt.Sprintf("%s/%s", provider, region)
+
+	r.mutex.RLock()
+	metrics, exists := r.endpointMetrics[endpointKey]
+	r.mutex.RUnlock()
+	if !exists {
+		return false
+	}
+
+	metrics.mutex.Lock()
+	metrics.CircuitState = CircuitClosed
+	metrics.ConsecutiveFailures = 0
+	metrics.ConsecutiveSuccesses = 0
+	metrics.mutex.Unlock()
+	return true
+}
+
+// HealthSnapshot returns a synchronized value snapshot of routing health.
+func (r *Router) HealthSnapshot() HealthSnapshot {
+	if r == nil {
+		return HealthSnapshot{Strategy: "unknown"}
+	}
+	snap := HealthSnapshot{
+		Initialized:       true,
+		Strategy:          r.getActiveStrategy(),
+		MonitoringEnabled: r.monitor != nil,
+	}
+	if adaptive := r.loadAdaptiveState(); adaptive != nil {
+		adaptive.mutex.RLock()
+		snap.HasAdaptive = true
+		snap.AdaptiveStrategy = adaptive.CurrentStrategy
+		snap.LastEvaluation = adaptive.LastEvaluation
+		snap.StrategyChanges = len(adaptive.StrategyHistory)
+		adaptive.mutex.RUnlock()
+	}
+	return snap
 }
 
 // DefaultRoutingConfig returns default routing configuration
@@ -242,47 +443,49 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 		return nil, fmt.Errorf("no endpoints available")
 	}
 	
+	cfg := r.loadConfig()
+
 	// Filter out endpoints with open circuits
-	availableEndpoints := r.filterAvailableEndpoints(endpoints)
+	availableEndpoints := r.filterAvailableEndpointsWithConfig(endpoints, cfg)
 	if len(availableEndpoints) == 0 {
 		r.logger.Warn("All endpoints have open circuits, using original list")
 		availableEndpoints = endpoints
 	}
-	
+
 	// Update adaptive strategy if needed
-	if r.config.Strategy == StrategyAdaptive {
-		r.updateAdaptiveStrategy()
+	if cfg.Strategy == StrategyAdaptive {
+		r.updateAdaptiveStrategyWithConfig(cfg)
 	}
-	
-	strategy := r.getActiveStrategy()
-	
+
+	strategy := r.getActiveStrategyWithConfig(cfg)
+
 	// Route based on selected strategy
 	var selectedEndpoint *EndpointStatus
 	var err error
-	
+
 	switch strategy {
 	case StrategyCost:
 		selectedEndpoint, err = r.routeByCost(availableEndpoints, request)
 	case StrategyRoundRobin:
 		selectedEndpoint, err = r.routeRoundRobin(availableEndpoints)
 	case StrategyWeightedRoundRobin:
-		selectedEndpoint, err = r.routeWeightedRoundRobin(availableEndpoints)
+		selectedEndpoint, err = r.routeWeightedRoundRobin(availableEndpoints, cfg)
 	case StrategyLeastConnections:
 		selectedEndpoint, err = r.routeLeastConnections(availableEndpoints)
 	case StrategyRandomWeighted:
 		selectedEndpoint, err = r.routeRandomWeighted(availableEndpoints)
 	case StrategyPerformanceBased:
-		selectedEndpoint, err = r.routePerformanceBased(availableEndpoints, request)
+		selectedEndpoint, err = r.routePerformanceBased(availableEndpoints, request, cfg)
 	default: // StrategyLatency
 		selectedEndpoint, err = r.routeByLatency(availableEndpoints)
 	}
-	
+
 	// Try fallback strategy if primary fails
-	if err != nil && r.config.FallbackStrategy != strategy {
-		r.logger.Warnw("Primary routing strategy failed, trying fallback", 
-			"primary", strategy, "fallback", r.config.FallbackStrategy, "error", err)
-		
-		switch r.config.FallbackStrategy {
+	if err != nil && cfg.FallbackStrategy != strategy {
+		r.logger.Warnw("Primary routing strategy failed, trying fallback",
+			"primary", strategy, "fallback", cfg.FallbackStrategy, "error", err)
+
+		switch cfg.FallbackStrategy {
 		case StrategyCost:
 			selectedEndpoint, err = r.routeByCost(availableEndpoints, request)
 		case StrategyRoundRobin:
@@ -293,16 +496,16 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 			selectedEndpoint, err = r.routeByLatency(availableEndpoints)
 		}
 	}
-	
+
 	if err != nil {
 		return nil, fmt.Errorf("routing failed: %v", err)
 	}
-	
+
 	// Update metrics
 	r.incrementActiveConnections(selectedEndpoint)
-	
+
 	// Record routing decision for monitoring
-	if r.config.EnableMetrics && r.monitor != nil {
+	if cfg.EnableMetrics && r.monitor != nil {
 		r.recordRoutingMetrics(strategy, selectedEndpoint, len(availableEndpoints))
 	}
 	
@@ -339,8 +542,9 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		metrics.ConsecutiveFailures = 0
 		
 		// Update circuit breaker state
-		if metrics.CircuitState == CircuitHalfOpen && 
-		   metrics.ConsecutiveSuccesses >= r.config.CircuitBreaker.SuccessThreshold {
+		if r.config.CircuitBreaker != nil &&
+			metrics.CircuitState == CircuitHalfOpen &&
+			metrics.ConsecutiveSuccesses >= r.config.CircuitBreaker.SuccessThreshold {
 			metrics.CircuitState = CircuitClosed
 			r.logger.Infow("Circuit breaker closed", "endpoint", endpointKey)
 		}
@@ -349,10 +553,11 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		metrics.ConsecutiveFailures++
 		metrics.ConsecutiveSuccesses = 0
 		metrics.LastFailureTime = time.Now()
-		
+
 		// Update circuit breaker state
-		if metrics.CircuitState == CircuitClosed && 
-		   metrics.ConsecutiveFailures >= r.config.CircuitBreaker.FailureThreshold {
+		if r.config.CircuitBreaker != nil &&
+			metrics.CircuitState == CircuitClosed &&
+			metrics.ConsecutiveFailures >= r.config.CircuitBreaker.FailureThreshold {
 			metrics.CircuitState = CircuitOpen
 			r.logger.Warnw("Circuit breaker opened", "endpoint", endpointKey, "failures", metrics.ConsecutiveFailures)
 		}
@@ -434,8 +639,13 @@ func (r *Router) routeByCost(endpoints []*EndpointStatus, request *openai.ChatCo
 			r.logger.Warnw("Failed to estimate cost for endpoint", "endpoint", r.getEndpointKey(endpoint), "error", err)
 			// Use average cost from metrics if estimation fails
 			endpointKey := r.getEndpointKey(endpoint)
-			if metrics, exists := r.endpointMetrics[endpointKey]; exists {
+			r.mutex.RLock()
+			metrics, exists := r.endpointMetrics[endpointKey]
+			r.mutex.RUnlock()
+			if exists {
+				metrics.mutex.RLock()
 				estimatedCost = metrics.AverageCost
+				metrics.mutex.RUnlock()
 			} else {
 				estimatedCost = 0.001 // Default fallback cost
 			}
@@ -469,41 +679,41 @@ func (r *Router) routeRoundRobin(endpoints []*EndpointStatus) (*EndpointStatus, 
 }
 
 // routeWeightedRoundRobin distributes requests based on weights
-func (r *Router) routeWeightedRoundRobin(endpoints []*EndpointStatus) (*EndpointStatus, error) {
+func (r *Router) routeWeightedRoundRobin(endpoints []*EndpointStatus, cfg *RoutingConfig) (*EndpointStatus, error) {
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
-	
+
 	// If no weights configured, fall back to normal round robin
-	if len(r.config.EndpointWeights) == 0 {
+	if len(cfg.EndpointWeights) == 0 {
 		return r.routeRoundRobin(endpoints)
 	}
-	
+
 	// Calculate total weight
 	var totalWeight float64
 	for _, endpoint := range endpoints {
-		weight := r.getEndpointWeight(endpoint)
+		weight := r.getEndpointWeight(endpoint, cfg)
 		totalWeight += weight
 	}
-	
+
 	if totalWeight == 0 {
 		return r.routeRoundRobin(endpoints)
 	}
-	
+
 	// Select based on weight distribution
 	r.mutex.Lock()
 	target := float64(r.roundRobinIndex) / float64(len(endpoints)) * totalWeight
 	r.roundRobinIndex = (r.roundRobinIndex + 1) % len(endpoints)
 	r.mutex.Unlock()
-	
+
 	var currentWeight float64
 	for _, endpoint := range endpoints {
-		currentWeight += r.getEndpointWeight(endpoint)
+		currentWeight += r.getEndpointWeight(endpoint, cfg)
 		if currentWeight >= target {
 			return endpoint, nil
 		}
 	}
-	
+
 	// Fallback to first endpoint
 	return endpoints[0], nil
 }
@@ -525,7 +735,9 @@ func (r *Router) routeLeastConnections(endpoints []*EndpointStatus) (*EndpointSt
 		metrics, exists := r.endpointMetrics[endpointKey]
 		var connections int64
 		if exists {
+			metrics.mutex.RLock()
 			connections = metrics.ActiveConnections
+			metrics.mutex.RUnlock()
 		}
 		
 		if connections < minConnections {
@@ -576,31 +788,31 @@ func (r *Router) routeRandomWeighted(endpoints []*EndpointStatus) (*EndpointStat
 }
 
 // routePerformanceBased routes based on combined performance metrics
-func (r *Router) routePerformanceBased(endpoints []*EndpointStatus, request *openai.ChatCompletionRequest) (*EndpointStatus, error) {
+func (r *Router) routePerformanceBased(endpoints []*EndpointStatus, request *openai.ChatCompletionRequest, cfg *RoutingConfig) (*EndpointStatus, error) {
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
-	
+
 	type endpointScore struct {
 		endpoint *EndpointStatus
 		score    float64
 	}
-	
+
 	var endpointScores []endpointScore
-	
+
 	for _, endpoint := range endpoints {
-		score := r.calculatePerformanceScore(endpoint, request)
+		score := r.calculatePerformanceScore(endpoint, request, cfg)
 		endpointScores = append(endpointScores, endpointScore{
 			endpoint: endpoint,
 			score:    score,
 		})
 	}
-	
+
 	// Sort by score (higher is better)
 	sort.Slice(endpointScores, func(i, j int) bool {
 		return endpointScores[i].score > endpointScores[j].score
 	})
-	
+
 	return endpointScores[0].endpoint, nil
 }
 
@@ -610,43 +822,47 @@ func (r *Router) getEndpointKey(endpoint *EndpointStatus) string {
 	return fmt.Sprintf("%s/%s", endpoint.Endpoint.Provider(), endpoint.Endpoint.Region())
 }
 
-func (r *Router) getEndpointWeight(endpoint *EndpointStatus) float64 {
+func (r *Router) getEndpointWeight(endpoint *EndpointStatus, cfg *RoutingConfig) float64 {
 	key := r.getEndpointKey(endpoint)
-	if weight, exists := r.config.EndpointWeights[key]; exists {
+	if weight, exists := cfg.EndpointWeights[key]; exists {
 		return weight
 	}
 	return 1.0 // Default weight
 }
 
 func (r *Router) filterAvailableEndpoints(endpoints []*EndpointStatus) []*EndpointStatus {
+	return r.filterAvailableEndpointsWithConfig(endpoints, r.loadConfig())
+}
+
+func (r *Router) filterAvailableEndpointsWithConfig(endpoints []*EndpointStatus, cfg *RoutingConfig) []*EndpointStatus {
 	var available []*EndpointStatus
-	
+
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
-	
+
 	now := time.Now()
-	
+
 	for _, endpoint := range endpoints {
 		endpointKey := r.getEndpointKey(endpoint)
 		metrics, exists := r.endpointMetrics[endpointKey]
-		
+
 		if !exists {
 			// No metrics yet, consider available
 			available = append(available, endpoint)
 			continue
 		}
-		
+
 		metrics.mutex.RLock()
 		circuitState := metrics.CircuitState
 		lastFailure := metrics.LastFailureTime
 		metrics.mutex.RUnlock()
-		
+
 		switch circuitState {
 		case CircuitClosed:
 			available = append(available, endpoint)
 		case CircuitOpen:
 			// Check if timeout has passed
-			if now.Sub(lastFailure) > r.config.CircuitBreaker.Timeout {
+			if cfg.CircuitBreaker != nil && now.Sub(lastFailure) > cfg.CircuitBreaker.Timeout {
 				// Transition to half-open
 				metrics.mutex.Lock()
 				metrics.CircuitState = CircuitHalfOpen
@@ -658,7 +874,7 @@ func (r *Router) filterAvailableEndpoints(endpoints []*EndpointStatus) []*Endpoi
 			available = append(available, endpoint)
 		}
 	}
-	
+
 	return available
 }
 
@@ -712,25 +928,25 @@ func (r *Router) calculateDynamicWeight(endpoint *EndpointStatus) float64 {
 	return math.Max(weight, 0.01) // Minimum weight
 }
 
-func (r *Router) calculatePerformanceScore(endpoint *EndpointStatus, request *openai.ChatCompletionRequest) float64 {
+func (r *Router) calculatePerformanceScore(endpoint *EndpointStatus, request *openai.ChatCompletionRequest, cfg *RoutingConfig) float64 {
 	endpointKey := r.getEndpointKey(endpoint)
-	
+
 	r.mutex.RLock()
 	metrics, exists := r.endpointMetrics[endpointKey]
 	r.mutex.RUnlock()
-	
+
 	if !exists {
 		return 0.5 // Neutral score for new endpoints
 	}
-	
+
 	metrics.mutex.RLock()
 	defer metrics.mutex.RUnlock()
-	
+
 	// Calculate normalized scores for each factor
 	var costScore, latencyScore, successRateScore, loadScore float64
-	
+
 	// Cost score (lower cost = higher score)
-	if r.config.CostWeight > 0 {
+	if cfg.CostWeight > 0 {
 		estimatedCost, _ := r.estimateRequestCost(endpoint, request)
 		if estimatedCost > 0 {
 			maxCost := 1.0 // Assume $1 as max cost for normalization
@@ -739,31 +955,31 @@ func (r *Router) calculatePerformanceScore(endpoint *EndpointStatus, request *op
 			costScore = 1.0
 		}
 	}
-	
+
 	// Latency score (lower latency = higher score)
-	if r.config.LatencyWeight > 0 {
+	if cfg.LatencyWeight > 0 {
 		latencyMs := float64(metrics.RecentLatency.Milliseconds())
 		maxLatency := 5000.0 // Assume 5s as max latency for normalization
 		latencyScore = math.Max(0, (maxLatency-latencyMs)/maxLatency)
 	}
-	
+
 	// Success rate score
-	if r.config.SuccessRateWeight > 0 {
+	if cfg.SuccessRateWeight > 0 {
 		successRateScore = metrics.RecentSuccessRate
 	}
-	
+
 	// Load score (lower load = higher score)
-	if r.config.LoadWeight > 0 {
+	if cfg.LoadWeight > 0 {
 		maxConnections := 100.0 // Assume 100 as max connections for normalization
 		loadScore = math.Max(0, (maxConnections-float64(metrics.ActiveConnections))/maxConnections)
 	}
-	
+
 	// Weighted combination
-	totalScore := costScore*r.config.CostWeight +
-		latencyScore*r.config.LatencyWeight +
-		successRateScore*r.config.SuccessRateWeight +
-		loadScore*r.config.LoadWeight
-	
+	totalScore := costScore*cfg.CostWeight +
+		latencyScore*cfg.LatencyWeight +
+		successRateScore*cfg.SuccessRateWeight +
+		loadScore*cfg.LoadWeight
+
 	return totalScore
 }
 
@@ -805,64 +1021,72 @@ func (r *Router) estimateRequestCost(endpoint *EndpointStatus, request *openai.C
 }
 
 func (r *Router) getActiveStrategy() RoutingStrategy {
-	if r.config.Strategy == StrategyAdaptive && r.adaptiveState != nil {
-		r.adaptiveState.mutex.RLock()
-		defer r.adaptiveState.mutex.RUnlock()
-		return r.adaptiveState.CurrentStrategy
+	return r.getActiveStrategyWithConfig(r.loadConfig())
+}
+
+func (r *Router) getActiveStrategyWithConfig(cfg *RoutingConfig) RoutingStrategy {
+	if cfg.Strategy == StrategyAdaptive {
+		if adaptive := r.loadAdaptiveState(); adaptive != nil {
+			adaptive.mutex.RLock()
+			defer adaptive.mutex.RUnlock()
+			return adaptive.CurrentStrategy
+		}
 	}
-	return r.config.Strategy
+	return cfg.Strategy
 }
 
 func (r *Router) updateAdaptiveStrategy() {
-	if r.adaptiveState == nil || r.config.AdaptiveConfig == nil {
+	r.updateAdaptiveStrategyWithConfig(r.loadConfig())
+}
+
+func (r *Router) updateAdaptiveStrategyWithConfig(cfg *RoutingConfig) {
+	adaptive := r.loadAdaptiveState()
+	if adaptive == nil || cfg.AdaptiveConfig == nil {
 		return
 	}
-	
-	r.adaptiveState.mutex.Lock()
-	defer r.adaptiveState.mutex.Unlock()
-	
+
+	adaptive.mutex.Lock()
+	defer adaptive.mutex.Unlock()
+
 	now := time.Now()
-	if now.Sub(r.adaptiveState.LastEvaluation) < r.config.AdaptiveConfig.EvaluationInterval {
+	if now.Sub(adaptive.LastEvaluation) < cfg.AdaptiveConfig.EvaluationInterval {
 		return
 	}
-	
-	if r.adaptiveState.SampleCount < r.config.AdaptiveConfig.MinSamples {
-		r.adaptiveState.SampleCount++
+
+	if adaptive.SampleCount < cfg.AdaptiveConfig.MinSamples {
+		adaptive.SampleCount++
 		return
 	}
-	
+
 	// Analyze current performance and decide if strategy should change
-	newStrategy := r.evaluateBestStrategy()
-	if newStrategy != r.adaptiveState.CurrentStrategy {
+	newStrategy := r.evaluateBestStrategy(cfg)
+	if newStrategy != adaptive.CurrentStrategy {
 		r.logger.Infow("Adaptive routing strategy change",
-			"from", r.adaptiveState.CurrentStrategy,
+			"from", adaptive.CurrentStrategy,
 			"to", newStrategy,
 			"reason", "performance_optimization")
-		
-		r.adaptiveState.StrategyHistory = append(r.adaptiveState.StrategyHistory, StrategyChange{
+
+		adaptive.StrategyHistory = append(adaptive.StrategyHistory, StrategyChange{
 			Timestamp:    now,
-			FromStrategy: r.adaptiveState.CurrentStrategy,
+			FromStrategy: adaptive.CurrentStrategy,
 			ToStrategy:   newStrategy,
 			Reason:       "performance_optimization",
 		})
-		
-		r.adaptiveState.CurrentStrategy = newStrategy
+
+		adaptive.CurrentStrategy = newStrategy
 	}
-	
-	r.adaptiveState.LastEvaluation = now
-	r.adaptiveState.SampleCount = 0
+
+	adaptive.LastEvaluation = now
+	adaptive.SampleCount = 0
 }
 
-func (r *Router) evaluateBestStrategy() RoutingStrategy {
-	// This is a simplified adaptive algorithm
-	// In a real implementation, you might use machine learning or more sophisticated analysis
-	
+func (r *Router) evaluateBestStrategy(cfg *RoutingConfig) RoutingStrategy {
 	// Analyze recent performance across all endpoints
 	var avgLatency time.Duration
 	var avgCost float64
 	var avgLoad float64
 	var endpointCount int
-	
+
 	r.mutex.RLock()
 	for _, metrics := range r.endpointMetrics {
 		metrics.mutex.RLock()
@@ -873,28 +1097,28 @@ func (r *Router) evaluateBestStrategy() RoutingStrategy {
 		metrics.mutex.RUnlock()
 	}
 	r.mutex.RUnlock()
-	
+
 	if endpointCount == 0 {
 		return StrategyLatency // Default fallback
 	}
-	
+
 	avgLatency /= time.Duration(endpointCount)
 	avgCost /= float64(endpointCount)
 	avgLoad /= float64(endpointCount)
-	
+
 	// Decision logic based on thresholds
-	if avgCost > r.config.AdaptiveConfig.CostThreshold {
+	if avgCost > cfg.AdaptiveConfig.CostThreshold {
 		return StrategyCost
 	}
-	
-	if avgLatency > r.config.AdaptiveConfig.LatencyThreshold {
+
+	if avgLatency > cfg.AdaptiveConfig.LatencyThreshold {
 		return StrategyLatency
 	}
-	
-	if avgLoad > r.config.AdaptiveConfig.LoadThreshold {
+
+	if avgLoad > cfg.AdaptiveConfig.LoadThreshold {
 		return StrategyLeastConnections
 	}
-	
+
 	// Default to performance-based if no specific condition is met
 	return StrategyPerformanceBased
 }
@@ -958,22 +1182,23 @@ func (r *Router) GetEndpointMetrics(endpoint *EndpointStatus) *EndpointMetrics {
 
 // GetRoutingStats returns overall routing statistics
 func (r *Router) GetRoutingStats() map[string]interface{} {
+	cfg := cloneRoutingConfig(r.loadConfig())
 	stats := map[string]interface{}{
-		"strategy": r.getActiveStrategy(),
-		"config":   r.config,
+		"strategy": r.getActiveStrategyWithConfig(cfg),
+		"config":   cfg,
 	}
-	
-	if r.adaptiveState != nil {
-		r.adaptiveState.mutex.RLock()
+
+	if adaptive := r.loadAdaptiveState(); adaptive != nil {
+		adaptive.mutex.RLock()
 		stats["adaptive_state"] = map[string]interface{}{
-			"current_strategy":  r.adaptiveState.CurrentStrategy,
-			"last_evaluation":  r.adaptiveState.LastEvaluation,
-			"sample_count":     r.adaptiveState.SampleCount,
-			"strategy_history": r.adaptiveState.StrategyHistory,
+			"current_strategy": adaptive.CurrentStrategy,
+			"last_evaluation":  adaptive.LastEvaluation,
+			"sample_count":     adaptive.SampleCount,
+			"strategy_history": adaptive.StrategyHistory,
 		}
-		r.adaptiveState.mutex.RUnlock()
+		adaptive.mutex.RUnlock()
 	}
-	
+
 	return stats
 }
 
