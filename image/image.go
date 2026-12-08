@@ -168,7 +168,7 @@ func (d *Downloader) downloadAndCache(ctx context.Context, imageURL string) (*Im
 	if d.cache != nil {
 		if serialized, err := d.serializeImageData(result); err == nil {
 			// Best-effort cache population; download already succeeded.
-			_ = d.cache.Set(ctx, cacheKey, serialized, 24*time.Hour)
+			_ = d.cache.Set(ctx, cacheKey, serialized, d.policy.effectiveCacheTTL())
 		}
 	}
 
