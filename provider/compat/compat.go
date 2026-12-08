@@ -1,0 +1,996 @@
+package compat
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/provider"
+)
+
+const (
+	maxFailoverAttempts = 3
+	maxParsedRetryAfter = 30 * time.Minute
+)
+
+var (
+	_ provider.AiEndpoint             = (*Endpoint)(nil)
+	_ provider.RerankEndpoint         = (*Endpoint)(nil)
+	_ provider.TextCompletionEndpoint = (*Endpoint)(nil)
+)
+
+// Config configures a unified OpenAI-compatible multi-key Endpoint.
+type Config struct {
+	ProviderName      string
+	Region            string
+	BaseURL           string
+	APIKeys           []string
+	KeyPool           *KeyPool
+	Headers           map[string]string
+	PingModel         string
+	RequiresAPIKey    bool
+	ZeroDataRetention bool
+	Capabilities      Capabilities
+	HTTPClient        *http.Client
+	StreamHTTPClient  *http.Client
+}
+
+// Endpoint implements provider.AiEndpoint, provider.RerankEndpoint, and
+// provider.TextCompletionEndpoint for any OpenAI-compatible inference provider,
+// with built-in multi-account KeyPool rotation and failover.
+type Endpoint struct {
+	providerName            string
+	region                  string
+	baseURL                 *url.URL
+	keyPool                 *KeyPool
+	headers                 map[string]string
+	pingModel               string
+	requiresAPIKey          bool
+	zeroDataRetention       bool
+	capabilities            Capabilities
+	hasExplicitCapabilities bool
+	httpClient              *http.Client
+	streamClient            *http.Client
+	ownsHTTPClient          bool
+	ownsStreamClient        bool
+}
+
+// NewEndpoint validates cfg and constructs a ready-to-use OpenAI-compatible Endpoint.
+func NewEndpoint(cfg Config) (*Endpoint, error) {
+	providerName := strings.TrimSpace(cfg.ProviderName)
+	if providerName == "" {
+		return nil, fmt.Errorf("provider name is required")
+	}
+
+	region := strings.TrimSpace(cfg.Region)
+	if region == "" {
+		region = "default"
+	}
+
+	parsedBase, err := normalizeBaseURL(cfg.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid base URL for provider %q: %w", providerName, err)
+	}
+
+	pool := cfg.KeyPool
+	if pool == nil {
+		pool = NewKeyPool(cfg.APIKeys)
+	}
+	if cfg.RequiresAPIKey && pool.Len() == 0 {
+		return nil, fmt.Errorf("provider %q requires at least one non-empty API key", providerName)
+	}
+
+	headers := make(map[string]string, len(cfg.Headers))
+	for k, v := range cfg.Headers {
+		trimmedKey := strings.TrimSpace(k)
+		if trimmedKey == "" {
+			continue
+		}
+		headers[trimmedKey] = v
+	}
+
+	httpClient := cfg.HTTPClient
+	ownsHTTP := false
+	if httpClient == nil {
+		httpClient = provider.NewHTTPClient()
+		ownsHTTP = true
+	}
+
+	streamClient := cfg.StreamHTTPClient
+	ownsStream := false
+	if streamClient == nil {
+		streamClient = provider.NewStreamHTTPClient()
+		ownsStream = true
+	}
+
+	return &Endpoint{
+		providerName:            providerName,
+		region:                  region,
+		baseURL:                 parsedBase,
+		keyPool:                 pool,
+		headers:                 headers,
+		pingModel:               strings.TrimSpace(cfg.PingModel),
+		requiresAPIKey:          cfg.RequiresAPIKey,
+		zeroDataRetention:       cfg.ZeroDataRetention,
+		capabilities:            cfg.Capabilities,
+		hasExplicitCapabilities: cfg.Capabilities != (Capabilities{}),
+		httpClient:              httpClient,
+		streamClient:            streamClient,
+		ownsHTTPClient:          ownsHTTP,
+		ownsStreamClient:        ownsStream,
+	}, nil
+}
+
+// NewPresetEndpoint constructs an Endpoint from a built-in preset name.
+// If baseURLOverride is non-empty it overrides the preset's DefaultBaseURL.
+func NewPresetEndpoint(presetName, region, baseURLOverride string, apiKeys []string) (*Endpoint, error) {
+	preset, ok := LookupPreset(presetName)
+	if !ok {
+		return nil, fmt.Errorf("unknown compat provider preset %q", presetName)
+	}
+
+	baseURL := strings.TrimSpace(baseURLOverride)
+	if baseURL == "" {
+		baseURL = preset.DefaultBaseURL
+	}
+
+	return NewEndpoint(Config{
+		ProviderName:      preset.Name,
+		Region:            region,
+		BaseURL:           baseURL,
+		APIKeys:           apiKeys,
+		Headers:           preset.DefaultHeaders,
+		PingModel:         preset.PingModel,
+		RequiresAPIKey:    preset.RequiresAPIKey,
+		ZeroDataRetention: preset.ZeroDataRetention,
+		Capabilities:      preset.Capabilities,
+	})
+}
+
+// Provider returns the endpoint's provider name.
+func (e *Endpoint) Provider() string {
+	return e.providerName
+}
+
+// Region returns the endpoint's configured region.
+func (e *Endpoint) Region() string {
+	return e.region
+}
+
+// BaseURL returns the normalized base URL used for upstream requests.
+func (e *Endpoint) BaseURL() string {
+	if e.baseURL == nil {
+		return ""
+	}
+	return e.baseURL.String()
+}
+
+// ZeroDataRetention reports whether this endpoint has zero-data-retention guarantees enabled.
+func (e *Endpoint) ZeroDataRetention() bool {
+	return e.zeroDataRetention
+}
+
+// Capabilities returns the declared capabilities for this endpoint.
+func (e *Endpoint) Capabilities() Capabilities {
+	return e.capabilities
+}
+
+// KeyPoolSnapshot returns a sanitized status view of all credentials in this endpoint's pool.
+func (e *Endpoint) KeyPoolSnapshot() []KeyPoolEntryStatus {
+	return e.keyPool.Snapshot()
+}
+
+// Shutdown releases idle connections on HTTP clients owned by this endpoint.
+func (e *Endpoint) Shutdown() error {
+	if e.ownsHTTPClient && e.httpClient != nil {
+		e.httpClient.CloseIdleConnections()
+	}
+	if e.ownsStreamClient && e.streamClient != nil {
+		e.streamClient.CloseIdleConnections()
+	}
+	return nil
+}
+
+// GenerateChatCompletion executes POST /chat/completions with automatic KeyPool rotation.
+func (e *Endpoint) GenerateChatCompletion(
+	ctx context.Context,
+	request *openai.ChatCompletionRequest,
+) (*openai.ChatCompletionResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("chat completion request is required")
+	}
+
+	reqCopy := *request
+	if reqCopy.Stream != nil && *reqCopy.Stream {
+		streamFalse := false
+		reqCopy.Stream = &streamFalse
+	}
+
+	var response openai.ChatCompletionResponse
+	if err := e.postJSON(ctx, "/chat/completions", &reqCopy, &response); err != nil {
+		return nil, err
+	}
+	if response.Object == "" {
+		response.Object = "chat.completion"
+	}
+	if response.Model == "" {
+		response.Model = request.Model
+	}
+	return &response, nil
+}
+
+// GenerateChatCompletionStream executes streaming POST /chat/completions over SSE.
+func (e *Endpoint) GenerateChatCompletionStream(
+	ctx context.Context,
+	request *openai.ChatCompletionRequest,
+) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
+	respCh := make(chan *openai.ChatCompletionStreamResponse, 16)
+	errCh := make(chan error, 1)
+
+	if request == nil {
+		errCh <- fmt.Errorf("chat completion request is required")
+		close(respCh)
+		close(errCh)
+		return respCh, errCh
+	}
+
+	reqCopy := *request
+	streamTrue := true
+	reqCopy.Stream = &streamTrue
+
+	payload, err := json.Marshal(&reqCopy)
+	if err != nil {
+		errCh <- fmt.Errorf("failed to marshal streaming chat request: %w", err)
+		close(respCh)
+		close(errCh)
+		return respCh, errCh
+	}
+
+	targetURL := e.endpointURL("/chat/completions", nil)
+
+	go func() {
+		defer close(respCh)
+		defer close(errCh)
+
+		resp, err := e.doWithFailover(ctx, e.streamClient, func(reqCtx context.Context) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
+			if reqErr != nil {
+				return nil, fmt.Errorf("failed to build streaming chat request: %w", reqErr)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "text/event-stream")
+			return req, nil
+		})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		provider.StreamOpenAICompatibleSSE(ctx, resp.Body, respCh, errCh)
+	}()
+
+	return respCh, errCh
+}
+
+// GenerateEmbedding executes POST /embeddings.
+func (e *Endpoint) GenerateEmbedding(
+	ctx context.Context,
+	request *openai.EmbeddingRequest,
+) (*openai.EmbeddingResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("embedding request is required")
+	}
+
+	var response openai.EmbeddingResponse
+	if err := e.postJSON(ctx, "/embeddings", request, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// Rerank executes POST /rerank and normalizes both "results" and "data" response envelopes.
+func (e *Endpoint) Rerank(
+	ctx context.Context,
+	request *openai.RerankRequest,
+) (*openai.RerankResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("rerank request is required")
+	}
+
+	docs := make([]string, len(request.Documents))
+	for i, doc := range request.Documents {
+		docs[i] = doc.Text
+	}
+
+	wireReq := struct {
+		Model           string   `json:"model"`
+		Query           string   `json:"query"`
+		Documents       []string `json:"documents"`
+		TopN            *int32   `json:"top_n,omitempty"`
+		ReturnDocuments *bool    `json:"return_documents,omitempty"`
+		MaxChunksPerDoc *int32   `json:"max_chunks_per_doc,omitempty"`
+	}{
+		Model:           request.Model,
+		Query:           request.Query,
+		Documents:       docs,
+		TopN:            request.TopN,
+		ReturnDocuments: request.ReturnDocuments,
+		MaxChunksPerDoc: request.MaxChunksPerDoc,
+	}
+
+	var wireResp struct {
+		ID      string                `json:"id,omitempty"`
+		Object  string                `json:"object,omitempty"`
+		Model   string                `json:"model,omitempty"`
+		Results []openai.RerankResult `json:"results"`
+		Data    []openai.RerankResult `json:"data"`
+		Usage   *openai.Usage         `json:"usage,omitempty"`
+	}
+	if err := e.postJSON(ctx, "/rerank", wireReq, &wireResp); err != nil {
+		return nil, err
+	}
+
+	results := wireResp.Results
+	if len(results) == 0 && len(wireResp.Data) > 0 {
+		results = wireResp.Data
+	}
+
+	model := wireResp.Model
+	if model == "" {
+		model = request.Model
+	}
+
+	return &openai.RerankResponse{
+		ID:      wireResp.ID,
+		Object:  wireResp.Object,
+		Model:   model,
+		Results: results,
+		Usage:   wireResp.Usage,
+	}, nil
+}
+
+// GenerateCompletion executes legacy POST /completions.
+func (e *Endpoint) GenerateCompletion(
+	ctx context.Context,
+	request *openai.LegacyCompletionRequest,
+) (*openai.LegacyCompletionResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("completion request is required")
+	}
+
+	reqCopy := *request
+	if reqCopy.Stream != nil && *reqCopy.Stream {
+		streamFalse := false
+		reqCopy.Stream = &streamFalse
+	}
+
+	var response openai.LegacyCompletionResponse
+	if err := e.postJSON(ctx, "/completions", &reqCopy, &response); err != nil {
+		return nil, err
+	}
+	if response.Object == "" {
+		response.Object = "text_completion"
+	}
+	if response.Model == "" {
+		response.Model = request.Model
+	}
+	return &response, nil
+}
+
+// GenerateImage executes POST /images/generations.
+func (e *Endpoint) GenerateImage(
+	ctx context.Context,
+	request *openai.ImageGenerationRequest,
+) (*openai.ImageGenerationResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("image generation request is required")
+	}
+
+	var response openai.ImageGenerationResponse
+	if err := e.postJSON(ctx, "/images/generations", request, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// TranscribeAudio executes multipart POST /audio/transcriptions using real audio bytes.
+func (e *Endpoint) TranscribeAudio(
+	ctx context.Context,
+	request *openai.AudioTranscriptionRequest,
+) (*openai.AudioTranscriptionResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("audio transcription request is required")
+	}
+	if strings.TrimSpace(request.Model) == "" {
+		return nil, fmt.Errorf("audio transcription model is required")
+	}
+
+	bodyBytes, contentType, err := buildAudioMultipartBody(
+		request.Filename,
+		request.File,
+		request.ContentType,
+		request.AudioData,
+		request.Model,
+		request.Language,
+		request.Prompt,
+		request.ResponseFormat,
+		request.Temperature,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	raw, respContentType, err := e.postRaw(ctx, "/audio/transcriptions", contentType, bodyBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	text, err := decodeAudioTextResponse(raw, respContentType, request.ResponseFormat)
+	if err != nil {
+		return nil, err
+	}
+	return &openai.AudioTranscriptionResponse{Text: text}, nil
+}
+
+// TranslateAudio executes multipart POST /audio/translations using real audio bytes.
+func (e *Endpoint) TranslateAudio(
+	ctx context.Context,
+	request *openai.AudioTranslationRequest,
+) (*openai.AudioTranslationResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("audio translation request is required")
+	}
+	if strings.TrimSpace(request.Model) == "" {
+		return nil, fmt.Errorf("audio translation model is required")
+	}
+
+	bodyBytes, contentType, err := buildAudioMultipartBody(
+		request.Filename,
+		request.File,
+		request.ContentType,
+		request.AudioData,
+		request.Model,
+		nil,
+		request.Prompt,
+		request.ResponseFormat,
+		request.Temperature,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	raw, respContentType, err := e.postRaw(ctx, "/audio/translations", contentType, bodyBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	text, err := decodeAudioTextResponse(raw, respContentType, request.ResponseFormat)
+	if err != nil {
+		return nil, err
+	}
+	return &openai.AudioTranslationResponse{Text: text}, nil
+}
+
+// GenerateSpeech executes POST /audio/speech and returns bounded raw audio bytes.
+func (e *Endpoint) GenerateSpeech(
+	ctx context.Context,
+	request *openai.TextToSpeechRequest,
+) (*openai.TextToSpeechResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("text-to-speech request is required")
+	}
+
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal speech request: %w", err)
+	}
+
+	data, _, err := e.postRaw(ctx, "/audio/speech", "application/json", payload)
+	if err != nil {
+		return nil, err
+	}
+	return &openai.TextToSpeechResponse{Data: data}, nil
+}
+
+// ModerateContent executes POST /moderations.
+func (e *Endpoint) ModerateContent(
+	ctx context.Context,
+	request *openai.ModerationRequest,
+) (*openai.ModerationResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("moderation request is required")
+	}
+
+	var response openai.ModerationResponse
+	if err := e.postJSON(ctx, "/moderations", request, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// CreateFineTuningJob executes POST /fine_tuning/jobs.
+func (e *Endpoint) CreateFineTuningJob(
+	ctx context.Context,
+	request *openai.FineTuningJobRequest,
+) (*openai.FineTuningJob, error) {
+	if request == nil {
+		return nil, fmt.Errorf("fine-tuning job request is required")
+	}
+
+	var response openai.FineTuningJob
+	if err := e.postJSON(ctx, "/fine_tuning/jobs", request, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// GetFineTuningJob executes GET /fine_tuning/jobs/{jobID}.
+func (e *Endpoint) GetFineTuningJob(
+	ctx context.Context,
+	jobID string,
+) (*openai.FineTuningJob, error) {
+	if err := provider.ValidatePathSegmentID(jobID, "jobID"); err != nil {
+		return nil, err
+	}
+
+	var response openai.FineTuningJob
+	if err := e.getJSON(ctx, "/fine_tuning/jobs/"+url.PathEscape(jobID), nil, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// ListFineTuningJobs executes GET /fine_tuning/jobs with optional pagination parameters.
+func (e *Endpoint) ListFineTuningJobs(
+	ctx context.Context,
+	after *string,
+	limit *int32,
+) (*openai.FineTuningJobList, error) {
+	query := url.Values{}
+	if after != nil && strings.TrimSpace(*after) != "" {
+		query.Set("after", *after)
+	}
+	if limit != nil && *limit > 0 {
+		query.Set("limit", strconv.FormatInt(int64(*limit), 10))
+	}
+
+	var response openai.FineTuningJobList
+	if err := e.getJSON(ctx, "/fine_tuning/jobs", query, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// CancelFineTuningJob executes POST /fine_tuning/jobs/{jobID}/cancel.
+func (e *Endpoint) CancelFineTuningJob(
+	ctx context.Context,
+	jobID string,
+) (*openai.FineTuningJob, error) {
+	if err := provider.ValidatePathSegmentID(jobID, "jobID"); err != nil {
+		return nil, err
+	}
+
+	var response openai.FineTuningJob
+	if err := e.postJSON(ctx, "/fine_tuning/jobs/"+url.PathEscape(jobID)+"/cancel", nil, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// Ping checks upstream connectivity and returns the round-trip latency.
+// Local keyless providers and embed/rerank-only providers are probed via GET /models;
+// chat-capable remote providers are probed with a minimal 1-token chat completion.
+func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
+	start := time.Now()
+
+	var buildReq func(context.Context) (*http.Request, error)
+	if e.usesModelsPing() {
+		targetURL := e.endpointURL("/models", nil)
+		buildReq = func(reqCtx context.Context) (*http.Request, error) {
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				return nil, fmt.Errorf("failed to build models ping request: %w", err)
+			}
+			return req, nil
+		}
+	} else {
+		pingText := "ping"
+		maxTokens := int32(1)
+		pingReq := &openai.ChatCompletionRequest{
+			Model: e.pingModel,
+			Messages: []openai.Message{
+				{
+					Role: "user",
+					Content: &openai.MessageContent{
+						String: &pingText,
+					},
+				},
+			},
+			MaxTokens: &maxTokens,
+		}
+		payload, err := json.Marshal(pingReq)
+		if err != nil {
+			return 0, fmt.Errorf("failed to marshal ping request: %w", err)
+		}
+		targetURL := e.endpointURL("/chat/completions", nil)
+		buildReq = func(reqCtx context.Context) (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
+			if reqErr != nil {
+				return nil, fmt.Errorf("failed to build chat ping request: %w", reqErr)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			return req, nil
+		}
+	}
+
+	resp, err := e.doWithFailover(ctx, e.httpClient, buildReq)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	provider.DrainAndClose(resp.Body)
+	return time.Since(start), nil
+}
+
+func (e *Endpoint) usesModelsPing() bool {
+	if !e.requiresAPIKey || e.pingModel == "" {
+		return true
+	}
+	if e.hasExplicitCapabilities && !e.capabilities.Chat {
+		return true
+	}
+	return false
+}
+
+func (e *Endpoint) getJSON(ctx context.Context, relPath string, query url.Values, dst any) error {
+	targetURL := e.endpointURL(relPath, query)
+	resp, err := e.doWithFailover(ctx, e.httpClient, func(reqCtx context.Context) (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+		if reqErr != nil {
+			return nil, fmt.Errorf("failed to build GET request: %w", reqErr)
+		}
+		return req, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		provider.DrainAndClose(resp.Body)
+	}()
+
+	data, err := provider.ReadBoundedBody(resp.Body, provider.MaxResponseBodyBytes)
+	if err != nil {
+		return fmt.Errorf("failed to read upstream response: %w", err)
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		return fmt.Errorf("failed to decode upstream response: %w", err)
+	}
+	return nil
+}
+
+func (e *Endpoint) postJSON(ctx context.Context, relPath string, body any, dst any) error {
+	var payload []byte
+	if body != nil {
+		var err error
+		payload, err = json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("failed to marshal request payload: %w", err)
+		}
+	}
+
+	data, _, err := e.postRaw(ctx, relPath, "application/json", payload)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		return fmt.Errorf("failed to decode upstream response: %w", err)
+	}
+	return nil
+}
+
+func (e *Endpoint) postRaw(
+	ctx context.Context,
+	relPath string,
+	contentType string,
+	payload []byte,
+) ([]byte, string, error) {
+	targetURL := e.endpointURL(relPath, nil)
+	resp, err := e.doWithFailover(ctx, e.httpClient, func(reqCtx context.Context) (*http.Request, error) {
+		var reader io.Reader
+		if len(payload) > 0 {
+			reader = bytes.NewReader(payload)
+		}
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, reader)
+		if reqErr != nil {
+			return nil, fmt.Errorf("failed to build POST request: %w", reqErr)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		return req, nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() {
+		provider.DrainAndClose(resp.Body)
+	}()
+
+	data, err := provider.ReadBoundedBody(resp.Body, provider.MaxResponseBodyBytes)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to read upstream response: %w", err)
+	}
+	return data, resp.Header.Get("Content-Type"), nil
+}
+
+// doWithFailover executes an HTTP request using credentials from KeyPool.
+// When multiple keys exist and upstream responds with 429 or 401/403, the failing key
+// is isolated in cooldown and the request transparently rotates to the next healthy key
+// (up to min(pool.Len(), 3) attempts).
+func (e *Endpoint) doWithFailover(
+	ctx context.Context,
+	client *http.Client,
+	buildReq func(context.Context) (*http.Request, error),
+) (*http.Response, error) {
+	poolLen := e.keyPool.Len()
+	maxAttempts := 1
+	if poolLen > 1 {
+		maxAttempts = min(poolLen, maxFailoverAttempts)
+	}
+
+	var (
+		tried   map[int]struct{}
+		lastErr error
+	)
+	if maxAttempts > 1 {
+		tried = make(map[int]struct{}, maxAttempts)
+	}
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		keyIdx, apiKey, hasKey := e.keyPool.Acquire()
+		if hasKey && tried != nil {
+			if _, seen := tried[keyIdx]; seen {
+				break
+			}
+			tried[keyIdx] = struct{}{}
+		}
+
+		req, err := buildReq(ctx)
+		if err != nil {
+			return nil, err
+		}
+		e.applyHeaders(req, apiKey, hasKey)
+
+		// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host)
+		// and every dynamic path segment is checked with provider.ValidatePathSegmentID.
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+
+		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+			if hasKey {
+				e.keyPool.ReportSuccess(keyIdx)
+			}
+			return resp, nil
+		}
+
+		statusErr := provider.CheckHTTPStatus(resp)
+		retryAfterHeader := resp.Header.Get("Retry-After")
+		statusCode := resp.StatusCode
+		provider.DrainAndClose(resp.Body)
+
+		if hasKey {
+			switch statusCode {
+			case http.StatusTooManyRequests:
+				retryAfter := parseRetryAfter(retryAfterHeader, e.keyPool.currentTime())
+				e.keyPool.ReportRateLimited(keyIdx, retryAfter)
+				lastErr = statusErr
+				if attempt+1 < maxAttempts {
+					continue
+				}
+				return nil, statusErr
+			case http.StatusUnauthorized, http.StatusForbidden:
+				e.keyPool.ReportAuthFailure(keyIdx)
+				lastErr = statusErr
+				if attempt+1 < maxAttempts {
+					continue
+				}
+				return nil, statusErr
+			}
+		}
+
+		return nil, statusErr
+	}
+
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("request failed with no available credentials")
+}
+
+func (e *Endpoint) applyHeaders(req *http.Request, apiKey string, hasKey bool) {
+	for k, v := range e.headers {
+		req.Header.Set(k, v)
+	}
+	if hasKey {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+}
+
+func (e *Endpoint) endpointURL(relPath string, extraQuery url.Values) string {
+	u := *e.baseURL
+
+	if !strings.HasPrefix(relPath, "/") {
+		relPath = "/" + relPath
+	}
+	if strings.HasSuffix(u.Path, "/v1") && strings.HasPrefix(relPath, "/v1/") {
+		relPath = strings.TrimPrefix(relPath, "/v1")
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + relPath
+	u.RawPath = ""
+
+	if len(extraQuery) > 0 {
+		q := u.Query()
+		for k, vals := range extraQuery {
+			for _, v := range vals {
+				q.Add(k, v)
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+
+	return u.String()
+}
+
+func normalizeBaseURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("base URL is required")
+	}
+	if strings.ContainsAny(trimmed, "{}") {
+		return nil, fmt.Errorf("base URL contains unexpanded placeholder")
+	}
+
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("malformed URL: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("unsupported URL scheme %q (expected http or https)", parsed.Scheme)
+	}
+	if parsed.Host == "" {
+		return nil, fmt.Errorf("URL host is required")
+	}
+
+	cleanPath := strings.TrimRight(parsed.Path, "/")
+	for strings.Contains(cleanPath, "/v1/v1") {
+		cleanPath = strings.ReplaceAll(cleanPath, "/v1/v1", "/v1")
+	}
+
+	parsed.Scheme = scheme
+	parsed.Path = cleanPath
+	parsed.RawPath = ""
+	parsed.Fragment = ""
+	return parsed, nil
+}
+
+func parseRetryAfter(header string, now time.Time) time.Duration {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return 0
+	}
+
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxParsedRetryAfter {
+			return maxParsedRetryAfter
+		}
+		return d
+	}
+
+	if parsedTime, err := http.ParseTime(trimmed); err == nil {
+		d := parsedTime.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxParsedRetryAfter {
+			return maxParsedRetryAfter
+		}
+		return d
+	}
+
+	return 0
+}
+
+func buildAudioMultipartBody(
+	filename string,
+	fallbackFile string,
+	audioContentType string,
+	audioData []byte,
+	model string,
+	language *string,
+	prompt *string,
+	responseFormat *string,
+	temperature *float32,
+) ([]byte, string, error) {
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+
+	if err := provider.WriteAudioFormFile(writer, "file", filename, fallbackFile, audioContentType, audioData); err != nil {
+		return nil, "", err
+	}
+	if err := writer.WriteField("model", model); err != nil {
+		return nil, "", fmt.Errorf("failed to write model field: %w", err)
+	}
+	if language != nil && strings.TrimSpace(*language) != "" {
+		if err := writer.WriteField("language", *language); err != nil {
+			return nil, "", fmt.Errorf("failed to write language field: %w", err)
+		}
+	}
+	if prompt != nil && strings.TrimSpace(*prompt) != "" {
+		if err := writer.WriteField("prompt", *prompt); err != nil {
+			return nil, "", fmt.Errorf("failed to write prompt field: %w", err)
+		}
+	}
+	if responseFormat != nil && strings.TrimSpace(*responseFormat) != "" {
+		if err := writer.WriteField("response_format", *responseFormat); err != nil {
+			return nil, "", fmt.Errorf("failed to write response_format field: %w", err)
+		}
+	}
+	if temperature != nil {
+		if err := writer.WriteField("temperature", strconv.FormatFloat(float64(*temperature), 'f', -1, 32)); err != nil {
+			return nil, "", fmt.Errorf("failed to write temperature field: %w", err)
+		}
+	}
+
+	if err := writer.Close(); err != nil {
+		return nil, "", fmt.Errorf("failed to finalize audio multipart body: %w", err)
+	}
+	return buf.Bytes(), writer.FormDataContentType(), nil
+}
+
+func decodeAudioTextResponse(raw []byte, respContentType string, requestedFormat *string) (string, error) {
+	if isPlainTextAudioFormat(respContentType, requestedFormat) {
+		return string(raw), nil
+	}
+
+	var parsed struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("failed to decode audio response: %w", err)
+	}
+	return parsed.Text, nil
+}
+
+func isPlainTextAudioFormat(respContentType string, requestedFormat *string) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(respContentType)), "text/") {
+		return true
+	}
+	if requestedFormat != nil {
+		switch strings.ToLower(strings.TrimSpace(*requestedFormat)) {
+		case "text", "srt", "vtt":
+			return true
+		}
+	}
+	return false
+}
