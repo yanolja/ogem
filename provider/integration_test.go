@@ -12,9 +12,9 @@ import (
 
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
-	openai_provider "github.com/yanolja/ogem/provider/openai"
-	"github.com/yanolja/ogem/provider/claude"
 	"github.com/yanolja/ogem/provider/azure"
+	"github.com/yanolja/ogem/provider/claude"
+	openai_provider "github.com/yanolja/ogem/provider/openai"
 )
 
 // TestProviderIntegration tests basic provider functionality
@@ -227,7 +227,7 @@ func TestProviderCompatibility(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, endpoint)
-			defer endpoint.Shutdown()
+			defer func() { _ = endpoint.Shutdown() }()
 
 			for _, tc := range testCases {
 				t.Run(tc.name, func(t *testing.T) {
@@ -277,7 +277,7 @@ func TestProviderErrorHandling(t *testing.T) {
 	t.Run("invalid_api_key", func(t *testing.T) {
 		endpoint, err := openai_provider.NewEndpoint("openai", "openai", "https://api.openai.com/v1", "invalid-api-key")
 		require.NoError(t, err)
-		defer endpoint.Shutdown()
+		defer func() { _ = endpoint.Shutdown() }()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -305,7 +305,7 @@ func TestProviderErrorHandling(t *testing.T) {
 		t.Run("invalid_model", func(t *testing.T) {
 			endpoint, err := openai_provider.NewEndpoint("openai", "openai", "https://api.openai.com/v1", os.Getenv("OPENAI_API_KEY"))
 			require.NoError(t, err)
-			defer endpoint.Shutdown()
+			defer func() { _ = endpoint.Shutdown() }()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -333,7 +333,7 @@ func TestProviderErrorHandling(t *testing.T) {
 		t.Run("context_timeout", func(t *testing.T) {
 			endpoint, err := openai_provider.NewEndpoint("openai", "openai", "https://api.openai.com/v1", os.Getenv("OPENAI_API_KEY"))
 			require.NoError(t, err)
-			defer endpoint.Shutdown()
+			defer func() { _ = endpoint.Shutdown() }()
 
 			// Very short timeout
 			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Millisecond)
@@ -371,7 +371,7 @@ func TestProviderStreamingSupport(t *testing.T) {
 
 	endpoint, err := openai_provider.NewEndpoint("openai", "openai", "https://api.openai.com/v1", os.Getenv("OPENAI_API_KEY"))
 	require.NoError(t, err)
-	defer endpoint.Shutdown()
+	defer func() { _ = endpoint.Shutdown() }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -455,7 +455,7 @@ func TestProviderConcurrency(t *testing.T) {
 
 	endpoint, err := openai_provider.NewEndpoint("openai", "openai", "https://api.openai.com/v1", os.Getenv("OPENAI_API_KEY"))
 	require.NoError(t, err)
-	defer endpoint.Shutdown()
+	defer func() { _ = endpoint.Shutdown() }()
 
 	concurrency := 5
 	requests := 10
@@ -645,7 +645,7 @@ func TestProviderConfiguration(t *testing.T) {
 
 				// Clean up
 				if endpoint != nil {
-					endpoint.Shutdown()
+					assert.NoError(t, endpoint.Shutdown())
 				}
 			}
 		})

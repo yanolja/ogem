@@ -26,7 +26,7 @@ type Endpoint struct {
 func NewEndpoint(apiKey string) (*Endpoint, error) {
 	ctx := context.Background()
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey: apiKey,
+		APIKey:  apiKey,
 		Backend: genai.BackendGeminiAPI,
 	})
 	if err != nil {
@@ -95,7 +95,7 @@ func (ep *Endpoint) toGeminiParts(ctx context.Context, message openai.Message, t
 	if message.Role == "tool" {
 		response, err := utils.JsonToMap(*message.Content.String)
 		if err != nil {
-			return nil, fmt.Errorf("tool response must be a valid JSON object: %v", err)
+			return nil, fmt.Errorf("tool response must be a valid JSON object: %w", err)
 		}
 		functionName, exists := toolMap[*message.ToolCallId]
 		if !exists {
@@ -113,7 +113,7 @@ func (ep *Endpoint) toGeminiParts(ctx context.Context, message openai.Message, t
 	if message.Role == "function" {
 		response, err := utils.JsonToMap(*message.Content.String)
 		if err != nil {
-			return nil, fmt.Errorf("function response must be a valid JSON object: %v", err)
+			return nil, fmt.Errorf("function response must be a valid JSON object: %w", err)
 		}
 		return []*genai.Part{
 			{
@@ -135,7 +135,7 @@ func (ep *Endpoint) toGeminiParts(ctx context.Context, message openai.Message, t
 			} else if part.Content.ImageContent != nil {
 				imagePart, err := ep.processImageContent(ctx, part.Content.ImageContent)
 				if err != nil {
-					return nil, fmt.Errorf("failed to process image content: %v", err)
+					return nil, fmt.Errorf("failed to process image content: %w", err)
 				}
 				parts[i] = imagePart
 			} else {
@@ -233,7 +233,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 		// Convert the response to streaming format
 		if len(openaiResponse.Choices) > 0 {
 			choice := openaiResponse.Choices[0]
-			
+
 			// Send role chunk
 			roleChunk := &openai.ChatCompletionStreamResponse{
 				Id:      openaiResponse.Id,
@@ -249,7 +249,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 					},
 				},
 			}
-			
+
 			select {
 			case responseCh <- roleChunk:
 			case <-ctx.Done():
@@ -261,7 +261,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				content := *choice.Message.Content.String
 				contentChunk := &openai.ChatCompletionStreamResponse{
 					Id:      openaiResponse.Id,
-					Object:  "chat.completion.chunk", 
+					Object:  "chat.completion.chunk",
 					Created: openaiResponse.Created,
 					Model:   openaiResponse.Model,
 					Choices: []openai.ChoiceDelta{
@@ -273,7 +273,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 						},
 					},
 				}
-				
+
 				select {
 				case responseCh <- contentChunk:
 				case <-ctx.Done():
@@ -296,7 +296,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				},
 				Usage: &openaiResponse.Usage,
 			}
-			
+
 			select {
 			case responseCh <- finalChunk:
 			case <-ctx.Done():
@@ -463,36 +463,6 @@ func setResponseFormat(config *genai.GenerateContentConfig, openaiRequest *opena
 	return err
 }
 
-func toGeminiMessages(openAiMessages []openai.Message) ([]*genai.Content, *genai.Content, error) {
-	messageCount := len(openAiMessages)
-	if messageCount == 0 {
-		return nil, nil, nil
-	}
-
-	toolMap := make(map[string]string)
-	geminiMessages := make([]*genai.Content, 0, messageCount)
-	for _, message := range openAiMessages {
-		if message.Role == "system" {
-			continue
-		}
-
-		for _, toolCall := range message.ToolCalls {
-			toolMap[toolCall.Id] = toolCall.Function.Name
-		}
-		parts, err := toGeminiParts(message, toolMap)
-		if err != nil {
-			return nil, nil, err
-		}
-		geminiMessages = append(geminiMessages, &genai.Content{
-			Role:  provider.ToGeminiRole(message.Role),
-			Parts: parts,
-		})
-	}
-	lastIndex := len(geminiMessages) - 1
-	geminiMessages, last := geminiMessages[:lastIndex], geminiMessages[lastIndex]
-	return geminiMessages, last, nil
-}
-
 func toGeminiSystemInstruction(openAiRequest *openai.ChatCompletionRequest) *genai.Content {
 	for _, message := range openAiRequest.Messages {
 		if provider.ToGeminiRole(message.Role) == "system" {
@@ -502,94 +472,6 @@ func toGeminiSystemInstruction(openAiRequest *openai.ChatCompletionRequest) *gen
 		}
 	}
 	return nil
-}
-
-func toGeminiParts(message openai.Message, toolMap map[string]string) ([]*genai.Part, error) {
-	if message.Role == "tool" {
-		response, err := utils.JsonToMap(*message.Content.String)
-		if err != nil {
-			return nil, fmt.Errorf("tool response must be a valid JSON object: %v", err)
-		}
-		functionName, exists := toolMap[*message.ToolCallId]
-		if !exists {
-			return nil, fmt.Errorf("tool call ID %s not found in the previous messages", *message.ToolCallId)
-		}
-		return []*genai.Part{
-			{
-				FunctionResponse: &genai.FunctionResponse{
-					Name:     functionName,
-					Response: response,
-				},
-			},
-		}, nil
-	}
-	if message.Role == "function" {
-		response, err := utils.JsonToMap(*message.Content.String)
-		if err != nil {
-			return nil, fmt.Errorf("function response must be a valid JSON object: %v", err)
-		}
-		return []*genai.Part{
-			{
-				FunctionResponse: &genai.FunctionResponse{
-					Name:     *message.Name,
-					Response: response,
-				},
-			},
-		}, nil
-	}
-	if message.Content != nil {
-		if message.Content.String != nil {
-			return []*genai.Part{{Text: *message.Content.String}}, nil
-		}
-		parts := make([]*genai.Part, len(message.Content.Parts))
-		for i, part := range message.Content.Parts {
-			if part.Content.TextContent != nil {
-				parts[i] = &genai.Part{Text: part.Content.TextContent.Text}
-			} else if part.Content.ImageContent != nil {
-				// TODO(seungduk): Implement image downloader and pass it from the main to this provider.
-				// It should support cache mechanism using Valkey.
-				parts[i] = &genai.Part{Text: "image content is not supported yet"}
-			} else {
-				parts[i] = &genai.Part{Text: "unsupported content type"}
-			}
-		}
-		return parts, nil
-	}
-	if message.Refusal != nil {
-		return []*genai.Part{{Text: *message.Refusal}}, nil
-	}
-	if message.FunctionCall != nil {
-		arguments, err := utils.JsonToMap(message.FunctionCall.Arguments)
-		if err != nil {
-			return nil, err
-		}
-		return []*genai.Part{{
-			FunctionCall: &genai.FunctionCall{
-				Name: message.FunctionCall.Name,
-				Args: arguments,
-			},
-		}}, nil
-	}
-	if len(message.ToolCalls) > 0 {
-		toolCalls := make([]*genai.Part, len(message.ToolCalls))
-		for index, toolCall := range message.ToolCalls {
-			if toolCall.Type != "function" {
-				return nil, fmt.Errorf("unsupported tool call type: %s", toolCall.Type)
-			}
-			arguments, err := utils.JsonToMap(toolCall.Function.Arguments)
-			if err != nil {
-				return nil, err
-			}
-			toolCalls[index] = &genai.Part{
-				FunctionCall: &genai.FunctionCall{
-					Name: toolCall.Function.Name,
-					Args: arguments,
-				},
-			}
-		}
-		return toolCalls, nil
-	}
-	return nil, fmt.Errorf("message must have content, refusal, function_call, or tool_calls")
 }
 
 func toGeminiTools(tools []openai.Tool) ([]*genai.Tool, error) {
@@ -872,7 +754,7 @@ func toOpenAiMessage(content *genai.Content, index int32) (*openai.Message, erro
 				Type: "text",
 				Content: openai.Content{
 					TextContent: &openai.TextContent{
-						Text: strings.TrimSpace(fmt.Sprintf("%s", part.Text)),
+						Text: strings.TrimSpace(part.Text),
 					},
 				},
 			})
@@ -910,26 +792,6 @@ func toOpenAiMessage(content *genai.Content, index int32) (*openai.Message, erro
 		return message, nil
 	}
 	return nil, fmt.Errorf("message must have content or tool calls")
-}
-
-func toOpenAiPart(part genai.Part) openai.Part {
-	switch {
-	case part.Text != "":
-		return openai.Part{
-			Content: openai.Content{
-				TextContent: &openai.TextContent{
-					Text: strings.TrimSpace(fmt.Sprintf("%s", part.Text)),
-				},
-			},
-		}
-	}
-	return openai.Part{
-		Content: openai.Content{
-			TextContent: &openai.TextContent{
-				Text: "unsupported content type",
-			},
-		},
-	}
 }
 
 func toOpenAiFinishReason(finishReason genai.FinishReason) string {

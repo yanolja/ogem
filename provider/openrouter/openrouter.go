@@ -28,44 +28,44 @@ type Endpoint struct {
 
 // OpenRouter API structures (OpenAI-compatible with extensions)
 type OpenRouterChatRequest struct {
-	Model            string                        `json:"model"`
-	Messages         []OpenRouterMessage           `json:"messages"`
-	Temperature      *float32                      `json:"temperature,omitempty"`
-	TopP             *float32                      `json:"top_p,omitempty"`
-	MaxTokens        *int32                        `json:"max_tokens,omitempty"`
-	Stream           *bool                         `json:"stream,omitempty"`
-	FrequencyPenalty *float32                      `json:"frequency_penalty,omitempty"`
-	PresencePenalty  *float32                      `json:"presence_penalty,omitempty"`
-	Tools            []OpenRouterTool              `json:"tools,omitempty"`
-	ToolChoice       interface{}                   `json:"tool_choice,omitempty"`
-	ResponseFormat   *OpenRouterResponseFormat     `json:"response_format,omitempty"`
-	Seed             *int32                        `json:"seed,omitempty"`
-	Stop             interface{}                   `json:"stop,omitempty"`
+	Model            string                    `json:"model"`
+	Messages         []OpenRouterMessage       `json:"messages"`
+	Temperature      *float32                  `json:"temperature,omitempty"`
+	TopP             *float32                  `json:"top_p,omitempty"`
+	MaxTokens        *int32                    `json:"max_tokens,omitempty"`
+	Stream           *bool                     `json:"stream,omitempty"`
+	FrequencyPenalty *float32                  `json:"frequency_penalty,omitempty"`
+	PresencePenalty  *float32                  `json:"presence_penalty,omitempty"`
+	Tools            []OpenRouterTool          `json:"tools,omitempty"`
+	ToolChoice       interface{}               `json:"tool_choice,omitempty"`
+	ResponseFormat   *OpenRouterResponseFormat `json:"response_format,omitempty"`
+	Seed             *int32                    `json:"seed,omitempty"`
+	Stop             interface{}               `json:"stop,omitempty"`
 	// OpenRouter-specific parameters
-	Provider         *OpenRouterProvider           `json:"provider,omitempty"`
-	Route            *string                       `json:"route,omitempty"`
-	Models           []string                      `json:"models,omitempty"`
-	Transforms       []string                      `json:"transforms,omitempty"`
+	Provider   *OpenRouterProvider `json:"provider,omitempty"`
+	Route      *string             `json:"route,omitempty"`
+	Models     []string            `json:"models,omitempty"`
+	Transforms []string            `json:"transforms,omitempty"`
 }
 
 type OpenRouterProvider struct {
-	Order          []string           `json:"order,omitempty"`
-	RequireParams  bool               `json:"require_params,omitempty"`
-	AllowFallbacks bool               `json:"allow_fallbacks,omitempty"`
-	DataCollection *string            `json:"data_collection,omitempty"`
+	Order          []string `json:"order,omitempty"`
+	RequireParams  bool     `json:"require_params,omitempty"`
+	AllowFallbacks bool     `json:"allow_fallbacks,omitempty"`
+	DataCollection *string  `json:"data_collection,omitempty"`
 }
 
 type OpenRouterMessage struct {
-	Role      string                    `json:"role"`
-	Content   interface{}               `json:"content"`
-	Name      *string                   `json:"name,omitempty"`
-	ToolCalls []OpenRouterToolCall      `json:"tool_calls,omitempty"`
-	ToolCallID *string                  `json:"tool_call_id,omitempty"`
+	Role       string               `json:"role"`
+	Content    interface{}          `json:"content"`
+	Name       *string              `json:"name,omitempty"`
+	ToolCalls  []OpenRouterToolCall `json:"tool_calls,omitempty"`
+	ToolCallID *string              `json:"tool_call_id,omitempty"`
 }
 
 type OpenRouterTool struct {
-	Type     string                     `json:"type"`
-	Function OpenRouterFunctionDef      `json:"function"`
+	Type     string                `json:"type"`
+	Function OpenRouterFunctionDef `json:"function"`
 }
 
 type OpenRouterFunctionDef struct {
@@ -75,9 +75,9 @@ type OpenRouterFunctionDef struct {
 }
 
 type OpenRouterToolCall struct {
-	ID       string                      `json:"id"`
-	Type     string                      `json:"type"`
-	Function OpenRouterFunctionCall      `json:"function"`
+	ID       string                 `json:"id"`
+	Type     string                 `json:"type"`
+	Function OpenRouterFunctionCall `json:"function"`
 }
 
 type OpenRouterFunctionCall struct {
@@ -90,18 +90,18 @@ type OpenRouterResponseFormat struct {
 }
 
 type OpenRouterChatResponse struct {
-	ID      string               `json:"id"`
-	Object  string               `json:"object"`
-	Created int64                `json:"created"`
-	Model   string               `json:"model"`
-	Choices []OpenRouterChoice   `json:"choices"`
-	Usage   OpenRouterUsage      `json:"usage"`
+	ID      string             `json:"id"`
+	Object  string             `json:"object"`
+	Created int64              `json:"created"`
+	Model   string             `json:"model"`
+	Choices []OpenRouterChoice `json:"choices"`
+	Usage   OpenRouterUsage    `json:"usage"`
 }
 
 type OpenRouterChoice struct {
-	Index        int32               `json:"index"`
-	Message      OpenRouterMessage   `json:"message"`
-	FinishReason string              `json:"finish_reason"`
+	Index        int32             `json:"index"`
+	Message      OpenRouterMessage `json:"message"`
+	FinishReason string            `json:"finish_reason"`
 }
 
 type OpenRouterUsage struct {
@@ -118,7 +118,7 @@ func NewEndpoint(region string, baseUrl string, apiKey string) (*Endpoint, error
 
 	parsedBaseUrl, err := url.Parse(baseUrl)
 	if err != nil {
-		return nil, fmt.Errorf("invalid endpoint: %v", err)
+		return nil, fmt.Errorf("invalid endpoint: %w", err)
 	}
 
 	endpoint := &Endpoint{
@@ -224,17 +224,17 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	jsonData, err := json.Marshal(openrouterRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %v", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "chat", "completions")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -246,13 +246,13 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -264,7 +264,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	var openrouterResponse OpenRouterChatResponse
 	if err := json.Unmarshal(body, &openrouterResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	// Convert OpenRouter response to OpenAI format
@@ -337,7 +337,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 		// Convert to streaming format
 		if len(openaiResponse.Choices) > 0 {
 			choice := openaiResponse.Choices[0]
-			
+
 			// Send role chunk
 			roleChunk := &openai.ChatCompletionStreamResponse{
 				Id:      openaiResponse.Id,
@@ -353,7 +353,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 					},
 				},
 			}
-			
+
 			select {
 			case responseCh <- roleChunk:
 			case <-ctx.Done():
@@ -365,7 +365,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 				content := *choice.Message.Content.String
 				contentChunk := &openai.ChatCompletionStreamResponse{
 					Id:      openaiResponse.Id,
-					Object:  "chat.completion.chunk", 
+					Object:  "chat.completion.chunk",
 					Created: openaiResponse.Created,
 					Model:   openaiResponse.Model,
 					Choices: []openai.ChoiceDelta{
@@ -377,7 +377,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 						},
 					},
 				}
-				
+
 				select {
 				case responseCh <- contentChunk:
 				case <-ctx.Done():
@@ -400,7 +400,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 				},
 				Usage: &openaiResponse.Usage,
 			}
-			
+
 			select {
 			case responseCh <- finalChunk:
 			case <-ctx.Done():
@@ -464,16 +464,16 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, "GET", p.baseUrl.String()+"/models", nil)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create request: %v", err)
+		return 0, fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+p.apiKey)
 	req.Header.Set("HTTP-Referer", p.appUrl)
 	req.Header.Set("X-Title", p.appName)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("failed to send request: %v", err)
+		return 0, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	return time.Since(start), nil
 }
 

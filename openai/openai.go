@@ -38,8 +38,8 @@ type ChatCompletionRequest struct {
 	// return at each token position, `logprobs` must be set to `true` if this parameter is used.
 	TopLogprobs *int32 `json:"top_logprobs,omitempty"`
 
-	// Deprecated: This value is now deprecated in favor of max_completion_tokens,
-	// Not compatible with o1 series models
+	// Deprecated in the OpenAI API in favor of `max_completion_tokens`.
+	// Not compatible with o1 series models.
 	MaxTokens *int32 `json:"max_tokens,omitempty"`
 
 	// An upper bound for the number of tokens that can be generated for a completion,
@@ -66,9 +66,9 @@ type ChatCompletionRequest struct {
 	// relevant for customers subscribed to the scale tier service:
 	// - If set to 'auto', and the Project is Scale tier enabled, the system will utilize scale tier credits until they are exhausted.
 	// - If set to 'auto', and the Project is not Scale tier enabled, the request will be processed using the default service tier
-	//   with a lower uptime SLA and no latency guarentee.
+	//   with a lower uptime SLA and no latency guarantee.
 	// - If set to 'default', the request will be processed using the default service tier
-	//   with a lower uptime SLA and no latency guarentee.
+	//   with a lower uptime SLA and no latency guarantee.
 	// - When not set, the default behavior is 'auto'.
 	// When this parameter is set, the response body will include the `service_tier` utilized.
 	ServiceTier *string `json:"service_tier,omitempty"`
@@ -366,14 +366,14 @@ func (p *Part) UnmarshalJSON(data []byte) error {
 	case "text":
 		var textContent TextContent
 		if err := json.Unmarshal(raw.Content, &textContent); err != nil {
-			return fmt.Errorf("invalid text content: %v", err)
+			return fmt.Errorf("invalid text content: %w", err)
 		}
 		p.Content.TextContent = &textContent
 		p.Content.ImageContent = nil
 	case "image":
 		var imageContent ImageContent
 		if err := json.Unmarshal(raw.Content, &imageContent); err != nil {
-			return fmt.Errorf("invalid image content: %v", err)
+			return fmt.Errorf("invalid image content: %w", err)
 		}
 		p.Content.ImageContent = &imageContent
 		p.Content.TextContent = nil
@@ -406,7 +406,7 @@ func (tc *TextContent) UnmarshalJSON(data []byte) error {
 		Text string `json:"text"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return fmt.Errorf("invalid text content: %v", err)
+		return fmt.Errorf("invalid text content: %w", err)
 	}
 	if raw.Text == "" {
 		return fmt.Errorf("empty text content")
@@ -428,7 +428,7 @@ func (ic *ImageContent) UnmarshalJSON(data []byte) error {
 		Detail string `json:"detail"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return fmt.Errorf("invalid image content: %v", err)
+		return fmt.Errorf("invalid image content: %w", err)
 	}
 	if raw.Url == "" {
 		return fmt.Errorf("empty url content")
@@ -522,21 +522,21 @@ type StreamOptions struct {
 }
 
 type ChatCompletionStreamResponse struct {
-	Id                string               `json:"id"`
-	Object            string               `json:"object"`
-	Created           int64                `json:"created"`
-	Model             string               `json:"model"`
-	ServiceTier       *string              `json:"service_tier,omitempty"`
-	SystemFingerprint string               `json:"system_fingerprint"`
-	Choices           []ChoiceDelta        `json:"choices"`
-	Usage             *Usage               `json:"usage,omitempty"`
+	Id                string        `json:"id"`
+	Object            string        `json:"object"`
+	Created           int64         `json:"created"`
+	Model             string        `json:"model"`
+	ServiceTier       *string       `json:"service_tier,omitempty"`
+	SystemFingerprint string        `json:"system_fingerprint"`
+	Choices           []ChoiceDelta `json:"choices"`
+	Usage             *Usage        `json:"usage,omitempty"`
 }
 
 type ChoiceDelta struct {
-	Index        int32         `json:"index"`
-	Delta        MessageDelta  `json:"delta"`
-	Logprobs     *Logprobs     `json:"logprobs,omitempty"`
-	FinishReason *string       `json:"finish_reason"`
+	Index        int32        `json:"index"`
+	Delta        MessageDelta `json:"delta"`
+	Logprobs     *Logprobs    `json:"logprobs,omitempty"`
+	FinishReason *string      `json:"finish_reason"`
 }
 
 type MessageDelta struct {
@@ -579,11 +579,11 @@ func FinalizeStreamResponse(provider string, region string, model string, respon
 }
 
 type EmbeddingRequest struct {
-	Input          []string  `json:"input"`
-	Model          string    `json:"model"`
-	EncodingFormat *string   `json:"encoding_format,omitempty"`
-	Dimensions     *int32    `json:"dimensions,omitempty"`
-	User           *string   `json:"user,omitempty"`
+	Input          []string `json:"input"`
+	Model          string   `json:"model"`
+	EncodingFormat *string  `json:"encoding_format,omitempty"`
+	Dimensions     *int32   `json:"dimensions,omitempty"`
+	User           *string  `json:"user,omitempty"`
 }
 
 type EmbeddingResponse struct {
@@ -627,11 +627,11 @@ type ImageData struct {
 }
 
 type AudioTranscriptionRequest struct {
-	File           string  `json:"file"`
-	Model          string  `json:"model"`
-	Language       *string `json:"language,omitempty"`
-	Prompt         *string `json:"prompt,omitempty"`
-	ResponseFormat *string `json:"response_format,omitempty"`
+	File           string   `json:"file"`
+	Model          string   `json:"model"`
+	Language       *string  `json:"language,omitempty"`
+	Prompt         *string  `json:"prompt,omitempty"`
+	ResponseFormat *string  `json:"response_format,omitempty"`
 	Temperature    *float32 `json:"temperature,omitempty"`
 }
 
@@ -640,10 +640,10 @@ type AudioTranscriptionResponse struct {
 }
 
 type AudioTranslationRequest struct {
-	File           string  `json:"file"`
-	Model          string  `json:"model"`
-	Prompt         *string `json:"prompt,omitempty"`
-	ResponseFormat *string `json:"response_format,omitempty"`
+	File           string   `json:"file"`
+	Model          string   `json:"model"`
+	Prompt         *string  `json:"prompt,omitempty"`
+	ResponseFormat *string  `json:"response_format,omitempty"`
 	Temperature    *float32 `json:"temperature,omitempty"`
 }
 
@@ -652,10 +652,10 @@ type AudioTranslationResponse struct {
 }
 
 type TextToSpeechRequest struct {
-	Model          string  `json:"model"`
-	Input          string  `json:"input"`
-	Voice          string  `json:"voice"`
-	ResponseFormat *string `json:"response_format,omitempty"`
+	Model          string   `json:"model"`
+	Input          string   `json:"input"`
+	Voice          string   `json:"voice"`
+	ResponseFormat *string  `json:"response_format,omitempty"`
 	Speed          *float32 `json:"speed,omitempty"`
 }
 
@@ -710,13 +710,13 @@ type ModerationCategoryScores struct {
 
 // Fine-tuning types
 type FineTuningJobRequest struct {
-	TrainingFile                  string                         `json:"training_file"`
-	ValidationFile                *string                        `json:"validation_file,omitempty"`
-	Model                         string                         `json:"model"`
-	Hyperparameters              *FineTuningHyperparameters     `json:"hyperparameters,omitempty"`
-	Suffix                        *string                        `json:"suffix,omitempty"`
-	Integrations                  []FineTuningIntegration        `json:"integrations,omitempty"`
-	Seed                          *int32                         `json:"seed,omitempty"`
+	TrainingFile    string                     `json:"training_file"`
+	ValidationFile  *string                    `json:"validation_file,omitempty"`
+	Model           string                     `json:"model"`
+	Hyperparameters *FineTuningHyperparameters `json:"hyperparameters,omitempty"`
+	Suffix          *string                    `json:"suffix,omitempty"`
+	Integrations    []FineTuningIntegration    `json:"integrations,omitempty"`
+	Seed            *int32                     `json:"seed,omitempty"`
 }
 
 type FineTuningHyperparameters struct {
@@ -726,41 +726,41 @@ type FineTuningHyperparameters struct {
 }
 
 type FineTuningIntegration struct {
-	Type           string                       `json:"type"`
-	Wandb          *FineTuningWandbIntegration  `json:"wandb,omitempty"`
+	Type  string                      `json:"type"`
+	Wandb *FineTuningWandbIntegration `json:"wandb,omitempty"`
 }
 
 type FineTuningWandbIntegration struct {
-	Project *string   `json:"project,omitempty"`
-	Name    *string   `json:"name,omitempty"`
-	Entity  *string   `json:"entity,omitempty"`
-	Tags    []string  `json:"tags,omitempty"`
+	Project *string  `json:"project,omitempty"`
+	Name    *string  `json:"name,omitempty"`
+	Entity  *string  `json:"entity,omitempty"`
+	Tags    []string `json:"tags,omitempty"`
 }
 
 type FineTuningJob struct {
-	ID               string                     `json:"id"`
-	Object           string                     `json:"object"`
-	CreatedAt        int64                      `json:"created_at"`
-	FinishedAt       *int64                     `json:"finished_at"`
-	Model            string                     `json:"model"`
-	FineTunedModel   *string                    `json:"fine_tuned_model"`
-	OrganizationID   string                     `json:"organization_id"`
-	Status           string                     `json:"status"`
-	Hyperparameters  FineTuningHyperparameters  `json:"hyperparameters"`
-	TrainingFile     string                     `json:"training_file"`
-	ValidationFile   *string                    `json:"validation_file"`
-	ResultFiles      []string                   `json:"result_files"`
-	TrainedTokens    *int32                     `json:"trained_tokens"`
-	Integrations     []FineTuningIntegration    `json:"integrations,omitempty"`
-	Seed             *int32                     `json:"seed"`
-	EstimatedFinish  *int64                     `json:"estimated_finish"`
-	Error            *FineTuningError           `json:"error,omitempty"`
+	ID              string                    `json:"id"`
+	Object          string                    `json:"object"`
+	CreatedAt       int64                     `json:"created_at"`
+	FinishedAt      *int64                    `json:"finished_at"`
+	Model           string                    `json:"model"`
+	FineTunedModel  *string                   `json:"fine_tuned_model"`
+	OrganizationID  string                    `json:"organization_id"`
+	Status          string                    `json:"status"`
+	Hyperparameters FineTuningHyperparameters `json:"hyperparameters"`
+	TrainingFile    string                    `json:"training_file"`
+	ValidationFile  *string                   `json:"validation_file"`
+	ResultFiles     []string                  `json:"result_files"`
+	TrainedTokens   *int32                    `json:"trained_tokens"`
+	Integrations    []FineTuningIntegration   `json:"integrations,omitempty"`
+	Seed            *int32                    `json:"seed"`
+	EstimatedFinish *int64                    `json:"estimated_finish"`
+	Error           *FineTuningError          `json:"error,omitempty"`
 }
 
 type FineTuningError struct {
-	Code       string  `json:"code"`
-	Message    string  `json:"message"`
-	Param      *string `json:"param,omitempty"`
+	Code    string  `json:"code"`
+	Message string  `json:"message"`
+	Param   *string `json:"param,omitempty"`
 }
 
 type FineTuningJobList struct {
@@ -780,7 +780,7 @@ type FineTuningJobEvent struct {
 }
 
 type FineTuningJobEventData struct {
-	Step    *int32   `json:"step,omitempty"`
+	Step    *int32                  `json:"step,omitempty"`
 	Metrics *map[string]interface{} `json:"metrics,omitempty"`
 }
 
@@ -791,22 +791,22 @@ type FineTuningJobEventList struct {
 }
 
 type FineTuningJobCheckpoint struct {
-	ID              string                       `json:"id"`
-	Object          string                       `json:"object"`
-	CreatedAt       int64                        `json:"created_at"`
-	FineTunedModel  string                       `json:"fine_tuned_model"`
-	FineTuningJobID string                       `json:"fine_tuning_job_id"`
+	ID              string                         `json:"id"`
+	Object          string                         `json:"object"`
+	CreatedAt       int64                          `json:"created_at"`
+	FineTunedModel  string                         `json:"fine_tuned_model"`
+	FineTuningJobID string                         `json:"fine_tuning_job_id"`
 	Metrics         FineTuningJobCheckpointMetrics `json:"metrics"`
-	StepNumber      int32                        `json:"step_number"`
+	StepNumber      int32                          `json:"step_number"`
 }
 
 type FineTuningJobCheckpointMetrics struct {
-	Step                   *int32   `json:"step,omitempty"`
-	TrainLoss              *float32 `json:"train_loss,omitempty"`
-	TrainMeanTokenAccuracy *float32 `json:"train_mean_token_accuracy,omitempty"`
-	ValidLoss              *float32 `json:"valid_loss,omitempty"`
-	ValidMeanTokenAccuracy *float32 `json:"valid_mean_token_accuracy,omitempty"`
-	FullValidLoss          *float32 `json:"full_valid_loss,omitempty"`
+	Step                       *int32   `json:"step,omitempty"`
+	TrainLoss                  *float32 `json:"train_loss,omitempty"`
+	TrainMeanTokenAccuracy     *float32 `json:"train_mean_token_accuracy,omitempty"`
+	ValidLoss                  *float32 `json:"valid_loss,omitempty"`
+	ValidMeanTokenAccuracy     *float32 `json:"valid_mean_token_accuracy,omitempty"`
+	FullValidLoss              *float32 `json:"full_valid_loss,omitempty"`
 	FullValidMeanTokenAccuracy *float32 `json:"full_valid_mean_token_accuracy,omitempty"`
 }
 
@@ -820,13 +820,13 @@ type FineTuningJobCheckpointList struct {
 
 // File represents an uploaded file
 type File struct {
-	ID        string `json:"id"`
-	Object    string `json:"object"`
-	Bytes     int64  `json:"bytes"`
-	CreatedAt int64  `json:"created_at"`
-	Filename  string `json:"filename"`
-	Purpose   string `json:"purpose"`
-	Status    string `json:"status,omitempty"`
+	ID            string `json:"id"`
+	Object        string `json:"object"`
+	Bytes         int64  `json:"bytes"`
+	CreatedAt     int64  `json:"created_at"`
+	Filename      string `json:"filename"`
+	Purpose       string `json:"purpose"`
+	Status        string `json:"status,omitempty"`
 	StatusDetails string `json:"status_details,omitempty"`
 }
 

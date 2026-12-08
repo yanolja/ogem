@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -52,7 +53,7 @@ func TestNewEndpoint(t *testing.T) {
 				assert.NotNil(t, endpoint)
 				assert.Equal(t, tt.providerName, endpoint.Provider())
 				assert.Equal(t, tt.region, endpoint.Region())
-				endpoint.Shutdown()
+				assert.NoError(t, endpoint.Shutdown())
 			}
 		})
 	}
@@ -84,13 +85,13 @@ func TestGenerateChatCompletion(t *testing.T) {
 				},
 			},
 		}
-		json.NewEncoder(w).Encode(resp)
+		assert.NoError(t, json.NewEncoder(w).Encode(resp))
 	}))
 	defer server.Close()
 
 	endpoint, err := NewEndpoint("openai", "us", server.URL, "test-key")
 	assert.NoError(t, err)
-	defer endpoint.Shutdown()
+	defer func() { _ = endpoint.Shutdown() }()
 
 	req := &openai.ChatCompletionRequest{
 		Model: "gpt-3.5-turbo",
@@ -113,10 +114,12 @@ func TestGenerateChatCompletion(t *testing.T) {
 func TestGenerateBatchChatCompletion(t *testing.T) {
 	// Create a test server
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
+
 		// Verify auth header for all requests
 		if r.Header.Get("Authorization") != "Bearer test-key" {
 			w.WriteHeader(http.StatusUnauthorized)
-			json.NewEncoder(w).Encode(map[string]interface{}{
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"error": map[string]interface{}{
 					"message": "Incorrect API key provided",
 					"type":    "invalid_request_error",
@@ -128,86 +131,7 @@ func TestGenerateBatchChatCompletion(t *testing.T) {
 
 		// For file upload
 		if strings.HasPrefix(r.URL.Path, "/v1/files") && r.Method == "POST" {
-			// Check Content-Type
-			contentType := r.Header.Get("Content-Type")
-			if !strings.HasPrefix(contentType, "multipart/form-data") {
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"error": "request Content-Type isn't multipart/form-data",
-				})
-				return
-			}
-
-			// Parse the multipart form
-			err := r.ParseMultipartForm(10 << 20) // 10 MB
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"error": err.Error(),
-				})
-				return
-			}
-
-			// Verify the file purpose
-			purpose := r.FormValue("purpose")
-			if purpose != "batch" {
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"error": "invalid purpose",
-				})
-				return
-			}
-
-			// Get the file from the form
-			file, _, err := r.FormFile("file")
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"error": err.Error(),
-				})
-				return
-			}
-			defer file.Close()
-
-			// Read the file content
-			content, err := io.ReadAll(file)
-			if err != nil {
-				w.WriteHeader(http.StatusInternalServerError)
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"error": err.Error(),
-				})
-				return
-			}
-
-			// Split content into lines and decode each line as JSON
-			lines := strings.Split(string(content), "\n")
-			for _, line := range lines {
-				if line == "" {
-					continue
-				}
-				var job BatchJob
-				err = json.NewDecoder(strings.NewReader(line)).Decode(&job)
-				if err != nil {
-					w.WriteHeader(http.StatusBadRequest)
-					json.NewEncoder(w).Encode(map[string]interface{}{
-						"error": err.Error(),
-					})
-					return
-				}
-				
-				// Verify job fields
-				if job.Id == "" || job.Method != "POST" || job.Url != "/v1/chat/completions" || job.Body == nil {
-					w.WriteHeader(http.StatusBadRequest)
-					json.NewEncoder(w).Encode(map[string]interface{}{
-						"error": "invalid job fields",
-					})
-					return
-				}
-			}
-
-			// Mock file upload response
-			w.WriteHeader(http.StatusOK)
-			json.NewEncoder(w).Encode(map[string]string{"id": "test-file-id"})
+			handleBatchFileUpload(w, r)
 			return
 		}
 
@@ -222,15 +146,15 @@ func TestGenerateBatchChatCompletion(t *testing.T) {
 
 			// Mock batch job creation response
 			w.WriteHeader(http.StatusOK)
-			json.NewEncoder(w).Encode(map[string]string{"id": "test-batch-id"})
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": "test-batch-id"})
 			return
 		}
 
 		if strings.HasPrefix(r.URL.Path, "/v1/batches/test-batch-id") && r.Method == "GET" {
 			// Mock batch status check response
 			w.WriteHeader(http.StatusOK)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"status":        "completed",
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status":         "completed",
 				"output_file_id": "test-output-file-id",
 			})
 			return
@@ -263,7 +187,7 @@ func TestGenerateBatchChatCompletion(t *testing.T) {
 			}
 
 			w.WriteHeader(http.StatusOK)
-			w.Write(responseBytes)
+			_, _ = w.Write(responseBytes)
 			return
 		}
 
@@ -314,7 +238,107 @@ func TestGenerateBatchChatCompletion(t *testing.T) {
 	assert.Equal(t, "Batch response", *resp.Choices[0].Message.Content.String)
 
 	// Clean up
-	endpoint.Shutdown()
+	assert.NoError(t, endpoint.Shutdown())
+}
+
+func handleBatchFileUpload(w http.ResponseWriter, r *http.Request) {
+	// Check Content-Type
+	contentType := r.Header.Get("Content-Type")
+	if !strings.HasPrefix(contentType, "multipart/form-data") {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": "request Content-Type isn't multipart/form-data",
+		})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
+
+	mr, err := r.MultipartReader()
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": err.Error(),
+		})
+		return
+	}
+
+	var purpose string
+	var content []byte
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"error": err.Error(),
+			})
+			return
+		}
+		data, err := io.ReadAll(io.LimitReader(part, 10<<20))
+		_ = part.Close()
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"error": err.Error(),
+			})
+			return
+		}
+		switch part.FormName() {
+		case "purpose":
+			purpose = string(data)
+		case "file":
+			content = data
+		}
+	}
+
+	// Verify the file purpose
+	if purpose != "batch" {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": "invalid purpose",
+		})
+		return
+	}
+	if len(content) == 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": "missing file",
+		})
+		return
+	}
+
+	// Split content into lines and decode each line as JSON
+	lines := strings.Split(string(content), "\n")
+	for _, line := range lines {
+		if line == "" {
+			continue
+		}
+		var job BatchJob
+		err = json.NewDecoder(strings.NewReader(line)).Decode(&job)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"error": err.Error(),
+			})
+			return
+		}
+
+		// Verify job fields
+		if job.Id == "" || job.Method != "POST" || job.Url != "/v1/chat/completions" || job.Body == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"error": "invalid job fields",
+			})
+			return
+		}
+	}
+
+	// Mock file upload response
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]string{"id": "test-file-id"})
 }
 
 func TestPing(t *testing.T) {
@@ -327,7 +351,7 @@ func TestPing(t *testing.T) {
 
 	endpoint, err := NewEndpoint("openai", "us", server.URL, "test-key")
 	assert.NoError(t, err)
-	defer endpoint.Shutdown()
+	defer func() { _ = endpoint.Shutdown() }()
 
 	duration, err := endpoint.Ping(context.Background())
 	assert.NoError(t, err)
@@ -368,6 +392,43 @@ func TestGenerateJobId(t *testing.T) {
 	req2.Messages[0].Content.String = stringPtr("Different")
 	id3 := generateJobId(req2)
 	assert.NotEqual(t, id1, id3)
+}
+
+func TestFineTuningJobIDValidation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/fine_tuning/jobs/ftjob-123":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(openai.FineTuningJob{ID: "ftjob-123", Status: "running"})
+		case r.Method == http.MethodPost && r.URL.Path == "/fine_tuning/jobs/ftjob-123/cancel":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(openai.FineTuningJob{ID: "ftjob-123", Status: "cancelled"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	endpoint, err := NewEndpoint("openai", "us", server.URL, "test-key")
+	assert.NoError(t, err)
+	defer func() { _ = endpoint.Shutdown() }()
+
+	invalidIDs := []string{"", "   ", ".", "..", "../models", "a/b", `a\b`}
+	for _, id := range invalidIDs {
+		_, err := endpoint.GetFineTuningJob(context.Background(), id)
+		assert.Error(t, err, "expected error for GetFineTuningJob with id %q", id)
+
+		_, err = endpoint.CancelFineTuningJob(context.Background(), id)
+		assert.Error(t, err, "expected error for CancelFineTuningJob with id %q", id)
+	}
+
+	job, err := endpoint.GetFineTuningJob(context.Background(), "ftjob-123")
+	assert.NoError(t, err)
+	assert.Equal(t, "ftjob-123", job.ID)
+
+	cancelled, err := endpoint.CancelFineTuningJob(context.Background(), "ftjob-123")
+	assert.NoError(t, err)
+	assert.Equal(t, "cancelled", cancelled.Status)
 }
 
 func stringPtr(s string) *string {

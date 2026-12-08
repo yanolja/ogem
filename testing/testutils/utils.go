@@ -42,7 +42,7 @@ func TestServer(handler http.Handler) *httptest.Server {
 // MockHTTPResponse creates a mock HTTP response
 func MockHTTPResponse(statusCode int, body interface{}) *http.Response {
 	var bodyReader io.Reader
-	
+
 	if body != nil {
 		if str, ok := body.(string); ok {
 			bodyReader = bytes.NewBufferString(str)
@@ -65,10 +65,10 @@ func MockHTTPResponse(statusCode int, body interface{}) *http.Response {
 func AssertJSONEqual(t *testing.T, expected, actual interface{}) {
 	expectedJSON, err := json.Marshal(expected)
 	require.NoError(t, err)
-	
+
 	actualJSON, err := json.Marshal(actual)
 	require.NoError(t, err)
-	
+
 	assert.JSONEq(t, string(expectedJSON), string(actualJSON))
 }
 
@@ -96,11 +96,11 @@ func (m *MockTime) Advance(d time.Duration) {
 
 // TestConfig provides common test configuration
 type TestConfig struct {
-	BaseURL    string
-	APIKey     string
-	TenantID   string
-	Debug      bool
-	Timeout    time.Duration
+	BaseURL  string
+	APIKey   string
+	TenantID string
+	Debug    bool
+	Timeout  time.Duration
 }
 
 func DefaultTestConfig() *TestConfig {
@@ -174,7 +174,7 @@ func DefaultTestData() *TestData {
 	temp := 0.7
 	maxTokens := 100
 	topP := 0.9
-	
+
 	return &TestData{
 		Messages: []TestMessage{
 			{Role: "system", Content: "You are a helpful assistant."},
@@ -193,10 +193,10 @@ func DefaultTestData() *TestData {
 func WaitForCondition(t *testing.T, condition func() bool, timeout time.Duration, message string) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	
+
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
-	
+
 	for {
 		select {
 		case <-ctx.Done():

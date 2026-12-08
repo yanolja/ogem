@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -23,9 +24,9 @@ type anthropicClient interface {
 }
 
 type Endpoint struct {
-	client           anthropicClient
-	region           string
-	imageDownloader  *image.Downloader
+	client          anthropicClient
+	region          string
+	imageDownloader *image.Downloader
 }
 
 func NewEndpoint(projectId string, region string) (*Endpoint, error) {
@@ -77,7 +78,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 		// Convert the response to streaming format
 		if len(openaiResponse.Choices) > 0 {
 			choice := openaiResponse.Choices[0]
-			
+
 			// Send role chunk
 			roleChunk := &openai.ChatCompletionStreamResponse{
 				Id:      openaiResponse.Id,
@@ -93,7 +94,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 					},
 				},
 			}
-			
+
 			select {
 			case responseCh <- roleChunk:
 			case <-ctx.Done():
@@ -105,7 +106,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				content := *choice.Message.Content.String
 				contentChunk := &openai.ChatCompletionStreamResponse{
 					Id:      openaiResponse.Id,
-					Object:  "chat.completion.chunk", 
+					Object:  "chat.completion.chunk",
 					Created: openaiResponse.Created,
 					Model:   openaiResponse.Model,
 					Choices: []openai.ChoiceDelta{
@@ -117,7 +118,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 						},
 					},
 				}
-				
+
 				select {
 				case responseCh <- contentChunk:
 				case <-ctx.Done():
@@ -140,7 +141,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				},
 				Usage: &openaiResponse.Usage,
 			}
-			
+
 			select {
 			case responseCh <- finalChunk:
 			case <-ctx.Done():
@@ -387,9 +388,9 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 				// Download and process image
 				imageData, err := ep.imageDownloader.ProcessImageURL(ctx, part.Content.ImageContent.Url)
 				if err != nil {
-					return nil, fmt.Errorf("failed to process image: %v", err)
+					return nil, fmt.Errorf("failed to process image: %w", err)
 				}
-				
+
 				// Convert to Claude image format
 				base64Data := base64.StdEncoding.EncodeToString(imageData.Data)
 				imageBlock := anthropic.NewImageBlockBase64(imageData.MimeType, base64Data)
@@ -408,7 +409,7 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 	if message.FunctionCall != nil {
 		arguments, err := utils.JsonToMap(message.FunctionCall.Arguments)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse function arguments: %v", err)
+			return nil, fmt.Errorf("failed to parse function arguments: %w", err)
 		}
 		toolId, exists := toolMap[message.FunctionCall.Name]
 		if !exists {
@@ -417,9 +418,9 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 		return []anthropic.ContentBlockParamUnion{
 			anthropic.ContentBlockParamUnion{
 				OfToolUse: &anthropic.ToolUseBlockParam{
-					ID:      toolId,
-					Name:    message.FunctionCall.Name,
-					Input:   arguments,
+					ID:    toolId,
+					Name:  message.FunctionCall.Name,
+					Input: arguments,
 				},
 			},
 		}, nil
@@ -432,13 +433,13 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 			}
 			arguments, err := utils.JsonToMap(toolCall.Function.Arguments)
 			if err != nil {
-				return nil, fmt.Errorf("failed to parse tool arguments: %v", err)
+				return nil, fmt.Errorf("failed to parse tool arguments: %w", err)
 			}
 			toolCalls[index] = anthropic.ContentBlockParamUnion{
 				OfToolUse: &anthropic.ToolUseBlockParam{
-					ID:      toolCall.Id,
-					Name:    toolCall.Function.Name,
-					Input:   arguments,
+					ID:    toolCall.Id,
+					Name:  toolCall.Function.Name,
+					Input: arguments,
 				},
 			}
 		}
@@ -503,26 +504,6 @@ func toClaudeToolChoice(toolChoice *openai.ToolChoice) (anthropic.ToolChoiceUnio
 	}, nil
 }
 
-func toClaudeToolParamsFromFunctions(openaiFunctions []openai.LegacyFunction) []anthropic.ToolParam {
-	claudeTools := make([]anthropic.ToolParam, len(openaiFunctions))
-	for i, function := range openaiFunctions {
-		var description string
-		if function.Description == nil {
-			description = strings.TrimSpace(fmt.Sprintf("Function %s", function.Name))
-		} else {
-			description = *function.Description
-		}
-		claudeTools[i] = anthropic.ToolParam{
-			Name:        function.Name,
-			Description: anthropic.String(description),
-			InputSchema: anthropic.ToolInputSchemaParam{
-				Properties: function.Parameters,
-			},
-		}
-	}
-	return claudeTools
-}
-
 func toOpenAiResponse(claudeResponse *anthropic.Message) (*openai.ChatCompletionResponse, error) {
 	choices := make([]openai.Choice, 1)
 	message, err := toOpenAiMessage(claudeResponse)
@@ -538,11 +519,21 @@ func toOpenAiResponse(claudeResponse *anthropic.Message) (*openai.ChatCompletion
 	return &openai.ChatCompletionResponse{
 		Choices: choices,
 		Usage: openai.Usage{
-			PromptTokens:     int32(claudeResponse.Usage.InputTokens),
-			CompletionTokens: int32(claudeResponse.Usage.OutputTokens),
-			TotalTokens:      int32(claudeResponse.Usage.InputTokens + claudeResponse.Usage.OutputTokens),
+			PromptTokens:     clampInt64ToInt32(claudeResponse.Usage.InputTokens),
+			CompletionTokens: clampInt64ToInt32(claudeResponse.Usage.OutputTokens),
+			TotalTokens:      clampInt64ToInt32(claudeResponse.Usage.InputTokens + claudeResponse.Usage.OutputTokens),
 		},
 	}, nil
+}
+
+func clampInt64ToInt32(v int64) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(v)
 }
 
 func toOpenAiMessage(claudeMessage *anthropic.Message) (*openai.Message, error) {
