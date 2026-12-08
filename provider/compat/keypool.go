@@ -99,13 +99,22 @@ func NewKeyPoolWithClock(keys []string, now func() time.Time) *KeyPool {
 	}
 }
 
-// Acquire selects the next credential to use.
+// Acquire selects the next healthy credential to use.
 // Healthy keys are chosen in round-robin order with least-consecutive-errors tiebreak,
-// skipping keys currently in cooldown. If every key is cooling down, the key closest
-// to cooldown expiry is returned (fail-graceful). Returns ok=false when the pool is empty.
+// skipping keys currently in cooldown. If the pool is empty or every key is currently
+// cooling down, Acquire fails closed and returns (-1, "", false).
 func (p *KeyPool) Acquire() (index int, key string, ok bool) {
+	idx, key, _, ok := p.AcquireWithRetry()
+	return idx, key, ok
+}
+
+// AcquireWithRetry selects the next healthy credential to use.
+// When the pool is empty it returns (-1, "", 0, false).
+// When all credentials are currently cooling down it fails closed, returning
+// (-1, "", retryAfter, false) where retryAfter is the earliest remaining cooldown duration.
+func (p *KeyPool) AcquireWithRetry() (index int, key string, retryAfter time.Duration, ok bool) {
 	if p == nil {
-		return -1, "", false
+		return -1, "", 0, false
 	}
 
 	p.mu.Lock()
@@ -113,7 +122,7 @@ func (p *KeyPool) Acquire() (index int, key string, ok bool) {
 
 	n := len(p.entries)
 	if n == 0 {
-		return -1, "", false
+		return -1, "", 0, false
 	}
 
 	now := p.now()
@@ -135,21 +144,21 @@ func (p *KeyPool) Acquire() (index int, key string, ok bool) {
 
 	if bestHealthy >= 0 {
 		p.next = (bestHealthy + 1) % n
-		return bestHealthy, p.entries[bestHealthy].key, true
+		return bestHealthy, p.entries[bestHealthy].key, 0, true
 	}
 
-	// All keys are cooling down; fail gracefully by selecting the one closest to expiry.
-	bestCooling := p.next % n
-	bestExpiry := p.entries[bestCooling].cooldownUntil
-	for offset := 1; offset < n; offset++ {
-		idx := (p.next + offset) % n
-		if p.entries[idx].cooldownUntil.Before(bestExpiry) {
-			bestCooling = idx
-			bestExpiry = p.entries[idx].cooldownUntil
+	// All keys are cooling down; fail closed and report the earliest cooldown expiry.
+	earliest := p.entries[0].cooldownUntil
+	for i := 1; i < n; i++ {
+		if p.entries[i].cooldownUntil.Before(earliest) {
+			earliest = p.entries[i].cooldownUntil
 		}
 	}
-	p.next = (bestCooling + 1) % n
-	return bestCooling, p.entries[bestCooling].key, true
+	wait := earliest.Sub(now)
+	if wait <= 0 {
+		wait = time.Millisecond
+	}
+	return -1, "", wait, false
 }
 
 // ReportSuccess clears consecutive errors and marks the given key slot healthy.

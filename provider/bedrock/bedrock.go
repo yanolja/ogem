@@ -157,6 +157,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 
 		streamID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 		created := time.Now().Unix()
+		var seenPromptTokens int32
 
 		for event := range stream.Events() {
 			if ctx.Err() != nil {
@@ -170,6 +171,14 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 					return
 				}
 				if chunk != nil {
+					if chunk.Usage != nil {
+						if chunk.Usage.PromptTokens > 0 {
+							seenPromptTokens = chunk.Usage.PromptTokens
+						} else if seenPromptTokens > 0 && chunk.Usage.CompletionTokens > 0 {
+							chunk.Usage.PromptTokens = seenPromptTokens
+							chunk.Usage.TotalTokens = seenPromptTokens + chunk.Usage.CompletionTokens
+						}
+					}
 					select {
 					case responseCh <- chunk:
 					case <-ctx.Done():
@@ -503,7 +512,17 @@ func createBedrockPayload(openaiRequest *openai.ChatCompletionRequest, modelId s
 	}
 }
 
+func supportsBedrockStreaming(modelId string) bool {
+	return strings.Contains(modelId, "anthropic.claude") ||
+		strings.Contains(modelId, "amazon.nova") ||
+		strings.Contains(modelId, "meta.llama") ||
+		strings.Contains(modelId, "amazon.titan")
+}
+
 func createBedrockStreamPayload(openaiRequest *openai.ChatCompletionRequest, modelId string) ([]byte, error) {
+	if !supportsBedrockStreaming(modelId) {
+		return nil, fmt.Errorf("unsupported streaming model: %s", modelId)
+	}
 	return createBedrockPayload(openaiRequest, modelId)
 }
 
@@ -929,8 +948,12 @@ func parseBedrockStreamChunk(chunkData []byte, modelId, originalModel, streamID 
 		return parseClaudeStreamChunk(chunkData, originalModel, streamID, created)
 	case strings.Contains(modelId, "amazon.nova"):
 		return parseNovaStreamChunk(chunkData, originalModel, streamID, created)
+	case strings.Contains(modelId, "meta.llama"):
+		return parseLlamaStreamChunk(chunkData, originalModel, streamID, created)
+	case strings.Contains(modelId, "amazon.titan"):
+		return parseTitanStreamChunk(chunkData, originalModel, streamID, created)
 	default:
-		return nil, nil
+		return nil, fmt.Errorf("unsupported streaming model: %s", modelId)
 	}
 }
 
@@ -1068,6 +1091,139 @@ func parseNovaStreamChunk(chunkData []byte, originalModel, streamID string, crea
 	}
 
 	return nil, nil
+}
+
+func parseLlamaStreamChunk(chunkData []byte, originalModel, streamID string, created int64) (*openai.ChatCompletionStreamResponse, error) {
+	var chunk struct {
+		Generation           string  `json:"generation"`
+		PromptTokenCount     *int32  `json:"prompt_token_count"`
+		GenerationTokenCount *int32  `json:"generation_token_count"`
+		StopReason           *string `json:"stop_reason"`
+	}
+
+	if err := json.Unmarshal(chunkData, &chunk); err != nil {
+		return nil, fmt.Errorf("failed to parse Llama stream chunk: %w", err)
+	}
+
+	var delta openai.MessageDelta
+	hasContent := chunk.Generation != ""
+	if hasContent {
+		text := chunk.Generation
+		delta.Content = &text
+	}
+
+	var finishReason *string
+	if chunk.StopReason != nil && strings.TrimSpace(*chunk.StopReason) != "" {
+		fr := "stop"
+		if strings.EqualFold(strings.TrimSpace(*chunk.StopReason), "length") {
+			fr = "length"
+		}
+		finishReason = &fr
+	}
+
+	var usage *openai.Usage
+	var promptTokens, completionTokens int32
+	if chunk.PromptTokenCount != nil {
+		promptTokens = *chunk.PromptTokenCount
+	}
+	if chunk.GenerationTokenCount != nil {
+		completionTokens = *chunk.GenerationTokenCount
+	}
+	if promptTokens > 0 || completionTokens > 0 {
+		usage = &openai.Usage{
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			TotalTokens:      promptTokens + completionTokens,
+		}
+	}
+
+	if !hasContent && finishReason == nil && usage == nil {
+		return nil, nil
+	}
+
+	return &openai.ChatCompletionStreamResponse{
+		Id:      streamID,
+		Object:  "chat.completion.chunk",
+		Created: created,
+		Model:   originalModel,
+		Choices: []openai.ChoiceDelta{
+			{
+				Index:        0,
+				Delta:        delta,
+				FinishReason: finishReason,
+			},
+		},
+		Usage: usage,
+	}, nil
+}
+
+func parseTitanStreamChunk(chunkData []byte, originalModel, streamID string, created int64) (*openai.ChatCompletionStreamResponse, error) {
+	var chunk struct {
+		OutputText                string  `json:"outputText"`
+		CompletionReason          *string `json:"completionReason"`
+		InputTextTokenCount       *int32  `json:"inputTextTokenCount"`
+		TotalOutputTextTokenCount *int32  `json:"totalOutputTextTokenCount"`
+	}
+
+	if err := json.Unmarshal(chunkData, &chunk); err != nil {
+		return nil, fmt.Errorf("failed to parse Titan stream chunk: %w", err)
+	}
+
+	var delta openai.MessageDelta
+	hasContent := chunk.OutputText != ""
+	if hasContent {
+		text := chunk.OutputText
+		delta.Content = &text
+	}
+
+	var finishReason *string
+	if chunk.CompletionReason != nil && strings.TrimSpace(*chunk.CompletionReason) != "" {
+		var fr string
+		switch strings.ToUpper(strings.TrimSpace(*chunk.CompletionReason)) {
+		case "LENGTH":
+			fr = "length"
+		case "CONTENT_FILTERED":
+			fr = "content_filter"
+		default:
+			fr = "stop"
+		}
+		finishReason = &fr
+	}
+
+	var usage *openai.Usage
+	var promptTokens, completionTokens int32
+	if chunk.InputTextTokenCount != nil {
+		promptTokens = *chunk.InputTextTokenCount
+	}
+	if chunk.TotalOutputTextTokenCount != nil {
+		completionTokens = *chunk.TotalOutputTextTokenCount
+	}
+	if promptTokens > 0 || completionTokens > 0 {
+		usage = &openai.Usage{
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			TotalTokens:      promptTokens + completionTokens,
+		}
+	}
+
+	if !hasContent && finishReason == nil && usage == nil {
+		return nil, nil
+	}
+
+	return &openai.ChatCompletionStreamResponse{
+		Id:      streamID,
+		Object:  "chat.completion.chunk",
+		Created: created,
+		Model:   originalModel,
+		Choices: []openai.ChoiceDelta{
+			{
+				Index:        0,
+				Delta:        delta,
+				FinishReason: finishReason,
+			},
+		},
+		Usage: usage,
+	}, nil
 }
 
 func parseImageSize(size string) (int, int) {

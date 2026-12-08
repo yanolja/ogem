@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/provider"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -998,6 +1000,10 @@ func TestBatchPipeline_CreateWaitAndManagerBranches(t *testing.T) {
 		assert.Equal(t, "resp-"+generateJobId(reqA), resA.resp.Id)
 		assert.Equal(t, "resp-"+generateJobId(reqB), resB.resp.Id)
 		assert.GreaterOrEqual(t, pollCount.Load(), int32(2))
+
+		ep.batchJobMutex.RLock()
+		assert.Empty(t, ep.batchJobs, "completed batch jobs must be evicted from deduplication map")
+		ep.batchJobMutex.RUnlock()
 	})
 
 	t.Run("batchManager fails buffered batch on shutdown", func(t *testing.T) {
@@ -1130,7 +1136,7 @@ func TestBatchPipeline_SendMonitorRetrieveAndDownloadErrors(t *testing.T) {
 		require.Error(t, j2.Error)
 	})
 
-	t.Run("retrieveBatchResults nil job, extra lines, malformed lines, and downloadFileContent errors", func(t *testing.T) {
+	t.Run("retrieveBatchResults strict custom_id, malformed lines, and downloadFileContent errors", func(t *testing.T) {
 		var payload atomic.Value
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
@@ -1140,27 +1146,40 @@ func TestBatchPipeline_SendMonitorRetrieveAndDownloadErrors(t *testing.T) {
 
 		ep := newBareTestEndpoint(t, srv.URL+"/v1")
 
-		// Nil job entry + extra output lines beyond len(batch)
-		payload.Store("{\"id\":\"r1\"}\n{\"id\":\"r2\"}\n{\"id\":\"r3\"}\n")
-		j1 := &BatchJob{Id: "j1"}
-		err := ep.retrieveBatchResults(context.Background(), []*BatchJob{nil, j1}, "out-1")
+		// Strictly correlates by custom_id, ignoring lines without custom_id or unknown custom_id.
+		payload.Store(strings.Join([]string{
+			`{"id":"raw-without-custom-id"}`,
+			`{"custom_id":"unknown","response":{"status_code":200,"body":{"id":"r-unknown"}}}`,
+			`{"custom_id":"j1","response":{"status_code":200,"body":{"id":"r1"}}}`,
+		}, "\n") + "\n")
+		j1 := &BatchJob{Id: "j1", Status: BatchJobStatusPending}
+		jUnmatched := &BatchJob{Id: "j-unmatched", Status: BatchJobStatusPending}
+		err := ep.retrieveBatchResults(context.Background(), []*BatchJob{nil, jUnmatched, j1}, "out-1", "")
 		require.NoError(t, err)
 		require.NotNil(t, j1.Result)
-		assert.Equal(t, "r2", j1.Result.Id)
+		assert.Equal(t, "r1", j1.Result.Id)
+		assert.Equal(t, BatchJobStatusCompleted, j1.Status)
+		// jUnmatched must NOT receive the raw-without-custom-id or unknown line via slice position!
+		assert.Equal(t, BatchJobStatusPending, jUnmatched.Status)
+		assert.Nil(t, jUnmatched.Result)
 
 		// Invalid JSON syntax fails decoder.Decode(&rawLine)
 		payload.Store("{invalid")
-		err = ep.retrieveBatchResults(context.Background(), []*BatchJob{j1}, "out-1")
+		jBadSyntax := &BatchJob{Id: "j-bad-syntax", Status: BatchJobStatusPending}
+		err = ep.retrieveBatchResults(context.Background(), []*BatchJob{jBadSyntax}, "out-1", "")
 		require.Error(t, err)
 
-		// Valid JSON scalar fails unmarshal into ChatCompletionResponse
+		// Valid JSON scalar fails unmarshal into batch envelope
 		payload.Store("123\n")
-		err = ep.retrieveBatchResults(context.Background(), []*BatchJob{j1}, "out-1")
+		jScalar := &BatchJob{Id: "j-scalar", Status: BatchJobStatusPending}
+		err = ep.retrieveBatchResults(context.Background(), []*BatchJob{jScalar}, "out-1", "")
 		require.Error(t, err)
 
-		// handleBatchError safely skips nil entries
-		ep.handleBatchError([]*BatchJob{nil, j1}, errors.New("boom"))
-		assert.Equal(t, BatchJobStatusFailed, j1.Status)
+		// handleBatchError safely skips nil entries and does not overwrite already settled jobs.
+		jFresh := &BatchJob{Id: "j-fresh", Status: BatchJobStatusPending}
+		ep.handleBatchError([]*BatchJob{nil, j1, jFresh}, errors.New("boom"))
+		assert.Equal(t, BatchJobStatusCompleted, j1.Status, "already settled job must never be overwritten")
+		assert.Equal(t, BatchJobStatusFailed, jFresh.Status)
 
 		// downloadFileContent invalid ID & transport error
 		_, err = ep.downloadFileContent(context.Background(), "../bad")
@@ -1173,6 +1192,300 @@ func TestBatchPipeline_SendMonitorRetrieveAndDownloadErrors(t *testing.T) {
 		}
 		_, err = ep.downloadFileContent(context.Background(), "file-ok")
 		require.Error(t, err)
+	})
+}
+
+func TestBatchPipeline_ErrorFileMissingRowAndRetryCleanup(t *testing.T) {
+	t.Run("partial output + error_file_id + missing row settle every waiter once and clean map", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			uploadedIDs []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/files":
+				mr, err := r.MultipartReader()
+				require.NoError(t, err)
+				for {
+					p, err := mr.NextPart()
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					require.NoError(t, err)
+					if p.FormName() == "file" {
+						data, err := io.ReadAll(p)
+						require.NoError(t, err)
+						mu.Lock()
+						for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+							var job BatchJob
+							require.NoError(t, json.Unmarshal([]byte(line), &job))
+							uploadedIDs = append(uploadedIDs, job.Id)
+						}
+						mu.Unlock()
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]string{"id": "file-partial"})
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/batches":
+				_ = json.NewEncoder(w).Encode(map[string]string{"id": "batch-partial"})
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/batches/batch-partial":
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"id":             "batch-partial",
+					"status":         "completed",
+					"output_file_id": "out-partial",
+					"error_file_id":  "err-partial",
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/files/out-partial/content":
+				// Only return reqA (out of order with a bogus unknown row and a missing-custom_id row).
+				var buf bytes.Buffer
+				_ = json.NewEncoder(&buf).Encode(map[string]any{
+					"response": map[string]any{"status_code": 200, "body": openai.ChatCompletionResponse{Id: "must-not-match"}},
+				})
+				_ = json.NewEncoder(&buf).Encode(map[string]any{
+					"custom_id": "unknown-id",
+					"response":  map[string]any{"status_code": 200, "body": openai.ChatCompletionResponse{Id: "wrong"}},
+				})
+				_ = json.NewEncoder(&buf).Encode(map[string]any{
+					"custom_id": r.Header.Get("X-Test-Dummy"), // empty -> ignored
+				})
+				reqA := &openai.ChatCompletionRequest{
+					Model:    "gpt-5.4-mini",
+					Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("item-ok")}}},
+				}
+				_ = json.NewEncoder(&buf).Encode(map[string]any{
+					"custom_id": generateJobId(reqA),
+					"response": map[string]any{
+						"status_code": 200,
+						"body": openai.ChatCompletionResponse{
+							Id: "resp-ok",
+							Choices: []openai.Choice{
+								{Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{String: stringPtr("success")}}},
+							},
+						},
+					},
+				})
+				_, _ = w.Write(buf.Bytes())
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/files/err-partial/content":
+				reqErrResp := &openai.ChatCompletionRequest{
+					Model:    "gpt-5.4-mini",
+					Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("item-http-err")}}},
+				}
+				reqErrObj := &openai.ChatCompletionRequest{
+					Model:    "gpt-5.4-mini",
+					Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("item-obj-err")}}},
+				}
+				var buf bytes.Buffer
+				_ = json.NewEncoder(&buf).Encode(map[string]any{
+					"custom_id": generateJobId(reqErrResp),
+					"response": map[string]any{
+						"status_code": 400,
+						"body": map[string]any{
+							"error": map[string]any{
+								"code":    "context_length_exceeded",
+								"type":    "invalid_request_error",
+								"message": "prompt too long",
+							},
+						},
+					},
+				})
+				_ = json.NewEncoder(&buf).Encode(map[string]any{
+					"custom_id": generateJobId(reqErrObj),
+					"error": map[string]any{
+						"code":    "batch_expired",
+						"message": "request expired before execution",
+					},
+				})
+				_, _ = w.Write(buf.Bytes())
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		ep, err := NewEndpoint("openai", "us", srv.URL+"/v1", "test-key")
+		require.NoError(t, err)
+		ep.batchFlushInterval = 25 * time.Millisecond
+		ep.batchPollInterval = 5 * time.Millisecond
+		defer func() { _ = ep.Shutdown() }()
+
+		makeReq := func(txt string) *openai.ChatCompletionRequest {
+			return &openai.ChatCompletionRequest{
+				Model:    "gpt-5.4-mini",
+				Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr(txt)}}},
+			}
+		}
+
+		reqOK := makeReq("item-ok")
+		reqHTTPErr := makeReq("item-http-err")
+		reqObjErr := makeReq("item-obj-err")
+		reqMissing := makeReq("item-missing")
+
+		type result struct {
+			resp *openai.ChatCompletionResponse
+			err  error
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		chOK := make(chan result, 1)
+		chHTTPErr := make(chan result, 1)
+		chObjErr := make(chan result, 1)
+		chMissing := make(chan result, 1)
+
+		go func() { r, e := ep.GenerateBatchChatCompletion(ctx, reqOK); chOK <- result{r, e} }()
+		go func() { r, e := ep.GenerateBatchChatCompletion(ctx, reqHTTPErr); chHTTPErr <- result{r, e} }()
+		go func() { r, e := ep.GenerateBatchChatCompletion(ctx, reqObjErr); chObjErr <- result{r, e} }()
+		go func() { r, e := ep.GenerateBatchChatCompletion(ctx, reqMissing); chMissing <- result{r, e} }()
+
+		resOK := <-chOK
+		resHTTPErr := <-chHTTPErr
+		resObjErr := <-chObjErr
+		resMissing := <-chMissing
+
+		require.NoError(t, resOK.err)
+		require.NotNil(t, resOK.resp)
+		assert.Equal(t, "resp-ok", resOK.resp.Id)
+
+		require.Error(t, resHTTPErr.err)
+		assert.Contains(t, resHTTPErr.err.Error(), "prompt too long")
+		var statusErr *provider.HTTPStatusError
+		require.ErrorAs(t, resHTTPErr.err, &statusErr)
+		assert.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+		assert.Equal(t, "context_length_exceeded", statusErr.Code)
+
+		require.Error(t, resObjErr.err)
+		assert.Contains(t, resObjErr.err.Error(), "request expired before execution")
+
+		require.Error(t, resMissing.err)
+		assert.Contains(t, resMissing.err.Error(), "without result or error")
+
+		ep.batchJobMutex.RLock()
+		remaining := len(ep.batchJobs)
+		ep.batchJobMutex.RUnlock()
+		assert.Zero(t, remaining, "all completed and failed jobs must be deleted from batchJobs")
+	})
+
+	t.Run("expired batch reads both output_file_id and error_file_id and settles remaining jobs", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/batches/b-exp":
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"id":             "b-exp",
+					"status":         "expired",
+					"output_file_id": "out-exp",
+					"error_file_id":  "err-exp",
+				})
+			case "/v1/files/out-exp/content":
+				_, _ = w.Write([]byte(`{"custom_id":"j-done","response":{"status_code":200,"body":{"id":"resp-done"}}}` + "\n"))
+			case "/v1/files/err-exp/content":
+				_, _ = w.Write([]byte(`{"custom_id":"j-err","error":{"code":"batch_expired","message":"timed out in queue"}}` + "\n"))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		ep := newBareTestEndpoint(t, srv.URL+"/v1")
+		ep.batchPollInterval = time.Millisecond
+
+		jDone := &BatchJob{Id: "j-done", Status: BatchJobStatusPending, Waiters: []chan struct{}{make(chan struct{})}}
+		jErr := &BatchJob{Id: "j-err", Status: BatchJobStatusPending, Waiters: []chan struct{}{make(chan struct{})}}
+		jLeft := &BatchJob{Id: "j-left", Status: BatchJobStatusPending, Waiters: []chan struct{}{make(chan struct{})}}
+		ep.batchJobs[jDone.Id] = jDone
+		ep.batchJobs[jErr.Id] = jErr
+		ep.batchJobs[jLeft.Id] = jLeft
+
+		ep.monitorBatchJob(context.Background(), "b-exp", []*BatchJob{jDone, jErr, jLeft})
+
+		assert.Equal(t, BatchJobStatusCompleted, jDone.Status)
+		require.NotNil(t, jDone.Result)
+		assert.Equal(t, "resp-done", jDone.Result.Id)
+
+		assert.Equal(t, BatchJobStatusFailed, jErr.Status)
+		require.ErrorContains(t, jErr.Error, "timed out in queue")
+
+		assert.Equal(t, BatchJobStatusFailed, jLeft.Status)
+		require.ErrorContains(t, jLeft.Error, "ended with status expired")
+
+		assert.Empty(t, ep.batchJobs)
+	})
+
+	t.Run("retry after failure starts fresh and does not return stale cached failure", func(t *testing.T) {
+		var batchNum atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/files":
+				_ = json.NewEncoder(w).Encode(map[string]string{"id": "file-retry"})
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/batches":
+				n := batchNum.Add(1)
+				if n == 1 {
+					_ = json.NewEncoder(w).Encode(map[string]string{"id": "batch-fail"})
+				} else {
+					_ = json.NewEncoder(w).Encode(map[string]string{"id": "batch-ok"})
+				}
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/batches/batch-fail":
+				_ = json.NewEncoder(w).Encode(map[string]string{"id": "batch-fail", "status": "failed"})
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/batches/batch-ok":
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"id":             "batch-ok",
+					"status":         "completed",
+					"output_file_id": "out-retry",
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/files/out-retry/content":
+				req := &openai.ChatCompletionRequest{
+					Model:    "gpt-5.4-mini",
+					Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("retry-me")}}},
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"custom_id": generateJobId(req),
+					"response": map[string]any{
+						"status_code": 200,
+						"body": openai.ChatCompletionResponse{
+							Id: "resp-retried-ok",
+							Choices: []openai.Choice{
+								{Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{String: stringPtr("recovered")}}},
+							},
+						},
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		ep, err := NewEndpoint("openai", "us", srv.URL+"/v1", "test-key")
+		require.NoError(t, err)
+		ep.batchFlushInterval = 10 * time.Millisecond
+		ep.batchPollInterval = 5 * time.Millisecond
+		defer func() { _ = ep.Shutdown() }()
+
+		req := &openai.ChatCompletionRequest{
+			Model:    "gpt-5.4-mini",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("retry-me")}}},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		// First attempt fails.
+		_, err = ep.GenerateBatchChatCompletion(ctx, req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed")
+
+		ep.batchJobMutex.RLock()
+		assert.Empty(t, ep.batchJobs, "failed job must be evicted from batchJobs immediately")
+		ep.batchJobMutex.RUnlock()
+
+		// Identical second attempt starts fresh and succeeds!
+		resp, err := ep.GenerateBatchChatCompletion(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, "resp-retried-ok", resp.Id)
+		assert.Equal(t, int32(2), batchNum.Load())
+
+		ep.batchJobMutex.RLock()
+		assert.Empty(t, ep.batchJobs, "completed retried job must be evicted from batchJobs immediately")
+		ep.batchJobMutex.RUnlock()
 	})
 }
 

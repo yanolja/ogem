@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/provider"
 )
 
 func strPtr(s string) *string       { return &s }
@@ -374,11 +375,25 @@ func TestKeyPoolAuthFailureAndAllCoolingDownFallback(t *testing.T) {
 	pool.ReportRateLimited(2, 10*time.Second)
 	assert.Equal(t, 0, pool.HealthyCount())
 
-	// When all keys are cooling down, Acquire selects the one closest to expiry (key 2: +10s).
+	// When all keys are cooling down, Acquire fails closed and AcquireWithRetry reports earliest expiry (+10s).
 	idx, key, ok := pool.Acquire()
+	assert.False(t, ok)
+	assert.Equal(t, -1, idx)
+	assert.Empty(t, key)
+
+	idx, key, retryAfter, ok := pool.AcquireWithRetry()
+	assert.False(t, ok)
+	assert.Equal(t, -1, idx)
+	assert.Empty(t, key)
+	assert.Equal(t, 10*time.Second, retryAfter)
+
+	// After 10 seconds key 2 recovers while keys 0 and 1 remain cooling down.
+	now = now.Add(10 * time.Second)
+	idx, key, retryAfter, ok = pool.AcquireWithRetry()
 	require.True(t, ok)
 	assert.Equal(t, 2, idx)
 	assert.Equal(t, "sk-valid-0003", key)
+	assert.Zero(t, retryAfter)
 
 	// After 10 minutes all keys are healthy again.
 	now = now.Add(10 * time.Minute)
@@ -426,9 +441,16 @@ func TestKeyPoolConcurrentRace(t *testing.T) {
 		go func(worker int) {
 			defer wg.Done()
 			for i := range 200 {
-				idx, key, ok := pool.Acquire()
-				if !ok || key == "" {
-					t.Errorf("unexpected empty acquire in worker %d", worker)
+				idx, key, retryAfter, ok := pool.AcquireWithRetry()
+				if !ok {
+					if retryAfter <= 0 {
+						t.Errorf("expected positive retryAfter when pool exhausted in worker %d", worker)
+						return
+					}
+					continue
+				}
+				if key == "" {
+					t.Errorf("unexpected empty key in worker %d", worker)
 					return
 				}
 				switch (worker + i) % 5 {
@@ -976,7 +998,8 @@ func TestEndpointImagesAudioSpeechModerationAndFineTuning(t *testing.T) {
 
 	ep, err := NewPresetEndpoint("fireworks", "us-central", srv.URL+"/v1", []string{"fw-key-test-9999"})
 	require.NoError(t, err)
-	assert.True(t, ep.ZeroDataRetention())
+	// BaseURL override changed origin away from api.fireworks.ai, so ZDR must be cleared (fail-closed).
+	assert.False(t, ep.ZeroDataRetention())
 	assert.True(t, ep.Capabilities().Audio)
 	defer func() { _ = ep.Shutdown() }()
 
@@ -1112,7 +1135,8 @@ func TestEndpointPingModesAndKeylessOllama(t *testing.T) {
 	// 1. Keyless local Ollama: pings via GET /models with NO Authorization header and serves chat without a key.
 	ollama, err := NewPresetEndpoint("ollama", "local", srv.URL+"/v1", nil)
 	require.NoError(t, err)
-	assert.True(t, ollama.ZeroDataRetention())
+	// BaseURL override points to ephemeral 127.0.0.1 test server (different origin from localhost:11434), so ZDR is cleared.
+	assert.False(t, ollama.ZeroDataRetention())
 	assert.Empty(t, ollama.KeyPoolSnapshot())
 
 	latency, err := ollama.Ping(context.Background())
@@ -1323,4 +1347,121 @@ func TestEndpointErrorPathsAndEdgeCases(t *testing.T) {
 	})
 	assert.Nil(t, <-respCh)
 	assert.Error(t, <-errCh)
+}
+
+func TestNewPresetEndpointZDROriginClearing(t *testing.T) {
+	t.Run("default base URL preserves preset ZDR", func(t *testing.T) {
+		fw, err := NewPresetEndpoint("fireworks", "us", "", []string{"fw-key-12345678"})
+		require.NoError(t, err)
+		defer func() { _ = fw.Shutdown() }()
+		assert.True(t, fw.ZeroDataRetention())
+
+		ol, err := NewPresetEndpoint("ollama", "local", "", nil)
+		require.NoError(t, err)
+		defer func() { _ = ol.Shutdown() }()
+		assert.True(t, ol.ZeroDataRetention())
+	})
+
+	t.Run("same-origin override preserves preset ZDR", func(t *testing.T) {
+		fw, err := NewPresetEndpoint("fireworks", "us", "https://API.FIREWORKS.AI:443/custom/v1", []string{"fw-key-12345678"})
+		require.NoError(t, err)
+		defer func() { _ = fw.Shutdown() }()
+		assert.True(t, fw.ZeroDataRetention())
+
+		ol, err := NewPresetEndpoint("ollama", "local", "http://LOCALHOST:11434/v1", nil)
+		require.NoError(t, err)
+		defer func() { _ = ol.Shutdown() }()
+		assert.True(t, ol.ZeroDataRetention())
+	})
+
+	t.Run("origin-changing override clears preset ZDR", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			override string
+		}{
+			{name: "different host", override: "https://proxy.thirdparty.example/inference/v1"},
+			{name: "scheme downgrade", override: "http://api.fireworks.ai/inference/v1"},
+			{name: "different port", override: "https://api.fireworks.ai:8443/inference/v1"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ep, err := NewPresetEndpoint("fireworks", "us", tc.override, []string{"fw-key-12345678"})
+				require.NoError(t, err)
+				defer func() { _ = ep.Shutdown() }()
+				assert.False(t, ep.ZeroDataRetention(), "origin change must clear preset ZDR")
+			})
+		}
+	})
+
+	t.Run("explicit Config.ZeroDataRetention allows custom origin attestation", func(t *testing.T) {
+		ep, err := NewEndpoint(Config{
+			ProviderName:      "fireworks",
+			Region:            "vpc",
+			BaseURL:           "https://zdr-gateway.internal.example/v1",
+			APIKeys:           []string{"fw-key-12345678"},
+			RequiresAPIKey:    true,
+			ZeroDataRetention: true,
+		})
+		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
+		assert.True(t, ep.ZeroDataRetention())
+	})
+}
+
+func TestEndpointExhaustedKeyPoolReturnsTyped429RetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 8, 16, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	var upstreamCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	pool := NewKeyPoolWithClock([]string{"sk-cool-11111111", "sk-cool-22222222"}, clock)
+	pool.ReportRateLimited(0, 45*time.Second)
+	pool.ReportRateLimited(1, 12*time.Second)
+
+	ep, err := NewEndpoint(Config{
+		ProviderName:     "fireworks",
+		BaseURL:          srv.URL + "/v1",
+		KeyPool:          pool,
+		RequiresAPIKey:   true,
+		HTTPClient:       srv.Client(),
+		StreamHTTPClient: srv.Client(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	msg := "hello"
+	req := &openai.ChatCompletionRequest{
+		Model:    "llama-4",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &msg}}},
+	}
+
+	_, err = ep.GenerateChatCompletion(context.Background(), req)
+	require.Error(t, err)
+	var statusErr *provider.HTTPStatusError
+	require.ErrorAs(t, err, &statusErr)
+	assert.Equal(t, http.StatusTooManyRequests, statusErr.StatusCode)
+	assert.Equal(t, "key_pool_exhausted", statusErr.Code)
+	assert.Equal(t, 12*time.Second, statusErr.RetryAfter)
+	assert.True(t, statusErr.IsRateLimit())
+
+	retryAfter, isRL := provider.IsRateLimitError(err)
+	assert.True(t, isRL)
+	assert.Equal(t, 12*time.Second, retryAfter)
+
+	// Streaming call also fails fast with typed 429 without touching upstream.
+	respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), req)
+	for range respCh {
+		t.Fatal("unexpected stream chunk when key pool is cooling down")
+	}
+	streamErr := <-errCh
+	require.ErrorAs(t, streamErr, &statusErr)
+	assert.Equal(t, http.StatusTooManyRequests, statusErr.StatusCode)
+	assert.Equal(t, 12*time.Second, statusErr.RetryAfter)
+
+	assert.Zero(t, upstreamCalls.Load(), "endpoint must never call upstream with credentials known to be in cooldown")
 }

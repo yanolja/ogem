@@ -554,10 +554,174 @@ func TestBedrockStreamingEdgeCasesAndNova(t *testing.T) {
 		_, err = parseBedrockStreamChunk([]byte(`{bad`), "us.amazon.nova-pro-v1:0", "nova-pro", "id-2", 100)
 		require.ErrorContains(t, err, "failed to parse Nova stream chunk")
 
-		// Non-claude/non-nova model returns nil, nil
+		// Empty Llama chunk returns nil, nil; unsupported model family fails closed.
 		chunk, err = parseBedrockStreamChunk([]byte(`{}`), "us.meta.llama3-3-70b-instruct-v1:0", "llama", "id-3", 100)
 		require.NoError(t, err)
 		assert.Nil(t, chunk)
+
+		_, err = parseBedrockStreamChunk([]byte(`{}`), "cohere.command-r-v1:0", "cohere", "id-4", 100)
+		require.ErrorContains(t, err, "unsupported streaming model")
+	})
+
+	t.Run("llama streaming chunks with token counts, stop reasons, and malformed JSON", func(t *testing.T) {
+		ms := &mockEventStream{ch: make(chan types.ResponseStream, 4)}
+		ms.ch <- &types.ResponseStreamMemberChunk{Value: types.PayloadPart{Bytes: []byte(`{"generation":"Hello ","prompt_token_count":14,"generation_token_count":1,"stop_reason":null}`)}}
+		ms.ch <- &types.ResponseStreamMemberChunk{Value: types.PayloadPart{Bytes: []byte(`{"generation":"Llama","prompt_token_count":null,"generation_token_count":2,"stop_reason":null}`)}}
+		ms.ch <- &types.ResponseStreamMemberChunk{Value: types.PayloadPart{Bytes: []byte(`{"generation":"","prompt_token_count":null,"generation_token_count":2,"stop_reason":"stop"}`)}}
+		close(ms.ch)
+
+		ep := &Endpoint{
+			region: "us-east-1",
+			client: &mockBedrockClient{
+				streamFunc: func(ctx context.Context, params *bedrockruntime.InvokeModelWithResponseStreamInput) (bedrockEventStream, error) {
+					assert.Equal(t, "us.meta.llama3-3-70b-instruct-v1:0", *params.ModelId)
+					return ms, nil
+				},
+			},
+		}
+
+		respCh, errCh := ep.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
+			Model:    "llama-3.3-70b",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi llama")}}},
+		})
+
+		var text strings.Builder
+		var finishReason string
+		var finalUsage *openai.Usage
+		for chunk := range respCh {
+			for _, ch := range chunk.Choices {
+				if ch.Delta.Content != nil {
+					text.WriteString(*ch.Delta.Content)
+				}
+				if ch.FinishReason != nil {
+					finishReason = *ch.FinishReason
+				}
+			}
+			if chunk.Usage != nil {
+				finalUsage = chunk.Usage
+			}
+		}
+		assert.NoError(t, <-errCh)
+		assert.True(t, ms.closed.Load())
+		assert.Equal(t, "Hello Llama", text.String())
+		assert.Equal(t, "stop", finishReason)
+		require.NotNil(t, finalUsage)
+		assert.Equal(t, int32(14), finalUsage.PromptTokens)
+		assert.Equal(t, int32(2), finalUsage.CompletionTokens)
+		assert.Equal(t, int32(16), finalUsage.TotalTokens)
+
+		// Direct check for length stop_reason and malformed JSON.
+		lenChunk, err := parseBedrockStreamChunk(
+			[]byte(`{"generation":"cut","prompt_token_count":10,"generation_token_count":50,"stop_reason":"length"}`),
+			"us.meta.llama3-3-70b-instruct-v1:0", "llama-3.3-70b", "id-l", 100,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, lenChunk)
+		assert.Equal(t, "cut", *lenChunk.Choices[0].Delta.Content)
+		assert.Equal(t, "length", *lenChunk.Choices[0].FinishReason)
+		require.NotNil(t, lenChunk.Usage)
+		assert.Equal(t, int32(60), lenChunk.Usage.TotalTokens)
+
+		_, err = parseBedrockStreamChunk([]byte(`{bad`), "us.meta.llama3-3-70b-instruct-v1:0", "llama-3.3-70b", "id-l", 100)
+		require.ErrorContains(t, err, "failed to parse Llama stream chunk")
+	})
+
+	t.Run("titan streaming chunks with token counts, completion reasons, and malformed JSON", func(t *testing.T) {
+		ms := &mockEventStream{ch: make(chan types.ResponseStream, 4)}
+		ms.ch <- &types.ResponseStreamMemberChunk{Value: types.PayloadPart{Bytes: []byte(`{}`)}}
+		ms.ch <- &types.ResponseStreamMemberChunk{Value: types.PayloadPart{Bytes: []byte(`{"outputText":"Hello ","inputTextTokenCount":9,"totalOutputTextTokenCount":null,"completionReason":null}`)}}
+		ms.ch <- &types.ResponseStreamMemberChunk{Value: types.PayloadPart{Bytes: []byte(`{"outputText":"Titan","inputTextTokenCount":null,"totalOutputTextTokenCount":4,"completionReason":"FINISH"}`)}}
+		close(ms.ch)
+
+		ep := &Endpoint{
+			region: "us-east-1",
+			client: &mockBedrockClient{
+				streamFunc: func(ctx context.Context, params *bedrockruntime.InvokeModelWithResponseStreamInput) (bedrockEventStream, error) {
+					assert.Equal(t, "amazon.titan-text-express-v1", *params.ModelId)
+					return ms, nil
+				},
+			},
+		}
+
+		respCh, errCh := ep.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
+			Model:    "titan-express",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi titan")}}},
+		})
+
+		var text strings.Builder
+		var finishReason string
+		var finalUsage *openai.Usage
+		for chunk := range respCh {
+			for _, ch := range chunk.Choices {
+				if ch.Delta.Content != nil {
+					text.WriteString(*ch.Delta.Content)
+				}
+				if ch.FinishReason != nil {
+					finishReason = *ch.FinishReason
+				}
+			}
+			if chunk.Usage != nil {
+				finalUsage = chunk.Usage
+			}
+		}
+		assert.NoError(t, <-errCh)
+		assert.True(t, ms.closed.Load())
+		assert.Equal(t, "Hello Titan", text.String())
+		assert.Equal(t, "stop", finishReason)
+		require.NotNil(t, finalUsage)
+		assert.Equal(t, int32(9), finalUsage.PromptTokens)
+		assert.Equal(t, int32(4), finalUsage.CompletionTokens)
+		assert.Equal(t, int32(13), finalUsage.TotalTokens)
+
+		// Direct checks for LENGTH, CONTENT_FILTERED, and malformed JSON.
+		lenChunk, err := parseBedrockStreamChunk(
+			[]byte(`{"outputText":"","inputTextTokenCount":8,"totalOutputTextTokenCount":32,"completionReason":"LENGTH"}`),
+			"amazon.titan-text-express-v1", "titan-express", "id-t", 100,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, lenChunk)
+		assert.Equal(t, "length", *lenChunk.Choices[0].FinishReason)
+		assert.Equal(t, int32(40), lenChunk.Usage.TotalTokens)
+
+		cfChunk, err := parseBedrockStreamChunk(
+			[]byte(`{"outputText":"","completionReason":"CONTENT_FILTERED"}`),
+			"amazon.titan-text-express-v1", "titan-express", "id-t", 100,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, cfChunk)
+		assert.Equal(t, "content_filter", *cfChunk.Choices[0].FinishReason)
+
+		_, err = parseBedrockStreamChunk([]byte(`{bad`), "amazon.titan-text-express-v1", "titan-express", "id-t", 100)
+		require.ErrorContains(t, err, "failed to parse Titan stream chunk")
+	})
+
+	t.Run("unsupported streaming model family fails before invoking Bedrock or emitting finish", func(t *testing.T) {
+		var streamInvoked atomic.Bool
+		ep := &Endpoint{
+			region: "us-east-1",
+			client: &mockBedrockClient{
+				streamFunc: func(ctx context.Context, params *bedrockruntime.InvokeModelWithResponseStreamInput) (bedrockEventStream, error) {
+					streamInvoked.Store(true)
+					return &mockEventStream{ch: make(chan types.ResponseStream)}, nil
+				},
+			},
+		}
+
+		for _, model := range []string{"cohere.command-r-v1:0", "mistral.mistral-large-2407-v1:0"} {
+			respCh, errCh := ep.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
+				Model:    model,
+				Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
+			})
+			chunks := 0
+			for range respCh {
+				chunks++
+			}
+			err := <-errCh
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "unsupported streaming model")
+			assert.Zero(t, chunks, "must not emit any chunks for unsupported streaming model %s", model)
+		}
+		assert.False(t, streamInvoked.Load(), "InvokeModelStream must not be called for unsupported streaming models")
 	})
 }
 

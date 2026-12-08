@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -21,6 +26,7 @@ import (
 func TestNewHTTPClients(t *testing.T) {
 	c := NewHTTPClient()
 	assert.Zero(t, c.Timeout, "HTTP client must not use a flat total timeout")
+	assert.NotNil(t, c.CheckRedirect, "HTTP client must enforce cross-origin redirect rejection")
 	tr, ok := c.Transport.(*http.Transport)
 	require.True(t, ok)
 	assert.Equal(t, 256, tr.MaxIdleConns)
@@ -32,9 +38,135 @@ func TestNewHTTPClients(t *testing.T) {
 
 	sc := NewStreamHTTPClient()
 	assert.Zero(t, sc.Timeout, "stream HTTP client must not use a flat total timeout")
+	assert.NotNil(t, sc.CheckRedirect, "stream HTTP client must enforce cross-origin redirect rejection")
 	str, ok := sc.Transport.(*http.Transport)
 	require.True(t, ok)
 	assert.Equal(t, 120*time.Second, str.ResponseHeaderTimeout)
+}
+
+func TestSameOriginAndRejectCrossOriginRedirects(t *testing.T) {
+	mustURL := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		require.NoError(t, err)
+		return u
+	}
+
+	t.Run("SameOrigin normalization and fail-closed checks", func(t *testing.T) {
+		assert.True(t, SameOrigin(mustURL("https://api.example.com/v1"), mustURL("https://API.EXAMPLE.COM:443/v2")))
+		assert.True(t, SameOrigin(mustURL("http://example.com/a"), mustURL("http://example.com:80/b")))
+		assert.True(t, SameOrigin(mustURL("http://[::1]:8080/a"), mustURL("http://[::1]:8080/b")))
+
+		assert.False(t, SameOrigin(nil, mustURL("https://api.example.com")))
+		assert.False(t, SameOrigin(mustURL("https://api.example.com"), nil))
+		assert.False(t, SameOrigin(mustURL("https://api.example.com"), mustURL("http://api.example.com")))
+		assert.False(t, SameOrigin(mustURL("http://api.example.com"), mustURL("https://api.example.com")))
+		assert.False(t, SameOrigin(mustURL("https://api.example.com"), mustURL("https://evil.example.com")))
+		assert.False(t, SameOrigin(mustURL("https://api.example.com"), mustURL("https://api.example.com:8443")))
+		assert.False(t, SameOrigin(mustURL("ftp://api.example.com"), mustURL("ftp://api.example.com")))
+		assert.False(t, SameOrigin(&url.URL{Scheme: "https", Host: ""}, &url.URL{Scheme: "https", Host: ""}))
+		assert.False(t, SameOrigin(&url.URL{Scheme: "https", Host: "api.example.com:99999"}, mustURL("https://api.example.com")))
+	})
+
+	t.Run("RejectCrossOriginRedirects direct validation", func(t *testing.T) {
+		origReq, err := http.NewRequest(http.MethodPost, "https://api.example.com/v1/chat", nil)
+		require.NoError(t, err)
+		sameReq, err := http.NewRequest(http.MethodPost, "https://API.EXAMPLE.COM:443/v2/chat", nil)
+		require.NoError(t, err)
+		crossReq, err := http.NewRequest(http.MethodPost, "https://evil.example.com/steal", nil)
+		require.NoError(t, err)
+
+		require.ErrorIs(t, RejectCrossOriginRedirects(nil, []*http.Request{origReq}), ErrCrossOriginRedirect)
+		require.ErrorIs(t, RejectCrossOriginRedirects(&http.Request{}, []*http.Request{origReq}), ErrCrossOriginRedirect)
+		require.ErrorIs(t, RejectCrossOriginRedirects(sameReq, nil), ErrCrossOriginRedirect)
+		require.ErrorIs(t, RejectCrossOriginRedirects(sameReq, []*http.Request{{}}), ErrCrossOriginRedirect)
+
+		assert.NoError(t, RejectCrossOriginRedirects(sameReq, []*http.Request{origReq}))
+		assert.NoError(t, RejectCrossOriginRedirects(sameReq, []*http.Request{origReq, origReq, origReq, origReq}))
+
+		err = RejectCrossOriginRedirects(sameReq, []*http.Request{origReq, origReq, origReq, origReq, origReq})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "stopped after 5 redirects")
+
+		err = RejectCrossOriginRedirects(crossReq, []*http.Request{origReq})
+		require.ErrorIs(t, err, ErrCrossOriginRedirect)
+	})
+
+	t.Run("HTTP clients reject 307/308 cross-origin redirects without leaking credentials or body", func(t *testing.T) {
+		var evilHits atomic.Int32
+		evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer evilSrv.Close()
+
+		var redirectCode atomic.Int32
+		redirectCode.Store(http.StatusTemporaryRedirect)
+		originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/same-origin" {
+				http.Redirect(w, r, "/final", http.StatusTemporaryRedirect)
+				return
+			}
+			if r.URL.Path == "/final" {
+				assert.Equal(t, "Bearer top-secret", r.Header.Get("Authorization"))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("ok"))
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/loop") {
+				http.Redirect(w, r, "/loop", http.StatusTemporaryRedirect)
+				return
+			}
+			http.Redirect(w, r, evilSrv.URL+"/exfil", int(redirectCode.Load()))
+		}))
+		defer originSrv.Close()
+
+		for _, tc := range []struct {
+			name   string
+			client *http.Client
+			code   int32
+		}{
+			{name: "NewHTTPClient 307", client: NewHTTPClient(), code: http.StatusTemporaryRedirect},
+			{name: "NewHTTPClient 308", client: NewHTTPClient(), code: http.StatusPermanentRedirect},
+			{name: "NewStreamHTTPClient 307", client: NewStreamHTTPClient(), code: http.StatusTemporaryRedirect},
+			{name: "NewStreamHTTPClient 308", client: NewStreamHTTPClient(), code: http.StatusPermanentRedirect},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				redirectCode.Store(tc.code)
+				req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, originSrv.URL+"/chat", strings.NewReader(`{"prompt":"secret"}`))
+				require.NoError(t, err)
+				req.Header.Set("Authorization", "Bearer top-secret")
+				req.Header.Set("api-key", "azure-secret")
+
+				resp, err := tc.client.Do(req)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				require.ErrorIs(t, err, ErrCrossOriginRedirect)
+			})
+		}
+		assert.Zero(t, evilHits.Load(), "cross-origin redirect target must never receive credentials or POST body")
+
+		// Same-origin redirect still succeeds.
+		client := NewHTTPClient()
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, originSrv.URL+"/same-origin", strings.NewReader(`{}`))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer top-secret")
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		DrainAndClose(resp.Body)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+		// Redirect loop stops after 5 redirects.
+		loopReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, originSrv.URL+"/loop", nil)
+		require.NoError(t, err)
+		loopResp, err := client.Do(loopReq)
+		if loopResp != nil {
+			_ = loopResp.Body.Close()
+		}
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "stopped after 5 redirects")
+	})
 }
 
 func TestReadBoundedBody(t *testing.T) {
@@ -220,6 +352,139 @@ func TestCheckHTTPStatus(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("typed HTTPStatusError classification and Retry-After parsing", func(t *testing.T) {
+		// 400 context_length_exceeded must NEVER be misclassified as a rate limit!
+		ctxLenResp := &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{},
+			Body: io.NopCloser(strings.NewReader(
+				`{"error":{"message":"This model's maximum context length is 8192 tokens; your messages exceeded the limit.","type":"invalid_request_error","code":"context_length_exceeded"}}`,
+			)),
+		}
+		err := CheckHTTPStatus(ctxLenResp)
+		require.Error(t, err)
+		var statusErr *HTTPStatusError
+		require.ErrorAs(t, err, &statusErr)
+		assert.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+		assert.Equal(t, "context_length_exceeded", statusErr.Code)
+		assert.Equal(t, "invalid_request_error", statusErr.Type)
+		assert.False(t, statusErr.IsRateLimit())
+		assert.True(t, statusErr.IsClientError())
+		assert.False(t, statusErr.IsRetryable())
+		_, isRL := IsRateLimitError(err)
+		assert.False(t, isRL)
+
+		// 429 with Retry-After: 12 returns typed rate limit + RetryAfter == 12s.
+		rateResp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Retry-After": []string{"12"}},
+			Body: io.NopCloser(strings.NewReader(
+				`{"error":{"message":"Rate limit reached","type":"tokens","code":"rate_limit_exceeded"}}`,
+			)),
+		}
+		err = CheckHTTPStatus(rateResp)
+		require.Error(t, err)
+		require.ErrorAs(t, err, &statusErr)
+		assert.Equal(t, http.StatusTooManyRequests, statusErr.StatusCode)
+		assert.Equal(t, "rate_limit_exceeded", statusErr.Code)
+		assert.Equal(t, "tokens", statusErr.Type)
+		assert.Equal(t, 12*time.Second, statusErr.RetryAfter)
+		assert.True(t, statusErr.IsRateLimit())
+		assert.False(t, statusErr.IsClientError())
+		assert.True(t, statusErr.IsRetryable())
+
+		retryAfter, ok := IsRateLimitError(fmt.Errorf("wrapped: %w", err))
+		assert.True(t, ok)
+		assert.Equal(t, 12*time.Second, retryAfter)
+
+		// Verified throttling codes on non-429 status codes.
+		throttleCases := []struct {
+			name       string
+			statusCode int
+			body       string
+		}{
+			{
+				name:       "Google RESOURCE_EXHAUSTED on 503",
+				statusCode: http.StatusServiceUnavailable,
+				body:       `{"error":{"code":503,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted"}}`,
+			},
+			{
+				name:       "Anthropic overloaded_error on 529",
+				statusCode: 529,
+				body:       `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
+			},
+			{
+				name:       "Bedrock throttling_exception on 500",
+				statusCode: http.StatusInternalServerError,
+				body:       `{"code":"throttling_exception","message":"Too many tokens"}`,
+			},
+			{
+				name:       "Explicit rate_limit_exceeded code",
+				statusCode: http.StatusBadRequest,
+				body:       `{"error":{"code":"rate_limit_exceeded"}}`,
+			},
+		}
+		for _, tc := range throttleCases {
+			t.Run(tc.name, func(t *testing.T) {
+				resp := &http.Response{
+					StatusCode: tc.statusCode,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+				}
+				e := CheckHTTPStatus(resp)
+				var se *HTTPStatusError
+				require.ErrorAs(t, e, &se)
+				assert.True(t, se.IsRateLimit())
+				_, rlOK := IsRateLimitError(e)
+				assert.True(t, rlOK)
+			})
+		}
+
+		// 408 Request Timeout is retryable and not a non-retryable client error.
+		timeoutErr := CheckHTTPStatus(&http.Response{
+			StatusCode: http.StatusRequestTimeout,
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"timed out"}}`)),
+		})
+		require.ErrorAs(t, timeoutErr, &statusErr)
+		assert.False(t, statusErr.IsClientError())
+		assert.True(t, statusErr.IsRetryable())
+		assert.False(t, statusErr.IsRateLimit())
+
+		// Nil receiver and non-HTTPStatusError safety.
+		var nilErr *HTTPStatusError
+		assert.Empty(t, nilErr.Error())
+		assert.False(t, nilErr.IsRateLimit())
+		assert.False(t, nilErr.IsClientError())
+		assert.False(t, nilErr.IsRetryable())
+		_, ok = IsRateLimitError(nil)
+		assert.False(t, ok)
+		_, ok = IsRateLimitError(errors.New("plain error"))
+		assert.False(t, ok)
+	})
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	assert.Equal(t, time.Duration(0), ParseRetryAfter("", now))
+	assert.Equal(t, time.Duration(0), ParseRetryAfter("   ", now))
+	assert.Equal(t, time.Duration(0), ParseRetryAfter("0", now))
+	assert.Equal(t, time.Duration(0), ParseRetryAfter("-10", now))
+	assert.Equal(t, 12*time.Second, ParseRetryAfter("12", now))
+	assert.Equal(t, MaxRetryAfter, ParseRetryAfter("999999999", now))
+	assert.Equal(t, time.Duration(0), ParseRetryAfter("not-a-date", now))
+
+	future := now.Add(45 * time.Second).UTC().Format(http.TimeFormat)
+	assert.Equal(t, 45*time.Second, ParseRetryAfter(future, now))
+
+	past := now.Add(-5 * time.Second).UTC().Format(http.TimeFormat)
+	assert.Equal(t, time.Duration(0), ParseRetryAfter(past, now))
+
+	farFuture := now.Add(48 * time.Hour).UTC().Format(http.TimeFormat)
+	assert.Equal(t, MaxRetryAfter, ParseRetryAfter(farFuture, now))
+
+	// Zero now defaults to time.Now().
+	assert.Equal(t, 5*time.Second, ParseRetryAfter("5", time.Time{}))
 }
 
 func TestStreamOpenAICompatibleSSE(t *testing.T) {
@@ -241,7 +506,7 @@ func TestStreamOpenAICompatibleSSE(t *testing.T) {
 		StreamOpenAICompatibleSSE(context.Background(), nil, respCh, errCh)
 	})
 
-	t.Run("large chunk, control fields, data without space, malformed line, and DONE", func(t *testing.T) {
+	t.Run("large chunk, control fields, data without space, and DONE", func(t *testing.T) {
 		largeContent := strings.Repeat("a", 128*1024) // > default 64KiB bufio.Scanner limit
 		sse := strings.Join([]string{
 			": keep-alive comment",
@@ -250,7 +515,6 @@ func TestStreamOpenAICompatibleSSE(t *testing.T) {
 			"retry: 3000",
 			"data:   ",
 			"",
-			"data: {not valid json}",
 			`data: {"id":"cmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"role":"assistant","content":"` + largeContent + `"}}]}`,
 			`data:{"id":"cmpl-2","object":"chat.completion.chunk","created":2,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"content":"tail"}}]}`,
 			"data: [DONE]",
@@ -275,6 +539,195 @@ func TestStreamOpenAICompatibleSSE(t *testing.T) {
 		assert.Equal(t, "cmpl-2", chunks[1].Id)
 		require.NotNil(t, chunks[1].Choices[0].Delta.Content)
 		assert.Equal(t, "tail", *chunks[1].Choices[0].Delta.Content)
+	})
+
+	t.Run("clean termination via finish_reason without DONE", func(t *testing.T) {
+		sse := strings.Join([]string{
+			`data: {"id":"cmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{"content":"hello"}}]}`,
+			`data: {"id":"cmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-6.2-sol","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		}, "\n") + "\n"
+
+		respCh := make(chan *openai.ChatCompletionStreamResponse, 4)
+		errCh := make(chan error, 1)
+		StreamOpenAICompatibleSSE(context.Background(), io.NopCloser(strings.NewReader(sse)), respCh, errCh)
+		close(respCh)
+		close(errCh)
+
+		assert.Empty(t, errCh)
+		assert.Len(t, respCh, 2)
+	})
+
+	t.Run("OpenRouter mid-stream error with id, choices, and usage aborts immediately", func(t *testing.T) {
+		sse := strings.Join([]string{
+			`data: {"id":"gen-1","object":"chat.completion.chunk","created":1,"model":"anthropic/claude","choices":[{"index":0,"delta":{"content":"partial"}}]}`,
+			`data: {"id":"gen-1","object":"chat.completion.chunk","created":1,"model":"anthropic/claude","choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11},"error":{"code":502,"message":"Provider returned error"}}`,
+			`data: {"id":"gen-1","object":"chat.completion.chunk","created":1,"model":"anthropic/claude","choices":[{"index":0,"delta":{"content":"must-not-emit"}}]}`,
+			`data: [DONE]`,
+		}, "\n") + "\n"
+
+		respCh := make(chan *openai.ChatCompletionStreamResponse, 4)
+		errCh := make(chan error, 1)
+		StreamOpenAICompatibleSSE(context.Background(), io.NopCloser(strings.NewReader(sse)), respCh, errCh)
+		close(respCh)
+		close(errCh)
+
+		err := <-errCh
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Provider returned error")
+		var statusErr *HTTPStatusError
+		require.ErrorAs(t, err, &statusErr)
+		assert.Equal(t, http.StatusBadGateway, statusErr.StatusCode)
+		assert.True(t, statusErr.IsRetryable())
+		// Only the first valid chunk before the error frame should have been emitted.
+		assert.Len(t, respCh, 1)
+	})
+
+	t.Run("malformed JSON emits protocol decode error and aborts stream", func(t *testing.T) {
+		sse := strings.Join([]string{
+			`data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"ok"}}]}`,
+			`data: {not valid json}`,
+			`data: {"id":"cmpl-2","choices":[{"index":0,"delta":{"content":"must-not-emit"}}]}`,
+			`data: [DONE]`,
+		}, "\n") + "\n"
+
+		respCh := make(chan *openai.ChatCompletionStreamResponse, 4)
+		errCh := make(chan error, 1)
+		StreamOpenAICompatibleSSE(context.Background(), io.NopCloser(strings.NewReader(sse)), respCh, errCh)
+		close(respCh)
+		close(errCh)
+
+		err := <-errCh
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "decode error")
+		assert.Len(t, respCh, 1)
+	})
+
+	t.Run("schema-mismatched JSON frame emits decode error and aborts", func(t *testing.T) {
+		sse := "data: {\"id\":12345}\ndata: [DONE]\n"
+		respCh := make(chan *openai.ChatCompletionStreamResponse, 2)
+		errCh := make(chan error, 1)
+		StreamOpenAICompatibleSSE(context.Background(), io.NopCloser(strings.NewReader(sse)), respCh, errCh)
+		close(respCh)
+		close(errCh)
+
+		err := <-errCh
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "decode error")
+		assert.Empty(t, respCh)
+	})
+
+	t.Run("premature EOF after chunks without DONE or finish_reason emits ErrStreamTruncated", func(t *testing.T) {
+		sse := `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n"
+		respCh := make(chan *openai.ChatCompletionStreamResponse, 2)
+		errCh := make(chan error, 1)
+		StreamOpenAICompatibleSSE(context.Background(), io.NopCloser(strings.NewReader(sse)), respCh, errCh)
+		close(respCh)
+		close(errCh)
+
+		err := <-errCh
+		require.ErrorIs(t, err, ErrStreamTruncated)
+		assert.Len(t, respCh, 1)
+	})
+
+	t.Run("empty stream without DONE or finish_reason emits ErrStreamTruncated", func(t *testing.T) {
+		respCh := make(chan *openai.ChatCompletionStreamResponse, 1)
+		errCh := make(chan error, 1)
+		StreamOpenAICompatibleSSE(context.Background(), io.NopCloser(strings.NewReader(": only comment\n\n")), respCh, errCh)
+		close(respCh)
+		close(errCh)
+
+		err := <-errCh
+		require.ErrorIs(t, err, ErrStreamTruncated)
+		assert.Empty(t, respCh)
+	})
+
+	t.Run("idle timeout terminates stalling pipe cleanly with zero goroutine leak", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer func() { _ = pw.Close() }()
+
+		beforeGoroutines := runtime.NumGoroutine()
+		respCh := make(chan *openai.ChatCompletionStreamResponse, 2)
+		errCh := make(chan error, 1)
+
+		start := time.Now()
+		StreamOpenAICompatibleSSEWithIdleTimeout(context.Background(), pr, 50*time.Millisecond, respCh, errCh)
+		elapsed := time.Since(start)
+		close(respCh)
+		close(errCh)
+
+		err := <-errCh
+		require.ErrorIs(t, err, ErrStreamIdleTimeout)
+		assert.Less(t, elapsed, 2*time.Second)
+
+		// Give runtime scheduler a brief turn and confirm no goroutine leaked.
+		runtime.Gosched()
+		assert.LessOrEqual(t, runtime.NumGoroutine(), beforeGoroutines+1)
+	})
+
+	t.Run("idle timeout after partial chunk terminates cleanly", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer func() { _ = pw.Close() }()
+
+		go func() {
+			_, _ = pw.Write([]byte(`data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"first"}}]}` + "\n\n"))
+			// Stall indefinitely without writing further bytes or closing pw.
+		}()
+
+		respCh := make(chan *openai.ChatCompletionStreamResponse, 4)
+		errCh := make(chan error, 1)
+
+		StreamOpenAICompatibleSSEWithIdleTimeout(context.Background(), pr, 50*time.Millisecond, respCh, errCh)
+		close(respCh)
+		close(errCh)
+
+		assert.Len(t, respCh, 1)
+		err := <-errCh
+		require.ErrorIs(t, err, ErrStreamIdleTimeout)
+	})
+
+	t.Run("actively trickling stream outlives idle timeout and completes cleanly", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		go func() {
+			defer func() { _ = pw.Close() }()
+			for i := range 5 {
+				time.Sleep(20 * time.Millisecond)
+				_, err := fmt.Fprintf(pw, "data: {\"id\":\"cmpl-%d\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n\n", i)
+				if err != nil {
+					return
+				}
+			}
+			_, _ = pw.Write([]byte("data: [DONE]\n\n"))
+		}()
+
+		respCh := make(chan *openai.ChatCompletionStreamResponse, 8)
+		errCh := make(chan error, 1)
+
+		// Total duration ~100ms > 60ms idle timeout, but each chunk arrives within 20ms.
+		StreamOpenAICompatibleSSEWithIdleTimeout(context.Background(), pr, 60*time.Millisecond, respCh, errCh)
+		close(respCh)
+		close(errCh)
+
+		assert.Empty(t, errCh)
+		assert.Len(t, respCh, 5)
+	})
+
+	t.Run("context cancel unblocks stalling pipe cleanly", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer func() { _ = pw.Close() }()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			cancel()
+		}()
+
+		respCh := make(chan *openai.ChatCompletionStreamResponse, 1)
+		errCh := make(chan error, 1)
+		StreamOpenAICompatibleSSEWithIdleTimeout(ctx, pr, 5*time.Second, respCh, errCh)
+		close(respCh)
+		close(errCh)
+
+		assert.Empty(t, errCh)
 	})
 
 	t.Run("inline error event", func(t *testing.T) {
