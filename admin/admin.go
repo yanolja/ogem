@@ -3,8 +3,12 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"html/template"
+	"math"
 	"net/http"
+	"runtime"
+	"sync"
 	"time"
 
 	"github.com/yanolja/ogem/auth"
@@ -14,23 +18,50 @@ const maxAdminRequestBodyBytes = 64 << 10 // 64 KiB
 
 var parsedDashboardTemplate = template.Must(template.New("dashboard").Parse(dashboardTemplate))
 
+// StatsSnapshot is a point-in-time value snapshot of proxy runtime statistics.
+type StatsSnapshot struct {
+	TotalRequests  int64   `json:"total_requests"`
+	ActiveRequests int64   `json:"active_requests"`
+	TotalTokens    int64   `json:"total_tokens"`
+	TotalCostUSD   float64 `json:"total_cost_usd"`
+	EndpointCount  int     `json:"endpoint_count"`
+}
+
+// StatsProvider supplies live runtime metrics to AdminServer.
+type StatsProvider interface {
+	Stats() StatsSnapshot
+}
+
+// Reloader triggers a live configuration reload when POST /admin/api/reload is called.
+type Reloader interface {
+	Reload(ctx context.Context) error
+}
+
 type AdminServer struct {
 	virtualKeyManager auth.Manager
 	guard             auth.Guard
+	startTime         time.Time
+
+	mu            sync.RWMutex
+	statsProvider StatsProvider
+	reloader      Reloader
 }
 
 type DashboardData struct {
-	TotalRequests int64
-	TotalCost     float64
-	ActiveKeys    int
-	SystemStatus  SystemStatus
+	TotalRequests  int64        `json:"total_requests"`
+	ActiveRequests int64        `json:"active_requests"`
+	TotalTokens    int64        `json:"total_tokens"`
+	TotalCost      float64      `json:"total_cost"`
+	ActiveKeys     int          `json:"active_keys"`
+	EndpointCount  int          `json:"endpoint_count"`
+	SystemStatus   SystemStatus `json:"system_status"`
 }
 
 type SystemStatus struct {
-	Uptime     time.Duration
-	Memory     string
-	Goroutines int
-	Version    string
+	Uptime     string `json:"uptime"`
+	Memory     string `json:"memory"`
+	Goroutines int    `json:"goroutines"`
+	Version    string `json:"version"`
 }
 
 // NewAdminServer constructs an AdminServer protected by guard.
@@ -42,7 +73,28 @@ func NewAdminServer(vkm auth.Manager, guard auth.Guard) *AdminServer {
 	return &AdminServer{
 		virtualKeyManager: vkm,
 		guard:             guard,
+		startTime:         time.Now(),
 	}
+}
+
+// SetStatsProvider attaches an optional live StatsProvider to AdminServer.
+func (a *AdminServer) SetStatsProvider(p StatsProvider) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.statsProvider = p
+	a.mu.Unlock()
+}
+
+// SetReloader attaches an optional live Reloader hook for POST /admin/api/reload.
+func (a *AdminServer) SetReloader(r Reloader) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.reloader = r
+	a.mu.Unlock()
 }
 
 func (a *AdminServer) RegisterRoutes(mux *http.ServeMux) {
@@ -52,6 +104,18 @@ func (a *AdminServer) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/api/keys", auth.Protect(a.guard, a.handleAPIKeys))
 	mux.HandleFunc("/admin/api/keys/create", auth.Protect(a.guard, a.handleCreateKey))
 	mux.HandleFunc("/admin/api/keys/delete", auth.Protect(a.guard, a.handleDeleteKey))
+	mux.HandleFunc("/admin/api/reload", auth.Protect(a.guard, a.handleReload))
+}
+
+func writeAdminJSONError(w http.ResponseWriter, status int, message, errType string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"error": map[string]string{
+			"message": message,
+			"type":    errType,
+		},
+	})
 }
 
 func (a *AdminServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +131,7 @@ func (a *AdminServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, err := a.getDashboardData()
+	data, err := a.getDashboardData(r.Context())
 	if err != nil {
 		http.Error(w, "Failed to load dashboard data", http.StatusInternalServerError)
 		return
@@ -88,7 +152,7 @@ func (a *AdminServer) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, err := a.getDashboardData()
+	data, err := a.getDashboardData(r.Context())
 	if err != nil {
 		http.Error(w, "Failed to load stats", http.StatusInternalServerError)
 		return
@@ -108,6 +172,10 @@ func (a *AdminServer) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if a.virtualKeyManager == nil {
+		writeAdminJSONError(w, http.StatusServiceUnavailable, "virtual key manager not configured", "server_error")
+		return
+	}
 
 	keys, err := a.virtualKeyManager.ListKeys(r.Context())
 	if err != nil {
@@ -116,13 +184,13 @@ func (a *AdminServer) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type KeyInfo struct {
-		ID          string     `json:"id"`
-		VirtualKey  string     `json:"virtual_key"`
-		Budget      *float64   `json:"budget"`
-		Used        float64    `json:"used"`
-		Permissions []string   `json:"permissions"`
-		CreatedAt   time.Time  `json:"created_at"`
-		LastUsed    *time.Time `json:"last_used"`
+		ID         string     `json:"id"`
+		VirtualKey string     `json:"virtual_key"`
+		Budget     *float64   `json:"budget"`
+		Used       float64    `json:"used"`
+		Models     []string   `json:"models,omitempty"`
+		CreatedAt  time.Time  `json:"created_at"`
+		LastUsed   *time.Time `json:"last_used"`
 	}
 
 	keyInfos := make([]KeyInfo, 0, len(keys))
@@ -134,13 +202,13 @@ func (a *AdminServer) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 			lastUsed = key.UsageStats.LastUsed
 		}
 		keyInfos = append(keyInfos, KeyInfo{
-			ID:          key.ID,
-			VirtualKey:  auth.MaskKey(key.Key),
-			Budget:      key.Budget,
-			Used:        used,
-			Permissions: key.Models,
-			CreatedAt:   key.CreatedAt,
-			LastUsed:    lastUsed,
+			ID:         key.ID,
+			VirtualKey: auth.MaskKey(key.Key),
+			Budget:     key.Budget,
+			Used:       used,
+			Models:     key.Models,
+			CreatedAt:  key.CreatedAt,
+			LastUsed:   lastUsed,
 		})
 	}
 
@@ -158,10 +226,17 @@ func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if a.virtualKeyManager == nil {
+		writeAdminJSONError(w, http.StatusServiceUnavailable, "virtual key manager not configured", "server_error")
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxAdminRequestBodyBytes)
 	var req struct {
+		Name        string   `json:"name"`
+		Description string   `json:"description"`
 		Budget      *float64 `json:"budget"`
+		Models      []string `json:"models"`
 		Permissions []string `json:"permissions"`
 	}
 
@@ -170,19 +245,31 @@ func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Budget != nil && *req.Budget < 0 {
+	if req.Budget != nil && (math.IsNaN(*req.Budget) || math.IsInf(*req.Budget, 0) || *req.Budget < 0) {
 		http.Error(w, "Budget must be non-negative", http.StatusBadRequest)
 		return
 	}
 
-	if req.Permissions == nil {
-		req.Permissions = []string{"chat", "embeddings", "images", "audio", "moderations"}
+	name := req.Name
+	if name == "" {
+		name = "API Key"
+	}
+	description := req.Description
+	if description == "" {
+		description = "Generated via admin UI"
+	}
+
+	// Only populate model restrictions when the caller explicitly passes them;
+	// never copy capability/permission names into Models (nil allows all models).
+	var allowedModels []string
+	if len(req.Models) > 0 {
+		allowedModels = append([]string(nil), req.Models...)
 	}
 
 	keyReq := &auth.KeyRequest{
-		Name:        "API Key",
-		Description: "Generated via admin UI",
-		Models:      req.Permissions,
+		Name:        name,
+		Description: description,
+		Models:      allowedModels,
 		Budget:      req.Budget,
 	}
 
@@ -197,7 +284,7 @@ func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		"id":          virtualKey.ID,
 		"virtual_key": virtualKey.Key,
 		"budget":      virtualKey.Budget,
-		"permissions": virtualKey.Models,
+		"models":      virtualKey.Models,
 		"created_at":  virtualKey.CreatedAt,
 	}); err != nil {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -210,6 +297,10 @@ func (a *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodDelete {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if a.virtualKeyManager == nil {
+		writeAdminJSONError(w, http.StatusServiceUnavailable, "virtual key manager not configured", "server_error")
 		return
 	}
 
@@ -230,32 +321,106 @@ func (a *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *AdminServer) getDashboardData() (*DashboardData, error) {
-	keys, err := a.virtualKeyManager.ListKeys(context.Background())
-	if err != nil {
-		return nil, err
+func (a *AdminServer) handleReload(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(a.guard, w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeAdminJSONError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error")
+		return
 	}
 
-	totalCost := 0.0
-	activeKeys := 0
+	a.mu.RLock()
+	reloader := a.reloader
+	a.mu.RUnlock()
 
-	for _, key := range keys {
-		if key.UsageStats != nil {
-			totalCost += key.UsageStats.TotalCost
+	if reloader == nil {
+		writeAdminJSONError(w, http.StatusNotImplemented, "config reload not configured", "server_error")
+		return
+	}
+
+	if err := reloader.Reload(r.Context()); err != nil {
+		writeAdminJSONError(w, http.StatusInternalServerError, "config reload failed", "server_error")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":    "reloaded",
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+	}
+}
+
+func (a *AdminServer) getDashboardData(ctx context.Context) (*DashboardData, error) {
+	var (
+		keyRequests int64
+		keyTokens   int64
+		keyCost     float64
+		activeKeys  int
+	)
+
+	if a.virtualKeyManager != nil {
+		keys, err := a.virtualKeyManager.ListKeys(ctx)
+		if err != nil {
+			return nil, err
 		}
-		if key.IsActive {
-			activeKeys++
+
+		for _, key := range keys {
+			if key.UsageStats != nil {
+				keyRequests += key.UsageStats.TotalRequests
+				keyTokens += key.UsageStats.TotalTokens
+				keyCost += key.UsageStats.TotalCost
+			}
+			if key.IsActive {
+				activeKeys++
+			}
+		}
+	}
+
+	a.mu.RLock()
+	sp := a.statsProvider
+	a.mu.RUnlock()
+
+	totalRequests := keyRequests
+	activeRequests := int64(0)
+	totalTokens := keyTokens
+	totalCost := keyCost
+	endpointCount := 0
+
+	if sp != nil {
+		snap := sp.Stats()
+		totalRequests = snap.TotalRequests
+		activeRequests = snap.ActiveRequests
+		totalTokens = snap.TotalTokens
+		totalCost = snap.TotalCostUSD
+		endpointCount = snap.EndpointCount
+	}
+
+	var memStats runtime.MemStats
+	runtime.ReadMemStats(&memStats)
+	memoryUsage := fmt.Sprintf("%.1f MB", float64(memStats.Alloc)/(1024*1024))
+
+	var uptime time.Duration
+	if !a.startTime.IsZero() {
+		uptime = time.Since(a.startTime).Round(time.Second)
+		if uptime < 0 {
+			uptime = 0
 		}
 	}
 
 	return &DashboardData{
-		TotalRequests: int64(len(keys) * 100), // Mock calculation
-		TotalCost:     totalCost,
-		ActiveKeys:    activeKeys,
+		TotalRequests:  totalRequests,
+		ActiveRequests: activeRequests,
+		TotalTokens:    totalTokens,
+		TotalCost:      totalCost,
+		ActiveKeys:     activeKeys,
+		EndpointCount:  endpointCount,
 		SystemStatus: SystemStatus{
-			Uptime:     time.Since(time.Now().Add(-4 * time.Hour)), // Mock uptime
-			Memory:     "245 MB",
-			Goroutines: 23,
+			Uptime:     uptime.String(),
+			Memory:     memoryUsage,
+			Goroutines: runtime.NumGoroutine(),
 			Version:    "v1.0.0",
 		},
 	}, nil
@@ -334,11 +499,12 @@ const dashboardTemplate = `<!DOCTYPE html>
 
         <div class="panel">
             <h2>Virtual Keys Management</h2>
-            <p style="color: #9ca3af;">Use the API endpoints to manage virtual keys:</p>
+            <p style="color: #9ca3af;">Use the API endpoints to manage virtual keys and runtime config:</p>
             <ul style="margin: 10px 0; color: #d1d5db;">
                 <li>GET /admin/api/keys - List all keys</li>
                 <li>POST /admin/api/keys/create - Create new key</li>
                 <li>DELETE /admin/api/keys/delete?key=... - Delete key</li>
+                <li>POST /admin/api/reload - Hot-reload configuration</li>
             </ul>
         </div>
     </div>

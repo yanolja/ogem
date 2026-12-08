@@ -107,7 +107,7 @@ func TestRouter_RouteRequest_NoEndpoints(t *testing.T) {
 
 	ctx := context.Background()
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -147,7 +147,7 @@ func TestRouter_RouteByLatency(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	request := &openai.ChatCompletionRequest{Model: "gpt-3.5-turbo"}
+	request := &openai.ChatCompletionRequest{Model: "gpt-5.4-mini"}
 
 	result, err := router.RouteRequest(ctx, endpoints, request)
 	assert.NoError(t, err)
@@ -176,7 +176,7 @@ func TestRouter_RouteByCost(t *testing.T) {
 
 	ctx := context.Background()
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -216,7 +216,7 @@ func TestRouter_RouteRoundRobin(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	request := &openai.ChatCompletionRequest{Model: "gpt-3.5-turbo"}
+	request := &openai.ChatCompletionRequest{Model: "gpt-5.4-mini"}
 
 	selectedEndpoints := make(map[string]int)
 
@@ -265,7 +265,7 @@ func TestRouter_RouteWeightedRoundRobin(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	request := &openai.ChatCompletionRequest{Model: "gpt-3.5-turbo"}
+	request := &openai.ChatCompletionRequest{Model: "gpt-5.4-mini"}
 
 	selectedEndpoints := make(map[string]int)
 
@@ -313,7 +313,7 @@ func TestRouter_RouteLeastConnections(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	request := &openai.ChatCompletionRequest{Model: "gpt-3.5-turbo"}
+	request := &openai.ChatCompletionRequest{Model: "gpt-5.4-mini"}
 
 	result, err := router.RouteRequest(ctx, endpoints, request)
 	assert.NoError(t, err)
@@ -340,7 +340,7 @@ func TestRouter_RouteRandomWeighted(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	request := &openai.ChatCompletionRequest{Model: "gpt-3.5-turbo"}
+	request := &openai.ChatCompletionRequest{Model: "gpt-5.4-mini"}
 
 	// Should not error even with random selection
 	result, err := router.RouteRequest(ctx, endpoints, request)
@@ -387,7 +387,7 @@ func TestRouter_RoutePerformanceBased(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	request := &openai.ChatCompletionRequest{Model: "gpt-3.5-turbo"}
+	request := &openai.ChatCompletionRequest{Model: "gpt-5.4-mini"}
 
 	result, err := router.RouteRequest(ctx, endpoints, request)
 	assert.NoError(t, err)
@@ -408,7 +408,7 @@ func TestRouter_FallbackStrategy(t *testing.T) {
 	endpoints := []*EndpointStatus{}
 
 	ctx := context.Background()
-	request := &openai.ChatCompletionRequest{Model: "gpt-3.5-turbo"}
+	request := &openai.ChatCompletionRequest{Model: "gpt-5.4-mini"}
 
 	result, err := router.RouteRequest(ctx, endpoints, request)
 	assert.Error(t, err)
@@ -624,7 +624,7 @@ func TestRouter_EstimateRequestCost(t *testing.T) {
 	}
 
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -642,7 +642,7 @@ func TestRouter_EstimateRequestCost(t *testing.T) {
 
 	// Test with multipart content
 	multipartRequest := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -699,7 +699,7 @@ func TestRouteStrategies_EdgeCases(t *testing.T) {
 			var result *EndpointStatus
 			var err error
 
-			request := &openai.ChatCompletionRequest{Model: "gpt-3.5-turbo"}
+			request := &openai.ChatCompletionRequest{Model: "gpt-5.4-mini"}
 
 			switch strategy {
 			case StrategyLatency:
@@ -827,8 +827,8 @@ func TestAdaptiveState_Structure(t *testing.T) {
 func TestEndpointStatus_Structure(t *testing.T) {
 	endpoint := &mockEndpoint{provider: "openai", region: "us-east-1"}
 	modelStatus := &ogem.SupportedModel{
-		Name:    "gpt-3.5-turbo",
-		RateKey: "gpt-3.5-turbo",
+		Name:    "gpt-5.4-mini",
+		RateKey: "gpt-5.4-mini",
 	}
 
 	status := &EndpointStatus{
@@ -851,4 +851,160 @@ func stringPtr(s string) *string {
 
 func int32Ptr(i int32) *int32 {
 	return &i
+}
+
+func TestRouter_ThroughputRPM(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(nil, nil, logger)
+
+	endpoint := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "openai", region: "us-east-1"},
+	}
+
+	router.RecordRequestResult(endpoint, 50*time.Millisecond, 0.001, true, "")
+	time.Sleep(5 * time.Millisecond)
+	router.RecordRequestResult(endpoint, 60*time.Millisecond, 0.001, true, "")
+	time.Sleep(5 * time.Millisecond)
+	router.RecordRequestResult(endpoint, 70*time.Millisecond, 0.001, true, "")
+
+	metrics := router.GetEndpointMetrics(endpoint)
+	assert.NotNil(t, metrics)
+	assert.Equal(t, int64(3), metrics.TotalRequests)
+	assert.Greater(t, metrics.ThroughputRPM, 0.0, "ThroughputRPM must be computed before updating lastUpdated")
+}
+
+func TestRouter_ActiveConnectionsNonLeak(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(&RoutingConfig{Strategy: StrategyLatency}, nil, logger)
+
+	ep := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "anthropic", region: "us-west-2"},
+		Latency:  40 * time.Millisecond,
+	}
+	req := &openai.ChatCompletionRequest{Model: "claude-sonnet-5-5"}
+
+	// Route -> RecordRequestResult returns ActiveConnections to 0
+	selected, err := router.RouteRequest(context.Background(), []*EndpointStatus{ep}, req)
+	assert.NoError(t, err)
+	assert.Equal(t, ep, selected)
+	assert.Equal(t, int64(1), router.GetEndpointMetrics(ep).ActiveConnections)
+
+	router.RecordRequestResult(selected, 45*time.Millisecond, 0.002, true, "")
+	assert.Equal(t, int64(0), router.GetEndpointMetrics(ep).ActiveConnections)
+
+	// Route -> ReleaseConnection returns ActiveConnections to 0 without recording a request
+	selected, err = router.RouteRequest(context.Background(), []*EndpointStatus{ep}, req)
+	assert.NoError(t, err)
+	assert.Equal(t, ep, selected)
+	assert.Equal(t, int64(1), router.GetEndpointMetrics(ep).ActiveConnections)
+
+	router.ReleaseConnection("anthropic", "us-west-2")
+	assert.Equal(t, int64(0), router.GetEndpointMetrics(ep).ActiveConnections)
+
+	// Extra ReleaseConnection and RecordRequestResult must never go negative
+	router.ReleaseConnection("anthropic", "us-west-2")
+	router.ReleaseConnection("unknown", "region")
+	assert.Equal(t, int64(0), router.GetEndpointMetrics(ep).ActiveConnections)
+
+	router.RecordRequestResult(ep, 30*time.Millisecond, 0.001, true, "")
+	assert.Equal(t, int64(0), router.GetEndpointMetrics(ep).ActiveConnections)
+
+	// Canceled context must fail fast without incrementing ActiveConnections
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = router.RouteRequest(canceledCtx, []*EndpointStatus{ep}, req)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int64(0), router.GetEndpointMetrics(ep).ActiveConnections)
+}
+
+func TestRouter_RouteByLatencyDoesNotMutateCallerSlice(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(&RoutingConfig{Strategy: StrategyLatency}, nil, logger)
+
+	epSlow := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "google", region: "europe-west4"},
+		Latency:  300 * time.Millisecond,
+	}
+	epFast := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "openai", region: "us-east-1"},
+		Latency:  50 * time.Millisecond,
+	}
+	epMid := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "anthropic", region: "us-west-2"},
+		Latency:  150 * time.Millisecond,
+	}
+
+	endpoints := []*EndpointStatus{epSlow, epFast, epMid}
+	originalOrder := []*EndpointStatus{epSlow, epFast, epMid}
+
+	selected, err := router.routeByLatency(endpoints)
+	assert.NoError(t, err)
+	assert.Equal(t, epFast, selected)
+	assert.Equal(t, originalOrder, endpoints, "routeByLatency must not mutate caller's endpoints slice")
+
+	// Also verify via RouteRequest when all circuits are open (uses original list directly)
+	for _, ep := range endpoints {
+		router.endpointMetrics[router.getEndpointKey(ep)] = &EndpointMetrics{
+			CircuitState:    CircuitOpen,
+			LastFailureTime: time.Now(),
+		}
+	}
+	selected, err = router.RouteRequest(context.Background(), endpoints, &openai.ChatCompletionRequest{Model: "gemini-4-carbon"})
+	assert.NoError(t, err)
+	assert.Equal(t, epFast, selected)
+	assert.Equal(t, originalOrder, endpoints, "RouteRequest must not mutate caller's endpoints slice")
+}
+
+func TestRouter_LatencyPercentilesAndAdaptiveHedgeDelay(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(nil, nil, logger)
+
+	ep := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "google", region: "us-central1"},
+	}
+
+	// Empty / unknown endpoint returns 0 percentiles and fallback delay
+	var nilMetrics *EndpointMetrics
+	assert.Equal(t, time.Duration(0), nilMetrics.P50Latency())
+	assert.Equal(t, time.Duration(0), nilMetrics.P95Latency())
+
+	fallback := 150 * time.Millisecond
+	assert.Equal(t, fallback, router.AdaptiveHedgeDelay("google", "us-central1", fallback))
+
+	// Fewer than 10 samples: percentiles work, AdaptiveHedgeDelay still uses fallback
+	for i := 1; i <= 9; i++ {
+		router.RecordRequestResult(ep, time.Duration(i*10)*time.Millisecond, 0.001, true, "")
+	}
+	metrics := router.GetEndpointMetrics(ep)
+	assert.NotNil(t, metrics)
+	assert.Equal(t, 50*time.Millisecond, metrics.P50Latency())
+	assert.Equal(t, 90*time.Millisecond, metrics.P95Latency())
+	assert.Equal(t, fallback, router.AdaptiveHedgeDelay("google", "us-central1", fallback))
+
+	// 10th sample reaches threshold: AdaptiveHedgeDelay now returns rolling p95
+	router.RecordRequestResult(ep, 200*time.Millisecond, 0.001, true, "")
+	metrics = router.GetEndpointMetrics(ep)
+	assert.Equal(t, 50*time.Millisecond, metrics.P50Latency())
+	assert.Equal(t, 200*time.Millisecond, metrics.P95Latency())
+	assert.Equal(t, 200*time.Millisecond, router.AdaptiveHedgeDelay("google", "us-central1", fallback))
+
+	// Ring buffer wrap-around (> 64 samples): overwrite entire window with 30ms samples
+	for i := 0; i < latencyRingSize; i++ {
+		router.RecordRequestResult(ep, 30*time.Millisecond, 0.001, true, "")
+	}
+	metrics = router.GetEndpointMetrics(ep)
+	assert.Equal(t, latencyRingSize, metrics.latencyCount)
+	assert.Equal(t, 30*time.Millisecond, metrics.P50Latency())
+	assert.Equal(t, 30*time.Millisecond, metrics.P95Latency())
+	assert.Equal(t, 30*time.Millisecond, router.AdaptiveHedgeDelay("google", "us-central1", fallback))
+
+	// Upper & lower clamping on AdaptiveHedgeDelay
+	epFast := &EndpointStatus{Endpoint: &mockEndpoint{provider: "openai", region: "fast"}}
+	epSlow := &EndpointStatus{Endpoint: &mockEndpoint{provider: "openai", region: "slow"}}
+	for i := 0; i < 12; i++ {
+		router.RecordRequestResult(epFast, 1*time.Millisecond, 0.001, true, "")
+		router.RecordRequestResult(epSlow, 30*time.Second, 0.001, true, "")
+	}
+	assert.Equal(t, minAdaptiveHedgeDelay, router.AdaptiveHedgeDelay("openai", "fast", fallback))
+	assert.Equal(t, maxAdaptiveHedgeDelay, router.AdaptiveHedgeDelay("openai", "slow", fallback))
 }
