@@ -1,8 +1,12 @@
 package cache
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +16,37 @@ import (
 
 	"github.com/yanolja/ogem/openai"
 )
+
+// testEmbedder is a deterministic in-memory Embedder used exclusively in unit tests.
+type testEmbedder struct {
+	vectors map[string][]float32
+	err     error
+}
+
+func (e *testEmbedder) Embed(_ context.Context, _ string, text string) ([]float32, error) {
+	if e.err != nil {
+		return nil, e.err
+	}
+	if vec, ok := e.vectors[text]; ok {
+		return vec, nil
+	}
+	// Deterministic fallback vector for arbitrary test inputs.
+	vec := make([]float32, 8)
+	for i, r := range text {
+		vec[i%len(vec)] += float32((int(r)%13)+1) / 13.0
+	}
+	var norm float64
+	for _, v := range vec {
+		norm += float64(v * v)
+	}
+	norm = math.Sqrt(norm)
+	if norm > 0 {
+		for i := range vec {
+			vec[i] = float32(float64(vec[i]) / norm)
+		}
+	}
+	return vec, nil
+}
 
 func TestCacheManager_LookupExact(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
@@ -172,6 +207,14 @@ func TestCacheManager_LookupSemantic(t *testing.T) {
 	require.NoError(t, err)
 	defer manager.Stop()
 
+	manager.SetEmbedder(&testEmbedder{
+		vectors: map[string][]float32{
+			"What is artificial intelligence?": {0.9, 0.43589, 0.0},
+			"What is AI?":                      {0.92, 0.39192, 0.0}, // cosine similarity > 0.99
+			"Unrelated cooking recipe":         {0.0, 0.0, 1.0},      // orthogonal -> 0.0
+		},
+	})
+
 	ctx := context.Background()
 	tenantID := "test-tenant"
 
@@ -217,13 +260,32 @@ func TestCacheManager_LookupSemantic(t *testing.T) {
 	}, response, tenantID)
 	require.NoError(t, err)
 
-	// Test semantic lookup with similar content
+	// Test semantic lookup with similar content -> deterministic semantic hit!
 	result, err = manager.lookupSemantic(ctx, cacheReq2, tenantID)
 	assert.NoError(t, err)
-	assert.NotNil(t, result)
+	require.NotNil(t, result)
+	assert.True(t, result.Found)
 	assert.Equal(t, StrategySemantic, result.Strategy)
-	// Note: With simulated embeddings, we can't guarantee a match above threshold
-	// This tests the semantic lookup flow rather than exact similarity matching
+	assert.GreaterOrEqual(t, result.Similarity, 0.8)
+	require.NotNil(t, result.Entry)
+	require.NotNil(t, result.Entry.Response)
+	assert.Equal(t, "semantic-response", result.Entry.Response.Id)
+
+	// Test semantic lookup with dissimilar content -> miss
+	unrelatedReq := &CacheRequest{
+		Model: "gpt-6.2-sol",
+		Messages: []openai.Message{
+			{
+				Role: "user",
+				Content: &openai.MessageContent{
+					String: stringPtr("Unrelated cooking recipe"),
+				},
+			},
+		},
+	}
+	result, err = manager.lookupSemantic(ctx, unrelatedReq, tenantID)
+	assert.NoError(t, err)
+	assert.False(t, result.Found)
 
 	// Test with different model - should not find
 	differentModelReq := &CacheRequest{
@@ -246,6 +308,67 @@ func TestCacheManager_LookupSemantic(t *testing.T) {
 	result, err = manager.lookupSemantic(ctx, cacheReq2, "different-tenant")
 	assert.NoError(t, err)
 	assert.False(t, result.Found)
+}
+
+func TestCacheManager_LookupSemantic_NoEmbedderFallsBackToExact(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	config := &CacheConfig{
+		Enabled:    true,
+		Strategy:   StrategySemantic,
+		Backend:    BackendMemory,
+		DefaultTTL: time.Hour,
+		MaxEntries: 100,
+		SemanticConfig: &SemanticConfig{
+			SimilarityThreshold: 0.9,
+			EmbeddingModel:      "text-embedding-3-small",
+		},
+	}
+
+	manager, err := NewCacheManager(config, nil, logger)
+	require.NoError(t, err)
+	defer manager.Stop()
+
+	ctx := context.Background()
+	tenantID := "test-tenant"
+
+	req := &openai.ChatCompletionRequest{
+		Model: "gpt-6.2-sol",
+		Messages: []openai.Message{
+			{
+				Role: "user",
+				Content: &openai.MessageContent{
+					String: stringPtr("Exact fallback prompt"),
+				},
+			},
+		},
+	}
+	resp := &openai.ChatCompletionResponse{Id: "exact-fallback-resp"}
+	require.NoError(t, manager.Store(ctx, req, resp, tenantID))
+
+	// Without an embedder, Lookup cleanly falls back to StrategyExact and finds exact hits.
+	result, err := manager.Lookup(ctx, req, tenantID)
+	require.NoError(t, err)
+	assert.True(t, result.Found)
+	assert.Equal(t, StrategyExact, result.Strategy)
+	require.NotNil(t, result.Entry)
+	assert.Equal(t, "exact-fallback-resp", result.Entry.Response.Id)
+
+	// Non-exact prompts do NOT falsely match via simulated embeddings.
+	differentReq := &openai.ChatCompletionRequest{
+		Model: "gpt-6.2-sol",
+		Messages: []openai.Message{
+			{
+				Role: "user",
+				Content: &openai.MessageContent{
+					String: stringPtr("Different prompt"),
+				},
+			},
+		},
+	}
+	result, err = manager.Lookup(ctx, differentReq, tenantID)
+	require.NoError(t, err)
+	assert.False(t, result.Found)
+	assert.Equal(t, StrategyExact, result.Strategy)
 }
 
 func TestCacheManager_LookupSemantic_EmbeddingError(t *testing.T) {
@@ -513,7 +636,6 @@ func TestCacheManager_GenerateEmbedding(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Test with valid request
 	cacheReq := &CacheRequest{
 		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
@@ -526,12 +648,43 @@ func TestCacheManager_GenerateEmbedding(t *testing.T) {
 		},
 	}
 
+	// Without embedder configured, generateEmbedding fails explicitly.
 	embedding, err := manager.generateEmbedding(ctx, cacheReq)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "semantic cache embedder not configured")
+	assert.Nil(t, embedding)
+
+	// Configure deterministic test embedder.
+	manager.SetEmbedder(&testEmbedder{
+		vectors: map[string][]float32{
+			"Hello, world!": {0.6, 0.8, 0.0},
+		},
+	})
+
+	embedding, err = manager.generateEmbedding(ctx, cacheReq)
 	assert.NoError(t, err)
-	assert.NotNil(t, embedding)
-	assert.Equal(t, 384, len(embedding)) // Standard embedding dimension
+	assert.Equal(t, []float32{0.6, 0.8, 0.0}, embedding)
+
+	// Embedder returning error propagates cleanly.
+	manager.SetEmbedder(&testEmbedder{err: errors.New("upstream unavailable")})
+	embedding, err = manager.generateEmbedding(ctx, cacheReq)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "upstream unavailable")
+	assert.Nil(t, embedding)
+
+	// Embedder returning empty slice is rejected.
+	manager.SetEmbedder(&testEmbedder{
+		vectors: map[string][]float32{
+			"Hello, world!": {},
+		},
+	})
+	embedding, err = manager.generateEmbedding(ctx, cacheReq)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty embedding")
+	assert.Nil(t, embedding)
 
 	// Test with empty content
+	manager.SetEmbedder(&testEmbedder{})
 	emptyReq := &CacheRequest{
 		Model:    "gemini-3.8-flash",
 		Messages: []openai.Message{},
@@ -548,37 +701,11 @@ func TestCacheManager_GenerateEmbedding(t *testing.T) {
 	assert.Nil(t, embedding)
 }
 
-func TestCacheManager_GenerateSimulatedEmbedding(t *testing.T) {
-	logger := zaptest.NewLogger(t).Sugar()
-	manager := createTestCacheManager(t, logger)
-	defer manager.Stop()
-
-	// Test deterministic embeddings
-	text1 := "Hello, world!"
-	text2 := "Hello, world!"
-	text3 := "Different text"
-
-	embedding1 := manager.generateSimulatedEmbedding(text1)
-	embedding2 := manager.generateSimulatedEmbedding(text2)
-	embedding3 := manager.generateSimulatedEmbedding(text3)
-
-	assert.Equal(t, 384, len(embedding1))
-	assert.Equal(t, 384, len(embedding2))
-	assert.Equal(t, 384, len(embedding3))
-
-	// Same text should produce same embedding
-	assert.Equal(t, embedding1, embedding2)
-
-	// Different text should produce different embedding
-	assert.NotEqual(t, embedding1, embedding3)
-
-	// Test normalization (embedding should be unit vector)
-	norm := float64(0)
-	for _, val := range embedding1 {
-		norm += float64(val * val)
-	}
-	norm = math.Sqrt(norm)
-	assert.InDelta(t, 1.0, norm, 0.001) // Should be approximately 1
+func TestCacheManager_SetEmbedder_NilReceiverSafe(t *testing.T) {
+	var nilMgr *CacheManager
+	assert.NotPanics(t, func() {
+		nilMgr.SetEmbedder(&testEmbedder{})
+	})
 }
 
 func TestCacheManager_CalculateCosineSimilarity(t *testing.T) {
@@ -833,9 +960,14 @@ func TestCacheManager_StoreEntry(t *testing.T) {
 	assert.Contains(t, manager.memoryCache, "key3")
 }
 
-func TestCacheManager_CompressEntry(t *testing.T) {
+func TestCacheManager_CompressAndDecompressEntry(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	config := &CacheConfig{
+		Enabled:            true,
+		Strategy:           StrategyExact,
+		Backend:            BackendMemory,
+		DefaultTTL:         time.Hour,
+		MaxEntries:         100,
 		CompressionEnabled: true,
 		CompressionLevel:   6,
 	}
@@ -844,19 +976,102 @@ func TestCacheManager_CompressEntry(t *testing.T) {
 	require.NoError(t, err)
 	defer manager.Stop()
 
+	longText := strings.Repeat("This is a repeatable completion response payload for gzip compression testing. ", 40)
 	entry := &CacheEntry{
 		Key: "test-key",
 		Response: &openai.ChatCompletionResponse{
 			Id:     "test-response",
 			Object: "chat.completion",
 			Model:  "gemini-3.8-flash",
+			Choices: []openai.Choice{
+				{
+					Index: 0,
+					Message: openai.Message{
+						Role: "assistant",
+						Content: &openai.MessageContent{
+							String: stringPtr(longText),
+						},
+					},
+					FinishReason: "stop",
+				},
+			},
 		},
 	}
 
 	err = manager.compressEntry(entry)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.True(t, entry.Compressed)
 	assert.Greater(t, entry.OriginalSize, int64(0))
+	assert.Greater(t, entry.CompressedSize, int64(0))
+	assert.Less(t, entry.CompressedSize, entry.OriginalSize)
+	assert.NotEmpty(t, entry.CompressedData)
+	assert.Nil(t, entry.Response)
+
+	// Decompress and verify exact round-trip fidelity.
+	decompressed, err := manager.decompressEntry(entry)
+	require.NoError(t, err)
+	require.NotNil(t, decompressed)
+	assert.Equal(t, "test-response", decompressed.Id)
+	require.Len(t, decompressed.Choices, 1)
+	assert.Equal(t, longText, *decompressed.Choices[0].Message.Content.String)
+
+	// End-to-end Store + Lookup with compression enabled returns decompressed response.
+	ctx := context.Background()
+	req := &openai.ChatCompletionRequest{
+		Model: "gpt-6.2-sol",
+		Messages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: stringPtr("compress me")}},
+		},
+	}
+	origResp := &openai.ChatCompletionResponse{
+		Id:    "compressed-roundtrip",
+		Model: "gpt-6.2-sol",
+		Choices: []openai.Choice{
+			{Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{String: stringPtr(longText)}}},
+		},
+	}
+	require.NoError(t, manager.Store(ctx, req, origResp, "tenant-a"))
+	res, err := manager.Lookup(ctx, req, "tenant-a")
+	require.NoError(t, err)
+	assert.True(t, res.Found)
+	require.NotNil(t, res.Entry)
+	require.NotNil(t, res.Entry.Response)
+	assert.Equal(t, "compressed-roundtrip", res.Entry.Response.Id)
+	assert.Equal(t, longText, *res.Entry.Response.Choices[0].Message.Content.String)
+
+	// Guard against gzip bombs exceeding maxDecompressedEntryBytes (32 MiB).
+	var bombBuf bytes.Buffer
+	gw := gzip.NewWriter(&bombBuf)
+	zeros := make([]byte, 1<<20) // 1 MiB chunk of zeros compresses to ~1 KiB
+	for i := 0; i < 33; i++ {
+		_, writeErr := gw.Write(zeros)
+		require.NoError(t, writeErr)
+	}
+	require.NoError(t, gw.Close())
+
+	bombEntry := &CacheEntry{
+		Key:            "bomb-key",
+		Compressed:     true,
+		CompressedData: bombBuf.Bytes(),
+	}
+	_, err = manager.decompressEntry(bombEntry)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds maximum allowed size")
+
+	// Reject corrupt gzip bytes.
+	corruptEntry := &CacheEntry{
+		Key:            "corrupt-key",
+		Compressed:     true,
+		CompressedData: []byte("not-a-gzip-stream"),
+	}
+	_, err = manager.decompressEntry(corruptEntry)
+	require.Error(t, err)
+
+	// Reject nil / empty compressed entry.
+	_, err = manager.decompressEntry(nil)
+	require.Error(t, err)
+	_, err = manager.decompressEntry(&CacheEntry{Compressed: true})
+	require.Error(t, err)
 
 	// Test with compression disabled
 	manager.config.CompressionEnabled = false
@@ -871,6 +1086,10 @@ func TestCacheManager_CompressEntry(t *testing.T) {
 	assert.NoError(t, err)
 	assert.False(t, entry2.Compressed)
 	assert.Equal(t, int64(0), entry2.OriginalSize)
+
+	plainResp, err := manager.decompressEntry(entry2)
+	require.NoError(t, err)
+	assert.Equal(t, "test-response-2", plainResp.Id)
 }
 
 func TestCacheManager_UpdateLookupStats(t *testing.T) {

@@ -320,3 +320,300 @@ func TestCacheAPI_ConcurrentConfigAccessRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCacheAPI_PreloadCache(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	cfg := &CacheConfig{
+		Enabled:            true,
+		Strategy:           StrategyExact,
+		Backend:            BackendMemory,
+		DefaultTTL:         time.Hour,
+		MaxTTL:             2 * time.Hour,
+		MaxEntries:         500,
+		MaxMemoryMB:        100,
+		CompressionEnabled: true,
+		CompressionLevel:   6,
+		PerTenantLimits:    true,
+	}
+	mgr, err := NewCacheManager(cfg, nil, logger)
+	require.NoError(t, err)
+	defer mgr.Stop()
+
+	api := NewCacheAPI(mgr, allowCacheGuard(), logger)
+	router := mux.NewRouter()
+	api.RegisterRoutes(router)
+
+	t.Run("rejects empty entries", func(t *testing.T) {
+		body := mustMarshalJSON(t, PreloadCacheRequest{Entries: []PreloadEntry{}})
+		req := httptest.NewRequest(http.MethodPost, "/cache/preload", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+
+	t.Run("rejects batch exceeding 100 entries", func(t *testing.T) {
+		entries := make([]PreloadEntry, maxCacheBatchItems+1)
+		for i := range entries {
+			entries[i] = PreloadEntry{Model: "gpt-6.2-sol", Messages: []string{"hi"}, ResponseText: "ok"}
+		}
+		body := mustMarshalJSON(t, PreloadCacheRequest{Entries: entries})
+		req := httptest.NewRequest(http.MethodPost, "/cache/preload", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+
+	t.Run("stores valid entries and reports per-item failures without leaking prompts", func(t *testing.T) {
+		secretPrompt := "top-secret-prompt-do-not-echo"
+		payload := PreloadCacheRequest{
+			TenantID: "tenant-preload",
+			Entries: []PreloadEntry{
+				{
+					Model:        "gpt-6.2-sol",
+					Messages:     []string{"What is Go?"},
+					ResponseText: "Go is a statically typed compiled language.",
+					TTL:          "15m",
+				},
+				{
+					Model:    "gpt-6.2-sol",
+					Messages: []string{"Explicit response prompt"},
+					Response: &openai.ChatCompletionResponse{
+						Id:    "explicit-resp-1",
+						Model: "gpt-6.2-sol",
+					},
+					TTL: "10h", // Clamped to MaxTTL (2h) by Set
+				},
+				{
+					Model:    "", // Invalid: missing model
+					Messages: []string{secretPrompt},
+				},
+				{
+					Model:        "gpt-6.2-sol",
+					Messages:     []string{secretPrompt},
+					ResponseText: "", // Invalid: missing response
+				},
+				{
+					Model:        "gpt-6.2-sol",
+					Messages:     []string{"Bad TTL"},
+					ResponseText: "ok",
+					TTL:          "-5m", // Invalid TTL
+				},
+			},
+		}
+
+		body := mustMarshalJSON(t, payload)
+		req := httptest.NewRequest(http.MethodPost, "/cache/preload", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.NotContains(t, rec.Body.String(), secretPrompt)
+
+		var resp CacheBatchResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, 2, resp.Warmed)
+		assert.Equal(t, 3, resp.Failed)
+		assert.Len(t, resp.Errors, 3)
+
+		// Verify preloaded entries are retrievable via Lookup (decompressed cleanly!).
+		lookupRes, err := mgr.Lookup(context.Background(), &openai.ChatCompletionRequest{
+			Model: "gpt-6.2-sol",
+			Messages: []openai.Message{
+				{Role: "user", Content: &openai.MessageContent{String: stringPtr("What is Go?")}},
+			},
+		}, "tenant-preload")
+		require.NoError(t, err)
+		assert.True(t, lookupRes.Found)
+		require.NotNil(t, lookupRes.Entry)
+		require.NotNil(t, lookupRes.Entry.Response)
+		require.Len(t, lookupRes.Entry.Response.Choices, 1)
+		assert.Equal(t, "Go is a statically typed compiled language.", *lookupRes.Entry.Response.Choices[0].Message.Content.String)
+		assert.True(t, lookupRes.Entry.Compressed)
+	})
+}
+
+func TestCacheAPI_WarmCache(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	mgr := createTestAPICacheManager(t, StrategyExact)
+	api := NewCacheAPI(mgr, allowCacheGuard(), logger)
+	router := mux.NewRouter()
+	api.RegisterRoutes(router)
+
+	t.Run("rejects empty request and invalid TTL and oversized batch", func(t *testing.T) {
+		for _, body := range [][]byte{
+			mustMarshalJSON(t, WarmCacheRequest{}),
+			mustMarshalJSON(t, WarmCacheRequest{Patterns: []string{"hello"}, TTL: "not-a-duration"}),
+			mustMarshalJSON(t, WarmCacheRequest{Patterns: []string{"hello"}, TTL: "-1m"}),
+			mustMarshalJSON(t, WarmCacheRequest{
+				Patterns: make([]string, 20),
+				Models:   make([]string, 6), // 20 * 6 = 120 > 100
+			}),
+		} {
+			req := httptest.NewRequest(http.MethodPost, "/cache/warm", bytes.NewReader(body))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+		}
+	})
+
+	t.Run("warms structured entries and refreshes matching cached patterns", func(t *testing.T) {
+		// Warm structured entries first.
+		warmEntriesBody := mustMarshalJSON(t, WarmCacheRequest{
+			TenantID: "tenant-warm",
+			TTL:      "30m",
+			Entries: []PreloadEntry{
+				{
+					Model:        "gpt-6.2-sol",
+					Messages:     []string{"Explain circuit breakers"},
+					ResponseText: "Circuit breakers fast-fail unhealthy dependencies.",
+				},
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/cache/warm", bytes.NewReader(warmEntriesBody))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		var resp CacheBatchResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, 1, resp.Warmed)
+		assert.Equal(t, 0, resp.Failed)
+
+		// Now warm by pattern: one matching pattern + one non-matching pattern + one blank pattern.
+		warmPatternsBody := mustMarshalJSON(t, WarmCacheRequest{
+			TenantID: "tenant-warm",
+			Models:   []string{"gpt-6.2-sol"},
+			Patterns: []string{"circuit breakers", "unmatched-query", "   "},
+			TTL:      "45m",
+		})
+		req2 := httptest.NewRequest(http.MethodPost, "/cache/warm", bytes.NewReader(warmPatternsBody))
+		rec2 := httptest.NewRecorder()
+		router.ServeHTTP(rec2, req2)
+		assert.Equal(t, http.StatusOK, rec2.Code)
+
+		var resp2 CacheBatchResponse
+		require.NoError(t, json.Unmarshal(rec2.Body.Bytes(), &resp2))
+		assert.Equal(t, 1, resp2.Warmed)
+		assert.Equal(t, 2, resp2.Failed)
+		assert.Len(t, resp2.Errors, 2)
+		assert.NotContains(t, rec2.Body.String(), "unmatched-query")
+	})
+}
+
+func TestCacheAPI_EntriesStatsAnalysisAndInsights(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	cfg := &CacheConfig{
+		Enabled:            true,
+		Strategy:           StrategyAdaptive,
+		Backend:            BackendMemory,
+		DefaultTTL:         time.Hour,
+		MaxTTL:             24 * time.Hour,
+		MaxEntries:         100,
+		MaxMemoryMB:        100,
+		CompressionEnabled: true,
+		CompressionLevel:   6,
+		PerTenantLimits:    true,
+		AdaptiveConfig: &AdaptiveConfig{
+			LearningWindow:         time.Hour,
+			MinSamples:             10,
+			EnablePatternDetection: true,
+			EnableAutoTuning:       false,
+		},
+	}
+	mgr, err := NewCacheManager(cfg, nil, logger)
+	require.NoError(t, err)
+	defer mgr.Stop()
+
+	api := NewCacheAPI(mgr, allowCacheGuard(), logger)
+	router := mux.NewRouter()
+	api.RegisterRoutes(router)
+
+	ctx := context.Background()
+	chatReq := &openai.ChatCompletionRequest{
+		Model: "gpt-6.2-sol",
+		Messages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: stringPtr("List API test prompt")}},
+		},
+	}
+	chatResp := &openai.ChatCompletionResponse{
+		Id:    "resp-api-1",
+		Model: "gpt-6.2-sol",
+		Choices: []openai.Choice{
+			{Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{String: stringPtr(strings.Repeat("compressed output ", 25))}}},
+		},
+	}
+	require.NoError(t, mgr.Store(ctx, chatReq, chatResp, "tenant-1"))
+	_, err = mgr.Lookup(ctx, chatReq, "tenant-1")
+	require.NoError(t, err)
+
+	// GET /cache/entries with filters and pagination
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cache/entries?tenant_id=tenant-1&model=gpt-6.2-sol&limit=10&offset=0", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	var listResp ListCacheEntriesResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listResp))
+	require.Len(t, listResp.Entries, 1)
+	entryKey := listResp.Entries[0].Key
+
+	// GET /cache/entries/{key} returns decompressed response
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cache/entries/"+entryKey, nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	var gotEntry CacheEntry
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &gotEntry))
+	require.NotNil(t, gotEntry.Response)
+	assert.Equal(t, "resp-api-1", gotEntry.Response.Id)
+
+	// GET /cache/entries/{missing} -> 404
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cache/entries/does-not-exist", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	// GET /cache/stats/tenant/{tenant_id} -> 200 and 404
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cache/stats/tenant/tenant-1", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cache/stats/tenant/unknown", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	// GET /cache/adaptive/state -> 200
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cache/adaptive/state", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// GET /cache/analysis -> real compression ratio (>0, <1) and real tenant top models
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cache/analysis", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	var analysis CacheAnalysis
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &analysis))
+	assert.Greater(t, analysis.Performance.CompressionRatio, 0.0)
+	assert.Less(t, analysis.Performance.CompressionRatio, 1.0)
+	require.Contains(t, analysis.TenantAnalysis, "tenant-1")
+	assert.Equal(t, []string{"gpt-6.2-sol"}, analysis.TenantAnalysis["tenant-1"].TopModels)
+
+	// GET /cache/insights -> 200 with real stats
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cache/insights", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	var insights CacheInsights
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &insights))
+	assert.Equal(t, 1.0, insights.Predictions.ExpectedHitRate)
+
+	// DELETE /cache/entries/{key} -> 200, then 404
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/cache/entries/"+entryKey, nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/cache/entries/"+entryKey, nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+
+	// POST /cache/clear/tenant/{tenant_id} and POST /cache/clear -> 200
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/cache/clear/tenant/tenant-1", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/cache/clear", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+}

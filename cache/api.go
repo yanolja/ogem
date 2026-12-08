@@ -1,20 +1,27 @@
 package cache
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
 	"go.uber.org/zap"
 
 	"github.com/yanolja/ogem/auth"
+	"github.com/yanolja/ogem/openai"
 )
 
-const maxCacheAPIBodyBytes = 1 << 20 // 1 MiB
+const (
+	maxCacheAPIBodyBytes = 1 << 20 // 1 MiB
+	maxCacheBatchItems   = 100
+)
 
 // CacheAPI provides REST API endpoints for cache management
 type CacheAPI struct {
@@ -105,7 +112,9 @@ func (api *CacheAPI) ClearCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := api.cacheManager.Clear(); err != nil {
-		api.logger.Errorw("Failed to clear cache", "error", err)
+		if api.logger != nil {
+			api.logger.Errorw("Failed to clear cache", "error", err)
+		}
 		api.writeError(w, http.StatusInternalServerError, "clear_failed", "Failed to clear cache")
 		return
 	}
@@ -126,7 +135,9 @@ func (api *CacheAPI) ClearTenantCache(w http.ResponseWriter, r *http.Request) {
 	tenantID := mux.Vars(r)["tenant_id"]
 
 	if err := api.cacheManager.ClearTenant(tenantID); err != nil {
-		api.logger.Errorw("Failed to clear tenant cache", "error", err, "tenant_id", tenantID)
+		if api.logger != nil {
+			api.logger.Errorw("Failed to clear tenant cache", "error", err, "tenant_id", tenantID)
+		}
 		api.writeError(w, http.StatusInternalServerError, "clear_failed", "Failed to clear tenant cache")
 		return
 	}
@@ -177,7 +188,9 @@ func (api *CacheAPI) UpdateCacheConfig(w http.ResponseWriter, r *http.Request) {
 	api.cacheManager.config = &cfgCopy
 	api.cacheManager.mutex.Unlock()
 
-	api.logger.Infow("Cache configuration updated")
+	if api.logger != nil {
+		api.logger.Infow("Cache configuration updated")
+	}
 	api.writeJSON(w, http.StatusOK, config)
 }
 
@@ -236,7 +249,16 @@ func (api *CacheAPI) GetCacheEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	api.writeJSON(w, http.StatusOK, entry)
+	materialized, err := api.cacheManager.materializeEntry(entry)
+	if err != nil {
+		if api.logger != nil {
+			api.logger.Errorw("Failed to materialize cache entry", "error", err, "key", key)
+		}
+		api.writeError(w, http.StatusInternalServerError, "decompress_failed", "Failed to read cache entry")
+		return
+	}
+
+	api.writeJSON(w, http.StatusOK, materialized)
 }
 
 // DeleteCacheEntry handles DELETE /cache/entries/{key}
@@ -329,10 +351,12 @@ func (api *CacheAPI) SetAdaptiveStrategy(w http.ResponseWriter, r *http.Request)
 	api.cacheManager.adaptiveState.StrategyHistory = append(api.cacheManager.adaptiveState.StrategyHistory, change)
 	api.cacheManager.adaptiveState.mutex.Unlock()
 
-	api.logger.Infow("Cache strategy manually changed",
-		"from", oldStrategy,
-		"to", req.Strategy,
-		"reason", req.Reason)
+	if api.logger != nil {
+		api.logger.Infow("Cache strategy manually changed",
+			"from", oldStrategy,
+			"to", req.Strategy,
+			"reason", req.Reason)
+	}
 
 	response := map[string]interface{}{
 		"message":      "Strategy updated successfully",
@@ -355,17 +379,71 @@ func (api *CacheAPI) WarmCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// This is a placeholder for cache warming implementation
-	// In production, you would implement actual cache warming logic
-
-	response := map[string]interface{}{
-		"message":   "Cache warming initiated",
-		"patterns":  req.Patterns,
-		"tenant_id": req.TenantID,
-		"timestamp": time.Now(),
+	if len(req.Entries) == 0 && len(req.Patterns) == 0 {
+		api.writeError(w, http.StatusBadRequest, "validation_error", "entries or patterns are required")
+		return
 	}
 
-	api.writeJSON(w, http.StatusAccepted, response)
+	var defaultTTL time.Duration
+	if req.TTL != "" {
+		parsed, err := time.ParseDuration(req.TTL)
+		if err != nil || parsed <= 0 {
+			api.writeError(w, http.StatusBadRequest, "validation_error", "ttl must be a positive duration")
+			return
+		}
+		defaultTTL = parsed
+	}
+
+	models := req.Models
+	if len(req.Patterns) > 0 && len(models) == 0 {
+		models = []string{""}
+	}
+	if len(req.Entries) > maxCacheBatchItems || len(req.Patterns) > maxCacheBatchItems || len(models) > maxCacheBatchItems {
+		api.writeError(w, http.StatusBadRequest, "validation_error", fmt.Sprintf("warm request exceeds maximum batch size of %d items", maxCacheBatchItems))
+		return
+	}
+	totalItems := len(req.Entries) + len(req.Patterns)*len(models)
+	if totalItems > maxCacheBatchItems {
+		api.writeError(w, http.StatusBadRequest, "validation_error", fmt.Sprintf("warm request exceeds maximum batch size of %d items", maxCacheBatchItems))
+		return
+	}
+
+	warmed := 0
+	failed := 0
+	var errs []string
+
+	for i, entry := range req.Entries {
+		if err := api.storePreloadEntry(r.Context(), i, entry, req.TenantID, defaultTTL); err != nil {
+			failed++
+			errs = append(errs, err.Error())
+		} else {
+			warmed++
+		}
+	}
+
+	patternIdx := 0
+	for _, pattern := range req.Patterns {
+		for _, model := range models {
+			if err := api.warmPatternEntry(r.Context(), patternIdx, pattern, model, req.TenantID, defaultTTL); err != nil {
+				failed++
+				errs = append(errs, err.Error())
+			} else {
+				warmed++
+			}
+			patternIdx++
+		}
+	}
+
+	response := CacheBatchResponse{
+		Message:   "Cache warming completed",
+		Warmed:    warmed,
+		Failed:    failed,
+		Errors:    errs,
+		TenantID:  req.TenantID,
+		Timestamp: time.Now(),
+	}
+
+	api.writeJSON(w, http.StatusOK, response)
 }
 
 // PreloadCache handles POST /cache/preload
@@ -378,16 +456,38 @@ func (api *CacheAPI) PreloadCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// This is a placeholder for cache preloading implementation
-	// In production, you would implement actual preloading logic
-
-	response := map[string]interface{}{
-		"message":   "Cache preloading initiated",
-		"entries":   len(req.Entries),
-		"timestamp": time.Now(),
+	if len(req.Entries) == 0 {
+		api.writeError(w, http.StatusBadRequest, "validation_error", "at least one entry is required")
+		return
+	}
+	if len(req.Entries) > maxCacheBatchItems {
+		api.writeError(w, http.StatusBadRequest, "validation_error", fmt.Sprintf("entries exceed maximum batch size of %d", maxCacheBatchItems))
+		return
 	}
 
-	api.writeJSON(w, http.StatusAccepted, response)
+	warmed := 0
+	failed := 0
+	var errs []string
+
+	for i, entry := range req.Entries {
+		if err := api.storePreloadEntry(r.Context(), i, entry, req.TenantID, 0); err != nil {
+			failed++
+			errs = append(errs, err.Error())
+		} else {
+			warmed++
+		}
+	}
+
+	response := CacheBatchResponse{
+		Message:   "Cache preloading completed",
+		Warmed:    warmed,
+		Failed:    failed,
+		Errors:    errs,
+		TenantID:  req.TenantID,
+		Timestamp: time.Now(),
+	}
+
+	api.writeJSON(w, http.StatusOK, response)
 }
 
 // GetCacheAnalysis handles GET /cache/analysis
@@ -449,9 +549,11 @@ type SetStrategyRequest struct {
 }
 
 type WarmCacheRequest struct {
-	Patterns []string `json:"patterns"`
-	TenantID string   `json:"tenant_id,omitempty"`
-	Models   []string `json:"models,omitempty"`
+	Patterns []string       `json:"patterns,omitempty"`
+	Entries  []PreloadEntry `json:"entries,omitempty"`
+	TenantID string         `json:"tenant_id,omitempty"`
+	Models   []string       `json:"models,omitempty"`
+	TTL      string         `json:"ttl,omitempty"`
 }
 
 type PreloadCacheRequest struct {
@@ -460,9 +562,20 @@ type PreloadCacheRequest struct {
 }
 
 type PreloadEntry struct {
-	Model    string   `json:"model"`
-	Messages []string `json:"messages"`
-	TTL      string   `json:"ttl,omitempty"`
+	Model        string                         `json:"model"`
+	Messages     []string                       `json:"messages"`
+	Response     *openai.ChatCompletionResponse `json:"response,omitempty"`
+	ResponseText string                         `json:"response_text,omitempty"`
+	TTL          string                         `json:"ttl,omitempty"`
+}
+
+type CacheBatchResponse struct {
+	Message   string    `json:"message"`
+	Warmed    int       `json:"warmed"`
+	Failed    int       `json:"failed"`
+	Errors    []string  `json:"errors,omitempty"`
+	TenantID  string    `json:"tenant_id,omitempty"`
+	Timestamp time.Time `json:"timestamp"`
 }
 
 type CacheAnalysis struct {
@@ -560,6 +673,139 @@ type PredictionData struct {
 
 // Helper methods
 
+func (api *CacheAPI) storePreloadEntry(ctx context.Context, idx int, entry PreloadEntry, tenantID string, defaultTTL time.Duration) error {
+	model := strings.TrimSpace(entry.Model)
+	if model == "" {
+		return fmt.Errorf("entry %d: model is required", idx)
+	}
+	if len(entry.Messages) == 0 {
+		return fmt.Errorf("entry %d: at least one message is required", idx)
+	}
+
+	messages := make([]openai.Message, 0, len(entry.Messages))
+	for _, msg := range entry.Messages {
+		if strings.TrimSpace(msg) == "" {
+			return fmt.Errorf("entry %d: message content must not be empty", idx)
+		}
+		text := msg
+		messages = append(messages, openai.Message{
+			Role: "user",
+			Content: &openai.MessageContent{
+				String: &text,
+			},
+		})
+	}
+
+	resp := entry.Response
+	if resp == nil {
+		if strings.TrimSpace(entry.ResponseText) == "" {
+			return fmt.Errorf("entry %d: response or response_text is required", idx)
+		}
+		reply := entry.ResponseText
+		resp = &openai.ChatCompletionResponse{
+			Id:      fmt.Sprintf("preloaded-%d-%d", time.Now().UnixNano(), idx),
+			Object:  "chat.completion",
+			Created: time.Now().Unix(),
+			Model:   model,
+			Choices: []openai.Choice{
+				{
+					Index: 0,
+					Message: openai.Message{
+						Role: "assistant",
+						Content: &openai.MessageContent{
+							String: &reply,
+						},
+					},
+					FinishReason: "stop",
+				},
+			},
+		}
+	}
+
+	ttl := defaultTTL
+	if entry.TTL != "" {
+		parsed, err := time.ParseDuration(entry.TTL)
+		if err != nil || parsed <= 0 {
+			return fmt.Errorf("entry %d: invalid ttl", idx)
+		}
+		ttl = parsed
+	}
+
+	chatReq := &openai.ChatCompletionRequest{
+		Model:    model,
+		Messages: messages,
+	}
+	if err := api.cacheManager.Set(ctx, chatReq, resp, tenantID, ttl); err != nil {
+		return fmt.Errorf("entry %d: failed to store entry", idx)
+	}
+	return nil
+}
+
+func (api *CacheAPI) warmPatternEntry(ctx context.Context, idx int, pattern, model, tenantID string, ttl time.Duration) error {
+	trimmedPattern := strings.TrimSpace(pattern)
+	if trimmedPattern == "" {
+		return fmt.Errorf("pattern %d: pattern must not be empty", idx)
+	}
+	lowerPattern := strings.ToLower(trimmedPattern)
+	trimmedModel := strings.TrimSpace(model)
+
+	// Find an existing matching cached entry for this tenant/model and refresh it via Set.
+	api.cacheManager.mutex.RLock()
+	var matched *CacheEntry
+	now := time.Now()
+	for _, entry := range api.cacheManager.memoryCache {
+		if tenantID != "" && entry.TenantID != tenantID {
+			continue
+		}
+		if now.After(entry.ExpiresAt) || entry.Request == nil {
+			continue
+		}
+		if trimmedModel != "" && entry.Request.Model != trimmedModel {
+			continue
+		}
+		if entryMatchesPattern(entry.Request, lowerPattern) {
+			matched = entry
+			break
+		}
+	}
+	api.cacheManager.mutex.RUnlock()
+
+	if matched == nil {
+		return fmt.Errorf("pattern %d: no matching cached entry found", idx)
+	}
+
+	materialized, err := api.cacheManager.materializeEntry(matched)
+	if err != nil || materialized.Response == nil {
+		return fmt.Errorf("pattern %d: failed to materialize cached entry", idx)
+	}
+
+	chatReq := &openai.ChatCompletionRequest{
+		Model:    materialized.Request.Model,
+		Messages: materialized.Request.Messages,
+	}
+	if err := api.cacheManager.Set(ctx, chatReq, materialized.Response, materialized.TenantID, ttl); err != nil {
+		return fmt.Errorf("pattern %d: failed to refresh cached entry", idx)
+	}
+	return nil
+}
+
+func entryMatchesPattern(req *CacheRequest, lowerPattern string) bool {
+	for _, msg := range req.Messages {
+		if msg.Content == nil {
+			continue
+		}
+		if msg.Content.String != nil && strings.Contains(strings.ToLower(*msg.Content.String), lowerPattern) {
+			return true
+		}
+		for _, part := range msg.Content.Parts {
+			if part.Content.TextContent != nil && strings.Contains(strings.ToLower(part.Content.TextContent.Text), lowerPattern) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (api *CacheAPI) getCacheEntries(tenantID, model, strategy string, limit, offset int) []*CacheEntryInfo {
 	api.cacheManager.mutex.RLock()
 	defer api.cacheManager.mutex.RUnlock()
@@ -656,7 +902,7 @@ func (api *CacheAPI) generateCacheAnalysis() *CacheAnalysis {
 		},
 		CacheEfficiency:  stats.HitRate,
 		EvictionRate:     safeRatio(stats.Evictions, stats.Stores),
-		CompressionRatio: 0.7, // Placeholder
+		CompressionRatio: api.computeCompressionRatio(),
 	}
 
 	// Generate usage analysis
@@ -675,16 +921,40 @@ func (api *CacheAPI) generateCacheAnalysis() *CacheAnalysis {
 	}
 }
 
+func (api *CacheAPI) computeCompressionRatio() float64 {
+	api.cacheManager.mutex.RLock()
+	defer api.cacheManager.mutex.RUnlock()
+
+	var totalOriginal, totalCompressed int64
+	for _, entry := range api.cacheManager.memoryCache {
+		if entry.Compressed && entry.OriginalSize > 0 && entry.CompressedSize > 0 {
+			totalOriginal += entry.OriginalSize
+			totalCompressed += entry.CompressedSize
+		}
+	}
+	return safeRatio(totalCompressed, totalOriginal)
+}
+
 func (api *CacheAPI) generateUsageAnalysis() UsageAnalysis {
 	api.cacheManager.mutex.RLock()
 	defer api.cacheManager.mutex.RUnlock()
 
 	modelCount := make(map[string]int64)
+	modelHits := make(map[string]int64)
+	modelAccesses := make(map[string]int64)
 	timeCount := make(map[string]int64)
 	tenantCount := make(map[string]int64)
+	querySizes := make([]int, 0, len(api.cacheManager.memoryCache))
 
 	for _, entry := range api.cacheManager.memoryCache {
-		modelCount[entry.Request.Model]++
+		if entry.Request != nil {
+			modelCount[entry.Request.Model]++
+			modelAccesses[entry.Request.Model] += entry.AccessCount
+			if entry.AccessCount > 1 {
+				modelHits[entry.Request.Model] += entry.AccessCount - 1
+			}
+			querySizes = append(querySizes, api.cacheManager.estimateQueryLength(entry.Request))
+		}
 
 		hour := entry.CreatedAt.Format("15")
 		timeCount[hour]++
@@ -694,13 +964,21 @@ func (api *CacheAPI) generateUsageAnalysis() UsageAnalysis {
 		}
 	}
 
-	// Convert to top models format
-	var topModels []ModelUsage
-	for model, count := range modelCount {
+	sort.Ints(querySizes)
+
+	// Convert to top models format in deterministic order.
+	models := make([]string, 0, len(modelCount))
+	for model := range modelCount {
+		models = append(models, model)
+	}
+	sort.Strings(models)
+
+	topModels := make([]ModelUsage, 0, len(models))
+	for _, model := range models {
 		topModels = append(topModels, ModelUsage{
 			Model:    model,
-			Requests: count,
-			HitRate:  0.8, // Placeholder
+			Requests: modelCount[model],
+			HitRate:  safeRatio(modelHits[model], modelAccesses[model]),
 		})
 	}
 
@@ -708,7 +986,7 @@ func (api *CacheAPI) generateUsageAnalysis() UsageAnalysis {
 		TopModels:             topModels,
 		TimeDistribution:      timeCount,
 		TenantDistribution:    tenantCount,
-		QuerySizeDistribution: []int{100, 200, 500, 1000}, // Placeholder
+		QuerySizeDistribution: querySizes,
 	}
 }
 
@@ -739,16 +1017,47 @@ func (api *CacheAPI) generateRecommendations(stats *CacheStats) []Recommendation
 }
 
 func (api *CacheAPI) generateTenantAnalysis(stats *CacheStats) map[string]*TenantAnalysis {
+	tenantModels := make(map[string]map[string]int64)
+	api.cacheManager.mutex.RLock()
+	for _, entry := range api.cacheManager.memoryCache {
+		if entry.TenantID == "" || entry.Request == nil {
+			continue
+		}
+		if tenantModels[entry.TenantID] == nil {
+			tenantModels[entry.TenantID] = make(map[string]int64)
+		}
+		tenantModels[entry.TenantID][entry.Request.Model]++
+	}
+	api.cacheManager.mutex.RUnlock()
+
 	tenantAnalysis := make(map[string]*TenantAnalysis)
 
 	for tenantID, tenantStats := range stats.TenantStats {
+		topModels := make([]string, 0, len(tenantModels[tenantID]))
+		for model := range tenantModels[tenantID] {
+			topModels = append(topModels, model)
+		}
+		sort.Slice(topModels, func(i, j int) bool {
+			ci := tenantModels[tenantID][topModels[i]]
+			cj := tenantModels[tenantID][topModels[j]]
+			if ci == cj {
+				return topModels[i] < topModels[j]
+			}
+			return ci > cj
+		})
+
+		var recs []string
+		if tenantStats.HitRate < 0.5 {
+			recs = append(recs, "Consider tuning cache TTL or enabling hybrid caching for better hit rates")
+		}
+
 		analysis := &TenantAnalysis{
 			TenantID:        tenantID,
 			CacheEntries:    tenantStats.Entries,
 			HitRate:         tenantStats.HitRate,
 			MemoryUsageMB:   tenantStats.MemoryMB,
-			TopModels:       []string{"gpt-6.2-sol", "claude-sonnet-5-5"}, // Placeholder
-			Recommendations: []string{"Enable semantic caching for better hit rates"},
+			TopModels:       topModels,
+			Recommendations: recs,
 		}
 		tenantAnalysis[tenantID] = analysis
 	}
@@ -757,24 +1066,64 @@ func (api *CacheAPI) generateTenantAnalysis(stats *CacheStats) map[string]*Tenan
 }
 
 func (api *CacheAPI) generateCacheInsights() *CacheInsights {
+	stats := api.cacheManager.GetStats()
+	usage := api.generateUsageAnalysis()
+
+	hitRateTrend := "stable"
+	if stats.HitRate >= 0.7 {
+		hitRateTrend = "healthy"
+	} else if stats.Hits+stats.Misses > 0 && stats.HitRate < 0.3 {
+		hitRateTrend = "low"
+	}
+
+	seasonal := map[string]int64{
+		"morning":   0,
+		"afternoon": 0,
+		"evening":   0,
+	}
+	for hourStr, count := range usage.TimeDistribution {
+		hour, err := strconv.Atoi(hourStr)
+		if err != nil {
+			continue
+		}
+		switch {
+		case hour >= 6 && hour < 12:
+			seasonal["morning"] += count
+		case hour >= 12 && hour < 18:
+			seasonal["afternoon"] += count
+		default:
+			seasonal["evening"] += count
+		}
+	}
+
+	var recs []string
+	if stats.HitRate < 0.5 && stats.Hits+stats.Misses > 0 {
+		recs = append(recs, "Review cache strategy and TTL settings to improve hit rate")
+	}
+
 	return &CacheInsights{
 		Trends: TrendAnalysis{
-			HitRateTrend:     "increasing",
+			HitRateTrend:     hitRateTrend,
 			UsageTrend:       "stable",
-			PerformanceTrend: "improving",
-			HourlyPatterns:   map[string]int64{"09": 100, "14": 150, "20": 80},
+			PerformanceTrend: "stable",
+			HourlyPatterns:   usage.TimeDistribution,
 		},
 		Patterns: PatternAnalysis{
-			CommonQueries:    []string{"What is...", "How to...", "Explain..."},
-			SeasonalPatterns: map[string]int64{"morning": 200, "afternoon": 300, "evening": 150},
-			UserBehavior:     map[string]interface{}{"avg_session_length": "15m", "repeat_queries": 0.3},
+			CommonQueries:    []string{},
+			SeasonalPatterns: seasonal,
+			UserBehavior: map[string]interface{}{
+				"active_tenants": len(usage.TenantDistribution),
+				"total_entries":  stats.TotalEntries,
+			},
 		},
 		Anomalies: []Anomaly{},
 		Predictions: PredictionData{
-			ExpectedHitRate:     0.75,
-			ExpectedLoad:        1.2,
-			CapacityForecasting: map[string]int64{"next_hour": 200, "next_day": 4800},
-			Recommendations:     []string{"Consider scaling cache capacity during peak hours"},
+			ExpectedHitRate: stats.HitRate,
+			ExpectedLoad:    float64(stats.Hits + stats.Misses),
+			CapacityForecasting: map[string]int64{
+				"current_entries": stats.TotalEntries,
+			},
+			Recommendations: recs,
 		},
 		GeneratedAt: time.Now(),
 	}
@@ -802,7 +1151,7 @@ func (api *CacheAPI) writeJSON(w http.ResponseWriter, status int, data interface
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 
-	if err := json.NewEncoder(w).Encode(data); err != nil {
+	if err := json.NewEncoder(w).Encode(data); err != nil && api.logger != nil {
 		api.logger.Errorw("Failed to encode JSON response", "error", err)
 	}
 }

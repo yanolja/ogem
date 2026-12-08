@@ -1,13 +1,20 @@
 package cache
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"time"
+
+	"github.com/yanolja/ogem/openai"
 )
+
+const maxDecompressedEntryBytes int64 = 32 << 20 // 32 MiB gzip bomb protection
 
 // lookupExact performs exact cache matching
 func (cm *CacheManager) lookupExact(req *CacheRequest, tenantID string) (*CacheLookupResult, error) {
@@ -15,9 +22,10 @@ func (cm *CacheManager) lookupExact(req *CacheRequest, tenantID string) (*CacheL
 
 	cm.mutex.RLock()
 	entry, exists := cm.memoryCache[key]
+	expired := !exists || time.Now().After(entry.ExpiresAt)
 	cm.mutex.RUnlock()
 
-	if !exists || time.Now().After(entry.ExpiresAt) {
+	if expired {
 		return &CacheLookupResult{
 			Found:    false,
 			Strategy: StrategyExact,
@@ -28,9 +36,14 @@ func (cm *CacheManager) lookupExact(req *CacheRequest, tenantID string) (*CacheL
 	// Update access tracking
 	cm.updateEntryAccess(entry)
 
+	materialized, err := cm.materializeEntry(entry)
+	if err != nil {
+		return nil, err
+	}
+
 	return &CacheLookupResult{
 		Found:      true,
-		Entry:      entry,
+		Entry:      materialized,
 		Strategy:   StrategyExact,
 		Similarity: 1.0,
 		Source:     "memory",
@@ -42,16 +55,23 @@ func (cm *CacheManager) lookupSemantic(ctx context.Context, req *CacheRequest, t
 	// Generate embedding for the request
 	reqEmbedding, err := cm.generateEmbedding(ctx, req)
 	if err != nil {
-		cm.logger.Warnw("Failed to generate embedding for semantic lookup", "error", err)
+		if cm.logger != nil {
+			cm.logger.Warnw("Failed to generate embedding for semantic lookup", "error", err)
+		}
 		// Fall back to exact matching
 		return cm.lookupExact(req, tenantID)
 	}
 
 	cm.mutex.RLock()
+	if cm.config == nil || cm.config.SemanticConfig == nil {
+		cm.mutex.RUnlock()
+		return cm.lookupExact(req, tenantID)
+	}
 
 	var bestMatch *CacheEntry
 	var bestSimilarity float64
 	threshold := cm.config.SemanticConfig.SimilarityThreshold
+	now := time.Now()
 
 	// Search through cached entries for semantic matches
 	for _, entry := range cm.memoryCache {
@@ -61,7 +81,7 @@ func (cm *CacheManager) lookupSemantic(ctx context.Context, req *CacheRequest, t
 		}
 
 		// Skip expired entries
-		if time.Now().After(entry.ExpiresAt) {
+		if now.After(entry.ExpiresAt) {
 			continue
 		}
 
@@ -71,7 +91,7 @@ func (cm *CacheManager) lookupSemantic(ctx context.Context, req *CacheRequest, t
 		}
 
 		// Skip entries with different models (semantic matching should be model-specific)
-		if entry.Request.Model != req.Model {
+		if entry.Request == nil || entry.Request.Model != req.Model {
 			continue
 		}
 
@@ -83,9 +103,9 @@ func (cm *CacheManager) lookupSemantic(ctx context.Context, req *CacheRequest, t
 			bestMatch = entry
 		}
 	}
+	cm.mutex.RUnlock()
 
 	if bestMatch == nil {
-		cm.mutex.RUnlock()
 		return &CacheLookupResult{
 			Found:    false,
 			Strategy: StrategySemantic,
@@ -94,12 +114,16 @@ func (cm *CacheManager) lookupSemantic(ctx context.Context, req *CacheRequest, t
 	}
 
 	// Update access tracking
-	cm.mutex.RUnlock()
 	cm.updateEntryAccess(bestMatch)
+
+	materialized, err := cm.materializeEntry(bestMatch)
+	if err != nil {
+		return nil, err
+	}
 
 	return &CacheLookupResult{
 		Found:      true,
-		Entry:      bestMatch,
+		Entry:      materialized,
 		Strategy:   StrategySemantic,
 		Similarity: bestSimilarity,
 		Source:     "memory",
@@ -109,14 +133,22 @@ func (cm *CacheManager) lookupSemantic(ctx context.Context, req *CacheRequest, t
 // lookupToken performs token-based fuzzy cache matching
 func (cm *CacheManager) lookupToken(req *CacheRequest, tenantID string) (*CacheLookupResult, error) {
 	cm.mutex.RLock()
-	defer cm.mutex.RUnlock()
+	if cm.config == nil || cm.config.TokenConfig == nil {
+		cm.mutex.RUnlock()
+		return &CacheLookupResult{
+			Found:    false,
+			Strategy: StrategyToken,
+			Source:   "memory",
+		}, nil
+	}
 
 	var bestMatch *CacheEntry
 	var bestSimilarity float64
 	threshold := cm.config.TokenConfig.TokenSimilarityThreshold
+	now := time.Now()
 
 	// Extract normalized tokens from the request
-	reqTokens := cm.extractTokens(req)
+	reqTokens := cm.extractTokensLocked(req, cm.config.TokenConfig)
 
 	for _, entry := range cm.memoryCache {
 		// Skip entries from different tenants if tenant isolation is enabled
@@ -125,26 +157,27 @@ func (cm *CacheManager) lookupToken(req *CacheRequest, tenantID string) (*CacheL
 		}
 
 		// Skip expired entries
-		if time.Now().After(entry.ExpiresAt) {
+		if now.After(entry.ExpiresAt) {
 			continue
 		}
 
 		// Skip entries with different models
-		if entry.Request.Model != req.Model {
+		if entry.Request == nil || entry.Request.Model != req.Model {
 			continue
 		}
 
 		// Extract tokens from cached entry
-		entryTokens := cm.extractTokens(entry.Request)
+		entryTokens := cm.extractTokensLocked(entry.Request, cm.config.TokenConfig)
 
 		// Calculate token similarity
-		similarity := cm.calculateTokenSimilarity(reqTokens, entryTokens)
+		similarity := cm.calculateTokenSimilarityWithConfig(reqTokens, entryTokens, cm.config.TokenConfig)
 
 		if similarity >= threshold && similarity > bestSimilarity {
 			bestSimilarity = similarity
 			bestMatch = entry
 		}
 	}
+	cm.mutex.RUnlock()
 
 	if bestMatch == nil {
 		return &CacheLookupResult{
@@ -155,13 +188,16 @@ func (cm *CacheManager) lookupToken(req *CacheRequest, tenantID string) (*CacheL
 	}
 
 	// Update access tracking
-	cm.mutex.RUnlock()
 	cm.updateEntryAccess(bestMatch)
-	cm.mutex.RLock()
+
+	materialized, err := cm.materializeEntry(bestMatch)
+	if err != nil {
+		return nil, err
+	}
 
 	return &CacheLookupResult{
 		Found:      true,
-		Entry:      bestMatch,
+		Entry:      materialized,
 		Strategy:   StrategyToken,
 		Similarity: bestSimilarity,
 		Source:     "memory",
@@ -178,8 +214,8 @@ func (cm *CacheManager) lookupHybrid(ctx context.Context, req *CacheRequest, ten
 
 	cfg := cm.getConfig()
 
-	// Try semantic matching if available
-	if cfg != nil && cfg.SemanticConfig != nil {
+	// Try semantic matching if configured and an embedder is registered
+	if cfg != nil && cfg.SemanticConfig != nil && cm.getEmbedder() != nil {
 		if result, err := cm.lookupSemantic(ctx, req, tenantID); err == nil && result.Found {
 			result.Strategy = StrategyHybrid
 			return result, nil
@@ -201,11 +237,17 @@ func (cm *CacheManager) lookupHybrid(ctx context.Context, req *CacheRequest, ten
 	}, nil
 }
 
-// generateEmbedding creates an embedding for semantic caching
+// generateEmbedding creates an embedding for semantic caching using the configured Embedder.
+// When no Embedder is configured, it fails explicitly so semantic lookups fall back safely to exact matching.
 func (cm *CacheManager) generateEmbedding(ctx context.Context, req *CacheRequest) ([]float32, error) {
 	cfg := cm.getConfig()
 	if cfg == nil || cfg.SemanticConfig == nil {
 		return nil, fmt.Errorf("semantic config not available")
+	}
+
+	embedder := cm.getEmbedder()
+	if embedder == nil {
+		return nil, fmt.Errorf("semantic cache embedder not configured")
 	}
 
 	// Extract text content from messages
@@ -231,45 +273,20 @@ func (cm *CacheManager) generateEmbedding(ctx context.Context, req *CacheRequest
 		return nil, fmt.Errorf("no text content found for embedding")
 	}
 
-	// This is a simplified implementation
-	// In production, you would call the actual embedding service
-	embedding := cm.generateSimulatedEmbedding(text)
+	model := cfg.SemanticConfig.EmbeddingModel
+	if model == "" {
+		model = req.Model
+	}
+
+	embedding, err := embedder.Embed(ctx, model, text)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compute semantic embedding: %w", err)
+	}
+	if len(embedding) == 0 {
+		return nil, fmt.Errorf("embedder returned empty embedding")
+	}
 
 	return embedding, nil
-}
-
-// generateSimulatedEmbedding creates a simulated embedding for testing
-func (cm *CacheManager) generateSimulatedEmbedding(text string) []float32 {
-	// This is a simplified simulation
-	// In production, this would call an actual embedding API
-	embedding := make([]float32, 384) // Common embedding dimension
-
-	// Generate a deterministic but varied embedding based on text content
-	hash := 0
-	for _, char := range text {
-		hash = hash*31 + int(char)
-	}
-
-	for i := range embedding {
-		// Create a pseudo-random but deterministic value
-		seed := hash + i*7
-		embedding[i] = float32(math.Sin(float64(seed))) * 0.5
-	}
-
-	// Normalize the embedding
-	norm := float32(0)
-	for _, val := range embedding {
-		norm += val * val
-	}
-	norm = float32(math.Sqrt(float64(norm)))
-
-	if norm > 0 {
-		for i := range embedding {
-			embedding[i] /= norm
-		}
-	}
-
-	return embedding
 }
 
 // calculateCosineSimilarity computes cosine similarity between two embeddings
@@ -295,7 +312,19 @@ func (cm *CacheManager) calculateCosineSimilarity(a, b []float32) float64 {
 
 // extractTokens extracts and normalizes tokens from a cache request
 func (cm *CacheManager) extractTokens(req *CacheRequest) []string {
+	cfg := cm.getConfig()
+	var tokenCfg *TokenConfig
+	if cfg != nil {
+		tokenCfg = cfg.TokenConfig
+	}
+	return cm.extractTokensLocked(req, tokenCfg)
+}
+
+func (cm *CacheManager) extractTokensLocked(req *CacheRequest, tokenCfg *TokenConfig) []string {
 	var tokens []string
+	if req == nil {
+		return tokens
+	}
 
 	// Extract tokens from all messages
 	for _, message := range req.Messages {
@@ -314,7 +343,7 @@ func (cm *CacheManager) extractTokens(req *CacheRequest) []string {
 			}
 
 			if text != "" {
-				messageTokens := cm.tokenizeText(text)
+				messageTokens := cm.tokenizeTextWithConfig(text, tokenCfg)
 				tokens = append(tokens, messageTokens...)
 			}
 		}
@@ -323,8 +352,7 @@ func (cm *CacheManager) extractTokens(req *CacheRequest) []string {
 	return tokens
 }
 
-// tokenizeText performs basic tokenization and normalization
-func (cm *CacheManager) tokenizeText(text string) []string {
+func (cm *CacheManager) tokenizeTextWithConfig(text string, tokenCfg *TokenConfig) []string {
 	// Basic tokenization (split on whitespace and common punctuation)
 	tokens := strings.FieldsFunc(text, func(c rune) bool {
 		return c == ' ' || c == '\t' || c == '\n' || c == '\r'
@@ -335,11 +363,11 @@ func (cm *CacheManager) tokenizeText(text string) []string {
 		normalized := token
 
 		// Apply normalization based on config
-		if cm.config.TokenConfig.IgnoreCase {
+		if tokenCfg != nil && tokenCfg.IgnoreCase {
 			normalized = strings.ToLower(normalized)
 		}
 
-		if cm.config.TokenConfig.RemovePunctuation {
+		if tokenCfg != nil && tokenCfg.RemovePunctuation {
 			// Remove common punctuation
 			normalized = strings.Trim(normalized, ".,!?;:\"'()[]{}+-=")
 		}
@@ -354,6 +382,15 @@ func (cm *CacheManager) tokenizeText(text string) []string {
 
 // calculateTokenSimilarity computes similarity between token sets
 func (cm *CacheManager) calculateTokenSimilarity(tokensA, tokensB []string) float64 {
+	cfg := cm.getConfig()
+	var tokenCfg *TokenConfig
+	if cfg != nil {
+		tokenCfg = cfg.TokenConfig
+	}
+	return cm.calculateTokenSimilarityWithConfig(tokensA, tokensB, tokenCfg)
+}
+
+func (cm *CacheManager) calculateTokenSimilarityWithConfig(tokensA, tokensB []string, tokenCfg *TokenConfig) float64 {
 	if len(tokensA) == 0 && len(tokensB) == 0 {
 		return 1.0
 	}
@@ -389,18 +426,16 @@ func (cm *CacheManager) calculateTokenSimilarity(tokensA, tokensB []string) floa
 	jaccard := float64(intersection) / float64(union)
 
 	// Apply fuzzy matching if enabled
-	if cm.config.TokenConfig.EnableFuzzyMatching {
-		fuzzyBonus := cm.calculateFuzzyMatchBonus(tokensA, tokensB)
+	if tokenCfg != nil && tokenCfg.EnableFuzzyMatching {
+		fuzzyBonus := cm.calculateFuzzyMatchBonusWithDistance(tokensA, tokensB, tokenCfg.MaxTokenDistance)
 		jaccard = math.Min(1.0, jaccard+fuzzyBonus*0.1) // Small bonus for fuzzy matches
 	}
 
 	return jaccard
 }
 
-// calculateFuzzyMatchBonus adds similarity for near-matches
-func (cm *CacheManager) calculateFuzzyMatchBonus(tokensA, tokensB []string) float64 {
+func (cm *CacheManager) calculateFuzzyMatchBonusWithDistance(tokensA, tokensB []string, maxDistance int) float64 {
 	var fuzzyMatches int
-	maxDistance := cm.config.TokenConfig.MaxTokenDistance
 
 	for _, tokenA := range tokensA {
 		for _, tokenB := range tokensB {
@@ -488,8 +523,9 @@ func (cm *CacheManager) storeEntry(entry *CacheEntry) error {
 	cm.mutex.Lock()
 	defer cm.mutex.Unlock()
 
-	// Check memory limits before storing
-	if int64(len(cm.memoryCache)) >= cm.config.MaxEntries {
+	if _, exists := cm.memoryCache[entry.Key]; exists {
+		cm.removeFromAccessOrder(entry.Key)
+	} else if cm.config != nil && cm.config.MaxEntries > 0 && int64(len(cm.memoryCache)) >= cm.config.MaxEntries {
 		// Evict oldest entry
 		if len(cm.accessOrder) > 0 {
 			oldestKey := cm.accessOrder[0]
@@ -505,26 +541,105 @@ func (cm *CacheManager) storeEntry(entry *CacheEntry) error {
 	return nil
 }
 
-// compressEntry compresses a cache entry if compression is enabled
+// compressEntry gzip-compresses a cache entry's serialized response when compression is enabled.
 func (cm *CacheManager) compressEntry(entry *CacheEntry) error {
+	if entry == nil || entry.Response == nil {
+		return nil
+	}
 	cfg := cm.getConfig()
 	if cfg == nil || !cfg.CompressionEnabled {
 		return nil
 	}
 
-	// Serialize the response for compression
 	responseData, err := json.Marshal(entry.Response)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to marshal cache response for compression: %w", err)
+	}
+
+	level := cfg.CompressionLevel
+	if level == 0 || level < gzip.HuffmanOnly || level > gzip.BestCompression {
+		level = gzip.DefaultCompression
+	}
+
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, level)
+	if err != nil {
+		return fmt.Errorf("failed to create gzip writer: %w", err)
+	}
+	if _, err := gw.Write(responseData); err != nil {
+		_ = gw.Close()
+		return fmt.Errorf("failed to write gzip payload: %w", err)
+	}
+	if err := gw.Close(); err != nil {
+		return fmt.Errorf("failed to finalize gzip payload: %w", err)
 	}
 
 	entry.OriginalSize = int64(len(responseData))
-
-	// This is a placeholder for actual compression
-	// In production, you would use gzip, zstd, or other compression algorithms
+	entry.CompressedSize = int64(buf.Len())
+	entry.CompressedData = buf.Bytes()
 	entry.Compressed = true
+	entry.Response = nil
 
 	return nil
+}
+
+// decompressEntry inflates a gzip-compressed cache entry with a strict 32 MiB cap
+// to guard against gzip bombs.
+func (cm *CacheManager) decompressEntry(entry *CacheEntry) (*openai.ChatCompletionResponse, error) {
+	if entry == nil {
+		return nil, fmt.Errorf("cache entry is nil")
+	}
+	if !entry.Compressed {
+		return entry.Response, nil
+	}
+	if len(entry.CompressedData) == 0 {
+		if entry.Response != nil {
+			return entry.Response, nil
+		}
+		return nil, fmt.Errorf("compressed cache entry has no data")
+	}
+
+	gr, err := gzip.NewReader(bytes.NewReader(entry.CompressedData))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
+	}
+	defer func() { _ = gr.Close() }()
+
+	// Read up to maxDecompressedEntryBytes+1 so oversized payloads are rejected explicitly.
+	data, err := io.ReadAll(io.LimitReader(gr, maxDecompressedEntryBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to decompress cache entry: %w", err)
+	}
+	if int64(len(data)) > maxDecompressedEntryBytes {
+		return nil, fmt.Errorf("decompressed cache entry exceeds maximum allowed size (%d bytes)", maxDecompressedEntryBytes)
+	}
+
+	var resp openai.ChatCompletionResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal decompressed cache response: %w", err)
+	}
+	return &resp, nil
+}
+
+// materializeEntry returns a race-free shallow copy of entry with its Response
+// populated (decompressing gzip bytes when needed).
+func (cm *CacheManager) materializeEntry(entry *CacheEntry) (*CacheEntry, error) {
+	if entry == nil {
+		return nil, fmt.Errorf("cache entry is nil")
+	}
+
+	cm.mutex.RLock()
+	entryCopy := *entry
+	cm.mutex.RUnlock()
+
+	if entryCopy.Compressed && entryCopy.Response == nil {
+		resp, err := cm.decompressEntry(&entryCopy)
+		if err != nil {
+			return nil, err
+		}
+		entryCopy.Response = resp
+	}
+	return &entryCopy, nil
 }
 
 // updateLookupStats updates cache lookup statistics
@@ -585,7 +700,7 @@ func (cm *CacheManager) updateStoreStats(entry *CacheEntry) {
 	cm.stats.TotalEntries = int64(len(cm.memoryCache))
 
 	// Update tenant-specific stats
-	if cm.config.PerTenantLimits && entry.TenantID != "" {
+	if cm.config != nil && cm.config.PerTenantLimits && entry.TenantID != "" {
 		tenantStats, exists := cm.stats.TenantStats[entry.TenantID]
 		if !exists {
 			tenantStats = &TenantCacheStats{}
