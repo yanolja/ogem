@@ -25,6 +25,8 @@ const (
 	pingModel             = "gemini-3.8-flash"
 	defaultEmbeddingModel = "gemini-embedding-2"
 	defaultImageModel     = "imagen-4.0-generate-001"
+	maxSchemaDepth        = 32
+	maxSchemaNodes        = 2048
 )
 
 var _ provider.AiEndpoint = (*Endpoint)(nil)
@@ -62,6 +64,13 @@ func (ep *Endpoint) SetImageDownloader(downloader *image.Downloader) {
 	ep.imageDownloader = downloader
 }
 
+func (ep *Endpoint) withImageBudget(ctx context.Context) context.Context {
+	if ep.imageDownloader != nil && image.BudgetFromContext(ctx) == nil {
+		return image.WithBudget(ctx, ep.imageDownloader.NewRequestBudget())
+	}
+	return ctx
+}
+
 func (ep *Endpoint) getModels() (geminiModels, error) {
 	if ep.models != nil {
 		return ep.models, nil
@@ -80,7 +89,7 @@ func (ep *Endpoint) processImageURL(ctx context.Context, imageURL *openai.ImageU
 		return nil, fmt.Errorf("image url is required")
 	}
 
-	imageData, err := ep.imageDownloader.ProcessImageURL(ctx, imageURL.URL)
+	imageData, err := ep.imageDownloader.Download(ctx, imageURL.URL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to process image: %w", err)
 	}
@@ -101,6 +110,8 @@ func (ep *Endpoint) toGeminiMessages(ctx context.Context, openAiMessages []opena
 	if messageCount == 0 {
 		return nil, nil, nil
 	}
+
+	ctx = ep.withImageBudget(ctx)
 
 	toolMap := make(map[string]string)
 	geminiMessages := make([]*genai.Content, 0, messageCount)
@@ -183,15 +194,34 @@ func (ep *Endpoint) toGeminiParts(ctx context.Context, message openai.Message, t
 			parts = append(parts, &genai.Part{Text: *message.Content.String})
 		} else if len(message.Content.Parts) > 0 {
 			for _, part := range message.Content.Parts {
-				if part.HasText() {
-					parts = append(parts, &genai.Part{Text: part.GetText()})
-				} else if imgURL := part.GetImageURL(); imgURL != nil {
-					imagePart, err := ep.processImageURL(ctx, imgURL)
+				sig, err := decodeThoughtSignature(part.ThoughtSignature)
+				if err != nil {
+					return nil, err
+				}
+				switch {
+				case strings.EqualFold(part.Type, "thought"):
+					parts = append(parts, &genai.Part{
+						Text:             part.GetText(),
+						Thought:          true,
+						ThoughtSignature: sig,
+					})
+				case part.HasText():
+					parts = append(parts, &genai.Part{
+						Text:             part.GetText(),
+						ThoughtSignature: sig,
+					})
+				case part.GetImageURL() != nil:
+					imagePart, err := ep.processImageURL(ctx, part.GetImageURL())
 					if err != nil {
 						return nil, fmt.Errorf("failed to process image content: %w", err)
 					}
+					imagePart.ThoughtSignature = sig
 					parts = append(parts, imagePart)
-				} else {
+				case (part.Type == "" || strings.EqualFold(part.Type, "text")) && len(sig) > 0:
+					parts = append(parts, &genai.Part{
+						ThoughtSignature: sig,
+					})
+				default:
 					return nil, fmt.Errorf("unsupported content part type: %s", part.Type)
 				}
 			}
@@ -223,11 +253,16 @@ func (ep *Endpoint) toGeminiParts(ctx context.Context, message openai.Message, t
 			if err != nil {
 				return nil, err
 			}
+			sig, err := decodeThoughtSignature(toolCall.ThoughtSignature)
+			if err != nil {
+				return nil, err
+			}
 			parts = append(parts, &genai.Part{
 				FunctionCall: &genai.FunctionCall{
 					Name: toolCall.Function.Name,
 					Args: arguments,
 				},
+				ThoughtSignature: sig,
 			})
 		}
 	}
@@ -392,13 +427,22 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 							continue
 						}
 						delta := openai.MessageDelta{}
+						encodedSig := encodeThoughtSignature(part.ThoughtSignature)
 						switch {
 						case part.Thought && part.Text != "":
 							thinking := part.Text
 							delta.ReasoningContent = &thinking
+							if encodedSig != "" {
+								sig := encodedSig
+								delta.ThoughtSignature = &sig
+							}
 						case part.Text != "":
 							text := part.Text
 							delta.Content = &text
+							if encodedSig != "" {
+								sig := encodedSig
+								delta.ThoughtSignature = &sig
+							}
 						case part.FunctionCall != nil:
 							argsJSON, err := utils.MapToJson(part.FunctionCall.Args)
 							if err != nil {
@@ -418,8 +462,12 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 										Name:      part.FunctionCall.Name,
 										Arguments: argsJSON,
 									},
+									ThoughtSignature: encodedSig,
 								},
 							}
+						case encodedSig != "":
+							sig := encodedSig
+							delta.ThoughtSignature = &sig
 						default:
 							continue
 						}
@@ -890,12 +938,11 @@ func toGeminiConfig(openaiRequest *openai.ChatCompletionRequest) (*genai.Generat
 
 	applyGeminiThinkingConfig(config, openaiRequest)
 
-	config.SafetySettings = []*genai.SafetySetting{
-		{Category: genai.HarmCategoryHarassment, Threshold: genai.HarmBlockThresholdBlockNone},
-		{Category: genai.HarmCategoryHateSpeech, Threshold: genai.HarmBlockThresholdBlockNone},
-		{Category: genai.HarmCategorySexuallyExplicit, Threshold: genai.HarmBlockThresholdBlockNone},
-		{Category: genai.HarmCategoryDangerousContent, Threshold: genai.HarmBlockThresholdBlockNone},
+	safetySettings, err := toGeminiSafetySettings(openaiRequest.SafetySettings)
+	if err != nil {
+		return nil, err
 	}
+	config.SafetySettings = safetySettings
 
 	if err := setToolsAndFunctions(config, openaiRequest); err != nil {
 		return nil, err
@@ -906,6 +953,53 @@ func toGeminiConfig(openaiRequest *openai.ChatCompletionRequest) (*genai.Generat
 	}
 
 	return config, nil
+}
+
+func toGeminiSafetySettings(settings []openai.SafetySetting) ([]*genai.SafetySetting, error) {
+	if len(settings) == 0 {
+		return []*genai.SafetySetting{
+			{Category: genai.HarmCategoryHarassment, Threshold: genai.HarmBlockThresholdBlockNone},
+			{Category: genai.HarmCategoryHateSpeech, Threshold: genai.HarmBlockThresholdBlockNone},
+			{Category: genai.HarmCategorySexuallyExplicit, Threshold: genai.HarmBlockThresholdBlockNone},
+			{Category: genai.HarmCategoryDangerousContent, Threshold: genai.HarmBlockThresholdBlockNone},
+		}, nil
+	}
+
+	result := make([]*genai.SafetySetting, len(settings))
+	for i, s := range settings {
+		category := strings.TrimSpace(s.Category)
+		threshold := strings.TrimSpace(s.Threshold)
+		if category == "" {
+			return nil, fmt.Errorf("safety_settings[%d].category is required", i)
+		}
+		if threshold == "" {
+			return nil, fmt.Errorf("safety_settings[%d].threshold is required", i)
+		}
+		result[i] = &genai.SafetySetting{
+			Category:  genai.HarmCategory(category),
+			Threshold: genai.HarmBlockThreshold(threshold),
+		}
+	}
+	return result, nil
+}
+
+func decodeThoughtSignature(encoded string) ([]byte, error) {
+	trimmed := strings.TrimSpace(encoded)
+	if trimmed == "" {
+		return nil, nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid base64 thought_signature: %w", err)
+	}
+	return decoded, nil
+}
+
+func encodeThoughtSignature(sig []byte) string {
+	if len(sig) == 0 {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(sig)
 }
 
 func applyGeminiThinkingConfig(config *genai.GenerateContentConfig, req *openai.ChatCompletionRequest) {
@@ -1140,6 +1234,13 @@ func toGeminiToolConfigFromFunctions(functionCall *openai.LegacyFunctionChoice) 
 	}, nil
 }
 
+type schemaConversionState struct {
+	definitions map[string]*orderedmap.Map
+	visiting    map[string]bool
+	nodes       int
+	depth       int
+}
+
 func toGeminiSchema(schema *orderedmap.Map) (*genai.Schema, error) {
 	if schema == nil {
 		return nil, nil
@@ -1149,9 +1250,28 @@ func toGeminiSchema(schema *orderedmap.Map) (*genai.Schema, error) {
 }
 
 func toGeminiSchemaObject(schema *orderedmap.Map, definitions map[string]*orderedmap.Map) (*genai.Schema, error) {
+	state := &schemaConversionState{
+		definitions: definitions,
+		visiting:    make(map[string]bool),
+	}
+	return state.convert(schema)
+}
+
+func (s *schemaConversionState) convert(schema *orderedmap.Map) (*genai.Schema, error) {
 	if schema == nil {
 		return nil, nil
 	}
+	if s.depth >= maxSchemaDepth {
+		return nil, fmt.Errorf("schema nesting depth exceeds maximum of %d", maxSchemaDepth)
+	}
+	s.nodes++
+	if s.nodes > maxSchemaNodes {
+		return nil, fmt.Errorf("schema node count exceeds maximum of %d", maxSchemaNodes)
+	}
+
+	s.depth++
+	defer func() { s.depth-- }()
+
 	geminiSchema := &genai.Schema{}
 	for _, entry := range schema.Entries() {
 		switch strings.ToLower(entry.Key) {
@@ -1160,11 +1280,20 @@ func toGeminiSchemaObject(schema *orderedmap.Map, definitions map[string]*ordere
 			if !ok {
 				return nil, fmt.Errorf("invalid $ref value")
 			}
-			refSchema, err := resolveRef(refStr, definitions)
+			refName, refSchema, err := resolveRef(refStr, s.definitions)
 			if err != nil {
 				return nil, err
 			}
-			return toGeminiSchemaObject(refSchema, definitions)
+			if s.visiting[refName] {
+				return nil, fmt.Errorf("cyclic $ref detected: %s", refStr)
+			}
+			s.visiting[refName] = true
+			resolved, err := s.convert(refSchema)
+			delete(s.visiting, refName)
+			if err != nil {
+				return nil, err
+			}
+			return resolved, nil
 		case "type":
 			typeStr, ok := entry.Value.(string)
 			if !ok {
@@ -1194,18 +1323,18 @@ func toGeminiSchemaObject(schema *orderedmap.Map, definitions map[string]*ordere
 			}
 			geminiSchema.Enum = make([]string, len(openaiEnum))
 			for i, enumValue := range openaiEnum {
-				s, ok := enumValue.(string)
+				strVal, ok := enumValue.(string)
 				if !ok {
 					return nil, fmt.Errorf("invalid enum element")
 				}
-				geminiSchema.Enum[i] = s
+				geminiSchema.Enum[i] = strVal
 			}
 		case "items":
 			itemsMap, ok := entry.Value.(*orderedmap.Map)
 			if !ok {
 				return nil, fmt.Errorf("invalid items schema")
 			}
-			arraySchema, err := toGeminiSchemaObject(itemsMap, definitions)
+			arraySchema, err := s.convert(itemsMap)
 			if err != nil {
 				return nil, err
 			}
@@ -1221,7 +1350,7 @@ func toGeminiSchemaObject(schema *orderedmap.Map, definitions map[string]*ordere
 				if !ok {
 					return nil, fmt.Errorf("invalid property schema for %s", propEntry.Key)
 				}
-				propSchema, err := toGeminiSchemaObject(propValue, definitions)
+				propSchema, err := s.convert(propValue)
 				if err != nil {
 					return nil, err
 				}
@@ -1235,11 +1364,11 @@ func toGeminiSchemaObject(schema *orderedmap.Map, definitions map[string]*ordere
 			}
 			geminiSchema.Required = make([]string, len(openaiRequired))
 			for i, requiredValue := range openaiRequired {
-				s, ok := requiredValue.(string)
+				strVal, ok := requiredValue.(string)
 				if !ok {
 					return nil, fmt.Errorf("invalid required element")
 				}
-				geminiSchema.Required[i] = s
+				geminiSchema.Required[i] = strVal
 			}
 		default:
 			continue
@@ -1267,16 +1396,16 @@ func extractDefinitions(schema *orderedmap.Map) map[string]*orderedmap.Map {
 	return definitions
 }
 
-func resolveRef(ref string, definitions map[string]*orderedmap.Map) (*orderedmap.Map, error) {
+func resolveRef(ref string, definitions map[string]*orderedmap.Map) (string, *orderedmap.Map, error) {
 	parts := strings.Split(strings.TrimPrefix(ref, "#/$defs/"), "/")
 	if len(parts) != 1 {
-		return nil, fmt.Errorf("invalid $ref: %s", ref)
+		return "", nil, fmt.Errorf("invalid $ref: %s", ref)
 	}
 	schema, exists := definitions[parts[0]]
 	if !exists {
-		return nil, fmt.Errorf("failed to resolve $ref: %s", ref)
+		return "", nil, fmt.Errorf("failed to resolve $ref: %s", ref)
 	}
-	return schema, nil
+	return parts[0], schema, nil
 }
 
 func toGeminiType(openAiType string) (genai.Type, error) {
@@ -1359,9 +1488,23 @@ func toOpenAiMessage(content *genai.Content, index int32) (*openai.Message, erro
 		if part == nil {
 			continue
 		}
+		encodedSig := encodeThoughtSignature(part.ThoughtSignature)
 		switch {
-		case part.Thought && part.Text != "":
-			thinking.WriteString(part.Text)
+		case part.Thought && (part.Text != "" || encodedSig != ""):
+			if part.Text != "" {
+				thinking.WriteString(part.Text)
+			}
+			if encodedSig != "" {
+				tp := openai.Part{
+					Type:             "thought",
+					ThoughtSignature: encodedSig,
+				}
+				if part.Text != "" {
+					t := part.Text
+					tp.Text = &t
+				}
+				parts = append(parts, tp)
+			}
 		case part.Text != "":
 			text := strings.TrimSpace(part.Text)
 			parts = append(parts, openai.Part{
@@ -1372,6 +1515,7 @@ func toOpenAiMessage(content *genai.Content, index int32) (*openai.Message, erro
 						Text: text,
 					},
 				},
+				ThoughtSignature: encodedSig,
 			})
 		case part.FunctionCall != nil:
 			jsonString, err := utils.MapToJson(part.FunctionCall.Args)
@@ -1385,6 +1529,12 @@ func toOpenAiMessage(content *genai.Content, index int32) (*openai.Message, erro
 					Name:      part.FunctionCall.Name,
 					Arguments: jsonString,
 				},
+				ThoughtSignature: encodedSig,
+			})
+		case encodedSig != "":
+			parts = append(parts, openai.Part{
+				Type:             "text",
+				ThoughtSignature: encodedSig,
 			})
 		default:
 			return nil, fmt.Errorf("unsupported part type: %T", part)
@@ -1395,7 +1545,7 @@ func toOpenAiMessage(content *genai.Content, index int32) (*openai.Message, erro
 		message.ReasoningContent = &thinkingStr
 	}
 	if len(parts) > 0 {
-		if len(parts) == 1 && parts[0].HasText() {
+		if len(parts) == 1 && parts[0].Type == "text" && parts[0].HasText() && parts[0].ThoughtSignature == "" {
 			text := parts[0].GetText()
 			message.Content = &openai.MessageContent{
 				String: &text,

@@ -20,9 +20,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/utils"
+	"github.com/yanolja/ogem/utils/orderedmap"
 )
 
 type mockAnthropicClient struct {
@@ -242,8 +244,9 @@ func TestEndpoint(t *testing.T) {
 		assert.Equal(t, `{"city":"Seoul"}`, toolArgs)
 		assert.Equal(t, "tool_calls", finishReason)
 		require.NotNil(t, finalUsage)
-		assert.Equal(t, int32(50), finalUsage.PromptTokens)
+		assert.Equal(t, int32(90), finalUsage.PromptTokens)
 		assert.Equal(t, int32(15), finalUsage.CompletionTokens)
+		assert.Equal(t, int32(105), finalUsage.TotalTokens)
 		require.NotNil(t, finalUsage.PromptTokensDetails)
 		assert.Equal(t, int32(40), finalUsage.PromptTokensDetails.CachedTokens)
 	})
@@ -544,13 +547,13 @@ func TestClaudeMessageConversionToolsThinkingAndErrors(t *testing.T) {
 		assert.Len(t, params.Tools, 2)
 	})
 
-	t.Run("thinking disabled and reasoning effort levels", func(t *testing.T) {
+	t.Run("thinking disabled and reasoning effort levels without explicit cap", func(t *testing.T) {
 		p := &anthropic.MessageNewParams{MaxTokens: 1000}
-		applyThinkingConfig(p, &openai.ChatCompletionRequest{Thinking: &openai.ThinkingConfig{Type: "disabled"}})
+		require.NoError(t, applyThinkingConfig(p, &openai.ChatCompletionRequest{Thinking: &openai.ThinkingConfig{Type: "disabled"}}, "claude-sonnet-5-5", false))
 		assert.NotNil(t, p.Thinking.OfDisabled)
 
 		pDef := &anthropic.MessageNewParams{MaxTokens: 1000}
-		applyThinkingConfig(pDef, &openai.ChatCompletionRequest{Thinking: &openai.ThinkingConfig{Type: "enabled"}})
+		require.NoError(t, applyThinkingConfig(pDef, &openai.ChatCompletionRequest{Thinking: &openai.ThinkingConfig{Type: "enabled"}}, "claude-sonnet-5-5", false))
 		require.NotNil(t, pDef.Thinking.OfEnabled)
 		assert.Equal(t, int64(4096), pDef.Thinking.OfEnabled.BudgetTokens)
 		assert.Equal(t, int64(8192), pDef.MaxTokens)
@@ -558,7 +561,7 @@ func TestClaudeMessageConversionToolsThinkingAndErrors(t *testing.T) {
 		for effort, wantBudget := range map[string]int64{"low": 2048, "medium": 8192, "high": 16384} {
 			e := effort
 			pe := &anthropic.MessageNewParams{MaxTokens: 1000}
-			applyThinkingConfig(pe, &openai.ChatCompletionRequest{ReasoningEffort: &e})
+			require.NoError(t, applyThinkingConfig(pe, &openai.ChatCompletionRequest{ReasoningEffort: &e}, "claude-sonnet-5-5", false))
 			require.NotNil(t, pe.Thinking.OfEnabled)
 			assert.Equal(t, wantBudget, pe.Thinking.OfEnabled.BudgetTokens)
 			assert.Equal(t, wantBudget+4096, pe.MaxTokens)
@@ -566,7 +569,7 @@ func TestClaudeMessageConversionToolsThinkingAndErrors(t *testing.T) {
 
 		unknown := "ultra"
 		pu := &anthropic.MessageNewParams{MaxTokens: 1000}
-		applyThinkingConfig(pu, &openai.ChatCompletionRequest{ReasoningEffort: &unknown})
+		require.NoError(t, applyThinkingConfig(pu, &openai.ChatCompletionRequest{ReasoningEffort: &unknown}, "claude-sonnet-5-5", false))
 		assert.Nil(t, pu.Thinking.OfEnabled)
 	})
 
@@ -802,7 +805,8 @@ func TestClaudeResponseConversionAndStreamingErrors(t *testing.T) {
 	assert.NoError(t, <-errCh)
 	assert.Equal(t, `{"a":1}`, gotArgs)
 	require.NotNil(t, gotUsage)
-	assert.Equal(t, int32(70), gotUsage.PromptTokens)
+	assert.Equal(t, int32(100), gotUsage.PromptTokens)
+	assert.Equal(t, int32(109), gotUsage.TotalTokens)
 	require.NotNil(t, gotUsage.PromptTokensDetails)
 	assert.Equal(t, int32(30), gotUsage.PromptTokensDetails.CachedTokens)
 
@@ -850,4 +854,345 @@ func TestClaudeHTTPTestWireRoundTrip(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "hello over wire", *resp.Choices[0].Message.Content.String)
+}
+
+func TestClaudeToolInputSchemaNotDoubleNested(t *testing.T) {
+	t.Run("standard JSON schema maps properties, required, and extra fields at root", func(t *testing.T) {
+		var params orderedmap.Map
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"type": "object",
+			"description": "Weather query parameters",
+			"properties": {
+				"city": {"type": "string", "description": "City name"},
+				"unit": {"$ref": "#/$defs/Unit"}
+			},
+			"required": ["city"],
+			"additionalProperties": false,
+			"$defs": {
+				"Unit": {"type": "string", "enum": ["c", "f"]}
+			}
+		}`), &params))
+
+		tools, err := toClaudeToolParams([]openai.Tool{
+			{
+				Type: "function",
+				Function: openai.FunctionTool{
+					Name:        "get_weather",
+					Description: utils.ToPtr("Gets the current weather"),
+					Parameters:  &params,
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, tools, 1)
+
+		raw, err := json.Marshal(tools[0])
+		require.NoError(t, err)
+
+		var wire map[string]any
+		require.NoError(t, json.Unmarshal(raw, &wire))
+		inputSchema, ok := wire["input_schema"].(map[string]any)
+		require.True(t, ok, "expected top-level input_schema object, got: %s", string(raw))
+		assert.Equal(t, "object", inputSchema["type"])
+		assert.Equal(t, []any{"city"}, inputSchema["required"])
+		assert.Equal(t, false, inputSchema["additionalProperties"])
+		assert.Equal(t, "Weather query parameters", inputSchema["description"])
+		assert.Contains(t, inputSchema, "$defs")
+
+		props, ok := inputSchema["properties"].(map[string]any)
+		require.True(t, ok)
+		assert.Contains(t, props, "city")
+		assert.Contains(t, props, "unit")
+		assert.NotContains(t, props, "properties", "properties must not be double-nested")
+		assert.NotContains(t, props, "required", "required must not be nested inside properties")
+	})
+
+	t.Run("bare properties map without root keywords wraps cleanly under properties", func(t *testing.T) {
+		var bare orderedmap.Map
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"city": {"type": "string"},
+			"type": {"type": "string"}
+		}`), &bare))
+
+		tools, err := toClaudeToolParams([]openai.Tool{
+			{Type: "function", Function: openai.FunctionTool{Name: "bare_tool", Parameters: &bare}},
+		})
+		require.NoError(t, err)
+
+		raw, err := json.Marshal(tools[0])
+		require.NoError(t, err)
+
+		var wire map[string]any
+		require.NoError(t, json.Unmarshal(raw, &wire))
+		inputSchema := wire["input_schema"].(map[string]any)
+		assert.Equal(t, "object", inputSchema["type"])
+		props := inputSchema["properties"].(map[string]any)
+		assert.Contains(t, props, "city")
+		assert.Contains(t, props, "type")
+	})
+
+	t.Run("zero-argument object schema preserves root without fabricating properties", func(t *testing.T) {
+		var zeroArg orderedmap.Map
+		require.NoError(t, json.Unmarshal([]byte(`{"type":"object","additionalProperties":false}`), &zeroArg))
+
+		tools, err := toClaudeToolParamsFromFunctions([]openai.LegacyFunction{
+			{Name: "ping_fn", Parameters: &zeroArg},
+		})
+		require.NoError(t, err)
+
+		raw, err := json.Marshal(tools[0])
+		require.NoError(t, err)
+
+		var wire map[string]any
+		require.NoError(t, json.Unmarshal(raw, &wire))
+		inputSchema := wire["input_schema"].(map[string]any)
+		assert.Equal(t, "object", inputSchema["type"])
+		assert.Equal(t, false, inputSchema["additionalProperties"])
+		assert.NotContains(t, inputSchema, "properties")
+	})
+
+	t.Run("invalid schemas fail closed", func(t *testing.T) {
+		for name, raw := range map[string]string{
+			"non-object root type": `{"type":"string"}`,
+			"non-array required":   `{"type":"object","required":"city"}`,
+			"non-string required":  `{"type":"object","required":[123]}`,
+			"non-object props":     `{"type":"object","properties":"bad"}`,
+		} {
+			var m orderedmap.Map
+			require.NoError(t, json.Unmarshal([]byte(raw), &m), name)
+			_, err := toClaudeToolParams([]openai.Tool{
+				{Type: "function", Function: openai.FunctionTool{Name: "bad", Parameters: &m}},
+			})
+			require.Error(t, err, name)
+		}
+	})
+}
+
+func TestClaudePromptCacheUsageAccounting(t *testing.T) {
+	t.Run("sync response sums uncached + cache_read + cache_creation", func(t *testing.T) {
+		var msg anthropic.Message
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"id": "msg_cache_heavy",
+			"type": "message",
+			"role": "assistant",
+			"model": "claude-sonnet-5-5",
+			"stop_reason": "end_turn",
+			"content": [{"type": "text", "text": "cached reply"}],
+			"usage": {
+				"input_tokens": 100,
+				"cache_read_input_tokens": 10000,
+				"cache_creation_input_tokens": 2000,
+				"output_tokens": 500
+			}
+		}`), &msg))
+
+		resp, err := toOpenAiResponse(&msg)
+		require.NoError(t, err)
+		assert.Equal(t, int32(12100), resp.Usage.PromptTokens)
+		assert.Equal(t, int32(500), resp.Usage.CompletionTokens)
+		assert.Equal(t, int32(12600), resp.Usage.TotalTokens)
+		require.NotNil(t, resp.Usage.PromptTokensDetails)
+		assert.Equal(t, int32(10000), resp.Usage.PromptTokensDetails.CachedTokens)
+		assert.Equal(t, int32(2000), resp.Usage.PromptTokensDetails.CacheCreationTokens)
+		// Verify end-to-end Anthropic cache-read + cache-write USD cost wiring:
+		// claude-sonnet-5-5: 100*$2 + 10000*$0.10 + 2000*$2.50 + 500*$10 per 1M = $0.0112
+		assert.InDelta(t, 0.0112, cost.CalculateChatCostForProvider("claude", "claude-sonnet-5-5", resp.Usage), 1e-12)
+	})
+
+	t.Run("streaming response preserves cache_read and cache_creation across start and delta", func(t *testing.T) {
+		ssePayload := strings.Join([]string{
+			"event: message_start",
+			`data: {"type":"message_start","message":{"id":"msg_cache_stream","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5-5","usage":{"input_tokens":100,"output_tokens":0,"cache_read_input_tokens":10000,"cache_creation_input_tokens":2000}}}`,
+			"",
+			"event: content_block_delta",
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`,
+			"",
+			"event: message_delta",
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":""},"usage":{"output_tokens":500}}`,
+			"",
+			"event: message_stop",
+			`data: {"type":"message_stop"}`,
+			"",
+		}, "\n")
+
+		ep := newMockEndpoint(&mockAnthropicClient{
+			streamFunc: func(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) *ssestream.Stream[anthropic.MessageStreamEventUnion] {
+				httpResp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(ssePayload)),
+				}
+				return ssestream.NewStream[anthropic.MessageStreamEventUnion](ssestream.NewDecoder(httpResp), nil)
+			},
+		})
+
+		respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+			Model:    "claude-sonnet-5-5",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
+		})
+		var finalUsage *openai.Usage
+		for chunk := range respCh {
+			if chunk.Usage != nil {
+				finalUsage = chunk.Usage
+			}
+		}
+		require.NoError(t, <-errCh)
+		require.NotNil(t, finalUsage)
+		assert.Equal(t, int32(12100), finalUsage.PromptTokens)
+		assert.Equal(t, int32(500), finalUsage.CompletionTokens)
+		assert.Equal(t, int32(12600), finalUsage.TotalTokens)
+		require.NotNil(t, finalUsage.PromptTokensDetails)
+		assert.Equal(t, int32(10000), finalUsage.PromptTokensDetails.CachedTokens)
+		assert.Equal(t, int32(2000), finalUsage.PromptTokensDetails.CacheCreationTokens)
+	})
+}
+
+func TestClaudeThinkingRespectsExplicitMaxTokens(t *testing.T) {
+	ctx := context.Background()
+	ep := newMockEndpoint(&mockAnthropicClient{})
+	baseMsg := []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("think")}}}
+
+	t.Run("explicit max_completion_tokens 2048 + reasoning_effort high clamps budget and never raises cap", func(t *testing.T) {
+		effort := "high"
+		params, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model:               "claude-sonnet-5-5",
+			MaxCompletionTokens: utils.ToPtr(int32(2048)),
+			ReasoningEffort:     &effort,
+			Messages:            baseMsg,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(2048), params.MaxTokens)
+		require.NotNil(t, params.Thinking.OfEnabled)
+		assert.Equal(t, int64(2047), params.Thinking.OfEnabled.BudgetTokens)
+	})
+
+	t.Run("explicit max_completion_tokens 1000 + reasoning_effort high returns validation error", func(t *testing.T) {
+		effort := "high"
+		_, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model:               "claude-sonnet-5-5",
+			MaxCompletionTokens: utils.ToPtr(int32(1000)),
+			ReasoningEffort:     &effort,
+			Messages:            baseMsg,
+		})
+		require.ErrorContains(t, err, "max_tokens must exceed minimum thinking budget (1024)")
+	})
+
+	t.Run("explicit thinking budget must be >= 1024 and < explicit max_tokens", func(t *testing.T) {
+		tooLow := int32(512)
+		_, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model:               "claude-sonnet-5-5",
+			MaxCompletionTokens: utils.ToPtr(int32(4096)),
+			Thinking:            &openai.ThinkingConfig{Type: "enabled", BudgetTokens: &tooLow},
+			Messages:            baseMsg,
+		})
+		require.ErrorContains(t, err, "at least 1024")
+
+		equalToCap := int32(2048)
+		_, err = ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model:               "claude-sonnet-5-5",
+			MaxCompletionTokens: utils.ToPtr(int32(2048)),
+			Thinking:            &openai.ThinkingConfig{Type: "enabled", BudgetTokens: &equalToCap},
+			Messages:            baseMsg,
+		})
+		require.ErrorContains(t, err, "must be less than max_tokens")
+
+		validBudget := int32(1500)
+		params, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model:               "claude-sonnet-5-5",
+			MaxCompletionTokens: utils.ToPtr(int32(2048)),
+			Thinking:            &openai.ThinkingConfig{Type: "enabled", BudgetTokens: &validBudget},
+			Messages:            baseMsg,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(2048), params.MaxTokens)
+		assert.Equal(t, int64(1500), params.Thinking.OfEnabled.BudgetTokens)
+	})
+
+	t.Run("without explicit cap raises default max_tokens up to model limit", func(t *testing.T) {
+		effort := "high"
+		params, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model:           "claude-sonnet-5-5",
+			ReasoningEffort: &effort,
+			Messages:        baseMsg,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(16384), params.Thinking.OfEnabled.BudgetTokens)
+		assert.Equal(t, int64(20480), params.MaxTokens)
+
+		nearLimit := int32(62000)
+		paramsCapped, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model:    "claude-sonnet-5-5",
+			Thinking: &openai.ThinkingConfig{Type: "enabled", BudgetTokens: &nearLimit},
+			Messages: baseMsg,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(64000), paramsCapped.MaxTokens)
+	})
+}
+
+func TestClaudeSharedImageRequestBudgetFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	var fetches int
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches++
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(samplePNGBytes)
+	}))
+	defer imgSrv.Close()
+
+	ep := newMockEndpoint(&mockAnthropicClient{})
+	ep.SetImageDownloader(image.NewDownloaderWithPolicy(nil, image.Policy{
+		Scheme:              image.SchemeHTTPAndHTTPS,
+		Network:             image.NetworkAllowPrivate,
+		MaxBytes:            1024,
+		MaxImagesPerRequest: 2,
+		MaxTotalBytes:       int64(len(samplePNGBytes) * 2),
+	}))
+
+	// 3 images in a single request must fail closed on the 3rd image via shared request budget.
+	_, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+		Model: "claude-sonnet-5-5",
+		Messages: []openai.Message{
+			{
+				Role: "user",
+				Content: &openai.MessageContent{
+					Parts: []openai.Part{
+						{Type: "image_url", ImageURL: &openai.ImageURL{URL: imgSrv.URL + "/1.png"}},
+						{Type: "image_url", ImageURL: &openai.ImageURL{URL: imgSrv.URL + "/2.png"}},
+						{Type: "image_url", ImageURL: &openai.ImageURL{URL: imgSrv.URL + "/3.png"}},
+					},
+				},
+			},
+		},
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, image.ErrImageBudgetExceeded)
+	assert.LessOrEqual(t, fetches, 2, "must stop fetching before accumulating over-budget copies")
+
+	// Byte-budget enforcement on repeated identical data URIs too.
+	dataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(samplePNGBytes)
+	epByteCap := newMockEndpoint(&mockAnthropicClient{})
+	epByteCap.SetImageDownloader(image.NewDownloaderWithPolicy(nil, image.Policy{
+		Scheme:              image.SchemeHTTPAndHTTPS,
+		Network:             image.NetworkAllowPrivate,
+		MaxBytes:            1024,
+		MaxImagesPerRequest: 10,
+		MaxTotalBytes:       int64(len(samplePNGBytes)*2 - 1),
+	}))
+	_, err = epByteCap.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+		Model: "claude-sonnet-5-5",
+		Messages: []openai.Message{
+			{
+				Role: "user",
+				Content: &openai.MessageContent{
+					Parts: []openai.Part{
+						{Type: "image_url", ImageURL: &openai.ImageURL{URL: dataURI}},
+						{Type: "image_url", ImageURL: &openai.ImageURL{URL: dataURI}},
+					},
+				},
+			},
+		},
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, image.ErrImageBudgetExceeded)
 }

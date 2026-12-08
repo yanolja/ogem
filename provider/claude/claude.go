@@ -16,12 +16,16 @@ import (
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/utils"
+	"github.com/yanolja/ogem/utils/orderedmap"
 )
 
 // A unique identifier for the Claude provider
 const (
-	REGION    = "claude"
-	pingModel = "claude-haiku-5-5"
+	REGION                = "claude"
+	pingModel             = "claude-haiku-5-5"
+	minThinkingBudget     = int64(1024)
+	defaultThinkingBudget = int64(4096)
+	defaultOutputHeadroom = int64(4096)
 )
 
 var _ provider.AiEndpoint = (*Endpoint)(nil)
@@ -48,6 +52,13 @@ func (ep *Endpoint) SetImageDownloader(downloader *image.Downloader) {
 	ep.imageDownloader = downloader
 }
 
+func (ep *Endpoint) withImageBudget(ctx context.Context) context.Context {
+	if ep.imageDownloader != nil && image.BudgetFromContext(ctx) == nil {
+		return image.WithBudget(ctx, ep.imageDownloader.NewRequestBudget())
+	}
+	return ctx
+}
+
 func toAnthropicRole(role string) (anthropic.MessageParamRole, error) {
 	switch strings.ToLower(role) {
 	case "user", "tool", "function":
@@ -67,7 +78,7 @@ func (ep *Endpoint) processImageURL(ctx context.Context, imageURL *openai.ImageU
 		return anthropic.ContentBlockParamUnion{}, fmt.Errorf("image url is required")
 	}
 
-	imageData, err := ep.imageDownloader.ProcessImageURL(ctx, imageURL.URL)
+	imageData, err := ep.imageDownloader.Download(ctx, imageURL.URL)
 	if err != nil {
 		return anthropic.ContentBlockParamUnion{}, fmt.Errorf("failed to process image: %w", err)
 	}
@@ -177,6 +188,8 @@ func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.Ch
 		return nil, fmt.Errorf("request is required")
 	}
 
+	ctx = ep.withImageBudget(ctx)
+
 	messages, err := ep.toClaudeMessages(ctx, openaiRequest.Messages)
 	if err != nil {
 		return nil, err
@@ -188,13 +201,19 @@ func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.Ch
 		Messages: messages,
 	}
 
+	hasExplicitCap := false
 	if openaiRequest.MaxTokens != nil {
 		params.MaxTokens = int64(*openaiRequest.MaxTokens)
+		hasExplicitCap = true
 	}
 	if openaiRequest.MaxCompletionTokens != nil {
 		params.MaxTokens = int64(*openaiRequest.MaxCompletionTokens)
+		hasExplicitCap = true
 	}
-	if params.MaxTokens == 0 {
+	if hasExplicitCap && params.MaxTokens <= 0 {
+		return nil, fmt.Errorf("max_tokens must be positive, got %d", params.MaxTokens)
+	}
+	if !hasExplicitCap {
 		params.MaxTokens = defaultMaxTokensForModel(stdModel)
 	}
 
@@ -209,7 +228,9 @@ func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.Ch
 	}
 
 	// Forward extended thinking / reasoning effort configuration.
-	applyThinkingConfig(params, openaiRequest)
+	if err := applyThinkingConfig(params, openaiRequest, stdModel, hasExplicitCap); err != nil {
+		return nil, err
+	}
 
 	systemMessage, err := ep.toClaudeSystemMessage(ctx, openaiRequest)
 	if err != nil {
@@ -245,7 +266,11 @@ func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.Ch
 		params.Tools = tools
 	}
 	if openaiRequest.Functions != nil {
-		params.Tools = toClaudeToolParamsFromFunctions(openaiRequest.Functions)
+		tools, err := toClaudeToolParamsFromFunctions(openaiRequest.Functions)
+		if err != nil {
+			return nil, err
+		}
+		params.Tools = tools
 	}
 	if openaiRequest.ToolChoice != nil {
 		toolChoice, err := toClaudeToolChoice(openaiRequest.ToolChoice)
@@ -265,46 +290,100 @@ func defaultMaxTokensForModel(model string) int64 {
 	return 8192
 }
 
-func applyThinkingConfig(params *anthropic.MessageNewParams, req *openai.ChatCompletionRequest) {
+func maxOutputTokensForModel(model string) int64 {
+	lower := strings.ToLower(model)
+	switch {
+	case strings.Contains(lower, "claude-fable-5-2"), strings.Contains(lower, "claude-opus-5-5"):
+		return 128000
+	case strings.Contains(lower, "claude-3-") && !strings.Contains(lower, "3-5") && !strings.Contains(lower, "3.5") && !strings.Contains(lower, "3-7") && !strings.Contains(lower, "3.7"):
+		return 4096
+	case strings.Contains(lower, "claude-3-5"), strings.Contains(lower, "claude-3.5"):
+		return 8192
+	default:
+		return 64000
+	}
+}
+
+func applyThinkingConfig(params *anthropic.MessageNewParams, req *openai.ChatCompletionRequest, model string, hasExplicitCap bool) error {
 	if req.Thinking != nil {
 		switch strings.ToLower(req.Thinking.Type) {
 		case "enabled":
-			budget := int64(4096)
-			if req.Thinking.BudgetTokens != nil && *req.Thinking.BudgetTokens >= 1024 {
-				budget = int64(*req.Thinking.BudgetTokens)
-			}
-			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(budget)
-			if params.MaxTokens <= budget {
-				params.MaxTokens = budget + 4096
-			}
+			return applyEnabledThinking(params, req.Thinking.BudgetTokens, model, hasExplicitCap)
 		case "disabled":
 			params.Thinking = anthropic.ThinkingConfigParamUnion{
 				OfDisabled: &anthropic.ThinkingConfigDisabledParam{},
 			}
 		}
-		return
+		return nil
 	}
 
 	if req.ReasoningEffort != nil {
-		var budget int64
+		var desiredBudget int64
 		switch strings.ToLower(strings.TrimSpace(*req.ReasoningEffort)) {
 		case "low":
-			budget = 2048
+			desiredBudget = 2048
 		case "medium":
-			budget = 8192
+			desiredBudget = 8192
 		case "high":
-			budget = 16384
+			desiredBudget = 16384
 		default:
-			return
+			return nil
+		}
+		return applyClampedThinkingBudget(params, desiredBudget, model, hasExplicitCap)
+	}
+
+	return nil
+}
+
+func applyEnabledThinking(params *anthropic.MessageNewParams, explicitBudget *int32, model string, hasExplicitCap bool) error {
+	if explicitBudget == nil {
+		return applyClampedThinkingBudget(params, defaultThinkingBudget, model, hasExplicitCap)
+	}
+
+	budget := int64(*explicitBudget)
+	if budget < minThinkingBudget {
+		return fmt.Errorf("thinking.budget_tokens must be at least %d, got %d", minThinkingBudget, budget)
+	}
+	if hasExplicitCap {
+		if budget >= params.MaxTokens {
+			return fmt.Errorf("thinking.budget_tokens (%d) must be less than max_tokens (%d)", budget, params.MaxTokens)
 		}
 		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(budget)
-		if params.MaxTokens <= budget {
-			params.MaxTokens = budget + 4096
-		}
+		return nil
 	}
+
+	modelMax := maxOutputTokensForModel(model)
+	if budget >= modelMax {
+		return fmt.Errorf("thinking.budget_tokens (%d) must be less than model max output tokens (%d)", budget, modelMax)
+	}
+	params.Thinking = anthropic.ThinkingConfigParamOfEnabled(budget)
+	if params.MaxTokens <= budget {
+		params.MaxTokens = min(budget+defaultOutputHeadroom, modelMax)
+	}
+	return nil
+}
+
+func applyClampedThinkingBudget(params *anthropic.MessageNewParams, desiredBudget int64, model string, hasExplicitCap bool) error {
+	if hasExplicitCap {
+		if params.MaxTokens <= minThinkingBudget {
+			return fmt.Errorf("max_tokens must exceed minimum thinking budget (%d)", minThinkingBudget)
+		}
+		budget := min(desiredBudget, params.MaxTokens-1)
+		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(budget)
+		return nil
+	}
+
+	modelMax := maxOutputTokensForModel(model)
+	budget := min(desiredBudget, modelMax-1)
+	params.Thinking = anthropic.ThinkingConfigParamOfEnabled(budget)
+	if params.MaxTokens <= budget {
+		params.MaxTokens = min(budget+defaultOutputHeadroom, modelMax)
+	}
+	return nil
 }
 
 func (ep *Endpoint) toClaudeMessages(ctx context.Context, messages []openai.Message) ([]anthropic.MessageParam, error) {
+	ctx = ep.withImageBudget(ctx)
 	claudeMessages := make([]anthropic.MessageParam, 0, len(messages))
 	toolMap := make(map[string]string)
 
@@ -413,7 +492,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 
 		streamID := ""
 		created := time.Now().Unix()
-		var inputTokens, outputTokens, cacheReadTokens int64
+		var inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens int64
 		toolBlockToCallIdx := make(map[int64]int32)
 		var nextToolIdx int32
 
@@ -446,6 +525,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				}
 				inputTokens = variant.Message.Usage.InputTokens
 				cacheReadTokens = variant.Message.Usage.CacheReadInputTokens
+				cacheCreationTokens = variant.Message.Usage.CacheCreationInputTokens
 				role := "assistant"
 				if !emit(&openai.ChatCompletionStreamResponse{
 					Choices: []openai.ChoiceDelta{
@@ -560,10 +640,13 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				if variant.Usage.CacheReadInputTokens > 0 {
 					cacheReadTokens = variant.Usage.CacheReadInputTokens
 				}
+				if variant.Usage.CacheCreationInputTokens > 0 {
+					cacheCreationTokens = variant.Usage.CacheCreationInputTokens
+				}
 				outputTokens = variant.Usage.OutputTokens
 
 				finishReason := toOpenAiFinishReason(variant.Delta.StopReason)
-				usage := buildOpenAIUsage(inputTokens, outputTokens, cacheReadTokens)
+				usage := buildOpenAIUsage(inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens)
 				if !emit(&openai.ChatCompletionStreamResponse{
 					Choices: []openai.ChoiceDelta{
 						{
@@ -654,6 +737,103 @@ func (ep *Endpoint) Shutdown() error {
 	return nil
 }
 
+func isRootJSONSchema(params *orderedmap.Map) bool {
+	for _, entry := range params.Entries() {
+		switch entry.Key {
+		case "properties", "$defs", "definitions", "additionalProperties", "anyOf", "oneOf", "allOf":
+			return true
+		case "$schema":
+			if _, ok := entry.Value.(string); ok {
+				return true
+			}
+		case "type":
+			if _, ok := entry.Value.(string); ok {
+				return true
+			}
+		case "required":
+			switch entry.Value.(type) {
+			case []any, []string:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractRequiredFields(val any) ([]string, error) {
+	switch req := val.(type) {
+	case nil:
+		return nil, nil
+	case []string:
+		out := make([]string, len(req))
+		copy(out, req)
+		return out, nil
+	case []any:
+		out := make([]string, len(req))
+		for i, item := range req {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("tool input schema required[%d] must be a string", i)
+			}
+			out[i] = s
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("tool input schema required field must be an array of strings")
+	}
+}
+
+func toClaudeToolInputSchema(params *orderedmap.Map) (anthropic.ToolInputSchemaParam, error) {
+	if params == nil || len(params.Entries()) == 0 {
+		return anthropic.ToolInputSchemaParam{}, nil
+	}
+	if !isRootJSONSchema(params) {
+		return anthropic.ToolInputSchemaParam{
+			Properties: params,
+		}, nil
+	}
+
+	var schema anthropic.ToolInputSchemaParam
+	var extraFields map[string]any
+
+	for _, entry := range params.Entries() {
+		switch entry.Key {
+		case "type":
+			typeStr, ok := entry.Value.(string)
+			if !ok {
+				return anthropic.ToolInputSchemaParam{}, fmt.Errorf("tool input schema type must be a string")
+			}
+			if typeStr != "" && !strings.EqualFold(typeStr, "object") {
+				return anthropic.ToolInputSchemaParam{}, fmt.Errorf("tool input schema root type must be \"object\", got %q", typeStr)
+			}
+		case "properties":
+			if entry.Value != nil {
+				switch entry.Value.(type) {
+				case *orderedmap.Map, map[string]any:
+					schema.Properties = entry.Value
+				default:
+					return anthropic.ToolInputSchemaParam{}, fmt.Errorf("tool input schema properties must be an object")
+				}
+			}
+		case "required":
+			req, err := extractRequiredFields(entry.Value)
+			if err != nil {
+				return anthropic.ToolInputSchemaParam{}, err
+			}
+			schema.Required = req
+		default:
+			if extraFields == nil {
+				extraFields = make(map[string]any)
+			}
+			extraFields[entry.Key] = entry.Value
+		}
+	}
+	if len(extraFields) > 0 {
+		schema.ExtraFields = extraFields
+	}
+	return schema, nil
+}
+
 func toClaudeToolParams(openaiTools []openai.Tool) ([]anthropic.ToolUnionParam, error) {
 	claudeTools := make([]anthropic.ToolUnionParam, len(openaiTools))
 	for i, tool := range openaiTools {
@@ -666,20 +846,22 @@ func toClaudeToolParams(openaiTools []openai.Tool) ([]anthropic.ToolUnionParam, 
 		} else {
 			description = *tool.Function.Description
 		}
+		inputSchema, err := toClaudeToolInputSchema(tool.Function.Parameters)
+		if err != nil {
+			return nil, fmt.Errorf("invalid schema for tool %s: %w", tool.Function.Name, err)
+		}
 		claudeTools[i] = anthropic.ToolUnionParam{
 			OfTool: &anthropic.ToolParam{
 				Name:        tool.Function.Name,
 				Description: anthropic.String(description),
-				InputSchema: anthropic.ToolInputSchemaParam{
-					Properties: tool.Function.Parameters,
-				},
+				InputSchema: inputSchema,
 			},
 		}
 	}
 	return claudeTools, nil
 }
 
-func toClaudeToolParamsFromFunctions(openaiFunctions []openai.LegacyFunction) []anthropic.ToolUnionParam {
+func toClaudeToolParamsFromFunctions(openaiFunctions []openai.LegacyFunction) ([]anthropic.ToolUnionParam, error) {
 	claudeTools := make([]anthropic.ToolUnionParam, len(openaiFunctions))
 	for i, function := range openaiFunctions {
 		var description string
@@ -688,16 +870,18 @@ func toClaudeToolParamsFromFunctions(openaiFunctions []openai.LegacyFunction) []
 		} else {
 			description = *function.Description
 		}
+		inputSchema, err := toClaudeToolInputSchema(function.Parameters)
+		if err != nil {
+			return nil, fmt.Errorf("invalid schema for function %s: %w", function.Name, err)
+		}
 		tool := anthropic.ToolParam{
 			Name:        function.Name,
 			Description: anthropic.String(description),
-			InputSchema: anthropic.ToolInputSchemaParam{
-				Properties: function.Parameters,
-			},
+			InputSchema: inputSchema,
 		}
 		claudeTools[i] = anthropic.ToolUnionParam{OfTool: &tool}
 	}
-	return claudeTools
+	return claudeTools, nil
 }
 
 func toClaudeToolChoice(toolChoice *openai.ToolChoice) (anthropic.ToolChoiceUnionParam, error) {
@@ -733,15 +917,37 @@ func toClaudeToolChoice(toolChoice *openai.ToolChoice) (anthropic.ToolChoiceUnio
 	}, nil
 }
 
-func buildOpenAIUsage(inputTokens, outputTokens, cacheReadTokens int64) openai.Usage {
-	usage := openai.Usage{
-		PromptTokens:     clampInt64ToInt32(inputTokens),
-		CompletionTokens: clampInt64ToInt32(outputTokens),
-		TotalTokens:      clampInt64ToInt32(inputTokens + outputTokens),
+func saturatingAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
 	}
-	if cacheReadTokens > 0 {
+	return a + b
+}
+
+func buildOpenAIUsage(uncachedInputTokens, outputTokens, cacheReadTokens, cacheCreationTokens int64) openai.Usage {
+	if uncachedInputTokens < 0 {
+		uncachedInputTokens = 0
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
+	if cacheReadTokens < 0 {
+		cacheReadTokens = 0
+	}
+	if cacheCreationTokens < 0 {
+		cacheCreationTokens = 0
+	}
+
+	totalPromptTokens := saturatingAddInt64(saturatingAddInt64(uncachedInputTokens, cacheReadTokens), cacheCreationTokens)
+	usage := openai.Usage{
+		PromptTokens:     clampInt64ToInt32(totalPromptTokens),
+		CompletionTokens: clampInt64ToInt32(outputTokens),
+		TotalTokens:      clampInt64ToInt32(saturatingAddInt64(totalPromptTokens, outputTokens)),
+	}
+	if cacheReadTokens > 0 || cacheCreationTokens > 0 {
 		usage.PromptTokensDetails = &openai.PromptTokensDetails{
-			CachedTokens: clampInt64ToInt32(cacheReadTokens),
+			CachedTokens:        clampInt64ToInt32(cacheReadTokens),
+			CacheCreationTokens: clampInt64ToInt32(cacheCreationTokens),
 		}
 	}
 	return usage
@@ -769,6 +975,7 @@ func toOpenAiResponse(claudeResponse *anthropic.Message) (*openai.ChatCompletion
 			claudeResponse.Usage.InputTokens,
 			claudeResponse.Usage.OutputTokens,
 			claudeResponse.Usage.CacheReadInputTokens,
+			claudeResponse.Usage.CacheCreationInputTokens,
 		),
 	}, nil
 }
