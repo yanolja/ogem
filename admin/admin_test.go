@@ -16,14 +16,25 @@ import (
 	"github.com/yanolja/ogem/auth"
 )
 
-// KeyInfo matches the structure in handleAPIKeys
+// KeyInfo matches the structure returned by handleAPIKeys.
 type KeyInfo struct {
-	VirtualKey   string    `json:"virtual_key"`
-	Budget       *float64  `json:"budget"`
-	Used         float64   `json:"used"`
-	Permissions  []string  `json:"permissions"`
-	CreatedAt    time.Time `json:"created_at"`
-	LastUsed     *time.Time `json:"last_used"`
+	ID          string     `json:"id"`
+	VirtualKey  string     `json:"virtual_key"`
+	Budget      *float64   `json:"budget"`
+	Used        float64    `json:"used"`
+	Permissions []string   `json:"permissions"`
+	CreatedAt   time.Time  `json:"created_at"`
+	LastUsed    *time.Time `json:"last_used"`
+}
+
+func allowGuard() auth.Guard {
+	return auth.GuardFunc(func(*http.Request) auth.Decision {
+		return auth.DecisionAllow
+	})
+}
+
+func masterGateGuard(secret string) auth.Guard {
+	return auth.NewGate(auth.GateConfig{MasterKey: auth.NewSecret(secret)}).MasterGuard()
 }
 
 // Mock Manager implementation
@@ -42,7 +53,7 @@ func newMockManager() *mockManager {
 func (m *mockManager) CreateKey(ctx context.Context, req *auth.KeyRequest) (*auth.VirtualKey, error) {
 	m.counter++
 	id := fmt.Sprintf("test-id-%d", m.counter)
-	keyValue := fmt.Sprintf("sk-test-key-%d", m.counter)
+	keyValue := fmt.Sprintf("ogem-secret-value-%04d", m.counter)
 
 	key := &auth.VirtualKey{
 		ID:        id,
@@ -106,15 +117,69 @@ func (m *mockManager) UpdateUsage(ctx context.Context, keyValue string, tokens i
 
 func TestNewAdminServer(t *testing.T) {
 	manager := newMockManager()
-	server := NewAdminServer(manager)
+	server := NewAdminServer(manager, allowGuard())
 
 	assert.NotNil(t, server)
 	assert.Equal(t, manager, server.virtualKeyManager)
 }
 
+func TestAdminServer_FailClosedAuthorization(t *testing.T) {
+	t.Run("nil guard denies all admin routes", func(t *testing.T) {
+		manager := newMockManager()
+		server := NewAdminServer(manager, nil)
+		mux := http.NewServeMux()
+		server.RegisterRoutes(mux)
+
+		endpoints := []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/admin"},
+			{http.MethodGet, "/admin/"},
+			{http.MethodGet, "/admin/api/stats"},
+			{http.MethodGet, "/admin/api/keys"},
+			{http.MethodPost, "/admin/api/keys/create"},
+			{http.MethodDelete, "/admin/api/keys/delete?key=test-id-1"},
+		}
+		for _, ep := range endpoints {
+			req := httptest.NewRequest(ep.method, ep.path, nil)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusForbidden, w.Code, "endpoint %s %s must fail closed", ep.method, ep.path)
+		}
+	})
+
+	t.Run("enforces master key across all admin routes", func(t *testing.T) {
+		manager := newMockManager()
+		server := NewAdminServer(manager, masterGateGuard("top-secret-master"))
+		mux := http.NewServeMux()
+		server.RegisterRoutes(mux)
+
+		// Missing Authorization -> 401
+		reqNoAuth := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
+		wNoAuth := httptest.NewRecorder()
+		mux.ServeHTTP(wNoAuth, reqNoAuth)
+		assert.Equal(t, http.StatusUnauthorized, wNoAuth.Code)
+
+		// Wrong Authorization -> 403
+		reqWrong := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
+		reqWrong.Header.Set("Authorization", "Bearer wrong-key")
+		wWrong := httptest.NewRecorder()
+		mux.ServeHTTP(wWrong, reqWrong)
+		assert.Equal(t, http.StatusForbidden, wWrong.Code)
+
+		// Valid master key -> 200
+		reqOK := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
+		reqOK.Header.Set("Authorization", "Bearer top-secret-master")
+		wOK := httptest.NewRecorder()
+		mux.ServeHTTP(wOK, reqOK)
+		assert.Equal(t, http.StatusOK, wOK.Code)
+	})
+}
+
 func TestAdminServer_handleDashboard(t *testing.T) {
 	manager := newMockManager()
-	server := NewAdminServer(manager)
+	server := NewAdminServer(manager, allowGuard())
 
 	t.Run("serves dashboard HTML", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/admin", nil)
@@ -126,23 +191,31 @@ func TestAdminServer_handleDashboard(t *testing.T) {
 		assert.Contains(t, w.Header().Get("Content-Type"), "text/html")
 		assert.Contains(t, w.Body.String(), "Ogem Admin Dashboard")
 	})
+
+	t.Run("rejects non-GET requests", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/admin", nil)
+		w := httptest.NewRecorder()
+
+		server.handleDashboard(w, req)
+
+		assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
+	})
 }
 
 func TestAdminServer_handleAPIKeys(t *testing.T) {
 	manager := newMockManager()
-	server := NewAdminServer(manager)
+	server := NewAdminServer(manager, allowGuard())
 
-	t.Run("lists API keys", func(t *testing.T) {
-		// Create some keys
+	t.Run("lists masked API keys with key IDs", func(t *testing.T) {
 		budget := 100.0
-		_, err := manager.CreateKey(context.Background(), &auth.KeyRequest{
+		created, err := manager.CreateKey(context.Background(), &auth.KeyRequest{
 			Name:   "Test Key",
 			Models: []string{"gpt-4"},
 			Budget: &budget,
 		})
 		require.NoError(t, err)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/keys", nil)
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
 		w := httptest.NewRecorder()
 
 		server.handleAPIKeys(w, req)
@@ -153,15 +226,17 @@ func TestAdminServer_handleAPIKeys(t *testing.T) {
 		var keys []KeyInfo
 		err = json.NewDecoder(w.Body).Decode(&keys)
 		require.NoError(t, err)
-		assert.Len(t, keys, 1)
-		assert.Contains(t, keys[0].VirtualKey, "sk-test-key")
+		require.Len(t, keys, 1)
+		assert.Equal(t, created.ID, keys[0].ID)
+		assert.NotEqual(t, created.Key, keys[0].VirtualKey, "plaintext secret must not be exposed on list")
+		assert.Equal(t, "ogem-****0001", keys[0].VirtualKey)
 	})
 
 	t.Run("handles empty key list", func(t *testing.T) {
 		emptyManager := newMockManager()
-		emptyServer := NewAdminServer(emptyManager)
+		emptyServer := NewAdminServer(emptyManager, allowGuard())
 
-		req := httptest.NewRequest(http.MethodGet, "/api/keys", nil)
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
 		w := httptest.NewRecorder()
 
 		emptyServer.handleAPIKeys(w, req)
@@ -173,13 +248,22 @@ func TestAdminServer_handleAPIKeys(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, keys)
 	})
+
+	t.Run("rejects non-GET requests", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/keys", nil)
+		w := httptest.NewRecorder()
+
+		server.handleAPIKeys(w, req)
+
+		assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
+	})
 }
 
 func TestAdminServer_handleCreateKey(t *testing.T) {
 	manager := newMockManager()
-	server := NewAdminServer(manager)
+	server := NewAdminServer(manager, allowGuard())
 
-	t.Run("creates key successfully", func(t *testing.T) {
+	t.Run("creates key and returns plaintext once", func(t *testing.T) {
 		budget := 50.0
 		requestBody := map[string]interface{}{
 			"budget":      budget,
@@ -187,7 +271,7 @@ func TestAdminServer_handleCreateKey(t *testing.T) {
 		}
 		body, _ := json.Marshal(requestBody)
 
-		req := httptest.NewRequest(http.MethodPost, "/api/keys/create", bytes.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", bytes.NewReader(body))
 		w := httptest.NewRecorder()
 
 		server.handleCreateKey(w, req)
@@ -198,7 +282,8 @@ func TestAdminServer_handleCreateKey(t *testing.T) {
 		var response map[string]interface{}
 		err := json.NewDecoder(w.Body).Decode(&response)
 		require.NoError(t, err)
-		assert.Contains(t, response["virtual_key"].(string), "sk-test-key")
+		assert.NotEmpty(t, response["id"])
+		assert.Contains(t, response["virtual_key"].(string), "ogem-secret-value-")
 		assert.Equal(t, budget, response["budget"])
 	})
 
@@ -206,7 +291,7 @@ func TestAdminServer_handleCreateKey(t *testing.T) {
 		requestBody := map[string]interface{}{}
 		body, _ := json.Marshal(requestBody)
 
-		req := httptest.NewRequest(http.MethodPost, "/api/keys/create", bytes.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", bytes.NewReader(body))
 		w := httptest.NewRecorder()
 
 		server.handleCreateKey(w, req)
@@ -222,8 +307,19 @@ func TestAdminServer_handleCreateKey(t *testing.T) {
 		assert.Contains(t, permissions, "embeddings")
 	})
 
+	t.Run("rejects negative budget", func(t *testing.T) {
+		neg := -5.0
+		body, _ := json.Marshal(map[string]interface{}{"budget": neg})
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", bytes.NewReader(body))
+		w := httptest.NewRecorder()
+
+		server.handleCreateKey(w, req)
+
+		assert.Equal(t, http.StatusBadRequest, w.Code)
+	})
+
 	t.Run("rejects non-POST requests", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/keys/create", nil)
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/keys/create", nil)
 		w := httptest.NewRecorder()
 
 		server.handleCreateKey(w, req)
@@ -232,7 +328,7 @@ func TestAdminServer_handleCreateKey(t *testing.T) {
 	})
 
 	t.Run("handles invalid JSON", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/keys/create", bytes.NewReader([]byte("invalid json")))
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", bytes.NewReader([]byte("invalid json")))
 		w := httptest.NewRecorder()
 
 		server.handleCreateKey(w, req)
@@ -243,16 +339,15 @@ func TestAdminServer_handleCreateKey(t *testing.T) {
 
 func TestAdminServer_handleDeleteKey(t *testing.T) {
 	manager := newMockManager()
-	server := NewAdminServer(manager)
+	server := NewAdminServer(manager, allowGuard())
 
 	t.Run("deletes key successfully", func(t *testing.T) {
-		// Create a key first
 		key, err := manager.CreateKey(context.Background(), &auth.KeyRequest{
 			Name: "Test Key",
 		})
 		require.NoError(t, err)
 
-		req := httptest.NewRequest(http.MethodDelete, "/api/keys/delete?key="+key.ID, nil)
+		req := httptest.NewRequest(http.MethodDelete, "/admin/api/keys/delete?key="+key.ID, nil)
 		w := httptest.NewRecorder()
 
 		server.handleDeleteKey(w, req)
@@ -266,7 +361,7 @@ func TestAdminServer_handleDeleteKey(t *testing.T) {
 	})
 
 	t.Run("rejects non-DELETE requests", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/keys/delete?key=test", nil)
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/keys/delete?key=test", nil)
 		w := httptest.NewRecorder()
 
 		server.handleDeleteKey(w, req)
@@ -275,7 +370,7 @@ func TestAdminServer_handleDeleteKey(t *testing.T) {
 	})
 
 	t.Run("requires key parameter", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodDelete, "/api/keys/delete", nil)
+		req := httptest.NewRequest(http.MethodDelete, "/admin/api/keys/delete", nil)
 		w := httptest.NewRecorder()
 
 		server.handleDeleteKey(w, req)
@@ -284,7 +379,7 @@ func TestAdminServer_handleDeleteKey(t *testing.T) {
 	})
 
 	t.Run("handles non-existent key", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodDelete, "/api/keys/delete?key=nonexistent", nil)
+		req := httptest.NewRequest(http.MethodDelete, "/admin/api/keys/delete?key=nonexistent", nil)
 		w := httptest.NewRecorder()
 
 		server.handleDeleteKey(w, req)
@@ -295,10 +390,9 @@ func TestAdminServer_handleDeleteKey(t *testing.T) {
 
 func TestAdminServer_getDashboardData(t *testing.T) {
 	manager := newMockManager()
-	server := NewAdminServer(manager)
+	server := NewAdminServer(manager, allowGuard())
 
 	t.Run("returns dashboard data", func(t *testing.T) {
-		// Create some keys
 		budget := 100.0
 		for i := 0; i < 3; i++ {
 			_, err := manager.CreateKey(context.Background(), &auth.KeyRequest{
@@ -317,7 +411,7 @@ func TestAdminServer_getDashboardData(t *testing.T) {
 
 	t.Run("handles empty key list", func(t *testing.T) {
 		emptyManager := newMockManager()
-		emptyServer := NewAdminServer(emptyManager)
+		emptyServer := NewAdminServer(emptyManager, allowGuard())
 
 		data, err := emptyServer.getDashboardData()
 		require.NoError(t, err)
@@ -328,10 +422,10 @@ func TestAdminServer_getDashboardData(t *testing.T) {
 
 func TestAdminServer_handleAPIStats(t *testing.T) {
 	manager := newMockManager()
-	server := NewAdminServer(manager)
+	server := NewAdminServer(manager, allowGuard())
 
 	t.Run("returns stats JSON", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/api/stats", nil)
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/stats", nil)
 		w := httptest.NewRecorder()
 
 		server.handleAPIStats(w, req)
@@ -343,18 +437,5 @@ func TestAdminServer_handleAPIStats(t *testing.T) {
 		err := json.NewDecoder(w.Body).Decode(&data)
 		require.NoError(t, err)
 		assert.NotNil(t, data.SystemStatus)
-	})
-}
-
-func TestAdminServer_RegisterRoutes(t *testing.T) {
-	manager := newMockManager()
-	server := NewAdminServer(manager)
-
-	t.Run("registers routes", func(t *testing.T) {
-		mux := http.NewServeMux()
-		server.RegisterRoutes(mux)
-
-		// The function should not panic
-		assert.NotNil(t, mux)
 	})
 }
