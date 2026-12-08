@@ -3,6 +3,8 @@ package security
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -135,10 +137,48 @@ type AccessControlConfig struct {
 	Blacklist []string `yaml:"blacklist,omitempty"`
 
 	// Trusted proxy headers
-	TrustedProxies []string `yaml:"trusted_proxies,omitempty"`
+	TrustedProxies    []string `yaml:"trusted_proxies,omitempty"`
+	TrustProxyHeaders bool     `yaml:"trust_proxy_headers"`
 
 	// Geolocation restrictions
 	GeoRestrictions *GeoRestrictions `yaml:"geo_restrictions,omitempty"`
+}
+
+// ExtractClientIP extracts the client IP from r safely supporting IPv4 and IPv6.
+// X-Forwarded-For and X-Real-IP headers are only honored when trustProxyHeaders is true.
+func ExtractClientIP(r *http.Request, trustProxyHeaders bool) string {
+	if r == nil {
+		return ""
+	}
+	if trustProxyHeaders {
+		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+			ips := strings.Split(forwarded, ",")
+			if ip := parseIPCandidate(ips[0]); ip != "" {
+				return ip
+			}
+		}
+		if realIP := r.Header.Get("X-Real-IP"); realIP != "" {
+			if ip := parseIPCandidate(realIP); ip != "" {
+				return ip
+			}
+		}
+	}
+	return parseIPCandidate(r.RemoteAddr)
+}
+
+func parseIPCandidate(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		return host
+	}
+	trimmed := strings.TrimPrefix(strings.TrimSuffix(raw, "]"), "[")
+	if net.ParseIP(trimmed) != nil {
+		return trimmed
+	}
+	return raw
 }
 
 // GeoRestrictions configures geographic access restrictions
@@ -209,10 +249,13 @@ type RateLimitState struct {
 
 // AdvancedRateLimiter provides sophisticated rate limiting capabilities
 type AdvancedRateLimiter struct {
-	config *RateLimitConfig
-	states map[string]*RateLimitState // key -> state
-	logger *zap.SugaredLogger
-	mutex  sync.RWMutex
+	config   *RateLimitConfig
+	states   map[string]*RateLimitState // key -> state
+	logger   *zap.SugaredLogger
+	mutex    sync.RWMutex
+	stopChan chan struct{}
+	doneChan chan struct{}
+	stopOnce sync.Once
 }
 
 // NewAdvancedRateLimiter creates a new advanced rate limiter
@@ -222,15 +265,33 @@ func NewAdvancedRateLimiter(config *RateLimitConfig, logger *zap.SugaredLogger) 
 	}
 
 	limiter := &AdvancedRateLimiter{
-		config: config,
-		states: make(map[string]*RateLimitState),
-		logger: logger,
+		config:   config,
+		states:   make(map[string]*RateLimitState),
+		logger:   logger,
+		stopChan: make(chan struct{}),
+		doneChan: make(chan struct{}),
 	}
 
 	// Start cleanup goroutine
 	go limiter.cleanupExpiredStates()
 
 	return limiter
+}
+
+// Close stops the background state cleanup goroutine idempotently.
+func (r *AdvancedRateLimiter) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.stopOnce.Do(func() {
+		if r.stopChan != nil {
+			close(r.stopChan)
+		}
+	})
+	if r.doneChan != nil {
+		<-r.doneChan
+	}
+	return nil
 }
 
 // DefaultRateLimitConfig returns default rate limiting configuration
@@ -301,13 +362,15 @@ func (r *AdvancedRateLimiter) CheckRateLimit(ctx context.Context, userID, endpoi
 		result := r.checkLimit(key, limit, tokenCount, cost)
 
 		if !result.Allowed {
-			r.logger.Infow("Rate limit exceeded",
-				"user_id", userID,
-				"endpoint", endpoint,
-				"model", model,
-				"limit_type", limit.Type,
-				"current", result.Current,
-				"limit", limit.Limit)
+			if r.logger != nil {
+				r.logger.Infow("Rate limit exceeded",
+					"user_id", userID,
+					"endpoint", endpoint,
+					"model", model,
+					"limit_type", limit.Type,
+					"current", result.Current,
+					"limit", limit.Limit)
+			}
 
 			return result, nil
 		}
@@ -323,12 +386,16 @@ func (r *AdvancedRateLimiter) checkLimit(key string, limit RateLimit, tokenCount
 
 	state, exists := r.states[key]
 	if !exists {
+		var burstTokens float64
+		if r.config.BurstConfig != nil && r.config.BurstConfig.Enabled {
+			burstTokens = float64(limit.Limit) * r.config.BurstConfig.BurstMultiplier
+		}
 		state = &RateLimitState{
 			WindowStart: time.Now(),
 			LastAccess:  time.Now(),
-			BurstTokens: float64(limit.Limit) * r.config.BurstConfig.BurstMultiplier,
+			BurstTokens: burstTokens,
 		}
-		if r.config.SlidingWindow.Enabled {
+		if r.config.SlidingWindow != nil && r.config.SlidingWindow.Enabled && r.config.SlidingWindow.SubWindows > 0 {
 			state.History = make([]int64, r.config.SlidingWindow.SubWindows)
 		}
 		r.states[key] = state
@@ -360,18 +427,18 @@ func (r *AdvancedRateLimiter) checkRequestsLimit(state *RateLimitState, limit Ra
 	if now.Sub(state.WindowStart) >= limit.Window {
 		state.Count = 0
 		state.WindowStart = now
-		if r.config.SlidingWindow.Enabled {
+		if r.config.SlidingWindow != nil && r.config.SlidingWindow.Enabled && r.config.SlidingWindow.SubWindows > 0 {
 			state.History = make([]int64, r.config.SlidingWindow.SubWindows)
 		}
 	}
 
 	// Update sliding window if enabled
-	if r.config.SlidingWindow.Enabled {
+	if r.config.SlidingWindow != nil && r.config.SlidingWindow.Enabled && len(state.History) > 0 {
 		r.updateSlidingWindow(state, now, increment, limit.Window)
 	}
 
 	// Check burst allowance
-	if r.config.BurstConfig.Enabled {
+	if r.config.BurstConfig != nil && r.config.BurstConfig.Enabled {
 		if state.BurstTokens >= float64(increment) {
 			state.BurstTokens -= float64(increment)
 			state.Count += increment
@@ -514,17 +581,32 @@ func (r *AdvancedRateLimiter) ReleaseResource(userID, endpoint, model string) {
 
 // updateSlidingWindow updates sliding window counters
 func (r *AdvancedRateLimiter) updateSlidingWindow(state *RateLimitState, now time.Time, increment int64, window time.Duration) {
+	if len(state.History) == 0 || window <= 0 {
+		return
+	}
 	subWindowDuration := window / time.Duration(len(state.History))
+	if subWindowDuration <= 0 {
+		return
+	}
 	subWindowIndex := int(now.Sub(state.WindowStart) / subWindowDuration)
+	if subWindowIndex < 0 {
+		subWindowIndex = 0
+	}
 
 	if subWindowIndex >= len(state.History) {
 		// Shift history
 		shift := subWindowIndex - len(state.History) + 1
-		for i := 0; i < len(state.History)-shift; i++ {
-			state.History[i] = state.History[i+shift]
-		}
-		for i := len(state.History) - shift; i < len(state.History); i++ {
-			state.History[i] = 0
+		if shift >= len(state.History) {
+			for i := range state.History {
+				state.History[i] = 0
+			}
+		} else {
+			for i := 0; i < len(state.History)-shift; i++ {
+				state.History[i] = state.History[i+shift]
+			}
+			for i := len(state.History) - shift; i < len(state.History); i++ {
+				state.History[i] = 0
+			}
 		}
 		subWindowIndex = len(state.History) - 1
 		state.WindowStart = now.Add(-time.Duration(subWindowIndex) * subWindowDuration)
@@ -660,23 +742,29 @@ func (r *AdvancedRateLimiter) calculateDelay(state *RateLimitState, limit RateLi
 
 // cleanupExpiredStates removes expired rate limit states
 func (r *AdvancedRateLimiter) cleanupExpiredStates() {
+	defer close(r.doneChan)
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		r.mutex.Lock()
-		now := time.Now()
+	for {
+		select {
+		case <-ticker.C:
+			r.mutex.Lock()
+			now := time.Now()
 
-		for key, state := range r.states {
-			state.mutex.RLock()
-			expired := now.Sub(state.LastAccess) > time.Hour
-			state.mutex.RUnlock()
+			for key, state := range r.states {
+				state.mutex.RLock()
+				expired := now.Sub(state.LastAccess) > time.Hour
+				state.mutex.RUnlock()
 
-			if expired {
-				delete(r.states, key)
+				if expired {
+					delete(r.states, key)
+				}
 			}
+			r.mutex.Unlock()
+		case <-r.stopChan:
+			return
 		}
-		r.mutex.Unlock()
 	}
 }
 
@@ -685,6 +773,10 @@ func (r *AdvancedRateLimiter) GetRateLimitStats() map[string]interface{} {
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 
+	burstEnabled := r.config.BurstConfig != nil && r.config.BurstConfig.Enabled
+	slidingEnabled := r.config.SlidingWindow != nil && r.config.SlidingWindow.Enabled
+	adaptiveEnabled := r.config.AdaptiveConfig != nil && r.config.AdaptiveConfig.Enabled
+
 	return map[string]interface{}{
 		"enabled":          r.config.Enabled,
 		"active_states":    len(r.states),
@@ -692,8 +784,8 @@ func (r *AdvancedRateLimiter) GetRateLimitStats() map[string]interface{} {
 		"user_limits":      len(r.config.UserLimits),
 		"endpoint_limits":  len(r.config.EndpointLimits),
 		"model_limits":     len(r.config.ModelLimits),
-		"burst_enabled":    r.config.BurstConfig.Enabled,
-		"sliding_window":   r.config.SlidingWindow.Enabled,
-		"adaptive_enabled": r.config.AdaptiveConfig.Enabled,
+		"burst_enabled":    burstEnabled,
+		"sliding_window":   slidingEnabled,
+		"adaptive_enabled": adaptiveEnabled,
 	}
 }

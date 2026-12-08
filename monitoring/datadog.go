@@ -90,6 +90,13 @@ func (d *DatadogMonitor) RecordMetric(metric *Metric) error {
 	return d.sendMetrics(payload)
 }
 
+func copyTagsWith(base []string, extra ...string) []string {
+	tags := make([]string, 0, len(base)+len(extra))
+	tags = append(tags, base...)
+	tags = append(tags, extra...)
+	return tags
+}
+
 // RecordRequestMetrics records request-specific metrics to Datadog
 func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 	now := float64(time.Now().Unix())
@@ -123,7 +130,7 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 		Metric: "ogem.requests.total",
 		Points: [][]float64{{now, 1}},
 		Type:   "count",
-		Tags:   baseTags,
+		Tags:   copyTagsWith(baseTags),
 	})
 
 	// Request duration
@@ -131,37 +138,34 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 		Metric: "ogem.request.duration",
 		Points: [][]float64{{now, metrics.Duration.Seconds()}},
 		Type:   "gauge",
-		Tags:   baseTags,
+		Tags:   copyTagsWith(baseTags),
 	})
 
-	// Token metrics
+	// Token metrics (allocate fresh slices to avoid mutating baseTags backing array)
 	if metrics.InputTokens > 0 {
-		tokenTags := append(baseTags, "token_type:input")
 		ddMetrics = append(ddMetrics, DatadogMetric{
 			Metric: "ogem.tokens.total",
 			Points: [][]float64{{now, float64(metrics.InputTokens)}},
 			Type:   "count",
-			Tags:   tokenTags,
+			Tags:   copyTagsWith(baseTags, "token_type:input"),
 		})
 	}
 
 	if metrics.OutputTokens > 0 {
-		tokenTags := append(baseTags, "token_type:output")
 		ddMetrics = append(ddMetrics, DatadogMetric{
 			Metric: "ogem.tokens.total",
 			Points: [][]float64{{now, float64(metrics.OutputTokens)}},
 			Type:   "count",
-			Tags:   tokenTags,
+			Tags:   copyTagsWith(baseTags, "token_type:output"),
 		})
 	}
 
 	if metrics.TotalTokens > 0 {
-		tokenTags := append(baseTags, "token_type:total")
 		ddMetrics = append(ddMetrics, DatadogMetric{
 			Metric: "ogem.tokens.total",
 			Points: [][]float64{{now, float64(metrics.TotalTokens)}},
 			Type:   "count",
-			Tags:   tokenTags,
+			Tags:   copyTagsWith(baseTags, "token_type:total"),
 		})
 	}
 
@@ -171,7 +175,7 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 			Metric: "ogem.cost.total",
 			Points: [][]float64{{now, metrics.Cost}},
 			Type:   "count",
-			Tags:   baseTags,
+			Tags:   copyTagsWith(baseTags),
 		})
 	}
 
@@ -180,12 +184,11 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 	if metrics.CacheHit {
 		cacheHitValue = 1
 	}
-	cacheTags := append(baseTags, fmt.Sprintf("cache_hit:%t", metrics.CacheHit))
 	ddMetrics = append(ddMetrics, DatadogMetric{
 		Metric: "ogem.cache.hits",
 		Points: [][]float64{{now, cacheHitValue}},
 		Type:   "count",
-		Tags:   cacheTags,
+		Tags:   copyTagsWith(baseTags, fmt.Sprintf("cache_hit:%t", metrics.CacheHit)),
 	})
 
 	payload := DatadogMetricsPayload{

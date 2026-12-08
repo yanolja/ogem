@@ -178,7 +178,7 @@ func TestPrometheusMonitor_RecordRequestMetrics(t *testing.T) {
 			name: "complete request metrics",
 			metrics: &RequestMetrics{
 				Provider:     "openai",
-				Model:        "gpt-4o",
+				Model:        "gpt-6.2-sol",
 				Endpoint:     "/v1/chat/completions",
 				Method:       "POST",
 				StatusCode:   200,
@@ -196,7 +196,7 @@ func TestPrometheusMonitor_RecordRequestMetrics(t *testing.T) {
 			name: "minimal request metrics",
 			metrics: &RequestMetrics{
 				Provider:   "anthropic",
-				Model:      "claude-3",
+				Model:      "claude-sonnet-5-5",
 				Endpoint:   "/v1/messages",
 				Method:     "POST",
 				StatusCode: 200,
@@ -207,7 +207,7 @@ func TestPrometheusMonitor_RecordRequestMetrics(t *testing.T) {
 			name: "error request metrics",
 			metrics: &RequestMetrics{
 				Provider:   "google",
-				Model:      "gemini-2.5-pro",
+				Model:      "gemini-3.8-flash",
 				Endpoint:   "/v1/generate",
 				Method:     "POST",
 				StatusCode: 429,
@@ -219,7 +219,7 @@ func TestPrometheusMonitor_RecordRequestMetrics(t *testing.T) {
 			name: "cached request metrics",
 			metrics: &RequestMetrics{
 				Provider:     "openai",
-				Model:        "gpt-4",
+				Model:        "gpt-6.2-sol",
 				Endpoint:     "/v1/chat/completions",
 				Method:       "POST",
 				StatusCode:   200,
@@ -264,7 +264,7 @@ func TestPrometheusMonitor_RecordError(t *testing.T) {
 			errorMsg: "invalid_api_key",
 			labels: map[string]string{
 				"provider": "openai",
-				"model":    "gpt-3.5-turbo",
+				"model":    "gpt-6.2-sol",
 				"endpoint": "/v1/chat/completions",
 			},
 		},
@@ -273,7 +273,7 @@ func TestPrometheusMonitor_RecordError(t *testing.T) {
 			errorMsg: "rate_limit_exceeded",
 			labels: map[string]string{
 				"provider": "anthropic",
-				"model":    "claude-3",
+				"model":    "claude-sonnet-5-5",
 				"endpoint": "/v1/messages",
 			},
 		},
@@ -282,7 +282,7 @@ func TestPrometheusMonitor_RecordError(t *testing.T) {
 			errorMsg: "request_timeout",
 			labels: map[string]string{
 				"provider": "google",
-				"model":    "gemini-2.5-pro",
+				"model":    "gemini-3.8-flash",
 				"endpoint": "/v1/generate",
 			},
 		},
@@ -690,4 +690,61 @@ func TestPrometheusMonitor_ConcurrentAccess(t *testing.T) {
 
 	// Verify the metric was created and is accessible
 	assert.Contains(t, monitor.customMetrics, "concurrent_test")
+}
+
+func TestPrometheusMonitor_PathNormalizationAndCardinalityCap(t *testing.T) {
+	t.Run("normalizes dynamic path segments and strips query params", func(t *testing.T) {
+		assert.Equal(t, "/v1/files/:id", normalizeEndpointPath("/v1/files/file-abc123?foo=bar"))
+		assert.Equal(t, "/v1/files/:id/content", normalizeEndpointPath("/v1/files/file-abc123/content"))
+		assert.Equal(t, "/v1/batches/:id/cancel", normalizeEndpointPath("/v1/batches/batch_999/cancel"))
+		assert.Equal(t, "/v1/models/:id", normalizeEndpointPath("/v1/models/gpt-6.2-sol"))
+		assert.Equal(t, "/v1/chat/completions", normalizeEndpointPath("/v1/chat/completions?stream=true"))
+	})
+
+	t.Run("bounds high-cardinality models and paths to _other", func(t *testing.T) {
+		logger := zaptest.NewLogger(t).Sugar()
+		monitor, err := NewPrometheusMonitor(&PrometheusConfig{
+			Enabled:             true,
+			Namespace:           "ogem",
+			Subsystem:           "captest",
+			MaxLabelCardinality: 5,
+		}, logger)
+		require.NoError(t, err)
+
+		for i := 0; i < 50; i++ {
+			err := monitor.RecordRequestMetrics(&RequestMetrics{
+				Provider:   "openai",
+				Model:      "random-model-" + strconv.Itoa(i),
+				Endpoint:   "/random-path-" + strconv.Itoa(i),
+				Method:     "POST",
+				StatusCode: 200,
+				Duration:   time.Millisecond,
+				UserID:     "user-" + strconv.Itoa(i),
+				TeamID:     "team-" + strconv.Itoa(i),
+			})
+			require.NoError(t, err)
+		}
+
+		families, err := monitor.registry.Gather()
+		require.NoError(t, err)
+
+		var requestSeriesCount int
+		sawOverflow := false
+		for _, mf := range families {
+			if mf.GetName() == "ogem_captest_requests_total" {
+				requestSeriesCount = len(mf.GetMetric())
+				for _, m := range mf.GetMetric() {
+					for _, lp := range m.GetLabel() {
+						if lp.GetName() == "model" && lp.GetValue() == overflowLabelValue {
+							sawOverflow = true
+						}
+					}
+				}
+			}
+		}
+
+		// 5 admitted distinct tuples + 1 "_other" overflow series = at most 6 series.
+		assert.LessOrEqual(t, requestSeriesCount, 6)
+		assert.True(t, sawOverflow, "excess high-cardinality label values must collapse into _other")
+	})
 }

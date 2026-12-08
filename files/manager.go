@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,34 +19,159 @@ import (
 	"github.com/yanolja/ogem/openai"
 )
 
+const (
+	indexFilename      = ".ogem-files-index.json"
+	indexSchemaVersion = 1
+)
+
 type fileRecord struct {
 	file    *openai.File
 	ownerID string
 }
 
-// Manager handles tenant-scoped file storage and retrieval.
+type persistedFileRecord struct {
+	File    openai.File `json:"file"`
+	OwnerID string      `json:"owner_id,omitempty"`
+}
+
+type persistedFileIndex struct {
+	Version int                            `json:"version"`
+	Entries map[string]persistedFileRecord `json:"entries"`
+}
+
+// Manager handles tenant-scoped file storage and retrieval with durable metadata persistence.
 type Manager struct {
 	storageDir string
 	entries    map[string]*fileRecord
 	mutex      sync.RWMutex
+	persistMu  sync.Mutex
 	logger     *zap.SugaredLogger
 }
 
-// NewManager creates a new file manager.
+// NewManager creates a new file manager and reloads any persisted file metadata index.
 func NewManager(storageDir string, logger *zap.SugaredLogger) (*Manager, error) {
 	if storageDir == "" {
 		storageDir = "./data/files"
 	}
 
-	if err := os.MkdirAll(storageDir, 0750); err != nil {
+	if err := os.MkdirAll(storageDir, 0o750); err != nil {
 		return nil, fmt.Errorf("failed to create storage directory: %w", err)
 	}
 
-	return &Manager{
+	m := &Manager{
 		storageDir: storageDir,
 		entries:    make(map[string]*fileRecord),
 		logger:     logger,
-	}, nil
+	}
+
+	if err := m.loadIndex(); err != nil {
+		return nil, fmt.Errorf("failed to load file metadata index: %w", err)
+	}
+
+	return m, nil
+}
+
+func (m *Manager) loadIndex() error {
+	root, err := os.OpenRoot(m.storageDir)
+	if err != nil {
+		return fmt.Errorf("failed to open storage root: %w", err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil && m.logger != nil {
+			m.logger.Warnw("Failed to close storage root", "error", closeErr)
+		}
+	}()
+
+	data, err := root.ReadFile(indexFilename)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to read index file: %w", err)
+	}
+	if len(data) == 0 {
+		return nil
+	}
+
+	var idx persistedFileIndex
+	if err := json.Unmarshal(data, &idx); err != nil {
+		return fmt.Errorf("failed to decode index file: %w", err)
+	}
+	if idx.Version != 0 && idx.Version != indexSchemaVersion {
+		return fmt.Errorf("unsupported file index version: %d", idx.Version)
+	}
+
+	for id, rec := range idx.Entries {
+		if id == "" {
+			continue
+		}
+		fileCopy := rec.File
+		if fileCopy.ID == "" {
+			fileCopy.ID = id
+		}
+		m.entries[id] = &fileRecord{
+			file:    &fileCopy,
+			ownerID: rec.OwnerID,
+		}
+	}
+	return nil
+}
+
+func (m *Manager) snapshotIndexLocked() persistedFileIndex {
+	entries := make(map[string]persistedFileRecord, len(m.entries))
+	for id, rec := range m.entries {
+		if rec == nil || rec.file == nil {
+			continue
+		}
+		entries[id] = persistedFileRecord{
+			File:    *rec.file,
+			OwnerID: rec.ownerID,
+		}
+	}
+	return persistedFileIndex{
+		Version: indexSchemaVersion,
+		Entries: entries,
+	}
+}
+
+func (m *Manager) writeIndexAtomic(idx persistedFileIndex) error {
+	data, err := json.MarshalIndent(idx, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal file index: %w", err)
+	}
+
+	tmpFile, err := os.CreateTemp(m.storageDir, ".ogem-files-index-*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file index: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTemp := true
+	defer func() {
+		if cleanupTemp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to chmod temp file index: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to write temp file index: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to sync temp file index: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("failed to close temp file index: %w", err)
+	}
+	if err := os.Rename(tmpPath, filepath.Join(m.storageDir, indexFilename)); err != nil {
+		return fmt.Errorf("failed to replace file index: %w", err)
+	}
+	cleanupTemp = false
+	return nil
 }
 
 // Upload stores a file owned by scope and returns a copy of its metadata.
@@ -64,12 +191,12 @@ func (m *Manager) Upload(ctx context.Context, scope Scope, filename string, cont
 		return nil, fmt.Errorf("failed to open storage root: %w", err)
 	}
 	defer func() {
-		if closeErr := root.Close(); closeErr != nil {
+		if closeErr := root.Close(); closeErr != nil && m.logger != nil {
 			m.logger.Warnw("Failed to close storage root", "file_id", fileID, "error", closeErr)
 		}
 	}()
 
-	file, err := root.OpenFile(fileID, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	file, err := root.OpenFile(fileID, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create file: %w", err)
 	}
@@ -77,7 +204,7 @@ func (m *Manager) Upload(ctx context.Context, scope Scope, filename string, cont
 	bytesWritten, copyErr := io.Copy(file, content)
 	closeErr := file.Close()
 	if copyErr != nil || closeErr != nil {
-		if removeErr := root.Remove(fileID); removeErr != nil {
+		if removeErr := root.Remove(fileID); removeErr != nil && m.logger != nil {
 			m.logger.Warnw("Failed to remove partial file", "file_id", fileID, "error", removeErr)
 		}
 		if copyErr != nil {
@@ -96,14 +223,30 @@ func (m *Manager) Upload(ctx context.Context, scope Scope, filename string, cont
 		Status:    "uploaded",
 	}
 
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mutex.Lock()
 	m.entries[fileID] = &fileRecord{
 		file:    metadata,
 		ownerID: scope.ownerForUpload(),
 	}
+	snapshot := m.snapshotIndexLocked()
 	m.mutex.Unlock()
 
-	m.logger.Infow("File uploaded", "file_id", fileID, "filename", metadata.Filename, "size", bytesWritten)
+	if err := m.writeIndexAtomic(snapshot); err != nil {
+		m.mutex.Lock()
+		delete(m.entries, fileID)
+		m.mutex.Unlock()
+		if removeErr := root.Remove(fileID); removeErr != nil && m.logger != nil {
+			m.logger.Warnw("Failed to clean up unindexed file", "file_id", fileID, "error", removeErr)
+		}
+		return nil, fmt.Errorf("failed to persist file metadata: %w", err)
+	}
+
+	if m.logger != nil {
+		m.logger.Infow("File uploaded", "file_id", fileID, "filename", metadata.Filename, "size", bytesWritten)
+	}
 
 	copied := *metadata
 	return &copied, nil
@@ -156,30 +299,45 @@ func (m *Manager) Delete(ctx context.Context, scope Scope, fileID string) (*open
 		return nil, ErrAccessDenied
 	}
 
-	m.mutex.Lock()
-	defer m.mutex.Unlock()
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 
+	m.mutex.Lock()
 	rec, exists := m.entries[fileID]
 	if !exists || !scope.canAccess(rec.ownerID) {
+		m.mutex.Unlock()
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, fileID)
+	}
+	delete(m.entries, fileID)
+	snapshot := m.snapshotIndexLocked()
+	m.mutex.Unlock()
+
+	if err := m.writeIndexAtomic(snapshot); err != nil {
+		m.mutex.Lock()
+		m.entries[fileID] = rec
+		m.mutex.Unlock()
+		return nil, fmt.Errorf("failed to persist file deletion: %w", err)
 	}
 
 	root, err := os.OpenRoot(m.storageDir)
 	if err != nil {
-		m.logger.Warnw("Failed to open storage root for deletion", "file_id", fileID, "error", err)
+		if m.logger != nil {
+			m.logger.Warnw("Failed to open storage root for deletion", "file_id", fileID, "error", err)
+		}
 	} else {
 		defer func() {
-			if closeErr := root.Close(); closeErr != nil {
+			if closeErr := root.Close(); closeErr != nil && m.logger != nil {
 				m.logger.Warnw("Failed to close storage root", "file_id", fileID, "error", closeErr)
 			}
 		}()
-		if err := root.Remove(fileID); err != nil {
+		if err := root.Remove(fileID); err != nil && m.logger != nil {
 			m.logger.Warnw("Failed to delete file from storage", "file_id", fileID, "error", err)
 		}
 	}
 
-	delete(m.entries, fileID)
-	m.logger.Infow("File deleted", "file_id", fileID)
+	if m.logger != nil {
+		m.logger.Infow("File deleted", "file_id", fileID)
+	}
 
 	return &openai.FileDeleteResponse{
 		ID:      fileID,
@@ -195,10 +353,11 @@ func (m *Manager) GetContent(ctx context.Context, scope Scope, fileID string) ([
 	}
 
 	m.mutex.RLock()
-	defer m.mutex.RUnlock()
-
 	rec, exists := m.entries[fileID]
-	if !exists || !scope.canAccess(rec.ownerID) {
+	allowed := exists && scope.canAccess(rec.ownerID)
+	m.mutex.RUnlock()
+
+	if !allowed {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, fileID)
 	}
 
@@ -207,7 +366,7 @@ func (m *Manager) GetContent(ctx context.Context, scope Scope, fileID string) ([
 		return nil, fmt.Errorf("failed to open storage root: %w", err)
 	}
 	defer func() {
-		if closeErr := root.Close(); closeErr != nil {
+		if closeErr := root.Close(); closeErr != nil && m.logger != nil {
 			m.logger.Warnw("Failed to close storage root", "file_id", fileID, "error", closeErr)
 		}
 	}()

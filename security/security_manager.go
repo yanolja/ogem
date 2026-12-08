@@ -46,6 +46,10 @@ type SecurityConfig struct {
 
 	// Session management configuration
 	SessionManagement *SessionConfig `yaml:"session_management,omitempty"`
+
+	// TrustProxyHeaders controls whether X-Forwarded-For / X-Real-IP are trusted.
+	// Defaults to false (fail-closed against client IP spoofing).
+	TrustProxyHeaders bool `yaml:"trust_proxy_headers"`
 }
 
 // RequestValidationConfig configures request validation
@@ -521,8 +525,12 @@ func (s *SecurityManager) auditPIIDetection(ctx context.Context, detections []PI
 }
 
 func (s *SecurityManager) auditRateLimit(ctx context.Context, userID, endpoint string, result *RateLimitResult) {
-	if s.auditLogger != nil {
-		s.auditLogger.LogRateLimit(ctx, userID, endpoint, int(result.AppliedLimit.Limit), int(result.Current), result.AppliedLimit.Window)
+	if s.auditLogger != nil && result != nil {
+		if result.AppliedLimit != nil {
+			s.auditLogger.LogRateLimit(ctx, userID, endpoint, int(result.AppliedLimit.Limit), int(result.Current), result.AppliedLimit.Window)
+		} else {
+			s.auditLogger.LogRateLimit(ctx, userID, endpoint, 0, int(result.Current), 0)
+		}
 	}
 }
 
@@ -553,21 +561,31 @@ func (s *SecurityManager) CreateSecurityMiddleware() func(http.Handler) http.Han
 	}
 }
 
-// extractClientIP extracts client IP from request
+// extractClientIP extracts client IP from request.
+// Proxy headers (X-Forwarded-For, X-Real-IP) are only honored when TrustProxyHeaders is enabled.
 func (s *SecurityManager) extractClientIP(r *http.Request) string {
-	// Check for forwarded IP
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		ips := strings.Split(forwarded, ",")
-		return strings.TrimSpace(ips[0])
+	trustProxy := false
+	if s != nil && s.config != nil {
+		trustProxy = s.config.TrustProxyHeaders
+		if !trustProxy && s.config.RateLimiting != nil && s.config.RateLimiting.AccessControl != nil {
+			trustProxy = s.config.RateLimiting.AccessControl.TrustProxyHeaders
+		}
 	}
+	return ExtractClientIP(r, trustProxy)
+}
 
-	// Check for real IP
-	if realIP := r.Header.Get("X-Real-IP"); realIP != "" {
-		return realIP
+// Close gracefully stops background goroutines owned by SecurityManager idempotently.
+func (s *SecurityManager) Close() error {
+	if s == nil {
+		return nil
 	}
-
-	// Fall back to remote address
-	return strings.Split(r.RemoteAddr, ":")[0]
+	if s.rateLimiter != nil {
+		_ = s.rateLimiter.Close()
+	}
+	if s.auditLogger != nil {
+		_ = s.auditLogger.Close()
+	}
+	return nil
 }
 
 // ReleaseResources releases security resources (e.g., concurrent limits)

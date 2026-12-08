@@ -27,17 +27,28 @@ const (
 	DecisionAllow                        // Request permitted
 )
 
-// WriteRejection writes an HTTP error response when d is not DecisionAllow.
+const (
+	unauthorizedJSONEnvelope = `{"error":{"message":"Unauthorized","type":"authentication_error","code":"invalid_api_key"}}` + "\n"
+	forbiddenJSONEnvelope    = `{"error":{"message":"Forbidden","type":"permission_error","code":"insufficient_permissions"}}` + "\n"
+)
+
+// WriteRejection writes an OpenAI-standard JSON HTTP error response when d is not DecisionAllow.
 // Returns true iff the request is allowed to proceed.
 func (d Decision) WriteRejection(w http.ResponseWriter) bool {
 	switch d {
 	case DecisionAllow:
 		return true
 	case DecisionForbidden:
-		http.Error(w, "Forbidden", http.StatusForbidden)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(forbiddenJSONEnvelope))
 		return false
 	default:
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(unauthorizedJSONEnvelope))
 		return false
 	}
 }
@@ -101,7 +112,7 @@ func MasterIdentity() Identity {
 	return Identity{role: RoleMaster}
 }
 
-// VirtualKeyIdentity returns a tenant-scoped identity bound to vk.
+// VirtualKeyIdentity returns a tenant-scoped identity bound to a deep copy of vk.
 // If vk is nil or has an empty ID, it fails safe to AnonymousIdentity.
 func VirtualKeyIdentity(vk *VirtualKey) Identity {
 	if vk == nil || vk.ID == "" {
@@ -109,7 +120,7 @@ func VirtualKeyIdentity(vk *VirtualKey) Identity {
 	}
 	return Identity{
 		role:       RoleVirtualKey,
-		virtualKey: vk,
+		virtualKey: cloneVirtualKey(vk),
 	}
 }
 
@@ -123,12 +134,12 @@ func (id Identity) IsMaster() bool {
 	return id.role == RoleMaster
 }
 
-// VirtualKey returns the bound virtual key iff the caller authenticated with one.
+// VirtualKey returns a deep copy of the bound virtual key iff the caller authenticated with one.
 func (id Identity) VirtualKey() (*VirtualKey, bool) {
 	if id.role != RoleVirtualKey || id.virtualKey == nil {
 		return nil, false
 	}
-	return id.virtualKey, true
+	return cloneVirtualKey(id.virtualKey), true
 }
 
 // KeyID returns the virtual key ID for RoleVirtualKey identities, or empty otherwise.
@@ -159,29 +170,33 @@ func IdentityFromContext(ctx context.Context) Identity {
 }
 
 // GateConfig configures the HTTP authentication and authorization gate.
+// Zero value fails closed (AllowUnauthenticated defaults to false).
 type GateConfig struct {
-	APIKey            Secret
-	MasterKey         Secret
-	VirtualKeys       Manager
-	EnableVirtualKeys bool
+	APIKey               Secret
+	MasterKey            Secret
+	VirtualKeys          Manager
+	EnableVirtualKeys    bool
+	AllowUnauthenticated bool
 }
 
-// Gate is the single black box responsible for parsing Bearer credentials,
+// Gate is the single black box responsible for parsing Bearer/API-key credentials,
 // verifying secrets in constant time, and producing verified Identities and Decisions.
 type Gate struct {
-	apiKey            Secret
-	masterKey         Secret
-	virtualKeys       Manager
-	enableVirtualKeys bool
+	apiKey               Secret
+	masterKey            Secret
+	virtualKeys          Manager
+	enableVirtualKeys    bool
+	allowUnauthenticated bool
 }
 
 // NewGate creates a new authentication Gate.
 func NewGate(cfg GateConfig) *Gate {
 	return &Gate{
-		apiKey:            cfg.APIKey,
-		masterKey:         cfg.MasterKey,
-		virtualKeys:       cfg.VirtualKeys,
-		enableVirtualKeys: cfg.EnableVirtualKeys,
+		apiKey:               cfg.APIKey,
+		masterKey:            cfg.MasterKey,
+		virtualKeys:          cfg.VirtualKeys,
+		enableVirtualKeys:    cfg.EnableVirtualKeys,
+		allowUnauthenticated: cfg.AllowUnauthenticated,
 	}
 }
 
@@ -208,7 +223,7 @@ func parseBearerToken(r *http.Request) (string, bearerState) {
 // AuthorizeMaster verifies that r presents the configured master API key in constant time.
 // Fails closed with DecisionForbidden if MasterKey is not configured.
 func (g *Gate) AuthorizeMaster(r *http.Request) Decision {
-	if g == nil || !g.masterKey.IsSet() {
+	if g == nil || r == nil || !g.masterKey.IsSet() {
 		return DecisionForbidden
 	}
 	token, state := parseBearerToken(r)
@@ -230,16 +245,34 @@ func (g *Gate) MasterGuard() Guard {
 }
 
 // Authenticate authenticates a data-plane request and returns the verified Identity and Decision.
+// Supports Authorization: Bearer <token>, and falls back to Anthropic's x-api-key header
+// strictly when the Authorization header is absent.
+// When neither APIKey nor VirtualKeys is configured, requests are rejected (fail-closed)
+// unless AllowUnauthenticated is explicitly true.
 func (g *Gate) Authenticate(r *http.Request) (Identity, Decision) {
-	if g == nil {
+	if g == nil || r == nil {
 		return AnonymousIdentity(), DecisionUnauthorized
 	}
 
 	token, state := parseBearerToken(r)
+	if state == bearerMissing {
+		if rawXKey := r.Header.Get("x-api-key"); rawXKey != "" {
+			trimmed := strings.TrimSpace(rawXKey)
+			if trimmed == "" {
+				return AnonymousIdentity(), DecisionUnauthorized
+			}
+			token = trimmed
+			state = bearerPresent
+		}
+	}
+
 	switch state {
 	case bearerMissing:
 		if !g.apiKey.IsSet() && !g.enableVirtualKeys {
-			return AnonymousIdentity(), DecisionAllow
+			if g.allowUnauthenticated {
+				return AnonymousIdentity(), DecisionAllow
+			}
+			return AnonymousIdentity(), DecisionUnauthorized
 		}
 		return AnonymousIdentity(), DecisionUnauthorized
 	case bearerMalformed:

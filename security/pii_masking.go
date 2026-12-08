@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"regexp"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -98,7 +99,8 @@ type PIIDetection struct {
 type PIIMasker struct {
 	config   *PIIMaskingConfig
 	patterns []compiledPattern
-	tokenMap map[string]string // For reversible masking
+	mu       sync.RWMutex
+	tokenMap map[string]string // For reversible masking (protected by mu)
 	logger   *zap.SugaredLogger
 }
 
@@ -193,7 +195,7 @@ func (m *PIIMasker) MaskChatRequest(request *openai.ChatCompletionRequest) (*ope
 	}
 
 	// Audit PII detection if enabled
-	if m.config.AuditPIIDetection && len(allDetections) > 0 {
+	if m.config.AuditPIIDetection && len(allDetections) > 0 && m.logger != nil {
 		m.logger.Infow("PII detected in chat request",
 			"detections_count", len(allDetections),
 			"types", m.getDetectedTypes(allDetections))
@@ -234,6 +236,14 @@ func (m *PIIMasker) maskMessageContent(content *openai.MessageContent) (*openai.
 	}
 
 	return maskedContent, detections, nil
+}
+
+// MaskText performs PII detection and masking on an arbitrary string.
+func (m *PIIMasker) MaskText(text string) (string, []PIIDetection, error) {
+	if m == nil || m.config == nil || !m.config.Enabled {
+		return text, nil, nil
+	}
+	return m.maskText(text)
 }
 
 // maskText performs PII detection and masking on text
@@ -344,7 +354,9 @@ func (m *PIIMasker) generateToken(value string, piiType PIIType) string {
 		token := strings.ToUpper(string(piiType)) + "_" + hex.EncodeToString(hash[:])[:8]
 
 		// Store mapping for potential reversal (security risk!)
+		m.mu.Lock()
 		m.tokenMap[token] = value
+		m.mu.Unlock()
 
 		return "[" + token + "]"
 	}
@@ -452,8 +464,15 @@ func (m *PIIMasker) Unmask(text string) string {
 		return text
 	}
 
+	m.mu.RLock()
+	snapshot := make(map[string]string, len(m.tokenMap))
+	for k, v := range m.tokenMap {
+		snapshot[k] = v
+	}
+	m.mu.RUnlock()
+
 	result := text
-	for token, originalValue := range m.tokenMap {
+	for token, originalValue := range snapshot {
 		result = strings.ReplaceAll(result, "["+token+"]", originalValue)
 	}
 
@@ -462,12 +481,17 @@ func (m *PIIMasker) Unmask(text string) string {
 
 // GetPIIStats returns statistics about PII detection
 func (m *PIIMasker) GetPIIStats() map[string]interface{} {
+	m.mu.RLock()
+	storedTokens := len(m.tokenMap)
+	patternsCount := len(m.patterns)
+	m.mu.RUnlock()
+
 	return map[string]interface{}{
 		"enabled":            m.config.Enabled,
 		"masking_strategy":   m.config.MaskingStrategy,
-		"patterns_count":     len(m.patterns),
+		"patterns_count":     patternsCount,
 		"reversible_enabled": m.config.EnableReversibleMasking,
-		"stored_tokens":      len(m.tokenMap),
+		"stored_tokens":      storedTokens,
 		"builtin_patterns":   m.config.EnableBuiltinPatterns,
 		"audit_enabled":      m.config.AuditPIIDetection,
 	}

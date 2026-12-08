@@ -58,7 +58,7 @@ type UnifiedAuthManager struct {
 	virtualKeyManager VirtualKeyManager
 	jwtManager        *JWTManager
 	oauth2Manager     *OAuth2Manager
-	masterKey         string
+	masterKey         Secret
 	logger            *zap.SugaredLogger
 	config            *EnhancedAuthConfig
 }
@@ -81,7 +81,7 @@ func NewUnifiedAuthManager(
 ) (*UnifiedAuthManager, error) {
 	manager := &UnifiedAuthManager{
 		virtualKeyManager: virtualKeyManager,
-		masterKey:         config.MasterAPIKey,
+		masterKey:         NewSecret(config.MasterAPIKey),
 		logger:            logger,
 		config:            config,
 	}
@@ -130,8 +130,8 @@ func (u *UnifiedAuthManager) AuthenticateRequest(r *http.Request) (*AuthContext,
 
 // authenticateBearer handles Bearer token authentication
 func (u *UnifiedAuthManager) authenticateBearer(token string, r *http.Request) (*AuthContext, error) {
-	// Check if it's the master key
-	if token == u.masterKey && u.masterKey != "" {
+	// Check if it's the master key in constant time
+	if u.masterKey.Matches(token) {
 		return &AuthContext{
 			UserID:   "master",
 			TenantID: "",
@@ -265,7 +265,10 @@ func (u *UnifiedAuthManager) GetOAuth2AuthURL(provider string) (string, error) {
 		return "", fmt.Errorf("OAuth2 authentication not enabled")
 	}
 
-	state := u.oauth2Manager.GenerateStateToken()
+	state, err := u.oauth2Manager.GenerateStateToken()
+	if err != nil {
+		return "", fmt.Errorf("failed to generate OAuth2 state token: %w", err)
+	}
 	return u.oauth2Manager.GetAuthURL(provider, state)
 }
 

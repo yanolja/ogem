@@ -3,6 +3,7 @@ package monitoring
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -38,7 +39,8 @@ type OpenTelemetryMonitor struct {
 	activeConnections metric.Int64UpDownCounter
 	queueSize         metric.Int64UpDownCounter
 
-	// Custom metrics
+	// Custom metrics protected by customMu
+	customMu         sync.RWMutex
 	customCounters   map[string]metric.Int64Counter
 	customGauges     map[string]metric.Float64UpDownCounter
 	customHistograms map[string]metric.Float64Histogram
@@ -85,13 +87,15 @@ func NewOpenTelemetryMonitor(config *OpenTelemetryConfig, logger *zap.SugaredLog
 
 // initializeMetrics initializes OpenTelemetry metrics
 func (o *OpenTelemetryMonitor) initializeMetrics(res *resource.Resource) error {
-	// Create OTLP metrics exporter
-	exporter, err := otlpmetricgrpc.New(
-		context.Background(),
+	// Create OTLP metrics exporter honoring Insecure config flag
+	opts := []otlpmetricgrpc.Option{
 		otlpmetricgrpc.WithEndpoint(o.config.Endpoint),
-		otlpmetricgrpc.WithInsecure(), // TODO: Make this configurable
 		otlpmetricgrpc.WithHeaders(o.config.Headers),
-	)
+	}
+	if o.config.Insecure {
+		opts = append(opts, otlpmetricgrpc.WithInsecure())
+	}
+	exporter, err := otlpmetricgrpc.New(context.Background(), opts...)
 	if err != nil {
 		return fmt.Errorf("failed to create OTLP metrics exporter: %w", err)
 	}
@@ -114,13 +118,15 @@ func (o *OpenTelemetryMonitor) initializeMetrics(res *resource.Resource) error {
 
 // initializeTracing initializes OpenTelemetry tracing
 func (o *OpenTelemetryMonitor) initializeTracing(res *resource.Resource) error {
-	// Create OTLP trace exporter
-	exporter, err := otlptracehttp.New(
-		context.Background(),
+	// Create OTLP trace exporter honoring Insecure config flag
+	opts := []otlptracehttp.Option{
 		otlptracehttp.WithEndpoint(o.config.Endpoint),
-		otlptracehttp.WithInsecure(), // TODO: Make this configurable
 		otlptracehttp.WithHeaders(o.config.Headers),
-	)
+	}
+	if o.config.Insecure {
+		opts = append(opts, otlptracehttp.WithInsecure())
+	}
+	exporter, err := otlptracehttp.New(context.Background(), opts...)
 	if err != nil {
 		return fmt.Errorf("failed to create OTLP trace exporter: %w", err)
 	}
@@ -239,17 +245,26 @@ func (o *OpenTelemetryMonitor) RecordMetric(metric *Metric) error {
 
 // recordCounterMetric records a counter metric
 func (o *OpenTelemetryMonitor) recordCounterMetric(ctx context.Context, name string, value int64, attrs []attribute.KeyValue) error {
+	o.customMu.RLock()
 	counter, exists := o.customCounters[name]
+	o.customMu.RUnlock()
+
 	if !exists {
-		var err error
-		counter, err = o.meter.Int64Counter(
-			name,
-			metric.WithDescription(fmt.Sprintf("Custom counter metric: %s", name)),
-		)
-		if err != nil {
-			return fmt.Errorf("failed to create counter %s: %w", name, err)
+		o.customMu.Lock()
+		counter, exists = o.customCounters[name]
+		if !exists {
+			var err error
+			counter, err = o.meter.Int64Counter(
+				name,
+				metric.WithDescription(fmt.Sprintf("Custom counter metric: %s", name)),
+			)
+			if err != nil {
+				o.customMu.Unlock()
+				return fmt.Errorf("failed to create counter %s: %w", name, err)
+			}
+			o.customCounters[name] = counter
 		}
-		o.customCounters[name] = counter
+		o.customMu.Unlock()
 	}
 
 	counter.Add(ctx, value, metric.WithAttributes(attrs...))
@@ -258,17 +273,26 @@ func (o *OpenTelemetryMonitor) recordCounterMetric(ctx context.Context, name str
 
 // recordGaugeMetric records a gauge metric
 func (o *OpenTelemetryMonitor) recordGaugeMetric(ctx context.Context, name string, value float64, attrs []attribute.KeyValue) error {
+	o.customMu.RLock()
 	gauge, exists := o.customGauges[name]
+	o.customMu.RUnlock()
+
 	if !exists {
-		var err error
-		gauge, err = o.meter.Float64UpDownCounter(
-			name,
-			metric.WithDescription(fmt.Sprintf("Custom gauge metric: %s", name)),
-		)
-		if err != nil {
-			return fmt.Errorf("failed to create gauge %s: %w", name, err)
+		o.customMu.Lock()
+		gauge, exists = o.customGauges[name]
+		if !exists {
+			var err error
+			gauge, err = o.meter.Float64UpDownCounter(
+				name,
+				metric.WithDescription(fmt.Sprintf("Custom gauge metric: %s", name)),
+			)
+			if err != nil {
+				o.customMu.Unlock()
+				return fmt.Errorf("failed to create gauge %s: %w", name, err)
+			}
+			o.customGauges[name] = gauge
 		}
-		o.customGauges[name] = gauge
+		o.customMu.Unlock()
 	}
 
 	gauge.Add(ctx, value, metric.WithAttributes(attrs...))
@@ -277,17 +301,26 @@ func (o *OpenTelemetryMonitor) recordGaugeMetric(ctx context.Context, name strin
 
 // recordHistogramMetric records a histogram metric
 func (o *OpenTelemetryMonitor) recordHistogramMetric(ctx context.Context, name string, value float64, attrs []attribute.KeyValue) error {
+	o.customMu.RLock()
 	histogram, exists := o.customHistograms[name]
+	o.customMu.RUnlock()
+
 	if !exists {
-		var err error
-		histogram, err = o.meter.Float64Histogram(
-			name,
-			metric.WithDescription(fmt.Sprintf("Custom histogram metric: %s", name)),
-		)
-		if err != nil {
-			return fmt.Errorf("failed to create histogram %s: %w", name, err)
+		o.customMu.Lock()
+		histogram, exists = o.customHistograms[name]
+		if !exists {
+			var err error
+			histogram, err = o.meter.Float64Histogram(
+				name,
+				metric.WithDescription(fmt.Sprintf("Custom histogram metric: %s", name)),
+			)
+			if err != nil {
+				o.customMu.Unlock()
+				return fmt.Errorf("failed to create histogram %s: %w", name, err)
+			}
+			o.customHistograms[name] = histogram
 		}
-		o.customHistograms[name] = histogram
+		o.customMu.Unlock()
 	}
 
 	histogram.Record(ctx, value, metric.WithAttributes(attrs...))
@@ -314,19 +347,25 @@ func (o *OpenTelemetryMonitor) RecordRequestMetrics(metrics *RequestMetrics) err
 	// Record request duration
 	o.requestDuration.Record(ctx, metrics.Duration.Seconds(), metric.WithAttributes(attrs...))
 
-	// Record token metrics
+	// Record token metrics using fresh slices to prevent slice aliasing
 	if metrics.InputTokens > 0 {
-		tokenAttrs := append(attrs, attribute.String("token_type", "input"))
+		tokenAttrs := make([]attribute.KeyValue, 0, len(attrs)+1)
+		tokenAttrs = append(tokenAttrs, attrs...)
+		tokenAttrs = append(tokenAttrs, attribute.String("token_type", "input"))
 		o.tokenCounter.Add(ctx, metrics.InputTokens, metric.WithAttributes(tokenAttrs...))
 	}
 
 	if metrics.OutputTokens > 0 {
-		tokenAttrs := append(attrs, attribute.String("token_type", "output"))
+		tokenAttrs := make([]attribute.KeyValue, 0, len(attrs)+1)
+		tokenAttrs = append(tokenAttrs, attrs...)
+		tokenAttrs = append(tokenAttrs, attribute.String("token_type", "output"))
 		o.tokenCounter.Add(ctx, metrics.OutputTokens, metric.WithAttributes(tokenAttrs...))
 	}
 
 	if metrics.TotalTokens > 0 {
-		tokenAttrs := append(attrs, attribute.String("token_type", "total"))
+		tokenAttrs := make([]attribute.KeyValue, 0, len(attrs)+1)
+		tokenAttrs = append(tokenAttrs, attrs...)
+		tokenAttrs = append(tokenAttrs, attribute.String("token_type", "total"))
 		o.tokenCounter.Add(ctx, metrics.TotalTokens, metric.WithAttributes(tokenAttrs...))
 	}
 

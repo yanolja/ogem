@@ -3,6 +3,8 @@ package security
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -99,12 +101,25 @@ type AuditDestination struct {
 	Format   string            `yaml:"format"` // "json", "cef", "leef"
 }
 
+// RedactedPIIDetection records metadata about a PII match without exposing raw PII values.
+type RedactedPIIDetection struct {
+	Type       PIIType `json:"type"`
+	Position   int     `json:"position"`
+	Length     int     `json:"length"`
+	Confidence float64 `json:"confidence"`
+	Pattern    string  `json:"pattern"`
+}
+
 // AuditLogger handles security audit logging
 type AuditLogger struct {
 	config       *AuditConfig
 	logger       *zap.SugaredLogger
 	eventChan    chan AuditEvent
 	destinations []AuditDestination
+	stopChan     chan struct{}
+	doneChan     chan struct{}
+	stopOnce     sync.Once
+	closed       atomic.Bool
 }
 
 // NewAuditLogger creates a new audit logger
@@ -113,19 +128,43 @@ func NewAuditLogger(config *AuditConfig, logger *zap.SugaredLogger) *AuditLogger
 		config = DefaultAuditConfig()
 	}
 
+	bufSize := config.BufferSize
+	if bufSize <= 0 {
+		bufSize = 1000
+	}
+
 	auditor := &AuditLogger{
 		config:       config,
 		logger:       logger,
-		eventChan:    make(chan AuditEvent, config.BufferSize),
+		eventChan:    make(chan AuditEvent, bufSize),
 		destinations: config.Destinations,
+		stopChan:     make(chan struct{}),
 	}
 
 	// Start async processing if enabled
 	if config.Enabled {
+		auditor.doneChan = make(chan struct{})
 		go auditor.processEvents()
 	}
 
 	return auditor
+}
+
+// Close stops the background event processor and flushes pending events idempotently.
+func (a *AuditLogger) Close() error {
+	if a == nil {
+		return nil
+	}
+	a.stopOnce.Do(func() {
+		a.closed.Store(true)
+		if a.stopChan != nil {
+			close(a.stopChan)
+		}
+	})
+	if a.doneChan != nil {
+		<-a.doneChan
+	}
+	return nil
 }
 
 // DefaultAuditConfig returns default audit configuration
@@ -151,7 +190,7 @@ func DefaultAuditConfig() *AuditConfig {
 
 // LogEvent logs an audit event
 func (a *AuditLogger) LogEvent(event AuditEvent) {
-	if !a.config.Enabled {
+	if a == nil || a.config == nil || !a.config.Enabled || a.closed.Load() {
 		return
 	}
 
@@ -254,11 +293,19 @@ func (a *AuditLogger) LogAuthorization(ctx context.Context, userID, resource, ac
 	a.LogEvent(event)
 }
 
-// LogPIIDetection logs a PII detection audit event
+// LogPIIDetection logs a PII detection audit event without ever recording raw PII values.
 func (a *AuditLogger) LogPIIDetection(ctx context.Context, detections []PIIDetection, masked bool) {
 	types := make([]string, len(detections))
+	redacted := make([]RedactedPIIDetection, len(detections))
 	for i, d := range detections {
 		types[i] = string(d.Type)
+		redacted[i] = RedactedPIIDetection{
+			Type:       d.Type,
+			Position:   d.Position,
+			Length:     d.Length,
+			Confidence: d.Confidence,
+			Pattern:    d.Pattern,
+		}
 	}
 
 	event := AuditEvent{
@@ -269,7 +316,7 @@ func (a *AuditLogger) LogPIIDetection(ctx context.Context, detections []PIIDetec
 			"detection_count": len(detections),
 			"pii_types":       types,
 			"masked":          masked,
-			"detections":      detections,
+			"detections":      redacted,
 		},
 	}
 
@@ -349,7 +396,7 @@ func (a *AuditLogger) LogConfigurationChange(ctx context.Context, userID, compon
 
 // enrichEventFromContext extracts information from request context
 func (a *AuditLogger) enrichEventFromContext(ctx context.Context, event *AuditEvent) {
-	if !a.config.IncludeClientInfo {
+	if ctx == nil || !a.config.IncludeClientInfo {
 		return
 	}
 
@@ -384,7 +431,13 @@ func (a *AuditLogger) enrichEventFromContext(ctx context.Context, event *AuditEv
 
 // processEvents handles async event processing
 func (a *AuditLogger) processEvents() {
-	ticker := time.NewTicker(a.config.FlushInterval)
+	defer close(a.doneChan)
+
+	interval := a.config.FlushInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	var batch []AuditEvent
@@ -404,6 +457,19 @@ func (a *AuditLogger) processEvents() {
 			if len(batch) > 0 {
 				a.flushBatch(batch)
 				batch = nil
+			}
+
+		case <-a.stopChan:
+			for {
+				select {
+				case event := <-a.eventChan:
+					batch = append(batch, event)
+				default:
+					if len(batch) > 0 {
+						a.flushBatch(batch)
+					}
+					return
+				}
 			}
 		}
 	}
@@ -432,6 +498,9 @@ func (a *AuditLogger) processEvent(event AuditEvent) {
 
 // logToStructuredLogger logs event to the structured logger
 func (a *AuditLogger) logToStructuredLogger(event AuditEvent) {
+	if a.logger == nil {
+		return
+	}
 	fields := []interface{}{
 		"audit_event_id", event.ID,
 		"audit_type", event.Type,

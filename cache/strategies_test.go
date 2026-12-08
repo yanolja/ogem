@@ -33,7 +33,7 @@ func TestCacheManager_LookupExact(t *testing.T) {
 
 	// Create test request
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -59,7 +59,7 @@ func TestCacheManager_LookupExact(t *testing.T) {
 		Id:      "chatcmpl-123",
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
-		Model:   "gpt-3.5-turbo",
+		Model:   "gemini-3.8-flash",
 	}
 
 	err = manager.Store(ctx, &openai.ChatCompletionRequest{
@@ -85,7 +85,7 @@ func TestCacheManager_LookupExact(t *testing.T) {
 
 	// Test lookup with slightly different request - should not find
 	differentReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -123,7 +123,7 @@ func TestCacheManager_LookupExact_ExpiredEntry(t *testing.T) {
 	tenantID := "test-tenant"
 
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -177,7 +177,7 @@ func TestCacheManager_LookupSemantic(t *testing.T) {
 
 	// Create test requests with similar content
 	cacheReq1 := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -189,7 +189,7 @@ func TestCacheManager_LookupSemantic(t *testing.T) {
 	}
 
 	cacheReq2 := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -227,7 +227,7 @@ func TestCacheManager_LookupSemantic(t *testing.T) {
 
 	// Test with different model - should not find
 	differentModelReq := &CacheRequest{
-		Model: "gpt-4",
+		Model: "claude-sonnet-5-5",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -267,7 +267,7 @@ func TestCacheManager_LookupSemantic_EmbeddingError(t *testing.T) {
 	tenantID := "test-tenant"
 
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -312,7 +312,7 @@ func TestCacheManager_LookupToken(t *testing.T) {
 
 	// Create test requests with similar tokens
 	cacheReq1 := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -324,7 +324,7 @@ func TestCacheManager_LookupToken(t *testing.T) {
 	}
 
 	cacheReq2 := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -363,7 +363,7 @@ func TestCacheManager_LookupToken(t *testing.T) {
 
 	// Test with different model - should not find
 	differentModelReq := &CacheRequest{
-		Model:    "gpt-4",
+		Model:    "claude-sonnet-5-5",
 		Messages: cacheReq1.Messages,
 	}
 
@@ -401,7 +401,7 @@ func TestCacheManager_LookupHybrid(t *testing.T) {
 	tenantID := "test-tenant"
 
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -438,7 +438,7 @@ func TestCacheManager_LookupHybrid(t *testing.T) {
 
 	// Test with similar content (would use semantic/token fallback)
 	similarReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -479,7 +479,7 @@ func TestCacheManager_LookupHybrid_NoSemanticConfig(t *testing.T) {
 	tenantID := "test-tenant"
 
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -515,7 +515,7 @@ func TestCacheManager_GenerateEmbedding(t *testing.T) {
 
 	// Test with valid request
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -533,7 +533,7 @@ func TestCacheManager_GenerateEmbedding(t *testing.T) {
 
 	// Test with empty content
 	emptyReq := &CacheRequest{
-		Model:    "gpt-3.5-turbo",
+		Model:    "gemini-3.8-flash",
 		Messages: []openai.Message{},
 	}
 
@@ -629,7 +629,7 @@ func TestCacheManager_ExtractTokens(t *testing.T) {
 
 	// Test with string content
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -849,7 +849,7 @@ func TestCacheManager_CompressEntry(t *testing.T) {
 		Response: &openai.ChatCompletionResponse{
 			Id:     "test-response",
 			Object: "chat.completion",
-			Model:  "gpt-3.5-turbo",
+			Model:  "gemini-3.8-flash",
 		},
 	}
 
@@ -944,7 +944,7 @@ func TestCacheManager_UpdateAdaptiveLearning(t *testing.T) {
 	}
 
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -965,7 +965,7 @@ func TestCacheManager_UpdateAdaptiveLearning(t *testing.T) {
 	assert.Equal(t, originalSampleCount+1, manager.adaptiveState.SampleCount)
 
 	// Verify pattern detection updated
-	assert.Equal(t, int64(1), manager.adaptiveState.PatternDetection.CommonModels["gpt-4o"])
+	assert.Equal(t, int64(1), manager.adaptiveState.PatternDetection.CommonModels["gpt-6.2-sol"])
 	assert.Equal(t, int64(1), manager.adaptiveState.PatternDetection.UserPatterns[tenantID])
 	assert.Greater(t, len(manager.adaptiveState.PatternDetection.QueryLength), 0)
 
@@ -986,7 +986,7 @@ func TestCacheManager_EstimateQueryLength(t *testing.T) {
 
 	// Test with string content
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",

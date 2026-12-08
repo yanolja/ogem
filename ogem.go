@@ -87,7 +87,10 @@ func (providers ProvidersStatus) Update(provider, region string, callback func(*
 		Latency:     regionStatus.Latency,
 		LastChecked: regionStatus.LastChecked,
 	}
-	copy(statusCopy.Models, regionStatus.Models)
+	if len(regionStatus.Models) > 0 {
+		statusCopy.Models = make([]*SupportedModel, len(regionStatus.Models))
+		copy(statusCopy.Models, regionStatus.Models)
+	}
 	if err := callback(statusCopy); err != nil {
 		return fmt.Errorf("error updating region status: %w", err)
 	}
@@ -126,10 +129,14 @@ func (providers ProvidersStatus) ForEach(callback func(
 	}
 
 	combineModels := func(regionStatus *RegionStatus, defaultModels []*SupportedModel) []*SupportedModel {
-		if regionStatus == nil || regionStatus.Models == nil {
-			return defaultModels
+		var regionModels []*SupportedModel
+		if regionStatus != nil {
+			regionModels = regionStatus.Models
 		}
-		return append(defaultModels, regionStatus.Models...)
+		combined := make([]*SupportedModel, 0, len(defaultModels)+len(regionModels))
+		combined = append(combined, defaultModels...)
+		combined = append(combined, regionModels...)
+		return combined
 	}
 
 	for provider, providerStatus := range providers {

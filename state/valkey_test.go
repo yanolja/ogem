@@ -25,13 +25,13 @@ func TestValkeyManager(t *testing.T) {
 			mockClient.EXPECT().
 				Do(ctx, valkeymock.MatchFn(func(cmd []string) bool {
 					return cmd[0] == "EVAL" &&
-						cmd[len(cmd)-2] == "ogem:disabled:openai:us-east1:gpt4" &&
+						cmd[len(cmd)-2] == "ogem:disabled:openai:us-east1:gpt-6.2-sol" &&
 						cmd[len(cmd)-1] == "100"
 				}, "EVAL script with correct key and interval")).
 				Return(mockResponse)
 
 			allowed, wait, err := manager.Allow(
-				ctx, "openai", "us-east1", "gpt4", 100*time.Millisecond)
+				ctx, "openai", "us-east1", "gpt-6.2-sol", 100*time.Millisecond)
 
 			assert.NoError(t, err)
 			assert.True(t, allowed)
@@ -54,7 +54,7 @@ func TestValkeyManager(t *testing.T) {
 			mockClient.EXPECT().
 				Do(ctx, valkeymock.MatchFn(func(cmd []string) bool {
 					return cmd[0] == "EVAL" &&
-						cmd[len(cmd)-2] == "ogem:disabled:openai:us-east1:gpt4" &&
+						cmd[len(cmd)-2] == "ogem:disabled:anthropic:us-east1:claude-sonnet-5-5" &&
 						cmd[len(cmd)-1] == "100"
 				}, "EVAL script with correct key and interval")).
 				Return(mockResponse)
@@ -62,7 +62,7 @@ func TestValkeyManager(t *testing.T) {
 			// Parameters here do not matter because the mock response is always
 			// the same.
 			allowed, wait, err := manager.Allow(
-				ctx, "openai", "us-east1", "gpt4", 100*time.Millisecond)
+				ctx, "anthropic", "us-east1", "claude-sonnet-5-5", 100*time.Millisecond)
 
 			assert.NoError(t, err)
 			assert.False(t, allowed)
@@ -81,11 +81,66 @@ func TestValkeyManager(t *testing.T) {
 				Do(ctx, gomock.Any()).
 				Return(valkeymock.ErrorResult(fmt.Errorf("redis error")))
 
-			allowed, wait, err := manager.Allow(ctx, "openai", "us-east1", "gpt4", 100*time.Millisecond)
+			allowed, wait, err := manager.Allow(ctx, "google", "us-central1", "gemini-3.8-flash", 100*time.Millisecond)
 
 			assert.Error(t, err)
 			assert.False(t, allowed)
 			assert.Equal(t, time.Duration(0), wait)
+		})
+
+		t.Run("bounds check empty and short script responses", func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockClient := valkeymock.NewClient(ctrl)
+			manager := NewValkeyManager(mockClient)
+			ctx := context.Background()
+
+			mockClient.EXPECT().
+				Do(ctx, gomock.Any()).
+				Return(valkeymock.Result(valkeymock.ValkeyArray()))
+
+			allowed, wait, err := manager.Allow(ctx, "openai", "us-east1", "gpt-6.2-sol", 100*time.Millisecond)
+			assert.Error(t, err)
+			assert.False(t, allowed)
+			assert.Equal(t, time.Duration(0), wait)
+
+			mockClient.EXPECT().
+				Do(ctx, gomock.Any()).
+				Return(valkeymock.Result(valkeymock.ValkeyArray(valkeymock.ValkeyInt64(0))))
+
+			allowed, wait, err = manager.Allow(ctx, "openai", "us-east1", "gpt-6.2-sol", 100*time.Millisecond)
+			assert.Error(t, err)
+			assert.False(t, allowed)
+			assert.Equal(t, time.Duration(0), wait)
+		})
+
+		t.Run("clamps sub-millisecond durations to 1ms", func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockClient := valkeymock.NewClient(ctrl)
+			manager := NewValkeyManager(mockClient)
+			ctx := context.Background()
+
+			mockClient.EXPECT().
+				Do(ctx, valkeymock.MatchFn(func(cmd []string) bool {
+					return cmd[0] == "EVAL" && cmd[len(cmd)-1] == "1"
+				}, "EVAL Allow clamped to 1ms")).
+				Return(valkeymock.Result(valkeymock.ValkeyArray(valkeymock.ValkeyInt64(1))))
+
+			allowed, _, err := manager.Allow(ctx, "google", "us-central1", "gemini-3.8-flash", 500*time.Microsecond)
+			assert.NoError(t, err)
+			assert.True(t, allowed)
+
+			mockClient.EXPECT().
+				Do(ctx, valkeymock.MatchFn(func(cmd []string) bool {
+					return cmd[0] == "EVAL" && cmd[len(cmd)-1] == "1"
+				}, "EVAL Disable clamped to 1ms")).
+				Return(valkeymock.Result(valkeymock.ValkeyInt64(1000)))
+
+			err = manager.Disable(ctx, "google", "us-central1", "gemini-3.8-flash", 250*time.Microsecond)
+			assert.NoError(t, err)
 		})
 	})
 

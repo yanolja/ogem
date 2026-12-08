@@ -101,8 +101,8 @@ func TestTenantAPI_CreateTenant(t *testing.T) {
 				Name: "Test Tenant 4",
 				Type: TenantTypeEnterprise,
 				Settings: &TenantSettings{
-					AllowedModels: []string{"gpt-4o", "claude-3.5-sonnet-20241022"},
-					DefaultModel:  "gpt-4o",
+					AllowedModels: []string{"gpt-6.2-sol", "claude-sonnet-5-5"},
+					DefaultModel:  "gpt-6.2-sol",
 					EnableMetrics: true,
 					LogLevel:      "DEBUG",
 					DataRegion:    "eu-west-1",
@@ -735,8 +735,8 @@ func TestTenantAPI_GetAndUpdateTenantSettings(t *testing.T) {
 	// Test updating settings
 	t.Run("update tenant settings", func(t *testing.T) {
 		newSettings := TenantSettings{
-			AllowedModels: []string{"gpt-4o", "claude-3.5-sonnet-20241022"},
-			DefaultModel:  "gpt-4o",
+			AllowedModels: []string{"gpt-6.2-sol", "claude-sonnet-5-5"},
+			DefaultModel:  "gpt-6.2-sol",
 			EnableMetrics: true,
 			LogLevel:      "DEBUG",
 			DataRegion:    "eu-west-1",
@@ -760,8 +760,8 @@ func TestTenantAPI_GetAndUpdateTenantSettings(t *testing.T) {
 		var updatedSettings TenantSettings
 		err = json.Unmarshal(recorder.Body.Bytes(), &updatedSettings)
 		assert.NoError(t, err)
-		assert.Equal(t, []string{"gpt-4o", "claude-3.5-sonnet-20241022"}, updatedSettings.AllowedModels)
-		assert.Equal(t, "gpt-4o", updatedSettings.DefaultModel)
+		assert.Equal(t, []string{"gpt-6.2-sol", "claude-sonnet-5-5"}, updatedSettings.AllowedModels)
+		assert.Equal(t, "gpt-6.2-sol", updatedSettings.DefaultModel)
 		assert.Equal(t, "DEBUG", updatedSettings.LogLevel)
 		assert.True(t, updatedSettings.Features["advanced_analytics"])
 	})
@@ -1219,7 +1219,7 @@ func TestTenantAPI_FailClosedAuthorization(t *testing.T) {
 		{http.MethodGet, "/tenants/auth-tenant/limits", ""},
 		{http.MethodPut, "/tenants/auth-tenant/limits", `{"requests_per_hour":100}`},
 		{http.MethodGet, "/tenants/auth-tenant/settings", ""},
-		{http.MethodPut, "/tenants/auth-tenant/settings", `{"default_model":"gpt-4o"}`},
+		{http.MethodPut, "/tenants/auth-tenant/settings", `{"default_model":"gpt-6.2-sol"}`},
 		{http.MethodGet, "/tenants/auth-tenant/security", ""},
 		{http.MethodPut, "/tenants/auth-tenant/security", `{"require_sso":true}`},
 		{http.MethodGet, "/tenants/auth-tenant/subscription", ""},

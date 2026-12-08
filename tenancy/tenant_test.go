@@ -306,7 +306,7 @@ func TestTenant_IsModelAllowed(t *testing.T) {
 		{
 			name:     "no settings - allow all",
 			settings: nil,
-			model:    "gpt-4o",
+			model:    "gpt-6.2-sol",
 			expected: true,
 		},
 		{
@@ -314,23 +314,23 @@ func TestTenant_IsModelAllowed(t *testing.T) {
 			settings: &TenantSettings{
 				AllowedModels: []string{},
 			},
-			model:    "gpt-4o",
+			model:    "gpt-6.2-sol",
 			expected: true,
 		},
 		{
 			name: "model in allowed list",
 			settings: &TenantSettings{
-				AllowedModels: []string{"gpt-4o", "claude-3.5-sonnet-20241022"},
+				AllowedModels: []string{"gpt-6.2-sol", "claude-sonnet-5-5"},
 			},
-			model:    "gpt-4o",
+			model:    "gpt-6.2-sol",
 			expected: true,
 		},
 		{
 			name: "model not in allowed list",
 			settings: &TenantSettings{
-				AllowedModels: []string{"gpt-3.5-turbo", "claude-3"},
+				AllowedModels: []string{"gemini-3.8-flash", "claude-sonnet-5-5"},
 			},
-			model:    "gpt-4o",
+			model:    "gpt-6.2-sol",
 			expected: false,
 		},
 		{
@@ -499,8 +499,8 @@ func TestTenantContext_GetTenantFromContext(t *testing.T) {
 
 func TestTenantSettings_Configuration(t *testing.T) {
 	settings := &TenantSettings{
-		AllowedModels:      []string{"gpt-4o"},
-		DefaultModel:       "gpt-3.5-turbo",
+		AllowedModels:      []string{"gpt-6.2-sol"},
+		DefaultModel:       "gemini-3.8-flash",
 		AllowedProviders:   []string{"openai", "anthropic"},
 		PreferredProviders: []string{"openai"},
 		Features: map[string]bool{
@@ -523,8 +523,8 @@ func TestTenantSettings_Configuration(t *testing.T) {
 		},
 	}
 
-	assert.Equal(t, []string{"gpt-4o"}, settings.AllowedModels)
-	assert.Equal(t, "gpt-3.5-turbo", settings.DefaultModel)
+	assert.Equal(t, []string{"gpt-6.2-sol"}, settings.AllowedModels)
+	assert.Equal(t, "gemini-3.8-flash", settings.DefaultModel)
 	assert.Equal(t, []string{"openai", "anthropic"}, settings.AllowedProviders)
 	assert.True(t, settings.Features["advanced_analytics"])
 	assert.False(t, settings.Features["custom_models"])
@@ -554,7 +554,7 @@ func TestTenantLimits_Structure(t *testing.T) {
 		MaxStorageGB:          100,
 		MaxFiles:              10000,
 		ModelLimits: map[string]*ModelLimits{
-			"gpt-4o": {
+			"gpt-6.2-sol": {
 				RequestsPerHour:     100,
 				TokensPerHour:       10000,
 				CostPerHour:         50.0,
@@ -568,8 +568,8 @@ func TestTenantLimits_Structure(t *testing.T) {
 	assert.Equal(t, int64(10000), limits.RequestsPerDay)
 	assert.Equal(t, float64(100.0), limits.CostPerHour)
 	assert.Equal(t, 20, limits.MaxConcurrentRequests)
-	assert.NotNil(t, limits.ModelLimits["gpt-4o"])
-	assert.True(t, limits.ModelLimits["gpt-4o"].Enabled)
+	assert.NotNil(t, limits.ModelLimits["gpt-6.2-sol"])
+	assert.True(t, limits.ModelLimits["gpt-6.2-sol"].Enabled)
 }
 
 func TestTenantSecurity_Configuration(t *testing.T) {
@@ -758,8 +758,8 @@ func TestTenant_JSONSerialization(t *testing.T) {
 		Type:        TenantTypeTeam,
 		Status:      TenantStatusActive,
 		Settings: &TenantSettings{
-			AllowedModels: []string{"gpt-3.5-turbo"},
-			DefaultModel:  "gpt-3.5-turbo",
+			AllowedModels: []string{"gemini-3.8-flash"},
+			DefaultModel:  "gemini-3.8-flash",
 			EnableMetrics: true,
 			LogLevel:      "INFO",
 		},

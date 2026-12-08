@@ -92,6 +92,63 @@ func TestGate_AuthorizeMaster(t *testing.T) {
 		reqValid.Header.Set("Authorization", "Bearer master-secret")
 		assert.Equal(t, DecisionAllow, gate.AuthorizeMaster(reqValid))
 	})
+
+	t.Run("x-api-key is never accepted for master authorization", func(t *testing.T) {
+		gate := NewGate(GateConfig{MasterKey: NewSecret("master-secret")})
+
+		reqXKey := httptest.NewRequest(http.MethodGet, "/admin", nil)
+		reqXKey.Header.Set("x-api-key", "master-secret")
+		assert.Equal(t, DecisionUnauthorized, gate.AuthorizeMaster(reqXKey))
+	})
+}
+
+func TestDecision_WriteRejection_JSONEnvelopes(t *testing.T) {
+	t.Run("401 unauthorized writes OpenAI JSON envelope", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		allowed := DecisionUnauthorized.WriteRejection(rec)
+		assert.False(t, allowed)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+
+		var env struct {
+			Error struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+				Code    string `json:"code"`
+			} `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+		assert.Equal(t, "Unauthorized", env.Error.Message)
+		assert.Equal(t, "authentication_error", env.Error.Type)
+		assert.Equal(t, "invalid_api_key", env.Error.Code)
+	})
+
+	t.Run("403 forbidden writes OpenAI JSON envelope", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		allowed := DecisionForbidden.WriteRejection(rec)
+		assert.False(t, allowed)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+
+		var env struct {
+			Error struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+				Code    string `json:"code"`
+			} `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+		assert.Equal(t, "Forbidden", env.Error.Message)
+		assert.Equal(t, "permission_error", env.Error.Type)
+		assert.Equal(t, "insufficient_permissions", env.Error.Code)
+	})
+
+	t.Run("allow returns true and writes nothing", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		allowed := DecisionAllow.WriteRejection(rec)
+		assert.True(t, allowed)
+		assert.Empty(t, rec.Body.String())
+	})
 }
 
 func TestGate_Authenticate(t *testing.T) {
@@ -154,13 +211,57 @@ func TestGate_Authenticate(t *testing.T) {
 		assert.Equal(t, RoleMaster, id.Role())
 	})
 
-	t.Run("open mode allows anonymous when neither api key nor virtual keys enabled", func(t *testing.T) {
-		openGate := NewGate(GateConfig{})
+	t.Run("x-api-key fallback authenticates virtual key and api key when Authorization is absent", func(t *testing.T) {
+		reqVK := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		reqVK.Header.Set("x-api-key", vk.Key)
+		id, dec := gate.Authenticate(reqVK)
+		assert.Equal(t, DecisionAllow, dec)
+		assert.Equal(t, RoleVirtualKey, id.Role())
+		assert.Equal(t, vk.ID, id.KeyID())
+
+		reqAPI := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		reqAPI.Header.Set("x-api-key", "ogem-api-secret")
+		id, dec = gate.Authenticate(reqAPI)
+		assert.Equal(t, DecisionAllow, dec)
+		assert.True(t, id.IsMaster())
+
+		reqWrong := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		reqWrong.Header.Set("x-api-key", "wrong-key")
+		_, dec = gate.Authenticate(reqWrong)
+		assert.Equal(t, DecisionUnauthorized, dec)
+
+		// Malformed Authorization header takes precedence and fails closed even if x-api-key is valid.
+		reqMalformed := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		reqMalformed.Header.Set("Authorization", "Basic bad")
+		reqMalformed.Header.Set("x-api-key", "ogem-api-secret")
+		_, dec = gate.Authenticate(reqMalformed)
+		assert.Equal(t, DecisionUnauthorized, dec)
+	})
+
+	t.Run("default zero-config gate fails closed when no keys are configured", func(t *testing.T) {
+		closedGate := NewGate(GateConfig{})
+		req := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil)
+
+		id, dec := closedGate.Authenticate(req)
+		assert.Equal(t, DecisionUnauthorized, dec)
+		assert.Equal(t, RoleAnonymous, id.Role())
+	})
+
+	t.Run("explicit AllowUnauthenticated allows anonymous only when no keys are configured", func(t *testing.T) {
+		openGate := NewGate(GateConfig{AllowUnauthenticated: true})
 		req := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil)
 
 		id, dec := openGate.Authenticate(req)
 		assert.Equal(t, DecisionAllow, dec)
 		assert.Equal(t, RoleAnonymous, id.Role())
+
+		// If an API key IS configured, AllowUnauthenticated still requires authentication.
+		keyedGate := NewGate(GateConfig{
+			APIKey:               NewSecret("secret"),
+			AllowUnauthenticated: true,
+		})
+		_, dec = keyedGate.Authenticate(req)
+		assert.Equal(t, DecisionUnauthorized, dec)
 	})
 }
 

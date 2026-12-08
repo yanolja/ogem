@@ -176,8 +176,10 @@ func (cm *CacheManager) lookupHybrid(ctx context.Context, req *CacheRequest, ten
 		return result, nil
 	}
 
+	cfg := cm.getConfig()
+
 	// Try semantic matching if available
-	if cm.config.SemanticConfig != nil {
+	if cfg != nil && cfg.SemanticConfig != nil {
 		if result, err := cm.lookupSemantic(ctx, req, tenantID); err == nil && result.Found {
 			result.Strategy = StrategyHybrid
 			return result, nil
@@ -185,7 +187,7 @@ func (cm *CacheManager) lookupHybrid(ctx context.Context, req *CacheRequest, ten
 	}
 
 	// Try token-based matching as fallback
-	if cm.config.TokenConfig != nil {
+	if cfg != nil && cfg.TokenConfig != nil {
 		if result, err := cm.lookupToken(req, tenantID); err == nil && result.Found {
 			result.Strategy = StrategyHybrid
 			return result, nil
@@ -201,7 +203,8 @@ func (cm *CacheManager) lookupHybrid(ctx context.Context, req *CacheRequest, ten
 
 // generateEmbedding creates an embedding for semantic caching
 func (cm *CacheManager) generateEmbedding(ctx context.Context, req *CacheRequest) ([]float32, error) {
-	if cm.config.SemanticConfig == nil {
+	cfg := cm.getConfig()
+	if cfg == nil || cfg.SemanticConfig == nil {
 		return nil, fmt.Errorf("semantic config not available")
 	}
 
@@ -504,7 +507,8 @@ func (cm *CacheManager) storeEntry(entry *CacheEntry) error {
 
 // compressEntry compresses a cache entry if compression is enabled
 func (cm *CacheManager) compressEntry(entry *CacheEntry) error {
-	if !cm.config.CompressionEnabled {
+	cfg := cm.getConfig()
+	if cfg == nil || !cfg.CompressionEnabled {
 		return nil
 	}
 
@@ -544,8 +548,15 @@ func (cm *CacheManager) updateLookupStats(result *CacheLookupResult, tenantID st
 		cm.stats.Misses++
 	}
 
+	total := cm.stats.Hits + cm.stats.Misses
+	cm.stats.HitRate = safeRatio(cm.stats.Hits, total)
+	if total > 0 && result.Latency >= 0 {
+		// Incremental moving average guarded against zero divisor.
+		cm.stats.AverageLatency += (result.Latency - cm.stats.AverageLatency) / time.Duration(total)
+	}
+
 	// Update tenant-specific stats
-	if cm.config.PerTenantLimits && tenantID != "" {
+	if cm.config != nil && cm.config.PerTenantLimits && tenantID != "" {
 		tenantStats, exists := cm.stats.TenantStats[tenantID]
 		if !exists {
 			tenantStats = &TenantCacheStats{}
@@ -558,10 +569,7 @@ func (cm *CacheManager) updateLookupStats(result *CacheLookupResult, tenantID st
 			tenantStats.Misses++
 		}
 
-		total := tenantStats.Hits + tenantStats.Misses
-		if total > 0 {
-			tenantStats.HitRate = float64(tenantStats.Hits) / float64(total)
-		}
+		tenantStats.HitRate = safeRatio(tenantStats.Hits, tenantStats.Hits+tenantStats.Misses)
 	}
 
 	// Update total entries count
@@ -593,6 +601,7 @@ func (cm *CacheManager) updateAdaptiveLearning(result *CacheLookupResult, req *C
 	if cm.adaptiveState == nil {
 		return
 	}
+	cfg := cm.getConfig()
 
 	cm.adaptiveState.mutex.Lock()
 	defer cm.adaptiveState.mutex.Unlock()
@@ -600,7 +609,7 @@ func (cm *CacheManager) updateAdaptiveLearning(result *CacheLookupResult, req *C
 	cm.adaptiveState.SampleCount++
 
 	// Update pattern detection
-	if cm.config.AdaptiveConfig.EnablePatternDetection && cm.adaptiveState.PatternDetection != nil {
+	if cfg != nil && cfg.AdaptiveConfig != nil && cfg.AdaptiveConfig.EnablePatternDetection && cm.adaptiveState.PatternDetection != nil {
 		cm.adaptiveState.PatternDetection.CommonModels[req.Model]++
 
 		hour := time.Now().Hour()
@@ -623,19 +632,21 @@ func (cm *CacheManager) updateAdaptiveLearning(result *CacheLookupResult, req *C
 
 // performAdaptiveTuning performs adaptive strategy tuning
 func (cm *CacheManager) performAdaptiveTuning() {
-	if cm.adaptiveState == nil || cm.config.AdaptiveConfig == nil {
+	cfg := cm.getConfig()
+	if cm.adaptiveState == nil || cfg == nil || cfg.AdaptiveConfig == nil {
 		return
 	}
+	adaptiveCfg := cfg.AdaptiveConfig
 
 	cm.adaptiveState.mutex.Lock()
 	defer cm.adaptiveState.mutex.Unlock()
 
 	now := time.Now()
-	if now.Sub(cm.adaptiveState.LastEvaluation) < cm.config.AdaptiveConfig.LearningWindow {
+	if now.Sub(cm.adaptiveState.LastEvaluation) < adaptiveCfg.LearningWindow {
 		return
 	}
 
-	if cm.adaptiveState.SampleCount < cm.config.AdaptiveConfig.MinSamples {
+	if cm.adaptiveState.SampleCount < adaptiveCfg.MinSamples {
 		return
 	}
 
@@ -647,7 +658,7 @@ func (cm *CacheManager) performAdaptiveTuning() {
 	var newStrategy CacheStrategy
 	var reason string
 
-	if currentHitRate < cm.config.AdaptiveConfig.LowHitThreshold {
+	if currentHitRate < adaptiveCfg.LowHitThreshold {
 		// Hit rate is low, try a different strategy
 		switch cm.adaptiveState.CurrentStrategy {
 		case StrategyExact:
@@ -663,7 +674,7 @@ func (cm *CacheManager) performAdaptiveTuning() {
 			newStrategy = StrategyExact
 			reason = "reset to exact matching"
 		}
-	} else if currentHitRate > cm.config.AdaptiveConfig.HighHitThreshold {
+	} else if currentHitRate > adaptiveCfg.HighHitThreshold {
 		// Hit rate is high, we can try more aggressive caching
 		if cm.adaptiveState.CurrentStrategy == StrategyExact {
 			newStrategy = StrategyHybrid

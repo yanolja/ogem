@@ -208,7 +208,7 @@ func TestCacheManager_AdaptivePatternDetection(t *testing.T) {
 	// Create test requests with different models and patterns
 	requests := []*openai.ChatCompletionRequest{
 		{
-			Model: "gpt-4o",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -219,7 +219,7 @@ func TestCacheManager_AdaptivePatternDetection(t *testing.T) {
 			},
 		},
 		{
-			Model: "gpt-4o",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -230,7 +230,7 @@ func TestCacheManager_AdaptivePatternDetection(t *testing.T) {
 			},
 		},
 		{
-			Model: "gpt-4o",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -263,7 +263,7 @@ func TestCacheManager_AdaptivePatternDetection(t *testing.T) {
 	patterns := manager.adaptiveState.PatternDetection
 
 	// Check model patterns
-	assert.Equal(t, int64(3), patterns.CommonModels["gpt-4o"])
+	assert.Equal(t, int64(3), patterns.CommonModels["gpt-6.2-sol"])
 
 	// Check user patterns
 	assert.Equal(t, int64(3), patterns.UserPatterns[tenantID])
@@ -303,7 +303,7 @@ func TestCacheManager_AdaptivePatternDetection_MemoryLimit(t *testing.T) {
 	// Create many requests to test memory limit
 	for i := 0; i < 1100; i++ { // More than the 1000 limit
 		req := &openai.ChatCompletionRequest{
-			Model: "gpt-4o",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -362,7 +362,7 @@ func TestCacheManager_AdaptiveState_ThreadSafety(t *testing.T) {
 			defer func() { done <- true }()
 
 			req := &openai.ChatCompletionRequest{
-				Model: "gpt-4o",
+				Model: "gpt-6.2-sol",
 				Messages: []openai.Message{
 					{
 						Role: "user",
@@ -425,9 +425,9 @@ func TestPatternData_Structure(t *testing.T) {
 	now := time.Now()
 	patterns := PatternData{
 		CommonModels: map[string]int64{
-			"gpt-3.5-turbo": 1000,
-			"gpt-4":         500,
-			"claude-3":      200,
+			"gemini-3.8-flash":  1000,
+			"gpt-6.2-sol":       500,
+			"claude-sonnet-5-5": 200,
 		},
 		TimePatterns: map[int]int64{
 			9:  100, // 9 AM
@@ -446,9 +446,9 @@ func TestPatternData_Structure(t *testing.T) {
 	}
 
 	// Test common models
-	assert.Equal(t, int64(1000), patterns.CommonModels["gpt-3.5-turbo"])
-	assert.Equal(t, int64(500), patterns.CommonModels["gpt-4"])
-	assert.Equal(t, int64(200), patterns.CommonModels["claude-3"])
+	assert.Equal(t, int64(1000), patterns.CommonModels["gemini-3.8-flash"])
+	assert.Equal(t, int64(500), patterns.CommonModels["gpt-6.2-sol"])
+	assert.Equal(t, int64(200), patterns.CommonModels["claude-sonnet-5-5"])
 
 	// Test time patterns
 	assert.Equal(t, int64(100), patterns.TimePatterns[9])
@@ -525,7 +525,7 @@ func TestCacheManager_NoAdaptiveState(t *testing.T) {
 
 	// Test operations that would use adaptive state
 	result := &CacheLookupResult{Found: true, Strategy: StrategyExact}
-	cacheReq := &CacheRequest{Model: "gpt-3.5-turbo"}
+	cacheReq := &CacheRequest{Model: "gemini-3.8-flash"}
 
 	// Should not panic
 	manager.updateAdaptiveLearning(result, cacheReq, "tenant")

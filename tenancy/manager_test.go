@@ -516,21 +516,21 @@ func TestTenantManager_RecordUsage(t *testing.T) {
 		{
 			Type:      "request",
 			Count:     5,
-			Model:     "gpt-4o",
+			Model:     "gpt-6.2-sol",
 			Provider:  "openai",
 			Timestamp: time.Now(),
 		},
 		{
 			Type:      "token",
 			Count:     1000,
-			Model:     "gpt-4o",
+			Model:     "gpt-6.2-sol",
 			Provider:  "openai",
 			Timestamp: time.Now(),
 		},
 		{
 			Type:      "cost",
 			Amount:    2.50,
-			Model:     "gpt-4o",
+			Model:     "gpt-6.2-sol",
 			Provider:  "openai",
 			Timestamp: time.Now(),
 		},
@@ -951,7 +951,7 @@ func TestUsageRecord_Structure(t *testing.T) {
 		Type:      "request",
 		Count:     100,
 		Amount:    15.50,
-		Model:     "gpt-4o",
+		Model:     "gpt-6.2-sol",
 		Provider:  "openai",
 		Timestamp: time.Now(),
 	}
@@ -959,7 +959,7 @@ func TestUsageRecord_Structure(t *testing.T) {
 	assert.Equal(t, "request", usage.Type)
 	assert.Equal(t, int64(100), usage.Count)
 	assert.Equal(t, 15.50, usage.Amount)
-	assert.Equal(t, "gpt-4o", usage.Model)
+	assert.Equal(t, "gpt-6.2-sol", usage.Model)
 	assert.Equal(t, "openai", usage.Provider)
 	assert.False(t, usage.Timestamp.IsZero())
 }
@@ -1056,4 +1056,21 @@ func createTestTenantManager(t *testing.T) *TenantManager {
 
 func managerTimePtr(t time.Time) *time.Time {
 	return &t
+}
+
+func TestTenantManager_RepeatedStopIdempotent(t *testing.T) {
+	manager := createTestTenantManager(t)
+
+	done := make(chan struct{}, 8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			assert.NotPanics(t, func() {
+				manager.Stop()
+			})
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		<-done
+	}
 }

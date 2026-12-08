@@ -45,11 +45,12 @@ type MonitoringConfig struct {
 
 // PrometheusConfig represents Prometheus configuration
 type PrometheusConfig struct {
-	Enabled   bool   `yaml:"enabled"`
-	Port      int    `yaml:"port"`
-	Path      string `yaml:"path"`
-	Namespace string `yaml:"namespace"`
-	Subsystem string `yaml:"subsystem"`
+	Enabled             bool   `yaml:"enabled"`
+	Port                int    `yaml:"port"`
+	Path                string `yaml:"path"`
+	Namespace           string `yaml:"namespace"`
+	Subsystem           string `yaml:"subsystem"`
+	MaxLabelCardinality int    `yaml:"max_label_cardinality,omitempty"`
 }
 
 // DatadogConfig represents Datadog configuration
@@ -375,14 +376,29 @@ func (m *MonitoringManager) Middleware() func(http.Handler) http.Handler {
 }
 
 // responseWriterWrapper wraps http.ResponseWriter to capture status code
+// while preserving SSE flushing (http.Flusher) and ResponseController unwrapping.
 type responseWriterWrapper struct {
 	http.ResponseWriter
 	statusCode int
 }
 
+var _ http.Flusher = (*responseWriterWrapper)(nil)
+
 func (w *responseWriterWrapper) WriteHeader(statusCode int) {
 	w.statusCode = statusCode
 	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+// Flush delegates to the underlying ResponseWriter if it implements http.Flusher.
+func (w *responseWriterWrapper) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// Unwrap returns the underlying http.ResponseWriter for http.ResponseController.
+func (w *responseWriterWrapper) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 // Flush flushes all monitors

@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,7 +163,7 @@ func TestCacheManager_StoreAndLookup(t *testing.T) {
 
 	// Create test request and response
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -179,7 +180,7 @@ func TestCacheManager_StoreAndLookup(t *testing.T) {
 		Id:      "chatcmpl-123",
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
-		Model:   "gpt-3.5-turbo",
+		Model:   "gemini-3.8-flash",
 		Choices: []openai.Choice{
 			{
 				Index: 0,
@@ -209,7 +210,7 @@ func TestCacheManager_StoreAndLookup(t *testing.T) {
 
 	// Test lookup with different request - should not find
 	differentRequest := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -242,7 +243,7 @@ func TestCacheManager_LookupDisabled(t *testing.T) {
 
 	ctx := context.Background()
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -278,7 +279,7 @@ func TestCacheManager_TTLExpiration(t *testing.T) {
 	tenantID := "test-tenant"
 
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -330,7 +331,7 @@ func TestCacheManager_TenantSpecificTTL(t *testing.T) {
 	defer manager.Stop()
 
 	// Test TTL calculation for different tenants
-	cacheReq := &CacheRequest{Model: "gpt-3.5-turbo"}
+	cacheReq := &CacheRequest{Model: "gemini-3.8-flash"}
 
 	defaultTTL := manager.calculateTTL(cacheReq, "regular-tenant")
 	assert.Equal(t, time.Hour, defaultTTL)
@@ -363,7 +364,7 @@ func TestCacheManager_MaxEntriesEviction(t *testing.T) {
 	// Store entries up to the limit
 	for i := 0; i < 4; i++ {
 		request := &openai.ChatCompletionRequest{
-			Model: "gpt-4o",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -387,7 +388,7 @@ func TestCacheManager_MaxEntriesEviction(t *testing.T) {
 
 	// First entry should have been evicted
 	firstRequest := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -404,7 +405,7 @@ func TestCacheManager_MaxEntriesEviction(t *testing.T) {
 
 	// Last entry should still be there
 	lastRequest := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -431,7 +432,7 @@ func TestCacheManager_Clear(t *testing.T) {
 	// Store some entries
 	for i := 0; i < 3; i++ {
 		request := &openai.ChatCompletionRequest{
-			Model: "gpt-4o",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -479,7 +480,7 @@ func TestCacheManager_ClearTenant(t *testing.T) {
 	tenants := []string{"tenant-1", "tenant-2", "tenant-3"}
 	for _, tenantID := range tenants {
 		request := &openai.ChatCompletionRequest{
-			Model: "gpt-4o",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -535,7 +536,7 @@ func TestCacheManager_GetStats(t *testing.T) {
 
 	// Perform some cache operations
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -588,7 +589,7 @@ func TestCacheManager_ConvertToCacheRequest(t *testing.T) {
 	defer manager.Stop()
 
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -606,7 +607,7 @@ func TestCacheManager_ConvertToCacheRequest(t *testing.T) {
 
 	cacheReq := manager.convertToCacheRequest(request)
 
-	assert.Equal(t, "gpt-4o", cacheReq.Model)
+	assert.Equal(t, "gpt-6.2-sol", cacheReq.Model)
 	assert.Len(t, cacheReq.Messages, 1)
 	assert.Equal(t, "user", cacheReq.Messages[0].Role)
 
@@ -624,7 +625,7 @@ func TestCacheManager_GenerateCacheKey(t *testing.T) {
 	defer manager.Stop()
 
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -649,7 +650,7 @@ func TestCacheManager_GenerateCacheKey(t *testing.T) {
 
 	// Different request should produce different key
 	cacheReq2 := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -674,7 +675,7 @@ func TestCacheManager_GenerateHash(t *testing.T) {
 	defer manager.Stop()
 
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -701,7 +702,7 @@ func TestCacheManager_GenerateHash(t *testing.T) {
 	assert.Regexp(t, "^[a-f0-9]{16}$", hash1)
 
 	// Different request should produce different hash
-	cacheReq.Model = "gpt-4"
+	cacheReq.Model = "claude-sonnet-5-5"
 	hash3 := manager.generateHash(cacheReq)
 	assert.NotEqual(t, hash1, hash3)
 }
@@ -793,7 +794,7 @@ func TestCacheEntry_Structure(t *testing.T) {
 	entry := &CacheEntry{
 		Key:         "test-key",
 		Hash:        "test-hash",
-		Request:     &CacheRequest{Model: "gpt-3.5-turbo"},
+		Request:     &CacheRequest{Model: "gemini-3.8-flash"},
 		Response:    &openai.ChatCompletionResponse{Id: "test-response"},
 		CreatedAt:   now,
 		ExpiresAt:   now.Add(time.Hour),
@@ -811,7 +812,7 @@ func TestCacheEntry_Structure(t *testing.T) {
 
 	assert.Equal(t, "test-key", entry.Key)
 	assert.Equal(t, "test-hash", entry.Hash)
-	assert.Equal(t, "gpt-3.5-turbo", entry.Request.Model)
+	assert.Equal(t, "gemini-3.8-flash", entry.Request.Model)
 	assert.Equal(t, "test-response", entry.Response.Id)
 	assert.Equal(t, now, entry.CreatedAt)
 	assert.Equal(t, now.Add(time.Hour), entry.ExpiresAt)
@@ -827,7 +828,7 @@ func TestCacheEntry_Structure(t *testing.T) {
 
 func TestCacheRequest_Structure(t *testing.T) {
 	cacheReq := &CacheRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -842,7 +843,7 @@ func TestCacheRequest_Structure(t *testing.T) {
 		},
 	}
 
-	assert.Equal(t, "gpt-4o", cacheReq.Model)
+	assert.Equal(t, "gpt-6.2-sol", cacheReq.Model)
 	assert.Len(t, cacheReq.Messages, 1)
 	assert.Equal(t, "user", cacheReq.Messages[0].Role)
 	assert.Equal(t, 0.8, cacheReq.Settings["temperature"])
@@ -930,8 +931,8 @@ func TestAdaptiveState_Structure(t *testing.T) {
 		SampleCount:    150,
 		PatternDetection: &PatternData{
 			CommonModels: map[string]int64{
-				"gpt-3.5-turbo": 800,
-				"gpt-4":         200,
+				"gemini-3.8-flash":  800,
+				"claude-sonnet-5-5": 200,
 			},
 			TimePatterns: map[int]int64{
 				9:  150,
@@ -958,7 +959,7 @@ func TestAdaptiveState_Structure(t *testing.T) {
 	assert.Equal(t, 150, state.LearningData["avg_query_length"])
 	assert.Equal(t, 150, state.SampleCount)
 	assert.NotNil(t, state.PatternDetection)
-	assert.Equal(t, int64(800), state.PatternDetection.CommonModels["gpt-3.5-turbo"])
+	assert.Equal(t, int64(800), state.PatternDetection.CommonModels["gemini-3.8-flash"])
 	assert.Equal(t, int64(200), state.PatternDetection.TimePatterns[10])
 	assert.Equal(t, int64(500), state.PatternDetection.UserPatterns["tenant-1"])
 	assert.Len(t, state.PatternDetection.QueryLength, 5)
@@ -1013,4 +1014,67 @@ func float32Ptr(f float32) *float32 {
 
 func int32Ptr(i int32) *int32 {
 	return &i
+}
+
+func TestCacheManager_PerformCleanupNoDeadlockAndRepeatedStop(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	cfg := &CacheConfig{
+		Enabled:       true,
+		Strategy:      StrategyExact,
+		Backend:       BackendMemory,
+		DefaultTTL:    time.Hour,
+		MaxEntries:    2,
+		EnableMetrics: false,
+	}
+
+	mgr, err := NewCacheManager(cfg, nil, logger)
+	require.NoError(t, err)
+
+	now := time.Now()
+	mgr.mutex.Lock()
+	mgr.memoryCache["expired-1"] = &CacheEntry{
+		Key:       "expired-1",
+		Request:   &CacheRequest{Model: "gpt-6.2-sol"},
+		ExpiresAt: now.Add(-time.Minute),
+	}
+	mgr.accessOrder = append(mgr.accessOrder, "expired-1")
+	for _, k := range []string{"live-1", "live-2", "live-3"} {
+		mgr.memoryCache[k] = &CacheEntry{
+			Key:       k,
+			Request:   &CacheRequest{Model: "gemini-3.8-flash"},
+			ExpiresAt: now.Add(time.Hour),
+		}
+		mgr.accessOrder = append(mgr.accessOrder, k)
+	}
+	mgr.mutex.Unlock()
+
+	// Previously performCleanup acquired cm.mutex.Lock() twice and deadlocked forever.
+	done := make(chan struct{})
+	go func() {
+		mgr.performCleanup()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("performCleanup deadlocked")
+	}
+
+	stats := mgr.GetStats()
+	assert.Equal(t, int64(2), stats.TotalEntries)
+	assert.GreaterOrEqual(t, stats.Evictions, int64(2))
+
+	// Repeated concurrent Stop() calls must be idempotent and never panic.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			assert.NotPanics(t, func() {
+				mgr.Stop()
+			})
+		}()
+	}
+	wg.Wait()
 }
