@@ -63,11 +63,18 @@ class AuthenticationError(APIError):
     - The API key doesn't have the required permissions
     """
     
-    def __init__(self, message: str = "Authentication failed"):
+    def __init__(
+        self,
+        message: str = "Authentication failed",
+        error_code: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ):
         super().__init__(
             message=message,
             status_code=401,
-            error_type="authentication_error"
+            error_type="authentication_error",
+            error_code=error_code,
+            details=details,
         )
 
 
@@ -90,16 +97,21 @@ class RateLimitError(APIError):
         self,
         message: str = "Rate limit exceeded",
         retry_after: Optional[int] = None,
-        limit_type: Optional[str] = None
+        limit_type: Optional[str] = None,
+        error_code: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
     ):
+        merged_details = dict(details or {})
+        merged_details.update({
+            "retry_after": retry_after,
+            "limit_type": limit_type,
+        })
         super().__init__(
             message=message,
             status_code=429,
             error_type="rate_limit_error",
-            details={
-                "retry_after": retry_after,
-                "limit_type": limit_type
-            }
+            error_code=error_code,
+            details=merged_details,
         )
         self.retry_after = retry_after
         self.limit_type = limit_type
@@ -116,12 +128,22 @@ class TenantError(APIError):
     - The user doesn't have access to the tenant
     """
     
-    def __init__(self, message: str, tenant_id: Optional[str] = None):
+    def __init__(
+        self,
+        message: str,
+        tenant_id: Optional[str] = None,
+        error_code: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ):
+        merged_details = dict(details or {})
+        if tenant_id is not None:
+            merged_details["tenant_id"] = tenant_id
         super().__init__(
             message=message,
             status_code=403,
             error_type="tenant_error",
-            details={"tenant_id": tenant_id}
+            error_code=error_code,
+            details=merged_details,
         )
         self.tenant_id = tenant_id
 
@@ -143,13 +165,19 @@ class ValidationError(APIError):
     def __init__(
         self,
         message: str = "Validation error",
-        field_errors: Optional[Dict[str, Any]] = None
+        field_errors: Optional[Dict[str, Any]] = None,
+        status_code: int = 422,
+        error_code: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
     ):
+        merged_details = dict(details or {})
+        merged_details["field_errors"] = field_errors or {}
         super().__init__(
             message=message,
-            status_code=422,
+            status_code=status_code,
             error_type="validation_error",
-            details={"field_errors": field_errors or {}}
+            error_code=error_code,
+            details=merged_details,
         )
         self.field_errors = field_errors or {}
 
@@ -165,11 +193,23 @@ class ModelError(APIError):
     - Model-specific limits are exceeded
     """
     
-    def __init__(self, message: str, model_id: Optional[str] = None):
+    def __init__(
+        self,
+        message: str,
+        model_id: Optional[str] = None,
+        status_code: Optional[int] = 404,
+        error_code: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ):
+        merged_details = dict(details or {})
+        if model_id is not None:
+            merged_details["model_id"] = model_id
         super().__init__(
             message=message,
+            status_code=status_code,
             error_type="model_error",
-            details={"model_id": model_id}
+            error_code=error_code,
+            details=merged_details,
         )
         self.model_id = model_id
 
@@ -185,11 +225,23 @@ class ProviderError(APIError):
     - Provider authentication fails
     """
     
-    def __init__(self, message: str, provider: Optional[str] = None):
+    def __init__(
+        self,
+        message: str,
+        provider: Optional[str] = None,
+        status_code: Optional[int] = 502,
+        error_code: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ):
+        merged_details = dict(details or {})
+        if provider is not None:
+            merged_details["provider"] = provider
         super().__init__(
             message=message,
+            status_code=status_code,
             error_type="provider_error",
-            details={"provider": provider}
+            error_code=error_code,
+            details=merged_details,
         )
         self.provider = provider
 
@@ -282,52 +334,127 @@ STATUS_CODE_TO_EXCEPTION = {
 def create_exception_from_response(
     status_code: int,
     error_data: Dict[str, Any],
-    default_message: str = "API request failed"
-) -> APIError:
+    default_message: str = "API request failed",
+    retry_after: Optional[int] = None,
+) -> OgemError:
     """
-    Create an appropriate exception based on the error response.
+    Create an appropriate exception based on an HTTP status code and OpenAI-style
+    JSON error envelope or plain error dictionary.
     
     Args:
         status_code: HTTP status code
-        error_data: Error data from the API response
+        error_data: Error payload from the API response (envelope or inner error dict)
         default_message: Default message if none provided
+        retry_after: Optional Retry-After value parsed from response headers
         
     Returns:
-        Appropriate exception instance
+        Appropriate OgemError subclass instance
     """
-    message = error_data.get("message", default_message)
-    error_type = error_data.get("type", "unknown_error")
-    error_code = error_data.get("code")
-    
-    # Determine exception class based on error type or status code
-    if "authentication" in error_type.lower():
-        return AuthenticationError(message)
-    elif "rate_limit" in error_type.lower() or "rate limit" in message.lower():
-        retry_after = error_data.get("retry_after")
-        limit_type = error_data.get("limit_type")
-        return RateLimitError(message, retry_after=retry_after, limit_type=limit_type)
-    elif "tenant" in error_type.lower():
-        tenant_id = error_data.get("tenant_id")
-        return TenantError(message, tenant_id=tenant_id)
-    elif "validation" in error_type.lower():
-        field_errors = error_data.get("field_errors")
-        return ValidationError(message, field_errors=field_errors)
-    elif "model" in error_type.lower():
-        model_id = error_data.get("model_id")
-        return ModelError(message, model_id=model_id)
-    elif "provider" in error_type.lower():
-        provider = error_data.get("provider")
-        return ProviderError(message, provider=provider)
-    else:
-        # Fall back to status code mapping
-        exception_class = STATUS_CODE_TO_EXCEPTION.get(status_code, APIError)
-        return exception_class(
+    payload: Dict[str, Any] = error_data
+    if isinstance(error_data, dict) and isinstance(error_data.get("error"), dict):
+        payload = error_data["error"]
+    elif not isinstance(error_data, dict):
+        payload = {"message": str(error_data)}
+
+    message = payload.get("message") or default_message
+    error_type = str(payload.get("type") or "")
+    error_code = payload.get("code")
+    if error_code is not None:
+        error_code = str(error_code)
+    lower_type = error_type.lower()
+    lower_msg = str(message).lower()
+
+    if status_code == 401 or "authentication" in lower_type:
+        return AuthenticationError(message, error_code=error_code, details=payload)
+
+    if status_code == 429 or "rate_limit" in lower_type or "rate limit" in lower_msg:
+        resolved_retry = retry_after if retry_after is not None else payload.get("retry_after")
+        limit_type = payload.get("limit_type")
+        return RateLimitError(
+            message,
+            retry_after=resolved_retry,
+            limit_type=limit_type,
+            error_code=error_code,
+            details=payload,
+        )
+
+    if status_code == 403:
+        if "tenant" in lower_type or "tenant" in lower_msg:
+            return TenantError(
+                message,
+                tenant_id=payload.get("tenant_id"),
+                error_code=error_code,
+                details=payload,
+            )
+        return APIError(
             message=message,
             status_code=status_code,
-            error_type=error_type,
+            error_type=error_type or "permission_error",
             error_code=error_code,
-            details=error_data
+            details=payload,
         )
+
+    if "tenant" in lower_type:
+        return TenantError(
+            message,
+            tenant_id=payload.get("tenant_id"),
+            error_code=error_code,
+            details=payload,
+        )
+
+    if status_code in (400, 422) or "validation" in lower_type:
+        if "model" in lower_type:
+            return ModelError(
+                message,
+                model_id=payload.get("model_id"),
+                status_code=status_code,
+                error_code=error_code,
+                details=payload,
+            )
+        return ValidationError(
+            message,
+            field_errors=payload.get("field_errors"),
+            status_code=status_code,
+            error_code=error_code,
+            details=payload,
+        )
+
+    if status_code == 404 or "model" in lower_type:
+        if "model" in lower_type or "model" in lower_msg:
+            return ModelError(
+                message,
+                model_id=payload.get("model_id"),
+                status_code=status_code,
+                error_code=error_code,
+                details=payload,
+            )
+        return APIError(
+            message=message,
+            status_code=status_code,
+            error_type=error_type or "not_found_error",
+            error_code=error_code,
+            details=payload,
+        )
+
+    if status_code == 504:
+        return TimeoutError(message)
+
+    if status_code in (500, 502, 503) or "provider" in lower_type:
+        return ProviderError(
+            message,
+            provider=payload.get("provider"),
+            status_code=status_code,
+            error_code=error_code,
+            details=payload,
+        )
+
+    return APIError(
+        message=message,
+        status_code=status_code,
+        error_type=error_type or "api_error",
+        error_code=error_code,
+        details=payload,
+    )
 
 
 # Retry utilities

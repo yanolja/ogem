@@ -3,11 +3,12 @@
  */
 
 export interface OgemConfig {
-  baseURL: string;
-  apiKey: string;
+  baseURL?: string;
+  apiKey?: string;
   tenantId?: string;
   timeout?: number;
   debug?: boolean;
+  fetch?: typeof fetch;
 }
 
 export interface RequestOptions {
@@ -129,6 +130,8 @@ export interface ChatCompletionCreateParamsBase {
   model: string;
   messages: ChatCompletionMessageParam[];
   max_tokens?: number | null;
+  max_completion_tokens?: number | null;
+  reasoning_effort?: string | null;
   temperature?: number | null;
   top_p?: number | null;
   n?: number | null;

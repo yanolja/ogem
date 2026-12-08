@@ -65,7 +65,7 @@ def basic_chat_example():
     try:
         # Simple chat completion
         response = client.chat.completions.create(
-            model=Models.GPT_3_5_TURBO,
+            model=Models.GPT_5_4_MINI,
             messages=[
                 create_system_message("You are a helpful assistant."),
                 create_user_message("What is the capital of France?")
@@ -116,7 +116,7 @@ def conversation_example():
             
             # Get response
             response = client.chat.completions.create(
-                model=Models.GPT_4,
+                model=Models.GPT_6_2_ASTRA,
                 messages=messages,
                 max_tokens=200,
                 temperature=0.3
@@ -175,7 +175,7 @@ def function_calling_example():
     
     try:
         response = client.chat.completions.create(
-            model=Models.GPT_4,
+            model=Models.CLAUDE_SONNET_5_5,
             messages=[
                 create_user_message("What's the weather like in New York?")
             ],
@@ -211,7 +211,7 @@ def streaming_example():
         print("Assistant: ", end="", flush=True)
         
         stream = client.chat.completions.create(
-            model=Models.GPT_3_5_TURBO,
+            model=Models.GEMINI_3_8_FLASH,
             messages=[
                 create_system_message("You are a helpful assistant."),
                 create_user_message("Write a short poem about coding.")
@@ -296,13 +296,13 @@ def multi_tenant_example():
     try:
         # Make requests from different tenants
         response_a = client_a.chat.completions.create(
-            model=Models.GPT_3_5_TURBO,
+            model=Models.GPT_5_4_MINI,
             messages=[create_user_message("Hello from tenant A!")],
             max_tokens=50
         )
         
         response_b = client_b.chat.completions.create(
-            model=Models.GPT_3_5_TURBO,
+            model=Models.GPT_5_4_MINI,
             messages=[create_user_message("Hello from tenant B!")],
             max_tokens=50
         )
@@ -412,7 +412,7 @@ def error_handling_example():
     for attempt in range(max_retries):
         try:
             response = client.chat.completions.create(
-                model=Models.GPT_3_5_TURBO,
+                model=Models.GPT_5_4_MINI,
                 messages=[create_user_message("Test message")],
                 max_tokens=10
             )
@@ -460,7 +460,7 @@ async def async_example():
             
             for i in range(3):
                 task = client.chat.completions.create(
-                    model=Models.GPT_3_5_TURBO,
+                    model=Models.GEMINI_3_8_FLASH,
                     messages=[create_user_message(f"Count to {i+3}")],
                     max_tokens=20
                 )
@@ -502,7 +502,7 @@ def advanced_usage_example():
         from ogem.types import ChatCompletionRequest
         
         request = ChatCompletionRequest(
-            model=Models.GPT_4,
+            model=Models.GPT_6_2_ASTRA,
             messages=[
                 create_system_message("You are an expert programmer."),
                 create_user_message("Explain async/await in Python")
@@ -522,7 +522,7 @@ def advanced_usage_example():
             api_key="your-api-key"
         ) as temp_client:
             response = temp_client.chat.completions.create(
-                model=Models.GPT_3_5_TURBO,
+                model=Models.GPT_5_4_MINI,
                 messages=[create_user_message("What is 2+2?")],
                 max_tokens=20
             )

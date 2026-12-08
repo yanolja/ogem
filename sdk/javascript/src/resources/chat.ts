@@ -60,34 +60,49 @@ export class ChatCompletions {
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
+    let buffer = '';
+
+    const parseLine = (rawLine: string): ChatCompletionChunk | 'DONE' | null => {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith(':') || !trimmed.startsWith('data:')) {
+        return null;
+      }
+      const data = trimmed.slice(5).trim();
+      if (!data) return null;
+      if (data === '[DONE]') return 'DONE';
+      try {
+        return JSON.parse(data) as ChatCompletionChunk;
+      } catch (error) {
+        console.warn('Failed to parse stream chunk:', error);
+        return null;
+      }
+    };
 
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          buffer += decoder.decode();
+          break;
+        }
 
-        const chunk = decoder.decode(value, { stream: true });
-        const lines = chunk.split('\n');
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
 
         for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data: ')) continue;
-
-          const data = trimmed.slice(6); // Remove 'data: ' prefix
-          if (data === '[DONE]') return;
-
-          try {
-            const parsed = JSON.parse(data) as ChatCompletionChunk;
-            yield parsed;
-          } catch (error) {
-            // Log parsing errors but continue processing other chunks
-            console.warn('Failed to parse stream chunk:', error);
-          }
+          const parsed = parseLine(line);
+          if (parsed === 'DONE') return;
+          if (parsed) yield parsed;
         }
       }
-    } catch (error) {
-      // Ensure reader is released even if an error occurs during processing
-      throw error;
+
+      if (buffer.trim()) {
+        const parsed = parseLine(buffer);
+        if (parsed && parsed !== 'DONE') {
+          yield parsed;
+        }
+      }
     } finally {
       reader.releaseLock();
     }

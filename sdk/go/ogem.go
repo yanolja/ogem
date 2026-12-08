@@ -2,6 +2,7 @@
 package ogem
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,6 +11,11 @@ import (
 	"net/http"
 	"strings"
 	"time"
+)
+
+const (
+	defaultStreamBufferSize = 64 * 1024
+	maxStreamTokenSize      = 4 * 1024 * 1024
 )
 
 // Client manages authenticated requests to an Ogem AI proxy server instance
@@ -50,7 +56,7 @@ func NewClient(config Config) (*Client, error) {
 	}
 
 	// Normalize base URL
-	baseURL := strings.TrimSuffix(config.BaseURL, "/")
+	baseURL := strings.TrimRight(config.BaseURL, "/")
 
 	client := &Client{
 		baseURL:  baseURL,
@@ -102,9 +108,43 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatCompletionReq
 		return nil, err
 	}
 
-	return &ChatCompletionStream{
-		reader: resp.Body,
-	}, nil
+	return newChatCompletionStream(resp.Body), nil
+}
+
+// CreateResponse creates a response using the OpenAI Responses API (/v1/responses)
+func (c *Client) CreateResponse(ctx context.Context, req ResponsesRequest) (*ResponsesResponse, error) {
+	endpoint := "/v1/responses"
+
+	var response ResponsesResponse
+	if err := c.makeRequest(ctx, "POST", endpoint, req, &response); err != nil {
+		return nil, err
+	}
+
+	return &response, nil
+}
+
+// Rerank scores and orders documents against a query (/v1/rerank)
+func (c *Client) Rerank(ctx context.Context, req RerankRequest) (*RerankResponse, error) {
+	endpoint := "/v1/rerank"
+
+	var response RerankResponse
+	if err := c.makeRequest(ctx, "POST", endpoint, req, &response); err != nil {
+		return nil, err
+	}
+
+	return &response, nil
+}
+
+// CountTokens estimates token usage for a model and messages/input (/v1/tokens/count)
+func (c *Client) CountTokens(ctx context.Context, req TokenCountRequest) (*TokenCountResponse, error) {
+	endpoint := "/v1/tokens/count"
+
+	var response TokenCountResponse
+	if err := c.makeRequest(ctx, "POST", endpoint, req, &response); err != nil {
+		return nil, err
+	}
+
+	return &response, nil
 }
 
 // Embeddings creates embeddings for the given input
@@ -129,6 +169,11 @@ func (c *Client) Models(ctx context.Context) (*ModelsResponse, error) {
 	}
 
 	return &response, nil
+}
+
+// ListModels lists available models (alias for Models)
+func (c *Client) ListModels(ctx context.Context) (*ModelsResponse, error) {
+	return c.Models(ctx)
 }
 
 // GetModel retrieves information about a specific model
@@ -238,7 +283,7 @@ func (c *Client) makeRequest(ctx context.Context, method, endpoint string, body 
 
 // createRequest creates an HTTP request with proper headers
 func (c *Client) createRequest(ctx context.Context, method, endpoint string, body interface{}) (*http.Request, error) {
-	url := c.baseURL + endpoint
+	url := strings.TrimRight(c.baseURL, "/") + "/" + strings.TrimLeft(endpoint, "/")
 
 	var reqBody io.Reader
 	if body != nil {
@@ -277,8 +322,16 @@ func (c *Client) handleHTTPError(resp *http.Response) error {
 	}
 
 	var errorResp ErrorResponse
-	if err := json.Unmarshal(body, &errorResp); err != nil {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
+	if err := json.Unmarshal(body, &errorResp); err != nil || errorResp.Error.Message == "" {
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return &APIError{
+			StatusCode: resp.StatusCode,
+			Type:       "api_error",
+			Message:    msg,
+		}
 	}
 
 	return &APIError{
@@ -315,26 +368,28 @@ type ErrorResponse struct {
 
 // ChatCompletionRequest represents a chat completion request
 type ChatCompletionRequest struct {
-	Model            string          `json:"model"`
-	Messages         []Message       `json:"messages"`
-	MaxTokens        *int            `json:"max_tokens,omitempty"`
-	Temperature      *float64        `json:"temperature,omitempty"`
-	TopP             *float64        `json:"top_p,omitempty"`
-	N                *int            `json:"n,omitempty"`
-	Stream           bool            `json:"stream,omitempty"`
-	Stop             []string        `json:"stop,omitempty"`
-	PresencePenalty  *float64        `json:"presence_penalty,omitempty"`
-	FrequencyPenalty *float64        `json:"frequency_penalty,omitempty"`
-	LogitBias        map[string]int  `json:"logit_bias,omitempty"`
-	User             string          `json:"user,omitempty"`
-	Functions        []Function      `json:"functions,omitempty"`
-	FunctionCall     interface{}     `json:"function_call,omitempty"`
-	Tools            []Tool          `json:"tools,omitempty"`
-	ToolChoice       interface{}     `json:"tool_choice,omitempty"`
-	ResponseFormat   *ResponseFormat `json:"response_format,omitempty"`
-	Seed             *int            `json:"seed,omitempty"`
-	LogProbs         *bool           `json:"logprobs,omitempty"`
-	TopLogProbs      *int            `json:"top_logprobs,omitempty"`
+	Model               string          `json:"model"`
+	Messages            []Message       `json:"messages"`
+	MaxTokens           *int            `json:"max_tokens,omitempty"`
+	MaxCompletionTokens *int            `json:"max_completion_tokens,omitempty"`
+	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
+	Temperature         *float64        `json:"temperature,omitempty"`
+	TopP                *float64        `json:"top_p,omitempty"`
+	N                   *int            `json:"n,omitempty"`
+	Stream              bool            `json:"stream,omitempty"`
+	Stop                []string        `json:"stop,omitempty"`
+	PresencePenalty     *float64        `json:"presence_penalty,omitempty"`
+	FrequencyPenalty    *float64        `json:"frequency_penalty,omitempty"`
+	LogitBias           map[string]int  `json:"logit_bias,omitempty"`
+	User                string          `json:"user,omitempty"`
+	Functions           []Function      `json:"functions,omitempty"`
+	FunctionCall        interface{}     `json:"function_call,omitempty"`
+	Tools               []Tool          `json:"tools,omitempty"`
+	ToolChoice          interface{}     `json:"tool_choice,omitempty"`
+	ResponseFormat      *ResponseFormat `json:"response_format,omitempty"`
+	Seed                *int            `json:"seed,omitempty"`
+	LogProbs            *bool           `json:"logprobs,omitempty"`
+	TopLogProbs         *int            `json:"top_logprobs,omitempty"`
 }
 
 // Message represents a chat message
@@ -427,69 +482,82 @@ type Usage struct {
 
 // ChatCompletionStream represents a streaming chat completion response
 type ChatCompletionStream struct {
-	reader io.ReadCloser
+	reader  io.ReadCloser
+	scanner *bufio.Scanner
+	done    bool
 }
 
-// Recv receives the next chunk from the stream
+func newChatCompletionStream(rc io.ReadCloser) *ChatCompletionStream {
+	scanner := bufio.NewScanner(rc)
+	scanner.Buffer(make([]byte, 0, defaultStreamBufferSize), maxStreamTokenSize)
+	return &ChatCompletionStream{
+		reader:  rc,
+		scanner: scanner,
+	}
+}
+
+// Recv receives the next chunk from the stream.
+// Uses a persistent bufio.Scanner (up to 4 MiB per SSE frame) so buffered bytes
+// and lines split across network reads are preserved across calls.
 func (s *ChatCompletionStream) Recv() (*ChatCompletionStreamResponse, error) {
 	if s.reader == nil {
 		return nil, fmt.Errorf("stream is closed")
 	}
+	if s.done {
+		return nil, io.EOF
+	}
+	if s.scanner == nil {
+		s.scanner = bufio.NewScanner(s.reader)
+		s.scanner.Buffer(make([]byte, 0, defaultStreamBufferSize), maxStreamTokenSize)
+	}
 
-	// Read line by line looking for SSE data
-	buffer := make([]byte, 4096)
-	var line []byte
+	for s.scanner.Scan() {
+		line := strings.TrimSpace(s.scanner.Text())
 
-	for {
-		n, err := s.reader.Read(buffer)
-		if err == io.EOF {
+		// Skip empty lines and SSE comment lines
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+
+		dataContent := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if dataContent == "" {
+			continue
+		}
+
+		if dataContent == "[DONE]" {
+			s.done = true
 			return nil, io.EOF
 		}
-		if err != nil {
-			return nil, fmt.Errorf("failed to read from stream: %w", err)
+
+		var chunk ChatCompletionStreamResponse
+		if err := json.Unmarshal([]byte(dataContent), &chunk); err != nil {
+			continue
 		}
 
-		data := buffer[:n]
-		for _, b := range data {
-			if b == '\n' {
-				lineStr := strings.TrimSpace(string(line))
-
-				// Skip empty lines and comments
-				if lineStr == "" || strings.HasPrefix(lineStr, ":") {
-					line = line[:0]
-					continue
-				}
-
-				// Parse SSE data line
-				if strings.HasPrefix(lineStr, "data: ") {
-					dataContent := strings.TrimPrefix(lineStr, "data: ")
-
-					// Check for end of stream
-					if dataContent == "[DONE]" {
-						return nil, io.EOF
-					}
-
-					// Parse JSON chunk
-					var chunk ChatCompletionStreamResponse
-					if err := json.Unmarshal([]byte(dataContent), &chunk); err != nil {
-						line = line[:0]
-						continue // Skip malformed chunks
-					}
-
-					return &chunk, nil
-				}
-
-				line = line[:0]
-			} else {
-				line = append(line, b)
-			}
-		}
+		return &chunk, nil
 	}
+
+	if err := s.scanner.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read from stream: %w", err)
+	}
+
+	s.done = true
+	return nil, io.EOF
 }
 
 // Close closes the stream
 func (s *ChatCompletionStream) Close() error {
-	return s.reader.Close()
+	if s.reader == nil {
+		return nil
+	}
+	s.done = true
+	err := s.reader.Close()
+	s.reader = nil
+	return err
 }
 
 // ChatCompletionStreamResponse represents a streaming response chunk
@@ -500,6 +568,95 @@ type ChatCompletionStreamResponse struct {
 	Model             string   `json:"model"`
 	SystemFingerprint string   `json:"system_fingerprint,omitempty"`
 	Choices           []Choice `json:"choices"`
+	Usage             *Usage   `json:"usage,omitempty"`
+}
+
+// ResponsesRequest represents a request to the OpenAI Responses API (/v1/responses)
+type ResponsesRequest struct {
+	Model           string                   `json:"model"`
+	Input           interface{}              `json:"input"`
+	Instructions    string                   `json:"instructions,omitempty"`
+	MaxOutputTokens *int                     `json:"max_output_tokens,omitempty"`
+	Temperature     *float64                 `json:"temperature,omitempty"`
+	TopP            *float64                 `json:"top_p,omitempty"`
+	Tools           []map[string]interface{} `json:"tools,omitempty"`
+	Stream          bool                     `json:"stream,omitempty"`
+	Metadata        map[string]string        `json:"metadata,omitempty"`
+}
+
+// ResponsesResponse represents a response from /v1/responses
+type ResponsesResponse struct {
+	ID         string                 `json:"id"`
+	Object     string                 `json:"object"`
+	CreatedAt  int64                  `json:"created_at"`
+	Status     string                 `json:"status"`
+	Model      string                 `json:"model"`
+	Output     []ResponseOutputItem   `json:"output"`
+	OutputText string                 `json:"output_text,omitempty"`
+	Usage      *ResponsesUsage        `json:"usage,omitempty"`
+	Metadata   map[string]interface{} `json:"metadata,omitempty"`
+}
+
+// ResponseOutputItem represents an item in a Responses API output array
+type ResponseOutputItem struct {
+	ID      string                 `json:"id,omitempty"`
+	Type    string                 `json:"type"`
+	Role    string                 `json:"role,omitempty"`
+	Status  string                 `json:"status,omitempty"`
+	Content []ResponseContentBlock `json:"content,omitempty"`
+}
+
+// ResponseContentBlock represents a content block inside a ResponseOutputItem
+type ResponseContentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text,omitempty"`
+}
+
+// ResponsesUsage represents token usage reported by /v1/responses
+type ResponsesUsage struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+	TotalTokens  int `json:"total_tokens"`
+}
+
+// RerankRequest represents a request to /v1/rerank
+type RerankRequest struct {
+	Model           string   `json:"model"`
+	Query           string   `json:"query"`
+	Documents       []string `json:"documents"`
+	TopN            *int     `json:"top_n,omitempty"`
+	ReturnDocuments *bool    `json:"return_documents,omitempty"`
+}
+
+// RerankResponse represents a response from /v1/rerank
+type RerankResponse struct {
+	ID      string         `json:"id,omitempty"`
+	Model   string         `json:"model"`
+	Results []RerankResult `json:"results"`
+	Usage   *Usage         `json:"usage,omitempty"`
+}
+
+// RerankResult represents a single ranked document result
+type RerankResult struct {
+	Index          int         `json:"index"`
+	RelevanceScore float64     `json:"relevance_score"`
+	Document       interface{} `json:"document,omitempty"`
+}
+
+// TokenCountRequest represents a request to /v1/tokens/count
+type TokenCountRequest struct {
+	Model    string    `json:"model"`
+	Messages []Message `json:"messages,omitempty"`
+	Input    string    `json:"input,omitempty"`
+	Text     string    `json:"text,omitempty"`
+	Tools    []Tool    `json:"tools,omitempty"`
+}
+
+// TokenCountResponse represents a response from /v1/tokens/count
+type TokenCountResponse struct {
+	Model       string `json:"model,omitempty"`
+	InputTokens int    `json:"input_tokens"`
+	TotalTokens int    `json:"total_tokens,omitempty"`
 }
 
 // EmbeddingsRequest represents an embeddings request
@@ -706,29 +863,59 @@ func (r ChatCompletionRequest) WithResponseFormat(format ResponseFormat) ChatCom
 	return r
 }
 
-// Model constants (latest models)
+// Model constants (December 2026 frontier models)
 const (
 	// OpenAI Models
-	ModelGPT4o     = "gpt-4o"
-	ModelGPT4oMini = "gpt-4o-mini"
-	ModelO1Preview = "o1-preview"
-	ModelO1Mini    = "o1-mini"
+	ModelGPT62Astra      = "gpt-6.2-astra"
+	ModelGPT62Sol        = "gpt-6.2-sol"
+	ModelGPT6Luna        = "gpt-6-luna"
+	ModelGPT54           = "gpt-5.4"
+	ModelGPT54Mini       = "gpt-5.4-mini"
+	ModelGPTImage15      = "gpt-image-1.5"
+	ModelGPT4oTranscribe = "gpt-4o-transcribe"
+	ModelGPT4oMiniTTS    = "gpt-4o-mini-tts"
 
-	// Claude Models
-	ModelClaude35Sonnet = "claude-3.5-sonnet-20241022"
-	ModelClaude35Haiku  = "claude-3.5-haiku-20241022"
+	// Anthropic Claude Models
+	ModelClaudeFable52  = "claude-fable-5-2"
+	ModelClaudeOpus55   = "claude-opus-5-5"
+	ModelClaudeSonnet55 = "claude-sonnet-5-5"
+	ModelClaudeHaiku55  = "claude-haiku-5-5"
+	ModelClaudeSonnet46 = "claude-sonnet-4-6"
+	ModelClaudeHaiku45  = "claude-haiku-4-5"
 
-	// Gemini Models
-	ModelGemini25Pro       = "gemini-2.5-pro"
-	ModelGemini25Flash     = "gemini-2.5-flash"
-	ModelGemini25FlashLite = "gemini-2.5-flash-lite"
+	// Google Gemini / Vertex Models
+	ModelGemini4Carbon     = "gemini-4-carbon"
+	ModelGemini4Neon       = "gemini-4-neon"
+	ModelGemini38Flash     = "gemini-3.8-flash"
+	ModelGemini35FlashLite = "gemini-3.5-flash-lite"
+	ModelGeminiEmbedding2  = "gemini-embedding-2"
+
+	// xAI Grok Models
+	ModelGrok47           = "grok-4.7"
+	ModelGrok420Reasoning = "grok-4.20-reasoning"
+	ModelGrokCodeFast     = "grok-code-fast"
+
+	// Mistral Models
+	ModelMistralLarge40   = "mistral-large-4-0"
+	ModelMistralMedium35  = "mistral-medium-3-5"
+	ModelMistralSmall2603 = "mistral-small-2603"
+
+	// Cohere Models
+	ModelCommandAPlus052026 = "command-a-plus-05-2026"
+	ModelCommandA032025     = "command-a-03-2025"
+	ModelCohereEmbedV4      = "embed-v4.0"
+	ModelRerankV4Pro        = "rerank-v4.0-pro"
+	ModelRerankV4Fast       = "rerank-v4.0-fast"
+
+	// Groq Models
+	ModelGroqGPTOSS120B      = "openai/gpt-oss-120b"
+	ModelGroqGPTOSS20B       = "openai/gpt-oss-20b"
+	ModelGroqQwen3827B       = "qwen/qwen3.8-27b"
+	ModelWhisperLargeV3Turbo = "whisper-large-v3-turbo"
 
 	// Embedding Models
 	ModelEmbedding3Small = "text-embedding-3-small"
 	ModelEmbedding3Large = "text-embedding-3-large"
-
-	// Deprecated Models (use alternatives above)
-	// ModelGPT4, ModelGPT35Turbo, ModelClaude3*, ModelGeminiPro
 )
 
 // Response format constants

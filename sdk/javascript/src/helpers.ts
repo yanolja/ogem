@@ -4,36 +4,59 @@
 
 import type { ChatCompletionMessageParam } from './types';
 
-// Model constants
+// Model constants (December 2026 frontier models)
 export const Models = {
   // OpenAI models
-  GPT_4: 'gpt-4',
-  GPT_4_TURBO: 'gpt-4-turbo',
-  GPT_4_32K: 'gpt-4-32k',
-  GPT_3_5_TURBO: 'gpt-3.5-turbo',
-  GPT_3_5_TURBO_16K: 'gpt-3.5-turbo-16k',
-  
-  // Claude models
-  CLAUDE_3_OPUS: 'claude-3-opus-20240229',
-  CLAUDE_3_SONNET: 'claude-3-sonnet-20240229',
-  CLAUDE_3_HAIKU: 'claude-3-haiku-20240307',
-  CLAUDE_3_5_SONNET: 'claude-3-5-sonnet-20241022',
-  
-  // Gemini models
-  GEMINI_PRO: 'gemini-pro',
-  GEMINI_PRO_VISION: 'gemini-pro-vision',
-  GEMINI_1_5_PRO: 'gemini-1.5-pro',
-  GEMINI_1_5_FLASH: 'gemini-1.5-flash',
-  
+  GPT_6_2_ASTRA: 'gpt-6.2-astra',
+  GPT_6_2_SOL: 'gpt-6.2-sol',
+  GPT_6_LUNA: 'gpt-6-luna',
+  GPT_5_4: 'gpt-5.4',
+  GPT_5_4_MINI: 'gpt-5.4-mini',
+  GPT_IMAGE_1_5: 'gpt-image-1.5',
+  GPT_4O_TRANSCRIBE: 'gpt-4o-transcribe',
+  GPT_4O_MINI_TTS: 'gpt-4o-mini-tts',
+
+  // Anthropic Claude models
+  CLAUDE_FABLE_5_2: 'claude-fable-5-2',
+  CLAUDE_OPUS_5_5: 'claude-opus-5-5',
+  CLAUDE_SONNET_5_5: 'claude-sonnet-5-5',
+  CLAUDE_HAIKU_5_5: 'claude-haiku-5-5',
+  CLAUDE_SONNET_4_6: 'claude-sonnet-4-6',
+  CLAUDE_HAIKU_4_5: 'claude-haiku-4-5',
+
+  // Google Gemini / Vertex models
+  GEMINI_4_CARBON: 'gemini-4-carbon',
+  GEMINI_4_NEON: 'gemini-4-neon',
+  GEMINI_3_8_FLASH: 'gemini-3.8-flash',
+  GEMINI_3_5_FLASH_LITE: 'gemini-3.5-flash-lite',
+  GEMINI_EMBEDDING_2: 'gemini-embedding-2',
+
+  // xAI Grok models
+  GROK_4_7: 'grok-4.7',
+  GROK_4_20_REASONING: 'grok-4.20-reasoning',
+  GROK_CODE_FAST: 'grok-code-fast',
+
+  // Mistral models
+  MISTRAL_LARGE_4_0: 'mistral-large-4-0',
+  MISTRAL_MEDIUM_3_5: 'mistral-medium-3-5',
+  MISTRAL_SMALL_2603: 'mistral-small-2603',
+
+  // Cohere models
+  COMMAND_A_PLUS_05_2026: 'command-a-plus-05-2026',
+  COMMAND_A_03_2025: 'command-a-03-2025',
+  EMBED_V4_0: 'embed-v4.0',
+  RERANK_V4_0_PRO: 'rerank-v4.0-pro',
+  RERANK_V4_0_FAST: 'rerank-v4.0-fast',
+
+  // Groq models
+  GPT_OSS_120B: 'openai/gpt-oss-120b',
+  GPT_OSS_20B: 'openai/gpt-oss-20b',
+  QWEN3_8_27B: 'qwen/qwen3.8-27b',
+  WHISPER_LARGE_V3_TURBO: 'whisper-large-v3-turbo',
+
   // Embedding models
   TEXT_EMBEDDING_3_SMALL: 'text-embedding-3-small',
   TEXT_EMBEDDING_3_LARGE: 'text-embedding-3-large',
-  TEXT_EMBEDDING_ADA_002: 'text-embedding-ada-002',
-  
-  // Other providers
-  LLAMA_2_70B: 'llama-2-70b-chat',
-  MIXTRAL_8X7B: 'mixtral-8x7b-instruct',
-  CODESTRAL_LATEST: 'codestral-latest',
 } as const;
 
 // Role constants
@@ -148,15 +171,24 @@ export function calculateCostEstimate(
   usage: { total_tokens: number },
   model: string
 ): number | null {
-  // Rough cost estimates per 1K tokens (these are approximate)
+  // Blended rough cost estimates per 1K tokens (for authoritative cost, inspect X-Ogem-Cost-USD)
   const costPer1K: Record<string, number> = {
-    'gpt-4': 0.06,
-    'gpt-4-turbo': 0.03,
-    'gpt-3.5-turbo': 0.002,
-    'claude-3-opus-20240229': 0.075,
-    'claude-3-sonnet-20240229': 0.015,
-    'claude-3-haiku-20240307': 0.0015,
-    'text-embedding-3-small': 0.0001,
+    'gpt-6.2-astra': 0.008,
+    'gpt-6.2-sol': 0.004,
+    'gpt-6-luna': 0.001,
+    'gpt-5.4': 0.005,
+    'gpt-5.4-mini': 0.0005,
+    'claude-fable-5-2': 0.015,
+    'claude-opus-5-5': 0.012,
+    'claude-sonnet-5-5': 0.006,
+    'claude-haiku-5-5': 0.001,
+    'gemini-4-carbon': 0.005,
+    'gemini-4-neon': 0.002,
+    'gemini-3.8-flash': 0.0004,
+    'gemini-3.5-flash-lite': 0.00015,
+    'grok-4.7': 0.006,
+    'mistral-large-4-0': 0.004,
+    'text-embedding-3-small': 0.00002,
     'text-embedding-3-large': 0.00013,
   };
   

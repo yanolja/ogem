@@ -53,13 +53,15 @@ export class TenantError extends APIError {
   }
 }
 
-export class ValidationError extends OgemError {
+export class ValidationError extends APIError {
   constructor(
     message: string,
     public fieldErrors?: Record<string, string[]>,
+    status: number = 422,
+    requestId?: string,
     cause?: Error
   ) {
-    super(message, cause);
+    super(message, status, 'validation_error', requestId, cause);
     this.name = 'ValidationError';
   }
 }
@@ -98,32 +100,38 @@ export class StreamError extends OgemError {
 /**
  * Create an appropriate error from an HTTP response
  */
-export function createErrorFromResponse(status: number, data: any): APIError {
-  const message = data?.error?.message || data?.message || `HTTP ${status}`;
-  const code = data?.error?.code || data?.code;
-  const requestId = data?.request_id || data?.requestId;
+export function createErrorFromResponse(
+  status: number,
+  data: any,
+  retryAfter?: number
+): APIError {
+  const errObj = data?.error && typeof data.error === 'object' ? data.error : data;
+  const message = errObj?.message || data?.message || `HTTP ${status}`;
+  const code = errObj?.code || errObj?.type || data?.code;
+  const requestId = data?.request_id || data?.requestId || errObj?.request_id;
+  const resolvedRetryAfter = retryAfter ?? errObj?.retry_after ?? data?.retry_after;
 
   switch (status) {
     case 401:
       return new AuthenticationError(message, requestId);
     case 403:
-      if (code === 'tenant_error' || message.toLowerCase().includes('tenant')) {
-        return new TenantError(message, data?.tenant_id, requestId);
+      if (code === 'tenant_error' || String(message).toLowerCase().includes('tenant')) {
+        return new TenantError(message, errObj?.tenant_id ?? data?.tenant_id, requestId);
       }
       return new APIError(message, status, code, requestId);
     case 422:
-      return new ValidationError(message, data?.field_errors);
+      return new ValidationError(message, errObj?.field_errors ?? data?.field_errors, status, requestId);
     case 429:
-      return new RateLimitError(message, data?.retry_after, requestId);
+      return new RateLimitError(message, resolvedRetryAfter, requestId);
     case 400:
-      if (code === 'model_error' || message.toLowerCase().includes('model')) {
-        return new ModelError(message, data?.model_id, requestId);
+      if (code === 'model_error' || String(message).toLowerCase().includes('model')) {
+        return new ModelError(message, errObj?.model_id ?? data?.model_id, requestId);
       }
-      return new ValidationError(message, data?.field_errors);
+      return new ValidationError(message, errObj?.field_errors ?? data?.field_errors, status, requestId);
     case 502:
     case 503:
     case 504:
-      return new ProviderError(message, data?.provider, requestId);
+      return new ProviderError(message, errObj?.provider ?? data?.provider, requestId);
     default:
       return new APIError(message, status, code, requestId);
   }

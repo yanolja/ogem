@@ -13,6 +13,10 @@ Official JavaScript/TypeScript client library for the Ogem AI proxy server. Prov
 - 🔧 **Function Calling** - Tool and function calling capabilities
 - 📝 **Full TypeScript** - Complete type definitions
 
+## Requirements
+
+- Node.js `>=18.0.0` (uses native `fetch` and `AbortSignal`) or any modern browser/edge runtime
+
 ## Installation
 
 ```bash
@@ -36,7 +40,7 @@ const client = new Ogem({
 
 // Chat completion
 const response = await client.chat.completions.create({
-  model: Models.GPT_4,
+  model: Models.GPT_6_2_ASTRA,
   messages: [
     createSystemMessage('You are a helpful assistant.'),
     createUserMessage('Hello, world!')
@@ -53,9 +57,9 @@ console.log(response.choices[0].message.content);
 
 ```typescript
 const client = new Ogem({
-  baseURL: 'http://localhost:8080',    // Required: Ogem server URL
-  apiKey: 'your-api-key',              // Required: Your API key
-  tenantId: 'your-tenant-id',          // Optional: Tenant ID for multi-tenancy
+  baseURL: 'http://localhost:8080',    // Optional in Node if OGEM_BASE_URL is set
+  apiKey: 'your-api-key',              // Optional in Node if OGEM_API_KEY is set
+  tenantId: 'your-tenant-id',          // Optional: falls back to OGEM_TENANT_ID
   timeout: 30000,                      // Optional: Request timeout in ms (default: 30000)
   debug: false                         // Optional: Enable debug logging (default: false)
 });
@@ -63,12 +67,16 @@ const client = new Ogem({
 
 ### Environment Variables
 
-You can also configure the client using environment variables:
+In Node.js environments, `new Ogem()` automatically reads configuration from environment variables when omitted from the constructor options:
 
 ```bash
 export OGEM_BASE_URL=http://localhost:8080
 export OGEM_API_KEY=your-api-key
 export OGEM_TENANT_ID=your-tenant-id
+```
+
+```typescript
+const client = new Ogem(); // Uses OGEM_BASE_URL, OGEM_API_KEY, OGEM_TENANT_ID
 ```
 
 ## API Reference
@@ -79,7 +87,7 @@ export OGEM_TENANT_ID=your-tenant-id
 
 ```typescript
 const response = await client.chat.completions.create({
-  model: Models.GPT_4,
+  model: Models.GPT_6_2_ASTRA,
   messages: [
     { role: 'system', content: 'You are a helpful assistant.' },
     { role: 'user', content: 'What is TypeScript?' }
@@ -93,7 +101,7 @@ const response = await client.chat.completions.create({
 
 ```typescript
 const stream = await client.chat.completions.create({
-  model: Models.GPT_4,
+  model: Models.GEMINI_3_8_FLASH,
   messages: [
     { role: 'user', content: 'Write a short story.' }
   ],
@@ -129,7 +137,7 @@ const tools = [
 ];
 
 const response = await client.chat.completions.create({
-  model: Models.GPT_4,
+  model: Models.CLAUDE_SONNET_5_5,
   messages: [{ role: 'user', content: 'What\'s the weather in Paris?' }],
   tools,
   tool_choice: 'auto'
@@ -161,7 +169,7 @@ const models = await client.models.list();
 console.log(models.data);
 
 // Get specific model info
-const model = await client.models.retrieve('gpt-4');
+const model = await client.models.retrieve('gpt-6.2-astra');
 console.log(model);
 ```
 
@@ -269,7 +277,7 @@ const messages = [
 
 // Response format helpers
 const response = await client.chat.completions.create({
-  model: Models.GPT_4,
+  model: Models.GPT_5_4_MINI,
   messages,
   response_format: ResponseFormats.JSON
 });
@@ -289,7 +297,7 @@ import type {
 
 // Full type safety
 const params: ChatCompletionCreateParams = {
-  model: 'gpt-4',
+  model: 'gpt-6.2-astra',
   messages: [{ role: 'user', content: 'Hello' }]
 };
 

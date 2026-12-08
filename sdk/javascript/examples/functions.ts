@@ -43,7 +43,7 @@ async function main() {
     console.log('Asking about weather...\n');
     
     const response = await client.chat.completions.create({
-      model: Models.GPT_4,
+      model: Models.CLAUDE_SONNET_5_5,
       messages: [
         createUserMessage("What's the weather like in New York?")
       ],

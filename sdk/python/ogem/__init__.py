@@ -16,7 +16,7 @@ Example:
     )
     
     response = client.chat.completions.create(
-        model="gpt-4",
+        model="gpt-6.2-astra",
         messages=[
             {"role": "system", "content": "You are a helpful assistant."},
             {"role": "user", "content": "Hello, world!"}
@@ -31,13 +31,20 @@ __version__ = "1.0.0"
 __author__ = "Ogem Team"
 __email__ = "support@ogem.ai"
 
-from .client import Client
+from .client import AsyncClient, Client
 from .exceptions import (
     OgemError,
     APIError,
     AuthenticationError,
+    CacheError,
+    ConfigurationError,
+    ConnectionError,
+    ModelError,
+    ProviderError,
     RateLimitError,
+    StreamError,
     TenantError,
+    TimeoutError,
     ValidationError
 )
 from .types import (
@@ -50,6 +57,7 @@ from .types import (
     Embedding,
     EmbeddingCreateParams,
     Model,
+    Models,
     Usage,
     Function,
     FunctionCall,
@@ -59,20 +67,28 @@ from .types import (
 )
 
 __all__ = [
-    # Main client
+    # Main clients
     "Client",
+    "AsyncClient",
     
     # Exceptions
     "OgemError",
-    "APIError", 
+    "APIError",
     "AuthenticationError",
+    "CacheError",
+    "ConfigurationError",
+    "ConnectionError",
+    "ModelError",
+    "ProviderError",
     "RateLimitError",
+    "StreamError",
     "TenantError",
+    "TimeoutError",
     "ValidationError",
     
-    # Types
+    # Types & constants
     "ChatCompletion",
-    "ChatCompletionChunk", 
+    "ChatCompletionChunk",
     "ChatCompletionMessage",
     "ChatCompletionMessageParam",
     "Choice",
@@ -80,10 +96,11 @@ __all__ = [
     "Embedding",
     "EmbeddingCreateParams",
     "Model",
+    "Models",
     "Usage",
     "Function",
     "FunctionCall",
-    "Tool", 
+    "Tool",
     "ToolCall",
     "ResponseFormat"
 ]

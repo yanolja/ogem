@@ -16,7 +16,7 @@
  * });
  * 
  * const response = await client.chat.completions.create({
- *   model: 'gpt-4',
+ *   model: 'gpt-6.2-astra',
  *   messages: [
  *     { role: 'system', content: 'You are a helpful assistant.' },
  *     { role: 'user', content: 'Hello, world!' }
@@ -27,7 +27,8 @@
  * ```
  */
 
-export { Ogem } from './client';
+import { Ogem } from './client';
+export { Ogem };
 export { 
   OgemError, 
   APIError, 

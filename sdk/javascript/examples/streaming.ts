@@ -17,7 +17,7 @@ async function main() {
     console.log('Assistant: ');
     
     const stream = await client.chat.completions.create({
-      model: Models.GPT_3_5_TURBO,
+      model: Models.GEMINI_3_8_FLASH,
       messages: [
         createSystemMessage('You are a helpful assistant.'),
         createUserMessage('Write a short poem about TypeScript.')

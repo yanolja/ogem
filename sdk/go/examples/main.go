@@ -48,7 +48,7 @@ func basicChatExample() {
 
 	// Create a simple chat request
 	request := ogem.NewChatCompletionRequest(
-		"gpt-3.5-turbo",
+		ogem.ModelGPT54Mini,
 		[]ogem.Message{
 			ogem.NewSystemMessage("You are a helpful assistant."),
 			ogem.NewUserMessage("What is the capital of France?"),
@@ -105,7 +105,7 @@ func conversationExample() {
 		messages = append(messages, ogem.NewUserMessage(query))
 
 		// Create request
-		request := ogem.NewChatCompletionRequest("gpt-4", messages).
+		request := ogem.NewChatCompletionRequest(ogem.ModelGPT62Astra, messages).
 			WithMaxTokens(500).
 			WithTemperature(0.3)
 
@@ -117,7 +117,7 @@ func conversationExample() {
 		}
 
 		if len(response.Choices) > 0 {
-			assistantMessage := response.Choices[0].Message.Content.(string)
+			assistantMessage, _ := response.Choices[0].Message.Content.(string)
 			fmt.Printf("Assistant: %s\n\n", assistantMessage)
 
 			// Add assistant response to conversation history
@@ -160,7 +160,7 @@ func functionCallingExample() {
 
 	// Create request with function
 	request := ogem.NewChatCompletionRequest(
-		"gpt-4",
+		ogem.ModelClaudeSonnet55,
 		[]ogem.Message{
 			ogem.NewUserMessage("What's the weather like in New York?"),
 		},
@@ -202,7 +202,7 @@ func embeddingsExample() {
 
 	// Create embeddings request
 	request := ogem.NewEmbeddingsRequest(
-		"text-embedding-3-small",
+		ogem.ModelEmbedding3Small,
 		[]string{
 			"The quick brown fox jumps over the lazy dog",
 			"Machine learning is a subset of artificial intelligence",
@@ -256,12 +256,12 @@ func multiTenantExample() {
 
 	// Make requests from different tenants
 	requestA := ogem.NewChatCompletionRequest(
-		"gpt-3.5-turbo",
+		ogem.ModelGemini38Flash,
 		[]ogem.Message{ogem.NewUserMessage("Hello from tenant A")},
 	)
 
 	requestB := ogem.NewChatCompletionRequest(
-		"gpt-3.5-turbo",
+		ogem.ModelGemini38Flash,
 		[]ogem.Message{ogem.NewUserMessage("Hello from tenant B")},
 	)
 
@@ -345,12 +345,13 @@ func monitoringExample() {
 	}
 
 	// List available models
-	models, err := client.Models(ctx)
+	models, err := client.ListModels(ctx)
 	if err != nil {
 		log.Printf("Models request failed: %v", err)
 	} else {
 		fmt.Printf("Available models: %d\n", len(models.Data))
-		for _, model := range models.Data[:5] { // Show first 5
+		limit := min(5, len(models.Data))
+		for _, model := range models.Data[:limit] {
 			fmt.Printf("  - %s (owned by %s)\n", model.ID, model.OwnedBy)
 		}
 	}
@@ -376,7 +377,7 @@ func advancedExample() {
 	defer cancel()
 
 	request := ogem.NewChatCompletionRequest(
-		"gpt-4",
+		ogem.ModelGPT62Astra,
 		[]ogem.Message{
 			ogem.NewSystemMessage("You are a helpful assistant."),
 			ogem.NewUserMessage("Explain quantum computing in simple terms."),
