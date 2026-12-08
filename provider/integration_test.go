@@ -283,7 +283,7 @@ func TestProviderErrorHandling(t *testing.T) {
 		defer cancel()
 
 		request := &openai.ChatCompletionRequest{
-			Model: "gpt-4o-mini", // Current efficient model
+			Model: "gpt-5.4-mini", // Current efficient model
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -340,7 +340,7 @@ func TestProviderErrorHandling(t *testing.T) {
 			defer cancel()
 
 			request := &openai.ChatCompletionRequest{
-				Model: "gpt-4o-mini", // Current efficient model
+				Model: "gpt-5.4-mini", // Current efficient model
 				Messages: []openai.Message{
 					{
 						Role: "user",
@@ -377,7 +377,7 @@ func TestProviderStreamingSupport(t *testing.T) {
 	defer cancel()
 
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4o-mini", // Current efficient model
+		Model: "gpt-5.4-mini", // Current efficient model
 		Messages: []openai.Message{
 			{
 				Role: "user",
@@ -477,7 +477,7 @@ func TestProviderConcurrency(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 
 				request := &openai.ChatCompletionRequest{
-					Model: "gpt-4o-mini", // Current efficient model
+					Model: "gpt-5.4-mini", // Current efficient model
 					Messages: []openai.Message{
 						{
 							Role: "user",
@@ -534,15 +534,15 @@ func TestProviderConcurrency(t *testing.T) {
 func getModelForProvider(providerName string) string {
 	switch providerName {
 	case "openai", "openai_provider":
-		return "gpt-4o-mini" // Current efficient model
+		return "gpt-5.4-mini" // Current efficient model
 	case "claude", "claude_provider":
-		return "claude-3-5-haiku-20241022" // Current Claude model
+		return "claude-haiku-5-5" // Current Claude model
 	case "azure", "azure_provider":
-		return "gpt-4o-mini" // Current Azure model
+		return "gpt-5.4-mini" // Current Azure model
 	case "vertex", "vertex_provider":
-		return "gemini-1.5-flash" // Current Gemini model
+		return "gemini-3.8-flash" // Current Gemini model
 	default:
-		return "gpt-4o-mini" // Default to current model
+		return "gpt-5.4-mini" // Default to current model
 	}
 }
 

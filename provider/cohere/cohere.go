@@ -5,288 +5,399 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/provider"
 )
 
-const REGION = "cohere"
+const (
+	REGION         = "cohere"
+	defaultBaseURL = "https://api.cohere.com/v2"
+	pingModel      = "command-a-03-2025"
+	defaultRerank  = "rerank-v4.0-fast"
+	defaultEmbed   = "embed-v4.0"
+)
+
+var (
+	_ provider.AiEndpoint     = (*Endpoint)(nil)
+	_ provider.RerankEndpoint = (*Endpoint)(nil)
+)
 
 type Endpoint struct {
-	apiKey  string
-	baseUrl *url.URL
-	client  *http.Client
-	region  string
+	apiKey       string
+	baseUrl      *url.URL
+	client       *http.Client
+	streamClient *http.Client
+	region       string
 }
 
-// Cohere API structures
-type CohereChatRequest struct {
+// Cohere v2 Chat API structures.
+type cohereV2ChatRequest struct {
 	Model            string              `json:"model"`
-	Message          string              `json:"message"`
-	ChatHistory      []CohereChatMessage `json:"chat_history,omitempty"`
-	ConversationID   string              `json:"conversation_id,omitempty"`
-	PromptTruncation string              `json:"prompt_truncation,omitempty"`
-	Connectors       []CohereConnector   `json:"connectors,omitempty"`
-	SearchQueries    []CohereSearchQuery `json:"search_queries_only,omitempty"`
-	Documents        []CohereDocument    `json:"documents,omitempty"`
+	Messages         []cohereV2Message   `json:"messages"`
+	Tools            []cohereV2Tool      `json:"tools,omitempty"`
+	Stream           bool                `json:"stream,omitempty"`
 	Temperature      *float32            `json:"temperature,omitempty"`
 	MaxTokens        *int32              `json:"max_tokens,omitempty"`
-	K                *int32              `json:"k,omitempty"`
 	P                *float32            `json:"p,omitempty"`
 	Seed             *int32              `json:"seed,omitempty"`
 	StopSequences    []string            `json:"stop_sequences,omitempty"`
 	FrequencyPenalty *float32            `json:"frequency_penalty,omitempty"`
 	PresencePenalty  *float32            `json:"presence_penalty,omitempty"`
-	Tools            []CohereTool        `json:"tools,omitempty"`
-	ToolResults      []CohereToolResult  `json:"tool_results,omitempty"`
+	ResponseFormat   *cohereV2RespFormat `json:"response_format,omitempty"`
 }
 
-type CohereChatMessage struct {
-	Role    string `json:"role"`
-	Message string `json:"message"`
+type cohereV2RespFormat struct {
+	Type string `json:"type"`
 }
 
-type CohereConnector struct {
-	ID string `json:"id"`
+type cohereV2Message struct {
+	Role       string             `json:"role"`
+	Content    any                `json:"content,omitempty"`
+	ToolCalls  []cohereV2ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID *string            `json:"tool_call_id,omitempty"`
 }
 
-type CohereSearchQuery struct {
-	Text         string `json:"text"`
-	GenerationID string `json:"generation_id"`
+type cohereV2Tool struct {
+	Type     string              `json:"type"`
+	Function cohereV2FunctionDef `json:"function"`
 }
 
-type CohereDocument struct {
-	Title   string                 `json:"title"`
-	Snippet string                 `json:"snippet"`
-	Data    map[string]interface{} `json:"data,omitempty"`
+type cohereV2FunctionDef struct {
+	Name        string  `json:"name"`
+	Description *string `json:"description,omitempty"`
+	Parameters  any     `json:"parameters,omitempty"`
 }
 
-type CohereTool struct {
-	Name                 string                        `json:"name"`
-	Description          string                        `json:"description"`
-	ParameterDefinitions map[string]CohereParameterDef `json:"parameter_definitions"`
+type cohereV2ToolCall struct {
+	ID       string               `json:"id"`
+	Type     string               `json:"type"`
+	Function cohereV2FunctionCall `json:"function"`
 }
 
-type CohereParameterDef struct {
-	Description string `json:"description"`
-	Type        string `json:"type"`
-	Required    bool   `json:"required"`
+type cohereV2FunctionCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
-type CohereToolResult struct {
-	Call    CohereToolCall         `json:"call"`
-	Outputs []CohereToolCallOutput `json:"outputs"`
+type cohereV2ContentItem struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Thinking string `json:"thinking,omitempty"`
 }
 
-type CohereToolCall struct {
-	Name       string                 `json:"name"`
-	Parameters map[string]interface{} `json:"parameters"`
+type cohereV2UsageTokens struct {
+	InputTokens  int32 `json:"input_tokens"`
+	OutputTokens int32 `json:"output_tokens"`
 }
 
-type CohereToolCallOutput struct {
-	Text string `json:"text"`
+type cohereV2Usage struct {
+	BilledUnits cohereV2UsageTokens `json:"billed_units"`
+	Tokens      cohereV2UsageTokens `json:"tokens"`
 }
 
-type CohereChatResponse struct {
-	ResponseID    string               `json:"response_id"`
-	Text          string               `json:"text"`
-	GenerationID  string               `json:"generation_id"`
-	ChatHistory   []CohereChatMessage  `json:"chat_history"`
-	FinishReason  string               `json:"finish_reason"`
-	Meta          CohereResponseMeta   `json:"meta"`
-	Citations     []CohereCitation     `json:"citations,omitempty"`
-	Documents     []CohereDocument     `json:"documents,omitempty"`
-	SearchQueries []CohereSearchQuery  `json:"search_queries,omitempty"`
-	SearchResults []CohereSearchResult `json:"search_results,omitempty"`
-	ToolCalls     []CohereToolCall     `json:"tool_calls,omitempty"`
+type cohereV2ChatResponse struct {
+	ID           string `json:"id"`
+	FinishReason string `json:"finish_reason"`
+	Message      struct {
+		Role      string                `json:"role"`
+		Content   []cohereV2ContentItem `json:"content"`
+		ToolCalls []cohereV2ToolCall    `json:"tool_calls,omitempty"`
+	} `json:"message"`
+	Usage cohereV2Usage `json:"usage"`
 }
 
-type CohereResponseMeta struct {
-	APIVersion struct {
-		Version string `json:"version"`
-	} `json:"api_version"`
-	BilledUnits struct {
-		InputTokens  int32 `json:"input_tokens"`
-		OutputTokens int32 `json:"output_tokens"`
-	} `json:"billed_units"`
-	Tokens struct {
-		InputTokens  int32 `json:"input_tokens"`
-		OutputTokens int32 `json:"output_tokens"`
-	} `json:"tokens"`
+type cohereV2StreamEvent struct {
+	Type  string `json:"type"`
+	ID    string `json:"id,omitempty"`
+	Index int32  `json:"index,omitempty"`
+	Delta struct {
+		FinishReason string         `json:"finish_reason,omitempty"`
+		Usage        *cohereV2Usage `json:"usage,omitempty"`
+		Message      *struct {
+			Role    string `json:"role,omitempty"`
+			Content *struct {
+				Text     string `json:"text,omitempty"`
+				Thinking string `json:"thinking,omitempty"`
+			} `json:"content,omitempty"`
+			ToolCalls *struct {
+				ID       string `json:"id,omitempty"`
+				Type     string `json:"type,omitempty"`
+				Function *struct {
+					Name      string `json:"name,omitempty"`
+					Arguments string `json:"arguments,omitempty"`
+				} `json:"function,omitempty"`
+			} `json:"tool_calls,omitempty"`
+		} `json:"message,omitempty"`
+	} `json:"delta"`
 }
 
-type CohereCitation struct {
-	Start       int32    `json:"start"`
-	End         int32    `json:"end"`
-	Text        string   `json:"text"`
-	DocumentIDs []string `json:"document_ids"`
+// Cohere v2 Embed API structures.
+type cohereV2EmbedRequest struct {
+	Texts           []string `json:"texts"`
+	Model           string   `json:"model"`
+	InputType       string   `json:"input_type"`
+	EmbeddingTypes  []string `json:"embedding_types,omitempty"`
+	OutputDimension *int32   `json:"output_dimension,omitempty"`
+	Truncate        string   `json:"truncate,omitempty"`
 }
 
-type CohereSearchResult struct {
-	SearchQuery CohereSearchQuery `json:"search_query"`
-	Connectors  []CohereConnector `json:"connectors"`
-	DocumentIDs []string          `json:"document_ids"`
+type cohereV2EmbedResponse struct {
+	ID         string          `json:"id"`
+	Embeddings json.RawMessage `json:"embeddings"`
+	Meta       struct {
+		BilledUnits struct {
+			InputTokens int32 `json:"input_tokens"`
+		} `json:"billed_units"`
+		Tokens struct {
+			InputTokens int32 `json:"input_tokens"`
+		} `json:"tokens"`
+	} `json:"meta"`
 }
 
-// Cohere Embed API structures
-type CohereEmbedRequest struct {
-	Texts         []string `json:"texts"`
-	Model         string   `json:"model"`
-	InputType     string   `json:"input_type"`
-	EmbeddingType string   `json:"embedding_types,omitempty"`
-	Truncate      string   `json:"truncate,omitempty"`
+// Cohere v2 Rerank API structures.
+type cohereV2RerankRequest struct {
+	Model           string   `json:"model"`
+	Query           string   `json:"query"`
+	Documents       []string `json:"documents"`
+	TopN            *int32   `json:"top_n,omitempty"`
+	MaxTokensPerDoc *int32   `json:"max_tokens_per_doc,omitempty"`
 }
 
-type CohereEmbedResponse struct {
-	ID           string          `json:"id"`
-	Embeddings   [][]float32     `json:"embeddings"`
-	Texts        []string        `json:"texts"`
-	Meta         CohereEmbedMeta `json:"meta"`
-	ResponseType string          `json:"response_type"`
-}
-
-type CohereEmbedMeta struct {
-	APIVersion struct {
-		Version string `json:"version"`
-	} `json:"api_version"`
-	BilledUnits struct {
-		InputTokens int32 `json:"input_tokens"`
-	} `json:"billed_units"`
+type cohereV2RerankResponse struct {
+	ID      string `json:"id"`
+	Results []struct {
+		Index          int32   `json:"index"`
+		RelevanceScore float64 `json:"relevance_score"`
+	} `json:"results"`
+	Meta struct {
+		BilledUnits struct {
+			SearchUnits int32 `json:"search_units"`
+		} `json:"billed_units"`
+	} `json:"meta"`
 }
 
 func NewEndpoint(region string, baseUrl string, apiKey string) (*Endpoint, error) {
 	if baseUrl == "" {
-		baseUrl = "https://api.cohere.ai/v1"
+		baseUrl = defaultBaseURL
 	}
 
 	parsedBaseUrl, err := url.Parse(baseUrl)
 	if err != nil {
 		return nil, fmt.Errorf("invalid endpoint: %w", err)
 	}
-
-	endpoint := &Endpoint{
-		region:  region,
-		apiKey:  apiKey,
-		baseUrl: parsedBaseUrl,
-		client:  &http.Client{Timeout: 30 * time.Minute},
+	if parsedBaseUrl.Scheme != "http" && parsedBaseUrl.Scheme != "https" {
+		return nil, fmt.Errorf("invalid endpoint: URL must use http or https scheme, got: %s", baseUrl)
 	}
 
-	return endpoint, nil
+	return &Endpoint{
+		region:       region,
+		apiKey:       apiKey,
+		baseUrl:      parsedBaseUrl,
+		client:       provider.NewHTTPClient(),
+		streamClient: provider.NewStreamHTTPClient(),
+	}, nil
 }
 
-func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
-	// Convert OpenAI request to Cohere format
-	cohereRequest := &CohereChatRequest{
-		Model:       openaiRequest.Model,
-		Temperature: openaiRequest.Temperature,
-		MaxTokens:   openaiRequest.MaxTokens,
+func (p *Endpoint) endpointURL(elem ...string) (string, error) {
+	base := strings.TrimRight(p.baseUrl.String(), "/")
+	return url.JoinPath(base, elem...)
+}
+
+func buildCohereV2ChatRequest(openaiRequest *openai.ChatCompletionRequest, stream bool) *cohereV2ChatRequest {
+	maxTokens := openaiRequest.MaxTokens
+	if openaiRequest.MaxCompletionTokens != nil {
+		maxTokens = openaiRequest.MaxCompletionTokens
 	}
 
-	// Extract the last message as the main message and convert others to chat history
-	if len(openaiRequest.Messages) > 0 {
-		lastMessage := openaiRequest.Messages[len(openaiRequest.Messages)-1]
-		if lastMessage.Content != nil && lastMessage.Content.String != nil {
-			cohereRequest.Message = *lastMessage.Content.String
-		}
-
-		// Convert previous messages to chat history
-		if len(openaiRequest.Messages) > 1 {
-			chatHistory := make([]CohereChatMessage, 0, len(openaiRequest.Messages)-1)
-			for _, msg := range openaiRequest.Messages[:len(openaiRequest.Messages)-1] {
-				if msg.Role != "system" && msg.Content != nil && msg.Content.String != nil {
-					role := msg.Role
-					switch role {
-					case "assistant":
-						role = "CHATBOT"
-					case "user":
-						role = "USER"
-					}
-					chatHistory = append(chatHistory, CohereChatMessage{
-						Role:    role,
-						Message: *msg.Content.String,
-					})
-				}
-			}
-			cohereRequest.ChatHistory = chatHistory
-		}
+	req := &cohereV2ChatRequest{
+		Model:            openaiRequest.Model,
+		Stream:           stream,
+		Temperature:      openaiRequest.Temperature,
+		MaxTokens:        maxTokens,
+		P:                openaiRequest.TopP,
+		Seed:             openaiRequest.Seed,
+		FrequencyPenalty: openaiRequest.FrequencyPenalty,
+		PresencePenalty:  openaiRequest.PresencePenalty,
+		Messages:         make([]cohereV2Message, 0, len(openaiRequest.Messages)),
 	}
 
 	if openaiRequest.StopSequences != nil {
-		cohereRequest.StopSequences = openaiRequest.StopSequences.Sequences
+		req.StopSequences = openaiRequest.StopSequences.Sequences
 	}
+
+	if openaiRequest.ResponseFormat != nil && openaiRequest.ResponseFormat.Type == "json_object" {
+		req.ResponseFormat = &cohereV2RespFormat{Type: "json_object"}
+	}
+
+	for _, msg := range openaiRequest.Messages {
+		cMsg := cohereV2Message{
+			Role:       msg.Role,
+			ToolCallID: msg.ToolCallId,
+		}
+		if msg.Content != nil {
+			if msg.Content.String != nil {
+				cMsg.Content = *msg.Content.String
+			} else if len(msg.Content.Parts) > 0 {
+				var sb strings.Builder
+				for _, part := range msg.Content.Parts {
+					if part.HasText() {
+						sb.WriteString(part.GetText())
+					}
+				}
+				cMsg.Content = sb.String()
+			}
+		}
+		if len(msg.ToolCalls) > 0 {
+			cMsg.ToolCalls = make([]cohereV2ToolCall, 0, len(msg.ToolCalls))
+			for _, tc := range msg.ToolCalls {
+				if tc.Function == nil {
+					continue
+				}
+				cMsg.ToolCalls = append(cMsg.ToolCalls, cohereV2ToolCall{
+					ID:   tc.Id,
+					Type: tc.Type,
+					Function: cohereV2FunctionCall{
+						Name:      tc.Function.Name,
+						Arguments: tc.Function.Arguments,
+					},
+				})
+			}
+		}
+		req.Messages = append(req.Messages, cMsg)
+	}
+
+	if len(openaiRequest.Tools) > 0 {
+		req.Tools = make([]cohereV2Tool, len(openaiRequest.Tools))
+		for i, tool := range openaiRequest.Tools {
+			req.Tools[i] = cohereV2Tool{
+				Type: tool.Type,
+				Function: cohereV2FunctionDef{
+					Name:        tool.Function.Name,
+					Description: tool.Function.Description,
+					Parameters:  tool.Function.Parameters,
+				},
+			}
+		}
+	}
+
+	return req
+}
+
+func cohereUsageToOpenAI(u cohereV2Usage) openai.Usage {
+	inTok := u.Tokens.InputTokens
+	outTok := u.Tokens.OutputTokens
+	if inTok == 0 && outTok == 0 {
+		inTok = u.BilledUnits.InputTokens
+		outTok = u.BilledUnits.OutputTokens
+	}
+	return openai.Usage{
+		PromptTokens:     inTok,
+		CompletionTokens: outTok,
+		TotalTokens:      inTok + outTok,
+	}
+}
+
+func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+	if openaiRequest == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	cohereRequest := buildCohereV2ChatRequest(openaiRequest, false)
 
 	jsonData, err := json.Marshal(cohereRequest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	endpointPath, err := url.JoinPath(p.baseUrl.String(), "chat")
+	endpointPath, err := p.endpointURL("chat")
 	if err != nil {
 		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
-	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, strings.NewReader(string(jsonData)))
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
-
-	log.Printf("Sending %s request to %s with body: %s", httpRequest.Method, endpointPath, string(jsonData))
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer func() { _ = httpResponse.Body.Close() }()
+	defer func() {
+		provider.DrainAndClose(httpResponse.Body)
+		_ = httpResponse.Body.Close()
+	}()
 
-	body, err := io.ReadAll(httpResponse.Body)
+	if err := provider.CheckHTTPStatus(httpResponse); err != nil {
+		return nil, err
+	}
+
+	body, err := provider.ReadBoundedBody(httpResponse.Body, provider.MaxResponseBodyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	if httpResponse.StatusCode != http.StatusOK {
-		if httpResponse.StatusCode == http.StatusTooManyRequests {
-			return nil, fmt.Errorf("quota exceeded: %s", string(body))
-		}
-		return nil, fmt.Errorf("unexpected status code: %d, body: %s", httpResponse.StatusCode, string(body))
-	}
-
-	var cohereResponse CohereChatResponse
+	var cohereResponse cohereV2ChatResponse
 	if err := json.Unmarshal(body, &cohereResponse); err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
-	// Convert Cohere response to OpenAI format
-	openaiResponse := &openai.ChatCompletionResponse{
-		Id:      cohereResponse.ResponseID,
+	var textBuilder strings.Builder
+	var thinkingBuilder strings.Builder
+	for _, item := range cohereResponse.Message.Content {
+		switch item.Type {
+		case "thinking":
+			thinkingBuilder.WriteString(item.Thinking)
+		default:
+			textBuilder.WriteString(item.Text)
+		}
+	}
+
+	msg := openai.Message{
+		Role: "assistant",
+	}
+	if textBuilder.Len() > 0 || len(cohereResponse.Message.ToolCalls) == 0 {
+		text := textBuilder.String()
+		msg.Content = &openai.MessageContent{String: &text}
+	}
+	if thinkingBuilder.Len() > 0 {
+		thinking := thinkingBuilder.String()
+		msg.ReasoningContent = &thinking
+	}
+	if len(cohereResponse.Message.ToolCalls) > 0 {
+		msg.ToolCalls = make([]openai.ToolCall, len(cohereResponse.Message.ToolCalls))
+		for i, tc := range cohereResponse.Message.ToolCalls {
+			msg.ToolCalls[i] = openai.ToolCall{
+				Id:   tc.ID,
+				Type: tc.Type,
+				Function: &openai.FunctionCall{
+					Name:      tc.Function.Name,
+					Arguments: tc.Function.Arguments,
+				},
+			}
+		}
+	}
+
+	return &openai.ChatCompletionResponse{
+		Id:      cohereResponse.ID,
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
 		Model:   openaiRequest.Model,
 		Choices: []openai.Choice{
 			{
-				Index: 0,
-				Message: openai.Message{
-					Role:    "assistant",
-					Content: &openai.MessageContent{String: &cohereResponse.Text},
-				},
+				Index:        0,
+				Message:      msg,
 				FinishReason: convertCohereFinishReason(cohereResponse.FinishReason),
 			},
 		},
-		Usage: openai.Usage{
-			PromptTokens:     cohereResponse.Meta.BilledUnits.InputTokens,
-			CompletionTokens: cohereResponse.Meta.BilledUnits.OutputTokens,
-			TotalTokens:      cohereResponse.Meta.BilledUnits.InputTokens + cohereResponse.Meta.BilledUnits.OutputTokens,
-		},
-	}
-
-	return openaiResponse, nil
+		Usage: cohereUsageToOpenAI(cohereResponse.Usage),
+	}, nil
 }
 
 func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
@@ -297,97 +408,268 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 		defer close(responseCh)
 		defer close(errorCh)
 
-		// For now, convert to non-streaming
-		openaiResponse, err := p.GenerateChatCompletion(ctx, openaiRequest)
+		if openaiRequest == nil {
+			errorCh <- fmt.Errorf("request is required")
+			return
+		}
+
+		cohereRequest := buildCohereV2ChatRequest(openaiRequest, true)
+		jsonData, err := json.Marshal(cohereRequest)
 		if err != nil {
+			errorCh <- fmt.Errorf("failed to marshal request: %w", err)
+			return
+		}
+
+		endpointPath, err := p.endpointURL("chat")
+		if err != nil {
+			errorCh <- fmt.Errorf("failed to build endpoint path: %w", err)
+			return
+		}
+
+		httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
+		if err != nil {
+			errorCh <- fmt.Errorf("failed to create request: %w", err)
+			return
+		}
+		httpRequest.Header.Set("Content-Type", "application/json")
+		httpRequest.Header.Set("Accept", "text/event-stream")
+		httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
+
+		httpResponse, err := p.streamClient.Do(httpRequest)
+		if err != nil {
+			errorCh <- fmt.Errorf("failed to send request: %w", err)
+			return
+		}
+		defer func() { _ = httpResponse.Body.Close() }()
+
+		if err := provider.CheckHTTPStatus(httpResponse); err != nil {
 			errorCh <- err
 			return
 		}
 
-		// Convert to streaming format
-		if len(openaiResponse.Choices) > 0 {
-			choice := openaiResponse.Choices[0]
-
-			// Send role chunk
-			roleChunk := &openai.ChatCompletionStreamResponse{
-				Id:      openaiResponse.Id,
-				Object:  "chat.completion.chunk",
-				Created: openaiResponse.Created,
-				Model:   openaiResponse.Model,
-				Choices: []openai.ChoiceDelta{
-					{
-						Index: 0,
-						Delta: openai.MessageDelta{
-							Role: &choice.Message.Role,
-						},
-					},
-				},
-			}
-
-			select {
-			case responseCh <- roleChunk:
-			case <-ctx.Done():
-				return
-			}
-
-			// Send content chunk
-			if choice.Message.Content != nil && choice.Message.Content.String != nil {
-				content := *choice.Message.Content.String
-				contentChunk := &openai.ChatCompletionStreamResponse{
-					Id:      openaiResponse.Id,
-					Object:  "chat.completion.chunk",
-					Created: openaiResponse.Created,
-					Model:   openaiResponse.Model,
-					Choices: []openai.ChoiceDelta{
-						{
-							Index: 0,
-							Delta: openai.MessageDelta{
-								Content: &content,
-							},
-						},
-					},
-				}
-
-				select {
-				case responseCh <- contentChunk:
-				case <-ctx.Done():
-					return
-				}
-			}
-
-			// Send final chunk
-			finalChunk := &openai.ChatCompletionStreamResponse{
-				Id:      openaiResponse.Id,
-				Object:  "chat.completion.chunk",
-				Created: openaiResponse.Created,
-				Model:   openaiResponse.Model,
-				Choices: []openai.ChoiceDelta{
-					{
-						Index:        0,
-						Delta:        openai.MessageDelta{},
-						FinishReason: &choice.FinishReason,
-					},
-				},
-				Usage: &openaiResponse.Usage,
-			}
-
-			select {
-			case responseCh <- finalChunk:
-			case <-ctx.Done():
-				return
-			}
-		}
+		p.streamCohereV2SSE(ctx, httpResponse, openaiRequest.Model, responseCh, errorCh)
 	}()
 
 	return responseCh, errorCh
 }
 
+func (p *Endpoint) streamCohereV2SSE(
+	ctx context.Context,
+	httpResponse *http.Response,
+	model string,
+	responseCh chan<- *openai.ChatCompletionStreamResponse,
+	errorCh chan<- error,
+) {
+	scanner := provider.NewSSEScanner(httpResponse.Body)
+	streamID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
+	created := time.Now().Unix()
+
+	send := func(chunk *openai.ChatCompletionStreamResponse) bool {
+		select {
+		case responseCh <- chunk:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return
+		}
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+
+		var data string
+		switch {
+		case strings.HasPrefix(line, "data: "):
+			data = strings.TrimPrefix(line, "data: ")
+		case strings.HasPrefix(line, "data:"):
+			data = strings.TrimPrefix(line, "data:")
+		default:
+			continue
+		}
+		data = strings.TrimSpace(data)
+		if data == "" || data == "[DONE]" {
+			if data == "[DONE]" {
+				return
+			}
+			continue
+		}
+
+		var ev cohereV2StreamEvent
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			continue
+		}
+
+		switch ev.Type {
+		case "message-start":
+			if ev.ID != "" {
+				streamID = ev.ID
+			}
+			role := "assistant"
+			if !send(&openai.ChatCompletionStreamResponse{
+				Id:      streamID,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   model,
+				Choices: []openai.ChoiceDelta{
+					{
+						Index: 0,
+						Delta: openai.MessageDelta{Role: &role},
+					},
+				},
+			}) {
+				return
+			}
+		case "content-delta":
+			if ev.Delta.Message == nil || ev.Delta.Message.Content == nil {
+				continue
+			}
+			delta := openai.MessageDelta{}
+			if ev.Delta.Message.Content.Text != "" {
+				text := ev.Delta.Message.Content.Text
+				delta.Content = &text
+			}
+			if ev.Delta.Message.Content.Thinking != "" {
+				thinking := ev.Delta.Message.Content.Thinking
+				delta.ReasoningContent = &thinking
+			}
+			if delta.Content == nil && delta.ReasoningContent == nil {
+				continue
+			}
+			if !send(&openai.ChatCompletionStreamResponse{
+				Id:      streamID,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   model,
+				Choices: []openai.ChoiceDelta{
+					{
+						Index: 0,
+						Delta: delta,
+					},
+				},
+			}) {
+				return
+			}
+		case "tool-call-start":
+			if ev.Delta.Message == nil || ev.Delta.Message.ToolCalls == nil {
+				continue
+			}
+			tc := ev.Delta.Message.ToolCalls
+			idx := ev.Index
+			tcType := tc.Type
+			if tcType == "" {
+				tcType = "function"
+			}
+			tcID := tc.ID
+			var fn *openai.FunctionCall
+			if tc.Function != nil {
+				fn = &openai.FunctionCall{
+					Name:      tc.Function.Name,
+					Arguments: tc.Function.Arguments,
+				}
+			}
+			if !send(&openai.ChatCompletionStreamResponse{
+				Id:      streamID,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   model,
+				Choices: []openai.ChoiceDelta{
+					{
+						Index: 0,
+						Delta: openai.MessageDelta{
+							ToolCalls: []openai.ToolCallDelta{
+								{
+									Index:    &idx,
+									Id:       &tcID,
+									Type:     &tcType,
+									Function: fn,
+								},
+							},
+						},
+					},
+				},
+			}) {
+				return
+			}
+		case "tool-call-delta":
+			if ev.Delta.Message == nil || ev.Delta.Message.ToolCalls == nil || ev.Delta.Message.ToolCalls.Function == nil {
+				continue
+			}
+			idx := ev.Index
+			if !send(&openai.ChatCompletionStreamResponse{
+				Id:      streamID,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   model,
+				Choices: []openai.ChoiceDelta{
+					{
+						Index: 0,
+						Delta: openai.MessageDelta{
+							ToolCalls: []openai.ToolCallDelta{
+								{
+									Index: &idx,
+									Function: &openai.FunctionCall{
+										Arguments: ev.Delta.Message.ToolCalls.Function.Arguments,
+									},
+								},
+							},
+						},
+					},
+				},
+			}) {
+				return
+			}
+		case "message-end":
+			finishReason := convertCohereFinishReason(ev.Delta.FinishReason)
+			var usage *openai.Usage
+			if ev.Delta.Usage != nil {
+				u := cohereUsageToOpenAI(*ev.Delta.Usage)
+				usage = &u
+			}
+			if !send(&openai.ChatCompletionStreamResponse{
+				Id:      streamID,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   model,
+				Choices: []openai.ChoiceDelta{
+					{
+						Index:        0,
+						Delta:        openai.MessageDelta{},
+						FinishReason: &finishReason,
+					},
+				},
+				Usage: usage,
+			}) {
+				return
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		errorCh <- fmt.Errorf("error reading stream: %w", err)
+	}
+}
+
 func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
-	cohereRequest := &CohereEmbedRequest{
-		Texts:     embeddingRequest.Input,
-		Model:     embeddingRequest.Model,
-		InputType: "search_document", // Default input type
-		Truncate:  "END",
+	if embeddingRequest == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	model := embeddingRequest.Model
+	if model == "" {
+		model = defaultEmbed
+	}
+
+	cohereRequest := &cohereV2EmbedRequest{
+		Texts:           embeddingRequest.Input,
+		Model:           model,
+		InputType:       "search_document",
+		EmbeddingTypes:  []string{"float"},
+		OutputDimension: embeddingRequest.Dimensions,
+		Truncate:        "END",
 	}
 
 	jsonData, err := json.Marshal(cohereRequest)
@@ -395,47 +677,48 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	endpointPath, err := url.JoinPath(p.baseUrl.String(), "embed")
+	endpointPath, err := p.endpointURL("embed")
 	if err != nil {
 		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
-	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, bytes.NewReader(jsonData))
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
-
-	log.Printf("Sending %s request to %s with body: %s", httpRequest.Method, endpointPath, string(jsonData))
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer func() { _ = httpResponse.Body.Close() }()
+	defer func() {
+		provider.DrainAndClose(httpResponse.Body)
+		_ = httpResponse.Body.Close()
+	}()
 
-	body, err := io.ReadAll(httpResponse.Body)
+	if err := provider.CheckHTTPStatus(httpResponse); err != nil {
+		return nil, err
+	}
+
+	body, err := provider.ReadBoundedBody(httpResponse.Body, provider.MaxResponseBodyBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	if httpResponse.StatusCode != http.StatusOK {
-		if httpResponse.StatusCode == http.StatusTooManyRequests {
-			return nil, fmt.Errorf("quota exceeded: %s", string(body))
-		}
-		return nil, fmt.Errorf("unexpected status code: %d, body: %s", httpResponse.StatusCode, string(body))
-	}
-
-	var cohereResponse CohereEmbedResponse
+	var cohereResponse cohereV2EmbedResponse
 	if err := json.Unmarshal(body, &cohereResponse); err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
-	// Convert to OpenAI format
-	embeddingObjects := make([]openai.EmbeddingObject, len(cohereResponse.Embeddings))
-	for i, embedding := range cohereResponse.Embeddings {
+	vectors, err := parseCohereEmbeddings(cohereResponse.Embeddings)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode embeddings: %w", err)
+	}
+
+	embeddingObjects := make([]openai.EmbeddingObject, len(vectors))
+	for i, embedding := range vectors {
 		embeddingObjects[i] = openai.EmbeddingObject{
 			Object:    "embedding",
 			Embedding: embedding,
@@ -443,14 +726,120 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 		}
 	}
 
+	inputTokens := cohereResponse.Meta.Tokens.InputTokens
+	if inputTokens == 0 {
+		inputTokens = cohereResponse.Meta.BilledUnits.InputTokens
+	}
+
 	return &openai.EmbeddingResponse{
 		Object: "list",
 		Data:   embeddingObjects,
-		Model:  embeddingRequest.Model,
+		Model:  model,
 		Usage: openai.EmbeddingUsage{
-			PromptTokens: cohereResponse.Meta.BilledUnits.InputTokens,
-			TotalTokens:  cohereResponse.Meta.BilledUnits.InputTokens,
+			PromptTokens: inputTokens,
+			TotalTokens:  inputTokens,
 		},
+	}, nil
+}
+
+func parseCohereEmbeddings(raw json.RawMessage) ([][]float32, error) {
+	// Cohere v2 returns {"float": [[...], ...]}.
+	var v2 struct {
+		Float [][]float32 `json:"float"`
+	}
+	if err := json.Unmarshal(raw, &v2); err == nil && v2.Float != nil {
+		return v2.Float, nil
+	}
+	// Fallback for v1-style [[...], ...].
+	var v1 [][]float32
+	if err := json.Unmarshal(raw, &v1); err != nil {
+		return nil, err
+	}
+	return v1, nil
+}
+
+// Rerank implements provider.RerankEndpoint using Cohere's /v2/rerank endpoint.
+func (p *Endpoint) Rerank(ctx context.Context, req *openai.RerankRequest) (*openai.RerankResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("rerank request is required")
+	}
+	model := req.Model
+	if model == "" {
+		model = defaultRerank
+	}
+
+	docs := make([]string, len(req.Documents))
+	for i, doc := range req.Documents {
+		docs[i] = doc.Text
+	}
+
+	cohereReq := &cohereV2RerankRequest{
+		Model:           model,
+		Query:           req.Query,
+		Documents:       docs,
+		TopN:            req.TopN,
+		MaxTokensPerDoc: req.MaxChunksPerDoc,
+	}
+
+	jsonData, err := json.Marshal(cohereReq)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal rerank request: %w", err)
+	}
+
+	endpointPath, err := p.endpointURL("rerank")
+	if err != nil {
+		return nil, fmt.Errorf("failed to build rerank endpoint path: %w", err)
+	}
+
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create rerank request: %w", err)
+	}
+	httpRequest.Header.Set("Content-Type", "application/json")
+	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
+
+	httpResponse, err := p.client.Do(httpRequest)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send rerank request: %w", err)
+	}
+	defer func() {
+		provider.DrainAndClose(httpResponse.Body)
+		_ = httpResponse.Body.Close()
+	}()
+
+	if err := provider.CheckHTTPStatus(httpResponse); err != nil {
+		return nil, err
+	}
+
+	body, err := provider.ReadBoundedBody(httpResponse.Body, provider.MaxResponseBodyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read rerank response: %w", err)
+	}
+
+	var cohereResp cohereV2RerankResponse
+	if err := json.Unmarshal(body, &cohereResp); err != nil {
+		return nil, fmt.Errorf("failed to decode rerank response: %w", err)
+	}
+
+	returnDocs := req.ReturnDocuments != nil && *req.ReturnDocuments
+	results := make([]openai.RerankResult, len(cohereResp.Results))
+	for i, item := range cohereResp.Results {
+		res := openai.RerankResult{
+			Index:          item.Index,
+			RelevanceScore: item.RelevanceScore,
+		}
+		if returnDocs && int(item.Index) >= 0 && int(item.Index) < len(req.Documents) {
+			docCopy := req.Documents[item.Index]
+			res.Document = &docCopy
+		}
+		results[i] = res
+	}
+
+	return &openai.RerankResponse{
+		ID:      cohereResp.ID,
+		Object:  "list",
+		Model:   model,
+		Results: results,
 	}, nil
 }
 
@@ -500,20 +889,51 @@ func (p *Endpoint) Region() string {
 
 func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, "GET", p.baseUrl.String(), nil)
+	maxTokens := int32(1)
+	payload := &cohereV2ChatRequest{
+		Model:     pingModel,
+		MaxTokens: &maxTokens,
+		Messages:  []cohereV2Message{{Role: "user", Content: "ping"}},
+	}
+	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		return 0, fmt.Errorf("failed to marshal ping request: %w", err)
+	}
+
+	endpointPath, err := p.endpointURL("chat")
+	if err != nil {
+		return 0, fmt.Errorf("failed to build ping path: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
 		return 0, fmt.Errorf("failed to create request: %w", err)
 	}
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+p.apiKey)
+
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		provider.DrainAndClose(resp.Body)
+		_ = resp.Body.Close()
+	}()
+
+	if err := provider.CheckHTTPStatus(resp); err != nil {
+		return 0, err
+	}
 	return time.Since(start), nil
 }
 
 func (p *Endpoint) Shutdown() error {
+	if p.client != nil {
+		p.client.CloseIdleConnections()
+	}
+	if p.streamClient != nil {
+		p.streamClient.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -523,7 +943,9 @@ func convertCohereFinishReason(cohereReason string) string {
 		return "stop"
 	case "MAX_TOKENS":
 		return "length"
-	case "ERROR":
+	case "TOOL_CALL":
+		return "tool_calls"
+	case "ERROR", "ERROR_TOXIC":
 		return "content_filter"
 	default:
 		return "stop"

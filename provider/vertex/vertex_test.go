@@ -2,6 +2,7 @@ package vertex
 
 import (
 	"context"
+	"iter"
 	"strings"
 	"testing"
 
@@ -97,7 +98,7 @@ func TestToGeminiConfig(t *testing.T) {
 		{
 			name: "basic configuration",
 			openaiRequest: &openai.ChatCompletionRequest{
-				Model:       "gemini-2.5-pro",
+				Model:       "gemini-4-carbon",
 				Temperature: float32Ptr(0.7),
 				TopP:        float32Ptr(0.9),
 				MaxTokens:   int32Ptr(100),
@@ -112,7 +113,7 @@ func TestToGeminiConfig(t *testing.T) {
 		{
 			name: "with stop sequences",
 			openaiRequest: &openai.ChatCompletionRequest{
-				Model: "gemini-2.5-pro",
+				Model: "gemini-4-carbon",
 				StopSequences: &openai.StopSequences{
 					Sequences: []string{"stop1", "stop2"},
 				},
@@ -125,7 +126,7 @@ func TestToGeminiConfig(t *testing.T) {
 		{
 			name: "invalid candidate count",
 			openaiRequest: &openai.ChatCompletionRequest{
-				Model:          "gemini-2.5-pro",
+				Model:          "gemini-4-carbon",
 				CandidateCount: int32Ptr(2),
 			},
 			wantErr: true,
@@ -178,6 +179,27 @@ func TestToGeminiMessages(t *testing.T) {
 				assert.Nil(t, history)
 				assert.Nil(t, last)
 			},
+		},
+		{
+			name: "system only returns error instead of panicking",
+			messages: []openai.Message{
+				{Role: "system", Content: &openai.MessageContent{String: stringPtr("System only")}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "tool message with nil ToolCallId returns error",
+			messages: []openai.Message{
+				{Role: "tool", Content: &openai.MessageContent{String: stringPtr(`{"ok":true}`)}, ToolCallId: nil},
+			},
+			wantErr: true,
+		},
+		{
+			name: "function message with nil Name returns error",
+			messages: []openai.Message{
+				{Role: "function", Content: &openai.MessageContent{String: stringPtr(`{"ok":true}`)}, Name: nil},
+			},
+			wantErr: true,
 		},
 	}
 
@@ -295,8 +317,92 @@ func TestToGeminiSchema(t *testing.T) {
 }
 
 func TestEndpoint_Ping(t *testing.T) {
-	// Skip this test as it requires a real client
-	t.Skip("Skipping ping test as it requires a real client")
+	var pingedModel string
+	endpoint := &Endpoint{
+		region: "us-central1",
+		models: &mockVertexModels{
+			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+				pingedModel = model
+				return &genai.GenerateContentResponse{}, nil
+			},
+		},
+	}
+
+	_, err := endpoint.Ping(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "gemini-3.8-flash", pingedModel)
+}
+
+type mockVertexModels struct {
+	genFunc    func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
+	streamFunc func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error]
+}
+
+func (m *mockVertexModels) GenerateContent(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+	return m.genFunc(ctx, model, contents, config)
+}
+
+func (m *mockVertexModels) GenerateContentStream(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+	return m.streamFunc(ctx, model, contents, config)
+}
+
+func TestVertexStreamingAndUsageDetails(t *testing.T) {
+	ep := &Endpoint{
+		region: "us-central1",
+		models: &mockVertexModels{
+			streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+				return func(yield func(*genai.GenerateContentResponse, error) bool) {
+					if !yield(&genai.GenerateContentResponse{
+						Candidates: []*genai.Candidate{
+							{Index: 0, Content: &genai.Content{Parts: []*genai.Part{{Text: "thought", Thought: true}}}},
+						},
+					}, nil) {
+						return
+					}
+					yield(&genai.GenerateContentResponse{
+						Candidates: []*genai.Candidate{
+							{Index: 0, FinishReason: genai.FinishReasonStop, Content: &genai.Content{Parts: []*genai.Part{{Text: "vertex answer"}}}},
+						},
+						UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+							PromptTokenCount:        30,
+							CachedContentTokenCount: 15,
+							CandidatesTokenCount:    12,
+							ThoughtsTokenCount:      4,
+							TotalTokenCount:         42,
+						},
+					}, nil)
+				}
+			},
+		},
+	}
+
+	respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "gemini-4-neon",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hello")}}},
+	})
+	var text, thinking strings.Builder
+	var usage *openai.Usage
+	for chunk := range respCh {
+		for _, ch := range chunk.Choices {
+			if ch.Delta.Content != nil {
+				text.WriteString(*ch.Delta.Content)
+			}
+			if ch.Delta.ReasoningContent != nil {
+				thinking.WriteString(*ch.Delta.ReasoningContent)
+			}
+		}
+		if chunk.Usage != nil {
+			usage = chunk.Usage
+		}
+	}
+	assert.NoError(t, <-errCh)
+	assert.Equal(t, "thought", thinking.String())
+	assert.Equal(t, "vertex answer", text.String())
+	require.NotNil(t, usage)
+	require.NotNil(t, usage.PromptTokensDetails)
+	assert.Equal(t, int32(15), usage.PromptTokensDetails.CachedTokens)
+	require.NotNil(t, usage.CompletionTokensDetails)
+	assert.Equal(t, int32(4), usage.CompletionTokensDetails.ReasoningTokens)
 }
 
 func TestEndpoint_Shutdown(t *testing.T) {

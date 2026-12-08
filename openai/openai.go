@@ -139,7 +139,25 @@ type ChatCompletionRequest struct {
 	// or [evals](https://platform.openai.com/docs/guides/evals) products.
 	Store *bool `json:"store,omitempty"`
 
+	// Optional prompt caching configuration (e.g., Anthropic ephemeral caching).
+	CacheControl *CacheControl `json:"cache_control,omitempty"`
+
+	// Optional extended thinking / reasoning budget configuration.
+	Thinking *ThinkingConfig `json:"thinking,omitempty"`
+
 	WebSearchOptions *WebSearchOptions `json:"web_search_options,omitempty"`
+}
+
+// CacheControl configures prompt caching hints on requests or content parts.
+type CacheControl struct {
+	Type string  `json:"type"`
+	TTL  *string `json:"ttl,omitempty"`
+}
+
+// ThinkingConfig configures extended thinking / reasoning token budgets.
+type ThinkingConfig struct {
+	Type         string `json:"type"`
+	BudgetTokens *int32 `json:"budget_tokens,omitempty"`
 }
 
 type Prediction struct {
@@ -293,14 +311,15 @@ type FunctionTool struct {
 type Message struct {
 	Role string `json:"role"`
 	// When the role is "tool" or "function", the content must be a JSON string.
-	Content      *MessageContent `json:"content"`
-	Name         *string         `json:"name,omitempty"`
-	Refusal      *string         `json:"refusal,omitempty"`
-	ToolCalls    []ToolCall      `json:"tool_calls,omitempty"`
-	ToolCallId   *string         `json:"tool_call_id,omitempty"`
-	FunctionCall *FunctionCall   `json:"function_call,omitempty"`
-	Annotations  *[]Annotation   `json:"annotations,omitempty"`
-	Audio        *AudioResponse  `json:"audio,omitempty"`
+	Content          *MessageContent `json:"content"`
+	ReasoningContent *string         `json:"reasoning_content,omitempty"`
+	Name             *string         `json:"name,omitempty"`
+	Refusal          *string         `json:"refusal,omitempty"`
+	ToolCalls        []ToolCall      `json:"tool_calls,omitempty"`
+	ToolCallId       *string         `json:"tool_call_id,omitempty"`
+	FunctionCall     *FunctionCall   `json:"function_call,omitempty"`
+	Annotations      *[]Annotation   `json:"annotations,omitempty"`
+	Audio            *AudioResponse  `json:"audio,omitempty"`
 }
 
 type Annotation struct {
@@ -348,39 +367,170 @@ func (sop *MessageContent) UnmarshalJSON(data []byte) error {
 	return fmt.Errorf("expected string or parts, got %s", data)
 }
 
+// ImageURL represents the standard OpenAI image_url content payload.
+type ImageURL struct {
+	URL    string `json:"url"`
+	Detail string `json:"detail,omitempty"`
+}
+
 type Part struct {
-	Type    string  `json:"type"`
-	Content Content `json:"content"`
+	Type         string        `json:"type"`
+	Text         *string       `json:"text,omitempty"`
+	ImageURL     *ImageURL     `json:"image_url,omitempty"`
+	Content      Content       `json:"content,omitempty"`
+	CacheControl *CacheControl `json:"cache_control,omitempty"`
+}
+
+// GetText returns the text content from either the standard OpenAI "text" field
+// or the legacy nested Content.TextContent field.
+func (p Part) GetText() string {
+	if p.Text != nil {
+		return *p.Text
+	}
+	if p.Content.TextContent != nil {
+		return p.Content.TextContent.Text
+	}
+	return ""
+}
+
+// HasText reports whether this part carries text content.
+func (p Part) HasText() bool {
+	return p.Text != nil || p.Content.TextContent != nil
+}
+
+// GetImageURL returns the ImageURL from either the standard OpenAI "image_url"
+// field or the legacy nested Content.ImageContent field.
+func (p Part) GetImageURL() *ImageURL {
+	if p.ImageURL != nil {
+		return p.ImageURL
+	}
+	if p.Content.ImageContent != nil {
+		return &ImageURL{
+			URL:    p.Content.ImageContent.Url,
+			Detail: p.Content.ImageContent.Detail,
+		}
+	}
+	return nil
+}
+
+func (p Part) MarshalJSON() ([]byte, error) {
+	switch p.Type {
+	case "text":
+		type wireTextPart struct {
+			Type         string        `json:"type"`
+			Text         string        `json:"text"`
+			CacheControl *CacheControl `json:"cache_control,omitempty"`
+		}
+		return json.Marshal(wireTextPart{
+			Type:         "text",
+			Text:         p.GetText(),
+			CacheControl: p.CacheControl,
+		})
+	case "image_url", "image":
+		imgURL := p.GetImageURL()
+		if imgURL == nil {
+			return nil, fmt.Errorf("image part missing image_url")
+		}
+		type wireImagePart struct {
+			Type         string        `json:"type"`
+			ImageURL     *ImageURL     `json:"image_url"`
+			CacheControl *CacheControl `json:"cache_control,omitempty"`
+		}
+		return json.Marshal(wireImagePart{
+			Type:         "image_url",
+			ImageURL:     imgURL,
+			CacheControl: p.CacheControl,
+		})
+	default:
+		type wireGenericPart struct {
+			Type         string        `json:"type"`
+			Text         *string       `json:"text,omitempty"`
+			ImageURL     *ImageURL     `json:"image_url,omitempty"`
+			CacheControl *CacheControl `json:"cache_control,omitempty"`
+		}
+		return json.Marshal(wireGenericPart{
+			Type:         p.Type,
+			Text:         p.Text,
+			ImageURL:     p.ImageURL,
+			CacheControl: p.CacheControl,
+		})
+	}
 }
 
 func (p *Part) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Type    string          `json:"type"`
-		Content json.RawMessage `json:"content"`
+		Type         string          `json:"type"`
+		Text         *string         `json:"text"`
+		ImageURL     *ImageURL       `json:"image_url"`
+		Content      json.RawMessage `json:"content"`
+		CacheControl *CacheControl   `json:"cache_control"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	p.Type = raw.Type
+	p.CacheControl = raw.CacheControl
+	p.Text = nil
+	p.ImageURL = nil
+	p.Content = Content{}
+
 	switch raw.Type {
 	case "text":
-		var textContent TextContent
-		if err := json.Unmarshal(raw.Content, &textContent); err != nil {
-			return fmt.Errorf("invalid text content: %w", err)
+		if raw.Text != nil {
+			text := *raw.Text
+			p.Text = &text
+			p.Content.TextContent = &TextContent{Text: text}
+			return nil
 		}
-		p.Content.TextContent = &textContent
-		p.Content.ImageContent = nil
+		if len(raw.Content) > 0 && string(raw.Content) != "null" {
+			var textContent TextContent
+			if err := json.Unmarshal(raw.Content, &textContent); err != nil {
+				return fmt.Errorf("invalid text content: %w", err)
+			}
+			text := textContent.Text
+			p.Text = &text
+			p.Content.TextContent = &textContent
+			return nil
+		}
+		return fmt.Errorf("invalid text content: missing text field")
+	case "image_url":
+		if raw.ImageURL == nil {
+			return fmt.Errorf("invalid image_url content: missing image_url field")
+		}
+		if strings.TrimSpace(raw.ImageURL.URL) == "" {
+			return fmt.Errorf("invalid image_url content: empty url")
+		}
+		p.ImageURL = raw.ImageURL
+		p.Content.ImageContent = &ImageContent{
+			Url:    raw.ImageURL.URL,
+			Detail: raw.ImageURL.Detail,
+		}
+		return nil
 	case "image":
+		if raw.ImageURL != nil {
+			if strings.TrimSpace(raw.ImageURL.URL) == "" {
+				return fmt.Errorf("invalid image content: empty url")
+			}
+			p.ImageURL = raw.ImageURL
+			p.Content.ImageContent = &ImageContent{
+				Url:    raw.ImageURL.URL,
+				Detail: raw.ImageURL.Detail,
+			}
+			return nil
+		}
 		var imageContent ImageContent
 		if err := json.Unmarshal(raw.Content, &imageContent); err != nil {
 			return fmt.Errorf("invalid image content: %w", err)
 		}
 		p.Content.ImageContent = &imageContent
-		p.Content.TextContent = nil
+		p.ImageURL = &ImageURL{
+			URL:    imageContent.Url,
+			Detail: imageContent.Detail,
+		}
+		return nil
 	default:
 		return fmt.Errorf("unknown content type: %s", raw.Type)
 	}
-	return nil
 }
 
 type Content struct {
@@ -498,23 +648,23 @@ type TopLogprob struct {
 }
 
 type Usage struct {
-	PromptTokens            int32                   `json:"prompt_tokens"`
-	CompletionTokens        int32                   `json:"completion_tokens"`
-	TotalTokens             int32                   `json:"total_tokens"`
-	CompletionTokensDetails CompletionTokensDetails `json:"completion_tokens_details"`
-	PromptTokensDetails     PromptTokensDetails     `json:"prompt_tokens_details"`
+	PromptTokens            int32                    `json:"prompt_tokens"`
+	CompletionTokens        int32                    `json:"completion_tokens"`
+	TotalTokens             int32                    `json:"total_tokens"`
+	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
+	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
 }
 
 type CompletionTokensDetails struct {
-	ReasoningTokens          int32 `json:"reasoning_tokens"`
-	AcceptedPredictionTokens int32 `json:"accepted_prediction_tokens"`
-	AudioTokens              int32 `json:"audio_tokens"`
-	RejectedPredictionTokens int32 `json:"rejected_prediction_tokens"`
+	ReasoningTokens          int32 `json:"reasoning_tokens,omitempty"`
+	AcceptedPredictionTokens int32 `json:"accepted_prediction_tokens,omitempty"`
+	AudioTokens              int32 `json:"audio_tokens,omitempty"`
+	RejectedPredictionTokens int32 `json:"rejected_prediction_tokens,omitempty"`
 }
 
 type PromptTokensDetails struct {
-	AudioTokens  int32 `json:"audio_tokens"`
-	CachedTokens int32 `json:"cached_tokens"`
+	AudioTokens  int32 `json:"audio_tokens,omitempty"`
+	CachedTokens int32 `json:"cached_tokens,omitempty"`
 }
 
 type StreamOptions struct {
@@ -540,11 +690,12 @@ type ChoiceDelta struct {
 }
 
 type MessageDelta struct {
-	Role         *string         `json:"role,omitempty"`
-	Content      *string         `json:"content,omitempty"`
-	Refusal      *string         `json:"refusal,omitempty"`
-	ToolCalls    []ToolCallDelta `json:"tool_calls,omitempty"`
-	FunctionCall *FunctionCall   `json:"function_call,omitempty"`
+	Role             *string         `json:"role,omitempty"`
+	Content          *string         `json:"content,omitempty"`
+	ReasoningContent *string         `json:"reasoning_content,omitempty"`
+	Refusal          *string         `json:"refusal,omitempty"`
+	ToolCalls        []ToolCallDelta `json:"tool_calls,omitempty"`
+	FunctionCall     *FunctionCall   `json:"function_call,omitempty"`
 }
 
 type ToolCallDelta struct {
@@ -628,6 +779,9 @@ type ImageData struct {
 
 type AudioTranscriptionRequest struct {
 	File           string   `json:"file"`
+	AudioData      []byte   `json:"-"`
+	Filename       string   `json:"-"`
+	ContentType    string   `json:"-"`
 	Model          string   `json:"model"`
 	Language       *string  `json:"language,omitempty"`
 	Prompt         *string  `json:"prompt,omitempty"`
@@ -641,6 +795,9 @@ type AudioTranscriptionResponse struct {
 
 type AudioTranslationRequest struct {
 	File           string   `json:"file"`
+	AudioData      []byte   `json:"-"`
+	Filename       string   `json:"-"`
+	ContentType    string   `json:"-"`
 	Model          string   `json:"model"`
 	Prompt         *string  `json:"prompt,omitempty"`
 	ResponseFormat *string  `json:"response_format,omitempty"`

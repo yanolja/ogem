@@ -1,5 +1,3 @@
-// This file is auto-generated. Do not edit manually.
-
 package vclaude
 
 import (
@@ -12,15 +10,22 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
 	"github.com/anthropics/anthropic-sdk-go/vertex"
 
 	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/utils"
 )
 
+const pingModel = "claude-haiku-5-5"
+
+var _ provider.AiEndpoint = (*Endpoint)(nil)
+
 type anthropicClient interface {
 	New(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) (*anthropic.Message, error)
+	NewStreaming(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) *ssestream.Stream[anthropic.MessageStreamEventUnion]
 }
 
 type Endpoint struct {
@@ -30,6 +35,12 @@ type Endpoint struct {
 }
 
 func NewEndpoint(projectId string, region string) (*Endpoint, error) {
+	if strings.TrimSpace(projectId) == "" {
+		return nil, fmt.Errorf("vertex project ID is required")
+	}
+	if strings.TrimSpace(region) == "" {
+		return nil, fmt.Errorf("vertex region is required")
+	}
 	client := anthropic.NewClient(vertex.WithGoogleAuth(context.Background(), region, projectId))
 	return &Endpoint{
 		client: &client.Messages,
@@ -39,6 +50,10 @@ func NewEndpoint(projectId string, region string) (*Endpoint, error) {
 
 func (ep *Endpoint) SetImageDownloader(downloader *image.Downloader) {
 	ep.imageDownloader = downloader
+}
+
+func isEphemeralCacheControl(cc *openai.CacheControl) bool {
+	return cc != nil && strings.EqualFold(cc.Type, "ephemeral")
 }
 
 func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
@@ -68,85 +83,189 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 		defer close(responseCh)
 		defer close(errorCh)
 
-		// For now, convert streaming to non-streaming by getting the full response and emitting it as chunks
-		openaiResponse, err := ep.GenerateChatCompletion(ctx, openaiRequest)
+		claudeParams, err := ep.toClaudeParams(ctx, openaiRequest)
 		if err != nil {
 			errorCh <- err
 			return
 		}
 
-		// Convert the response to streaming format
-		if len(openaiResponse.Choices) > 0 {
-			choice := openaiResponse.Choices[0]
+		stream := ep.client.NewStreaming(ctx, *claudeParams)
+		if stream == nil {
+			errorCh <- fmt.Errorf("failed to initialize vClaude stream")
+			return
+		}
+		defer func() { _ = stream.Close() }()
 
-			// Send role chunk
-			roleChunk := &openai.ChatCompletionStreamResponse{
-				Id:      openaiResponse.Id,
-				Object:  "chat.completion.chunk",
-				Created: openaiResponse.Created,
-				Model:   openaiResponse.Model,
-				Choices: []openai.ChoiceDelta{
-					{
-						Index: 0,
-						Delta: openai.MessageDelta{
-							Role: &choice.Message.Role,
-						},
-					},
-				},
+		streamID := ""
+		created := time.Now().Unix()
+		var inputTokens, outputTokens, cacheReadTokens int64
+		toolBlockToCallIdx := make(map[int64]int32)
+		var nextToolIdx int32
+
+		emit := func(chunk *openai.ChatCompletionStreamResponse) bool {
+			if streamID != "" {
+				chunk.Id = streamID
 			}
-
+			chunk.Created = created
+			finalized := openai.FinalizeStreamResponse(ep.Provider(), ep.Region(), openaiRequest.Model, chunk)
+			if streamID == "" {
+				streamID = finalized.Id
+			}
 			select {
-			case responseCh <- roleChunk:
+			case responseCh <- finalized:
+				return true
 			case <-ctx.Done():
+				return false
+			}
+		}
+
+		for stream.Next() {
+			if ctx.Err() != nil {
 				return
 			}
-
-			// Send content chunk(s)
-			if choice.Message.Content != nil && choice.Message.Content.String != nil {
-				content := *choice.Message.Content.String
-				contentChunk := &openai.ChatCompletionStreamResponse{
-					Id:      openaiResponse.Id,
-					Object:  "chat.completion.chunk",
-					Created: openaiResponse.Created,
-					Model:   openaiResponse.Model,
+			ev := stream.Current()
+			switch variant := ev.AsAny().(type) {
+			case anthropic.MessageStartEvent:
+				if variant.Message.ID != "" {
+					streamID = variant.Message.ID
+				}
+				inputTokens = variant.Message.Usage.InputTokens
+				cacheReadTokens = variant.Message.Usage.CacheReadInputTokens
+				role := "assistant"
+				if !emit(&openai.ChatCompletionStreamResponse{
 					Choices: []openai.ChoiceDelta{
 						{
 							Index: 0,
-							Delta: openai.MessageDelta{
-								Content: &content,
-							},
+							Delta: openai.MessageDelta{Role: &role},
 						},
 					},
+				}) {
+					return
 				}
 
-				select {
-				case responseCh <- contentChunk:
-				case <-ctx.Done():
+			case anthropic.ContentBlockStartEvent:
+				if variant.ContentBlock.Type == "tool_use" {
+					callIdx := nextToolIdx
+					nextToolIdx++
+					toolBlockToCallIdx[variant.Index] = callIdx
+					id := variant.ContentBlock.ID
+					fnType := "function"
+					if !emit(&openai.ChatCompletionStreamResponse{
+						Choices: []openai.ChoiceDelta{
+							{
+								Index: 0,
+								Delta: openai.MessageDelta{
+									ToolCalls: []openai.ToolCallDelta{
+										{
+											Index: &callIdx,
+											Id:    &id,
+											Type:  &fnType,
+											Function: &openai.FunctionCall{
+												Name: variant.ContentBlock.Name,
+											},
+										},
+									},
+								},
+							},
+						},
+					}) {
+						return
+					}
+				}
+
+			case anthropic.ContentBlockDeltaEvent:
+				switch delta := variant.Delta.AsAny().(type) {
+				case anthropic.TextDelta:
+					if delta.Text == "" {
+						continue
+					}
+					text := delta.Text
+					if !emit(&openai.ChatCompletionStreamResponse{
+						Choices: []openai.ChoiceDelta{
+							{
+								Index: 0,
+								Delta: openai.MessageDelta{Content: &text},
+							},
+						},
+					}) {
+						return
+					}
+
+				case anthropic.ThinkingDelta:
+					if delta.Thinking == "" {
+						continue
+					}
+					thinking := delta.Thinking
+					if !emit(&openai.ChatCompletionStreamResponse{
+						Choices: []openai.ChoiceDelta{
+							{
+								Index: 0,
+								Delta: openai.MessageDelta{ReasoningContent: &thinking},
+							},
+						},
+					}) {
+						return
+					}
+
+				case anthropic.InputJSONDelta:
+					if delta.PartialJSON == "" {
+						continue
+					}
+					callIdx, ok := toolBlockToCallIdx[variant.Index]
+					if !ok {
+						callIdx = nextToolIdx
+						nextToolIdx++
+						toolBlockToCallIdx[variant.Index] = callIdx
+					}
+					if !emit(&openai.ChatCompletionStreamResponse{
+						Choices: []openai.ChoiceDelta{
+							{
+								Index: 0,
+								Delta: openai.MessageDelta{
+									ToolCalls: []openai.ToolCallDelta{
+										{
+											Index: &callIdx,
+											Function: &openai.FunctionCall{
+												Arguments: delta.PartialJSON,
+											},
+										},
+									},
+								},
+							},
+						},
+					}) {
+						return
+					}
+				}
+
+			case anthropic.MessageDeltaEvent:
+				if variant.Usage.InputTokens > 0 {
+					inputTokens = variant.Usage.InputTokens
+				}
+				if variant.Usage.CacheReadInputTokens > 0 {
+					cacheReadTokens = variant.Usage.CacheReadInputTokens
+				}
+				outputTokens = variant.Usage.OutputTokens
+
+				finishReason := toOpenAiFinishReason(anthropic.MessageStopReason(variant.Delta.StopReason))
+				usage := buildOpenAIUsage(inputTokens, outputTokens, cacheReadTokens)
+				if !emit(&openai.ChatCompletionStreamResponse{
+					Choices: []openai.ChoiceDelta{
+						{
+							Index:        0,
+							Delta:        openai.MessageDelta{},
+							FinishReason: &finishReason,
+						},
+					},
+					Usage: &usage,
+				}) {
 					return
 				}
 			}
+		}
 
-			// Send final chunk with finish_reason
-			finalChunk := &openai.ChatCompletionStreamResponse{
-				Id:      openaiResponse.Id,
-				Object:  "chat.completion.chunk",
-				Created: openaiResponse.Created,
-				Model:   openaiResponse.Model,
-				Choices: []openai.ChoiceDelta{
-					{
-						Index:        0,
-						Delta:        openai.MessageDelta{},
-						FinishReason: &choice.FinishReason,
-					},
-				},
-				Usage: &openaiResponse.Usage,
-			}
-
-			select {
-			case responseCh <- finalChunk:
-			case <-ctx.Done():
-				return
-			}
+		if err := stream.Err(); err != nil && ctx.Err() == nil {
+			errorCh <- err
 		}
 	}()
 
@@ -154,27 +273,27 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 }
 
 func (ep *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
-	return nil, fmt.Errorf("embeddings not supported by Claude provider")
+	return nil, fmt.Errorf("embeddings not supported by vClaude provider")
 }
 
 func (ep *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.ImageGenerationRequest) (*openai.ImageGenerationResponse, error) {
-	return nil, fmt.Errorf("image generation not supported by Claude provider")
+	return nil, fmt.Errorf("image generation not supported by vClaude provider")
 }
 
 func (ep *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {
-	return nil, fmt.Errorf("audio transcription not supported by Claude provider")
+	return nil, fmt.Errorf("audio transcription not supported by vClaude provider")
 }
 
 func (ep *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTranslationRequest) (*openai.AudioTranslationResponse, error) {
-	return nil, fmt.Errorf("audio translation not supported by Claude provider")
+	return nil, fmt.Errorf("audio translation not supported by vClaude provider")
 }
 
 func (ep *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpeechRequest) (*openai.TextToSpeechResponse, error) {
-	return nil, fmt.Errorf("speech generation not supported by Claude provider")
+	return nil, fmt.Errorf("speech generation not supported by vClaude provider")
 }
 
 func (ep *Endpoint) ModerateContent(ctx context.Context, request *openai.ModerationRequest) (*openai.ModerationResponse, error) {
-	return nil, fmt.Errorf("content moderation not supported by Claude provider")
+	return nil, fmt.Errorf("content moderation not supported by vClaude provider")
 }
 
 func (ep *Endpoint) CreateFineTuningJob(ctx context.Context, request *openai.FineTuningJobRequest) (*openai.FineTuningJob, error) {
@@ -204,7 +323,7 @@ func (ep *Endpoint) Region() string {
 func (ep *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 	_, err := ep.client.New(ctx, anthropic.MessageNewParams{
-		Model:     anthropic.ModelClaude_3_Haiku_20240307,
+		Model:     anthropic.Model(pingModel),
 		MaxTokens: int64(1),
 		Messages: []anthropic.MessageParam{
 			anthropic.NewUserMessage(anthropic.NewTextBlock("Ping")),
@@ -221,13 +340,18 @@ func (ep *Endpoint) Shutdown() error {
 }
 
 func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*anthropic.MessageNewParams, error) {
+	if openaiRequest == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+
 	messages, err := ep.toClaudeMessages(ctx, openaiRequest.Messages)
 	if err != nil {
 		return nil, err
 	}
 
+	stdModel := standardizeModelName(openaiRequest.Model)
 	params := &anthropic.MessageNewParams{
-		Model:    anthropic.Model(standardizeModelName(openaiRequest.Model)),
+		Model:    anthropic.Model(stdModel),
 		Messages: messages,
 	}
 
@@ -238,22 +362,39 @@ func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.Ch
 		params.MaxTokens = int64(*openaiRequest.MaxCompletionTokens)
 	}
 	if params.MaxTokens == 0 {
-		if standardizeModelName(openaiRequest.Model) == "claude-3-5-sonnet@20240620" {
-			params.MaxTokens = 8192
-		} else {
-			params.MaxTokens = 4096
-		}
+		params.MaxTokens = defaultMaxTokensForModel(stdModel)
 	}
 	if openaiRequest.StopSequences != nil {
 		params.StopSequences = openaiRequest.StopSequences.Sequences
 	}
+
+	applyThinkingConfig(params, openaiRequest)
+
 	systemMessage, err := ep.toClaudeSystemMessage(ctx, openaiRequest)
 	if err != nil {
 		return nil, err
 	}
-	if systemMessage != nil {
+	if len(systemMessage) > 0 {
 		params.System = systemMessage
 	}
+
+	if isEphemeralCacheControl(openaiRequest.CacheControl) {
+		if len(params.System) > 0 {
+			params.System[len(params.System)-1].CacheControl = anthropic.NewCacheControlEphemeralParam()
+		}
+		if len(params.Messages) > 0 {
+			lastMsg := &params.Messages[len(params.Messages)-1]
+			if len(lastMsg.Content) > 0 {
+				lastBlock := &lastMsg.Content[len(lastMsg.Content)-1]
+				if lastBlock.OfText != nil {
+					lastBlock.OfText.CacheControl = anthropic.NewCacheControlEphemeralParam()
+				} else if lastBlock.OfImage != nil {
+					lastBlock.OfImage.CacheControl = anthropic.NewCacheControlEphemeralParam()
+				}
+			}
+		}
+	}
+
 	if openaiRequest.Temperature != nil {
 		params.Temperature = anthropic.Opt(float64(*openaiRequest.Temperature))
 	}
@@ -281,9 +422,54 @@ func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.Ch
 	return params, nil
 }
 
+func defaultMaxTokensForModel(model string) int64 {
+	if strings.Contains(model, "claude-3-") && !strings.Contains(model, "3-5") && !strings.Contains(model, "3.5") {
+		return 4096
+	}
+	return 8192
+}
+
+func applyThinkingConfig(params *anthropic.MessageNewParams, req *openai.ChatCompletionRequest) {
+	if req.Thinking != nil {
+		switch strings.ToLower(req.Thinking.Type) {
+		case "enabled":
+			budget := int64(4096)
+			if req.Thinking.BudgetTokens != nil && *req.Thinking.BudgetTokens >= 1024 {
+				budget = int64(*req.Thinking.BudgetTokens)
+			}
+			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(budget)
+			if params.MaxTokens <= budget {
+				params.MaxTokens = budget + 4096
+			}
+		case "disabled":
+			params.Thinking = anthropic.ThinkingConfigParamUnion{
+				OfDisabled: &anthropic.ThinkingConfigDisabledParam{},
+			}
+		}
+		return
+	}
+
+	if req.ReasoningEffort != nil {
+		var budget int64
+		switch strings.ToLower(strings.TrimSpace(*req.ReasoningEffort)) {
+		case "low":
+			budget = 2048
+		case "medium":
+			budget = 8192
+		case "high":
+			budget = 16384
+		default:
+			return
+		}
+		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(budget)
+		if params.MaxTokens <= budget {
+			params.MaxTokens = budget + 4096
+		}
+	}
+}
+
 func (ep *Endpoint) toClaudeMessages(ctx context.Context, openaiMessages []openai.Message) ([]anthropic.MessageParam, error) {
-	messageCount := len(openaiMessages)
-	if messageCount == 0 {
+	if len(openaiMessages) == 0 {
 		return nil, fmt.Errorf("at least one message is required")
 	}
 
@@ -303,6 +489,9 @@ func (ep *Endpoint) toClaudeMessages(ctx context.Context, openaiMessages []opena
 		}
 		claudeMessages = append(claudeMessages, *claudeMessage)
 	}
+	if len(claudeMessages) == 0 {
+		return nil, fmt.Errorf("at least one non-system message is required")
+	}
 	return claudeMessages, nil
 }
 
@@ -312,39 +501,38 @@ func (ep *Endpoint) toClaudeMessage(ctx context.Context, openaiMessage openai.Me
 		return nil, err
 	}
 
-	switch openaiMessage.Role {
-	case "tool":
-		fallthrough
-	case "function":
-		fallthrough
-	case "user":
+	switch strings.ToLower(openaiMessage.Role) {
+	case "tool", "function", "user":
 		return utils.ToPtr(anthropic.NewUserMessage(blocks...)), nil
 	case "assistant":
 		return utils.ToPtr(anthropic.NewAssistantMessage(blocks...)), nil
+	default:
+		return nil, fmt.Errorf("unsupported message role: %s", openaiMessage.Role)
 	}
-
-	return nil, fmt.Errorf("unsupported message role: %s", openaiMessage.Role)
 }
 
 func (ep *Endpoint) toClaudeSystemMessage(ctx context.Context, openAiRequest *openai.ChatCompletionRequest) ([]anthropic.TextBlockParam, error) {
+	var textBlocks []anthropic.TextBlockParam
 	for _, message := range openAiRequest.Messages {
-		if message.Role == "system" {
-			blocks, err := ep.toClaudeMessageBlocks(ctx, message, nil)
-			if err != nil {
-				return nil, err
+		if message.Role != "system" {
+			continue
+		}
+		blocks, err := ep.toClaudeMessageBlocks(ctx, message, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, block := range blocks {
+			if block.OfText != nil {
+				textBlocks = append(textBlocks, *block.OfText)
+			} else {
+				return nil, fmt.Errorf("system message must contain only text blocks with Claude models")
 			}
-			textBlocks := make([]anthropic.TextBlockParam, 0, len(blocks))
-			for _, block := range blocks {
-				if block.GetType() != nil && *block.GetType() == "text" {
-					textBlocks = append(textBlocks, *block.OfText)
-				} else {
-					return nil, fmt.Errorf("system message must contain only text blocks with Claude models")
-				}
-			}
-			return textBlocks, nil
 		}
 	}
-	return nil, nil
+	if len(textBlocks) == 0 {
+		return nil, nil
+	}
+	return textBlocks, nil
 }
 
 func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Message, toolMap map[string]string) ([]anthropic.ContentBlockParamUnion, error) {
@@ -382,21 +570,31 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 		}
 		blocks := make([]anthropic.ContentBlockParamUnion, 0, len(message.Content.Parts))
 		for _, part := range message.Content.Parts {
-			if part.Content.TextContent != nil {
-				blocks = append(blocks, anthropic.NewTextBlock(part.Content.TextContent.Text))
-			} else if part.Content.ImageContent != nil {
-				// Download and process image
-				imageData, err := ep.imageDownloader.ProcessImageURL(ctx, part.Content.ImageContent.Url)
+			if part.HasText() {
+				tb := anthropic.NewTextBlock(part.GetText())
+				if isEphemeralCacheControl(part.CacheControl) && tb.OfText != nil {
+					tb.OfText.CacheControl = anthropic.NewCacheControlEphemeralParam()
+				}
+				blocks = append(blocks, tb)
+			} else if imgURL := part.GetImageURL(); imgURL != nil {
+				if ep.imageDownloader == nil {
+					return nil, fmt.Errorf("image downloader is not configured")
+				}
+				imageData, err := ep.imageDownloader.ProcessImageURL(ctx, imgURL.URL)
 				if err != nil {
 					return nil, fmt.Errorf("failed to process image: %w", err)
 				}
-
-				// Convert to Claude image format
+				if !image.IsImageMimeType(imageData.MimeType) {
+					return nil, fmt.Errorf("invalid image format: %s", imageData.MimeType)
+				}
 				base64Data := base64.StdEncoding.EncodeToString(imageData.Data)
 				imageBlock := anthropic.NewImageBlockBase64(imageData.MimeType, base64Data)
+				if isEphemeralCacheControl(part.CacheControl) && imageBlock.OfImage != nil {
+					imageBlock.OfImage.CacheControl = anthropic.NewCacheControlEphemeralParam()
+				}
 				blocks = append(blocks, imageBlock)
 			} else {
-				blocks = append(blocks, anthropic.NewTextBlock("unsupported content type"))
+				return nil, fmt.Errorf("unsupported content part type: %s", part.Type)
 			}
 		}
 		return blocks, nil
@@ -430,6 +628,9 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 		for index, toolCall := range message.ToolCalls {
 			if toolCall.Type != "function" {
 				return nil, fmt.Errorf("unsupported tool call type: %s", toolCall.Type)
+			}
+			if toolCall.Function == nil {
+				return nil, fmt.Errorf("tool call %s missing function definition", toolCall.Id)
 			}
 			arguments, err := utils.JsonToMap(toolCall.Function.Arguments)
 			if err != nil {
@@ -488,10 +689,12 @@ func toClaudeToolChoice(toolChoice *openai.ToolChoice) (anthropic.ToolChoiceUnio
 				OfAny: &anthropic.ToolChoiceAnyParam{},
 			}, nil
 		case openai.ToolChoiceNone:
-			return anthropic.ToolChoiceUnionParam{}, fmt.Errorf("claude does not support 'none' tool choice")
+			return anthropic.ToolChoiceUnionParam{
+				OfNone: &anthropic.ToolChoiceNoneParam{},
+			}, nil
 		}
 	}
-	if toolChoice.Struct == nil {
+	if toolChoice.Struct == nil || toolChoice.Struct.Function == nil {
 		return anthropic.ToolChoiceUnionParam{}, fmt.Errorf("tool field must be set to either 'auto', 'required', 'none', or an object with a function name")
 	}
 	if toolChoice.Struct.Type != "function" {
@@ -504,25 +707,43 @@ func toClaudeToolChoice(toolChoice *openai.ToolChoice) (anthropic.ToolChoiceUnio
 	}, nil
 }
 
+func buildOpenAIUsage(inputTokens, outputTokens, cacheReadTokens int64) openai.Usage {
+	usage := openai.Usage{
+		PromptTokens:     clampInt64ToInt32(inputTokens),
+		CompletionTokens: clampInt64ToInt32(outputTokens),
+		TotalTokens:      clampInt64ToInt32(inputTokens + outputTokens),
+	}
+	if cacheReadTokens > 0 {
+		usage.PromptTokensDetails = &openai.PromptTokensDetails{
+			CachedTokens: clampInt64ToInt32(cacheReadTokens),
+		}
+	}
+	return usage
+}
+
 func toOpenAiResponse(claudeResponse *anthropic.Message) (*openai.ChatCompletionResponse, error) {
-	choices := make([]openai.Choice, 1)
+	if claudeResponse == nil {
+		return nil, fmt.Errorf("nil Claude response")
+	}
 	message, err := toOpenAiMessage(claudeResponse)
 	if err != nil {
 		return nil, err
 	}
-	choices[0] = openai.Choice{
-		Index:        0,
-		Message:      *message,
-		FinishReason: toOpenAiFinishReason(anthropic.MessageStopReason(claudeResponse.StopReason)),
+	choices := []openai.Choice{
+		{
+			Index:        0,
+			Message:      *message,
+			FinishReason: toOpenAiFinishReason(anthropic.MessageStopReason(claudeResponse.StopReason)),
+		},
 	}
 
 	return &openai.ChatCompletionResponse{
 		Choices: choices,
-		Usage: openai.Usage{
-			PromptTokens:     clampInt64ToInt32(claudeResponse.Usage.InputTokens),
-			CompletionTokens: clampInt64ToInt32(claudeResponse.Usage.OutputTokens),
-			TotalTokens:      clampInt64ToInt32(claudeResponse.Usage.InputTokens + claudeResponse.Usage.OutputTokens),
-		},
+		Usage: buildOpenAIUsage(
+			claudeResponse.Usage.InputTokens,
+			claudeResponse.Usage.OutputTokens,
+			claudeResponse.Usage.CacheReadInputTokens,
+		),
 	}, nil
 }
 
@@ -541,13 +762,16 @@ func toOpenAiMessage(claudeMessage *anthropic.Message) (*openai.Message, error) 
 		Role: "assistant",
 	}
 
-	content := strings.Builder{}
+	var content strings.Builder
+	var thinking strings.Builder
 	toolCalls := make([]openai.ToolCall, 0)
 
 	for _, block := range claudeMessage.Content {
 		switch block.Type {
 		case "text":
 			content.WriteString(block.Text)
+		case "thinking":
+			thinking.WriteString(block.Thinking)
 		case "tool_use":
 			toolCalls = append(toolCalls, openai.ToolCall{
 				Id:   block.ID,
@@ -564,7 +788,10 @@ func toOpenAiMessage(claudeMessage *anthropic.Message) (*openai.Message, error) 
 		contentStr := content.String()
 		message.Content = &openai.MessageContent{String: &contentStr}
 	}
-
+	if thinking.Len() > 0 {
+		thinkingStr := thinking.String()
+		message.ReasoningContent = &thinkingStr
+	}
 	if len(toolCalls) > 0 {
 		message.ToolCalls = toolCalls
 	}
@@ -576,15 +803,13 @@ func toOpenAiFinishReason(claudeStopReason anthropic.MessageStopReason) string {
 	switch claudeStopReason {
 	case anthropic.MessageStopReasonMaxTokens:
 		return "length"
-	case anthropic.MessageStopReasonEndTurn:
-		fallthrough
-	case anthropic.MessageStopReasonStopSequence:
-		fallthrough
 	case anthropic.MessageStopReasonToolUse:
+		return "tool_calls"
+	case anthropic.MessageStopReasonEndTurn, anthropic.MessageStopReasonStopSequence:
+		return "stop"
+	default:
 		return "stop"
 	}
-	// Never happens because Claude only returns "length" or "stop".
-	return "content_filter"
 }
 
 func standardizeModelName(model string) string {

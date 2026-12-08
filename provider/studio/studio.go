@@ -3,6 +3,7 @@ package studio
 import (
 	"context"
 	"fmt"
+	"iter"
 	"strings"
 	"time"
 
@@ -16,41 +17,68 @@ import (
 )
 
 // A unique identifier for the Gemini Studio provider
-const REGION = "studio"
+const (
+	REGION    = "studio"
+	pingModel = "gemini-3.8-flash"
+)
+
+var _ provider.AiEndpoint = (*Endpoint)(nil)
+
+type geminiModels interface {
+	GenerateContent(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
+	GenerateContentStream(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error]
+}
 
 type Endpoint struct {
 	client          *genai.Client
+	models          geminiModels
 	imageDownloader *image.Downloader
 }
 
 func NewEndpoint(apiKey string) (*Endpoint, error) {
 	ctx := context.Background()
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey:  apiKey,
-		Backend: genai.BackendGeminiAPI,
+		APIKey:     apiKey,
+		Backend:    genai.BackendGeminiAPI,
+		HTTPClient: provider.NewHTTPClient(),
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Endpoint{client: client}, nil
+	return &Endpoint{
+		client: client,
+		models: client.Models,
+	}, nil
 }
 
 func (ep *Endpoint) SetImageDownloader(downloader *image.Downloader) {
 	ep.imageDownloader = downloader
 }
 
-func (ep *Endpoint) processImageContent(ctx context.Context, imageContent *openai.ImageContent) (*genai.Part, error) {
+func (ep *Endpoint) getModels() (geminiModels, error) {
+	if ep.models != nil {
+		return ep.models, nil
+	}
+	if ep.client != nil && ep.client.Models != nil {
+		return ep.client.Models, nil
+	}
+	return nil, fmt.Errorf("studio client is not initialized")
+}
+
+func (ep *Endpoint) processImageURL(ctx context.Context, imageURL *openai.ImageURL) (*genai.Part, error) {
 	if ep.imageDownloader == nil {
-		return &genai.Part{Text: "image content is not supported yet"}, nil
+		return nil, fmt.Errorf("image downloader is not configured")
+	}
+	if imageURL == nil || strings.TrimSpace(imageURL.URL) == "" {
+		return nil, fmt.Errorf("image url is required")
 	}
 
-	imageData, err := ep.imageDownloader.ProcessImageURL(ctx, imageContent.Url)
+	imageData, err := ep.imageDownloader.ProcessImageURL(ctx, imageURL.URL)
 	if err != nil {
-		return &genai.Part{Text: fmt.Sprintf("failed to process image: %v", err)}, nil
+		return nil, fmt.Errorf("failed to process image: %w", err)
 	}
-
 	if !image.IsImageMimeType(imageData.MimeType) {
-		return &genai.Part{Text: "invalid image format"}, nil
+		return nil, fmt.Errorf("invalid image format: %s", imageData.MimeType)
 	}
 
 	return &genai.Part{
@@ -70,12 +98,14 @@ func (ep *Endpoint) toGeminiMessages(ctx context.Context, openAiMessages []opena
 	toolMap := make(map[string]string)
 	geminiMessages := make([]*genai.Content, 0, messageCount)
 	for _, message := range openAiMessages {
-		if message.Role == "system" {
+		if strings.EqualFold(message.Role, "system") {
 			continue
 		}
 
 		for _, toolCall := range message.ToolCalls {
-			toolMap[toolCall.Id] = toolCall.Function.Name
+			if toolCall.Function != nil {
+				toolMap[toolCall.Id] = toolCall.Function.Name
+			}
 		}
 		parts, err := ep.toGeminiParts(ctx, message, toolMap)
 		if err != nil {
@@ -86,13 +116,22 @@ func (ep *Endpoint) toGeminiMessages(ctx context.Context, openAiMessages []opena
 			Parts: parts,
 		})
 	}
+	if len(geminiMessages) == 0 {
+		return nil, nil, fmt.Errorf("at least one non-system message is required")
+	}
 	lastIndex := len(geminiMessages) - 1
-	geminiMessages, last := geminiMessages[:lastIndex], geminiMessages[lastIndex]
-	return geminiMessages, last, nil
+	history, last := geminiMessages[:lastIndex], geminiMessages[lastIndex]
+	return history, last, nil
 }
 
 func (ep *Endpoint) toGeminiParts(ctx context.Context, message openai.Message, toolMap map[string]string) ([]*genai.Part, error) {
 	if message.Role == "tool" {
+		if message.Content == nil || message.Content.String == nil {
+			return nil, fmt.Errorf("tool message must contain string content")
+		}
+		if message.ToolCallId == nil {
+			return nil, fmt.Errorf("tool message must contain tool_call_id")
+		}
 		response, err := utils.JsonToMap(*message.Content.String)
 		if err != nil {
 			return nil, fmt.Errorf("tool response must be a valid JSON object: %w", err)
@@ -111,6 +150,12 @@ func (ep *Endpoint) toGeminiParts(ctx context.Context, message openai.Message, t
 		}, nil
 	}
 	if message.Role == "function" {
+		if message.Content == nil || message.Content.String == nil {
+			return nil, fmt.Errorf("function message must contain string content")
+		}
+		if message.Name == nil {
+			return nil, fmt.Errorf("function message must contain name")
+		}
 		response, err := utils.JsonToMap(*message.Content.String)
 		if err != nil {
 			return nil, fmt.Errorf("function response must be a valid JSON object: %w", err)
@@ -124,85 +169,106 @@ func (ep *Endpoint) toGeminiParts(ctx context.Context, message openai.Message, t
 			},
 		}, nil
 	}
+
+	var parts []*genai.Part
 	if message.Content != nil {
 		if message.Content.String != nil {
-			return []*genai.Part{{Text: *message.Content.String}}, nil
-		}
-		parts := make([]*genai.Part, len(message.Content.Parts))
-		for i, part := range message.Content.Parts {
-			if part.Content.TextContent != nil {
-				parts[i] = &genai.Part{Text: part.Content.TextContent.Text}
-			} else if part.Content.ImageContent != nil {
-				imagePart, err := ep.processImageContent(ctx, part.Content.ImageContent)
-				if err != nil {
-					return nil, fmt.Errorf("failed to process image content: %w", err)
+			parts = append(parts, &genai.Part{Text: *message.Content.String})
+		} else if len(message.Content.Parts) > 0 {
+			for _, part := range message.Content.Parts {
+				if part.HasText() {
+					parts = append(parts, &genai.Part{Text: part.GetText()})
+				} else if imgURL := part.GetImageURL(); imgURL != nil {
+					imagePart, err := ep.processImageURL(ctx, imgURL)
+					if err != nil {
+						return nil, fmt.Errorf("failed to process image content: %w", err)
+					}
+					parts = append(parts, imagePart)
+				} else {
+					return nil, fmt.Errorf("unsupported content part type: %s", part.Type)
 				}
-				parts[i] = imagePart
-			} else {
-				parts[i] = &genai.Part{Text: "unsupported content type"}
 			}
 		}
-		return parts, nil
 	}
-	if message.Refusal != nil {
-		return []*genai.Part{{Text: *message.Refusal}}, nil
-	}
+
 	if message.FunctionCall != nil {
 		arguments, err := utils.JsonToMap(message.FunctionCall.Arguments)
 		if err != nil {
 			return nil, err
 		}
-		return []*genai.Part{{
+		parts = append(parts, &genai.Part{
 			FunctionCall: &genai.FunctionCall{
 				Name: message.FunctionCall.Name,
 				Args: arguments,
 			},
-		}}, nil
+		})
 	}
+
 	if len(message.ToolCalls) > 0 {
-		toolCalls := make([]*genai.Part, len(message.ToolCalls))
-		for index, toolCall := range message.ToolCalls {
+		for _, toolCall := range message.ToolCalls {
 			if toolCall.Type != "function" {
 				return nil, fmt.Errorf("unsupported tool call type: %s", toolCall.Type)
+			}
+			if toolCall.Function == nil {
+				return nil, fmt.Errorf("tool call %s missing function definition", toolCall.Id)
 			}
 			arguments, err := utils.JsonToMap(toolCall.Function.Arguments)
 			if err != nil {
 				return nil, err
 			}
-			toolCalls[index] = &genai.Part{
+			parts = append(parts, &genai.Part{
 				FunctionCall: &genai.FunctionCall{
 					Name: toolCall.Function.Name,
 					Args: arguments,
 				},
-			}
+			})
 		}
-		return toolCalls, nil
 	}
-	return nil, fmt.Errorf("message must have content, refusal, function_call, or tool_calls")
+
+	if len(parts) == 0 && message.Refusal != nil {
+		parts = append(parts, &genai.Part{Text: *message.Refusal})
+	}
+
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("message must have content, refusal, function_call, or tool_calls")
+	}
+	return parts, nil
+}
+
+func (ep *Endpoint) buildContents(ctx context.Context, messages []openai.Message) ([]*genai.Content, error) {
+	history, messageToSend, err := ep.toGeminiMessages(ctx, messages)
+	if err != nil {
+		return nil, err
+	}
+	if messageToSend == nil {
+		return nil, fmt.Errorf("at least one non-system message is required")
+	}
+	contents := make([]*genai.Content, 0, len(history)+1)
+	contents = append(contents, history...)
+	contents = append(contents, messageToSend)
+	return contents, nil
 }
 
 func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+	if openaiRequest == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	models, err := ep.getModels()
+	if err != nil {
+		return nil, err
+	}
+
 	config, err := toGeminiConfig(openaiRequest)
 	if err != nil {
 		return nil, err
 	}
 
-	history, messageToSend, err := ep.toGeminiMessages(ctx, openaiRequest.Messages)
+	contents, err := ep.buildContents(ctx, openaiRequest.Messages)
 	if err != nil {
 		return nil, err
 	}
 
-	chat, err := ep.client.Chats.Create(ctx, openaiRequest.Model, config, history)
-	if err != nil {
-		return nil, err
-	}
-
-	parts := make([]genai.Part, len(messageToSend.Parts))
-	for i, part := range messageToSend.Parts {
-		parts[i] = *part
-	}
-
-	geminiResponse, err := chat.SendMessage(ctx, parts...)
+	geminiResponse, err := models.GenerateContent(ctx, openaiRequest.Model, contents, config)
 	if err != nil {
 		return nil, err
 	}
@@ -223,84 +289,173 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 		defer close(responseCh)
 		defer close(errorCh)
 
-		// For now, convert streaming to non-streaming by getting the full response and emitting it as chunks
-		openaiResponse, err := ep.GenerateChatCompletion(ctx, openaiRequest)
+		if openaiRequest == nil {
+			errorCh <- fmt.Errorf("request is required")
+			return
+		}
+		models, err := ep.getModels()
 		if err != nil {
 			errorCh <- err
 			return
 		}
 
-		// Convert the response to streaming format
-		if len(openaiResponse.Choices) > 0 {
-			choice := openaiResponse.Choices[0]
+		config, err := toGeminiConfig(openaiRequest)
+		if err != nil {
+			errorCh <- err
+			return
+		}
 
-			// Send role chunk
-			roleChunk := &openai.ChatCompletionStreamResponse{
-				Id:      openaiResponse.Id,
-				Object:  "chat.completion.chunk",
-				Created: openaiResponse.Created,
-				Model:   openaiResponse.Model,
-				Choices: []openai.ChoiceDelta{
-					{
-						Index: 0,
-						Delta: openai.MessageDelta{
-							Role: &choice.Message.Role,
-						},
-					},
-				},
+		contents, err := ep.buildContents(ctx, openaiRequest.Messages)
+		if err != nil {
+			errorCh <- err
+			return
+		}
+
+		streamID := ""
+		created := time.Now().Unix()
+		sentRole := false
+		var nextToolIdx int32
+
+		emit := func(chunk *openai.ChatCompletionStreamResponse) bool {
+			if streamID != "" {
+				chunk.Id = streamID
 			}
-
+			chunk.Created = created
+			finalized := openai.FinalizeStreamResponse(ep.Provider(), ep.Region(), openaiRequest.Model, chunk)
+			if streamID == "" {
+				streamID = finalized.Id
+			}
 			select {
-			case responseCh <- roleChunk:
+			case responseCh <- finalized:
+				return true
 			case <-ctx.Done():
+				return false
+			}
+		}
+
+		for resp, err := range models.GenerateContentStream(ctx, openaiRequest.Model, contents, config) {
+			if err != nil {
+				if ctx.Err() == nil {
+					errorCh <- err
+				}
 				return
 			}
+			if ctx.Err() != nil {
+				return
+			}
+			if resp == nil {
+				continue
+			}
 
-			// Send content chunk(s)
-			if choice.Message.Content != nil && choice.Message.Content.String != nil {
-				content := *choice.Message.Content.String
-				contentChunk := &openai.ChatCompletionStreamResponse{
-					Id:      openaiResponse.Id,
-					Object:  "chat.completion.chunk",
-					Created: openaiResponse.Created,
-					Model:   openaiResponse.Model,
+			var usage *openai.Usage
+			if resp.UsageMetadata != nil {
+				u := toOpenAiUsage(resp.UsageMetadata)
+				usage = &u
+			}
+
+			if !sentRole {
+				role := "assistant"
+				sentRole = true
+				if !emit(&openai.ChatCompletionStreamResponse{
 					Choices: []openai.ChoiceDelta{
 						{
 							Index: 0,
-							Delta: openai.MessageDelta{
-								Content: &content,
-							},
+							Delta: openai.MessageDelta{Role: &role},
 						},
 					},
-				}
-
-				select {
-				case responseCh <- contentChunk:
-				case <-ctx.Done():
+				}) {
 					return
 				}
 			}
 
-			// Send final chunk with finish_reason
-			finalChunk := &openai.ChatCompletionStreamResponse{
-				Id:      openaiResponse.Id,
-				Object:  "chat.completion.chunk",
-				Created: openaiResponse.Created,
-				Model:   openaiResponse.Model,
-				Choices: []openai.ChoiceDelta{
-					{
-						Index:        0,
-						Delta:        openai.MessageDelta{},
-						FinishReason: &choice.FinishReason,
-					},
-				},
-				Usage: &openaiResponse.Usage,
+			emittedChoice := false
+			for _, candidate := range resp.Candidates {
+				if candidate == nil {
+					continue
+				}
+				var finishReason *string
+				if candidate.FinishReason != "" && candidate.FinishReason != genai.FinishReasonUnspecified {
+					fr := toOpenAiFinishReason(candidate.FinishReason)
+					finishReason = &fr
+				}
+
+				if candidate.Content != nil {
+					for partIdx, part := range candidate.Content.Parts {
+						if part == nil {
+							continue
+						}
+						delta := openai.MessageDelta{}
+						switch {
+						case part.Thought && part.Text != "":
+							thinking := part.Text
+							delta.ReasoningContent = &thinking
+						case part.Text != "":
+							text := part.Text
+							delta.Content = &text
+						case part.FunctionCall != nil:
+							argsJSON, err := utils.MapToJson(part.FunctionCall.Args)
+							if err != nil {
+								errorCh <- err
+								return
+							}
+							toolIdx := nextToolIdx
+							nextToolIdx++
+							id := fmt.Sprintf("tool-%s-%d-%d", part.FunctionCall.Name, candidate.Index, partIdx)
+							fnType := "function"
+							delta.ToolCalls = []openai.ToolCallDelta{
+								{
+									Index: &toolIdx,
+									Id:    &id,
+									Type:  &fnType,
+									Function: &openai.FunctionCall{
+										Name:      part.FunctionCall.Name,
+										Arguments: argsJSON,
+									},
+								},
+							}
+						default:
+							continue
+						}
+
+						emittedChoice = true
+						if !emit(&openai.ChatCompletionStreamResponse{
+							Choices: []openai.ChoiceDelta{
+								{
+									Index: candidate.Index,
+									Delta: delta,
+								},
+							},
+						}) {
+							return
+						}
+					}
+				}
+
+				if finishReason != nil {
+					emittedChoice = true
+					if !emit(&openai.ChatCompletionStreamResponse{
+						Choices: []openai.ChoiceDelta{
+							{
+								Index:        candidate.Index,
+								Delta:        openai.MessageDelta{},
+								FinishReason: finishReason,
+							},
+						},
+						Usage: usage,
+					}) {
+						return
+					}
+					usage = nil
+				}
 			}
 
-			select {
-			case responseCh <- finalChunk:
-			case <-ctx.Done():
-				return
+			if usage != nil && !emittedChoice {
+				if !emit(&openai.ChatCompletionStreamResponse{
+					Choices: []openai.ChoiceDelta{},
+					Usage:   usage,
+				}) {
+					return
+				}
 			}
 		}
 	}()
@@ -357,6 +512,10 @@ func (ep *Endpoint) Region() string {
 }
 
 func (ep *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
+	models, err := ep.getModels()
+	if err != nil {
+		return 0, err
+	}
 	config := &genai.GenerateContentConfig{MaxOutputTokens: 1}
 	content := []*genai.Content{
 		{
@@ -366,7 +525,7 @@ func (ep *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	}
 
 	start := time.Now()
-	if _, err := ep.client.Chats.Create(ctx, "gemini-2.5-flash", config, content); err != nil {
+	if _, err := models.GenerateContent(ctx, pingModel, content, config); err != nil {
 		return 0, err
 	}
 	return time.Since(start), nil
@@ -398,6 +557,8 @@ func toGeminiConfig(openaiRequest *openai.ChatCompletionRequest) (*genai.Generat
 		config.StopSequences = openaiRequest.StopSequences.Sequences
 	}
 
+	applyGeminiThinkingConfig(config, openaiRequest)
+
 	config.SafetySettings = []*genai.SafetySetting{
 		{Category: genai.HarmCategoryHarassment, Threshold: genai.HarmBlockThresholdBlockNone},
 		{Category: genai.HarmCategoryHateSpeech, Threshold: genai.HarmBlockThresholdBlockNone},
@@ -414,6 +575,42 @@ func toGeminiConfig(openaiRequest *openai.ChatCompletionRequest) (*genai.Generat
 	}
 
 	return config, nil
+}
+
+func applyGeminiThinkingConfig(config *genai.GenerateContentConfig, req *openai.ChatCompletionRequest) {
+	if req.Thinking != nil {
+		switch strings.ToLower(req.Thinking.Type) {
+		case "enabled":
+			config.ThinkingConfig = &genai.ThinkingConfig{
+				IncludeThoughts: true,
+				ThinkingBudget:  req.Thinking.BudgetTokens,
+			}
+		case "disabled":
+			zero := int32(0)
+			config.ThinkingConfig = &genai.ThinkingConfig{
+				IncludeThoughts: false,
+				ThinkingBudget:  &zero,
+			}
+		}
+		return
+	}
+	if req.ReasoningEffort != nil {
+		var budget int32
+		switch strings.ToLower(strings.TrimSpace(*req.ReasoningEffort)) {
+		case "low":
+			budget = 1024
+		case "medium":
+			budget = 8192
+		case "high":
+			budget = 24576
+		default:
+			return
+		}
+		config.ThinkingConfig = &genai.ThinkingConfig{
+			IncludeThoughts: true,
+			ThinkingBudget:  &budget,
+		}
+	}
 }
 
 func setToolsAndFunctions(config *genai.GenerateContentConfig, openaiRequest *openai.ChatCompletionRequest) error {
@@ -464,14 +661,28 @@ func setResponseFormat(config *genai.GenerateContentConfig, openaiRequest *opena
 }
 
 func toGeminiSystemInstruction(openAiRequest *openai.ChatCompletionRequest) *genai.Content {
+	var parts []*genai.Part
 	for _, message := range openAiRequest.Messages {
-		if provider.ToGeminiRole(message.Role) == "system" {
-			return &genai.Content{
-				Parts: []*genai.Part{{Text: *message.Content.String}},
+		if provider.ToGeminiRole(message.Role) != "system" {
+			continue
+		}
+		if message.Content == nil {
+			continue
+		}
+		if message.Content.String != nil {
+			parts = append(parts, &genai.Part{Text: *message.Content.String})
+			continue
+		}
+		for _, part := range message.Content.Parts {
+			if part.HasText() {
+				parts = append(parts, &genai.Part{Text: part.GetText()})
 			}
 		}
 	}
-	return nil
+	if len(parts) == 0 {
+		return nil
+	}
+	return &genai.Content{Parts: parts}
 }
 
 func toGeminiTools(tools []openai.Tool) ([]*genai.Tool, error) {
@@ -525,7 +736,7 @@ func toGeminiToolConfig(toolChoice *openai.ToolChoice) (*genai.ToolConfig, error
 			}, nil
 		}
 	}
-	if toolChoice.Struct == nil {
+	if toolChoice.Struct == nil || toolChoice.Struct.Function == nil {
 		return nil, fmt.Errorf("tool field must be set to either 'auto', 'required', 'none', or an object with a function name")
 	}
 	if toolChoice.Struct.Type != "function" {
@@ -607,44 +818,78 @@ func toGeminiSchema(schema *orderedmap.Map) (*genai.Schema, error) {
 }
 
 func toGeminiSchemaObject(schema *orderedmap.Map, definitions map[string]*orderedmap.Map) (*genai.Schema, error) {
+	if schema == nil {
+		return nil, nil
+	}
 	geminiSchema := &genai.Schema{}
 	for _, entry := range schema.Entries() {
 		switch strings.ToLower(entry.Key) {
 		case "$ref":
-			refSchema, err := resolveRef(entry.Value.(string), definitions)
+			refStr, ok := entry.Value.(string)
+			if !ok {
+				return nil, fmt.Errorf("invalid $ref value")
+			}
+			refSchema, err := resolveRef(refStr, definitions)
 			if err != nil {
 				return nil, err
 			}
 			return toGeminiSchemaObject(refSchema, definitions)
 		case "type":
-			geminiType, err := toGeminiType(entry.Value.(string))
+			typeStr, ok := entry.Value.(string)
+			if !ok {
+				return nil, fmt.Errorf("invalid schema type value")
+			}
+			geminiType, err := toGeminiType(typeStr)
 			if err != nil {
 				return nil, err
 			}
 			geminiSchema.Type = geminiType
 		case "format":
-			geminiSchema.Format = entry.Value.(string)
+			if s, ok := entry.Value.(string); ok {
+				geminiSchema.Format = s
+			}
 		case "description":
-			geminiSchema.Description = entry.Value.(string)
+			if s, ok := entry.Value.(string); ok {
+				geminiSchema.Description = s
+			}
 		case "nullable":
-			geminiSchema.Nullable = utils.ToPtr(entry.Value.(bool))
+			if b, ok := entry.Value.(bool); ok {
+				geminiSchema.Nullable = utils.ToPtr(b)
+			}
 		case "enum":
-			openaiEnum := entry.Value.([]any)
+			openaiEnum, ok := entry.Value.([]any)
+			if !ok {
+				return nil, fmt.Errorf("invalid enum schema")
+			}
 			geminiSchema.Enum = make([]string, len(openaiEnum))
 			for i, enumValue := range openaiEnum {
-				geminiSchema.Enum[i] = enumValue.(string)
+				s, ok := enumValue.(string)
+				if !ok {
+					return nil, fmt.Errorf("invalid enum element")
+				}
+				geminiSchema.Enum[i] = s
 			}
 		case "items":
-			arraySchema, err := toGeminiSchemaObject(entry.Value.(*orderedmap.Map), definitions)
+			itemsMap, ok := entry.Value.(*orderedmap.Map)
+			if !ok {
+				return nil, fmt.Errorf("invalid items schema")
+			}
+			arraySchema, err := toGeminiSchemaObject(itemsMap, definitions)
 			if err != nil {
 				return nil, err
 			}
 			geminiSchema.Items = arraySchema
 		case "properties":
+			orderedProperties, ok := entry.Value.(*orderedmap.Map)
+			if !ok {
+				return nil, fmt.Errorf("invalid properties schema")
+			}
 			properties := make(map[string]*genai.Schema)
-			orderedProperties := entry.Value.(*orderedmap.Map)
 			for _, propEntry := range orderedProperties.Entries() {
-				propValue := propEntry.Value.(*orderedmap.Map)
+				propValue, ok := propEntry.Value.(*orderedmap.Map)
+				if !ok {
+					return nil, fmt.Errorf("invalid property schema for %s", propEntry.Key)
+				}
 				propSchema, err := toGeminiSchemaObject(propValue, definitions)
 				if err != nil {
 					return nil, err
@@ -653,13 +898,19 @@ func toGeminiSchemaObject(schema *orderedmap.Map, definitions map[string]*ordere
 			}
 			geminiSchema.Properties = properties
 		case "required":
-			openaiRequired := entry.Value.([]any)
+			openaiRequired, ok := entry.Value.([]any)
+			if !ok {
+				return nil, fmt.Errorf("invalid required schema")
+			}
 			geminiSchema.Required = make([]string, len(openaiRequired))
 			for i, requiredValue := range openaiRequired {
-				geminiSchema.Required[i] = requiredValue.(string)
+				s, ok := requiredValue.(string)
+				if !ok {
+					return nil, fmt.Errorf("invalid required element")
+				}
+				geminiSchema.Required[i] = s
 			}
 		default:
-			// Ignores unknown keys since Gemini doesn't support them.
 			continue
 		}
 	}
@@ -715,29 +966,54 @@ func toGeminiType(openAiType string) (genai.Type, error) {
 	return genai.TypeUnspecified, fmt.Errorf("unsupported type: %s", openAiType)
 }
 
+func toOpenAiUsage(meta *genai.GenerateContentResponseUsageMetadata) openai.Usage {
+	if meta == nil {
+		return openai.Usage{}
+	}
+	usage := openai.Usage{
+		PromptTokens:     meta.PromptTokenCount,
+		CompletionTokens: meta.CandidatesTokenCount,
+		TotalTokens:      meta.TotalTokenCount,
+	}
+	if meta.CachedContentTokenCount > 0 {
+		usage.PromptTokensDetails = &openai.PromptTokensDetails{
+			CachedTokens: meta.CachedContentTokenCount,
+		}
+	}
+	if meta.ThoughtsTokenCount > 0 {
+		usage.CompletionTokensDetails = &openai.CompletionTokensDetails{
+			ReasoningTokens: meta.ThoughtsTokenCount,
+		}
+	}
+	return usage
+}
+
 func toOpenAiResponse(geminiResponse *genai.GenerateContentResponse) (*openai.ChatCompletionResponse, error) {
+	if geminiResponse == nil {
+		return nil, fmt.Errorf("nil Gemini response")
+	}
 	choices := make([]openai.Choice, len(geminiResponse.Candidates))
 	for i, candidate := range geminiResponse.Candidates {
-		if candidate.Content == nil {
-			return nil, fmt.Errorf("candidate %d does not have content: %+v", i, candidate)
+		if candidate == nil || candidate.Content == nil {
+			return nil, fmt.Errorf("candidate %d does not have content", i)
 		}
 		message, err := toOpenAiMessage(candidate.Content, candidate.Index)
 		if err != nil {
 			return nil, err
 		}
+		finishReason := toOpenAiFinishReason(candidate.FinishReason)
+		if len(message.ToolCalls) > 0 && finishReason == "stop" {
+			finishReason = "tool_calls"
+		}
 		choices[i] = openai.Choice{
 			Index:        candidate.Index,
 			Message:      *message,
-			FinishReason: toOpenAiFinishReason(candidate.FinishReason),
+			FinishReason: finishReason,
 		}
 	}
 	return &openai.ChatCompletionResponse{
 		Choices: choices,
-		Usage: openai.Usage{
-			PromptTokens:     geminiResponse.UsageMetadata.PromptTokenCount,
-			CompletionTokens: geminiResponse.UsageMetadata.CandidatesTokenCount,
-			TotalTokens:      geminiResponse.UsageMetadata.TotalTokenCount,
-		},
+		Usage:   toOpenAiUsage(geminiResponse.UsageMetadata),
 	}, nil
 }
 
@@ -746,15 +1022,23 @@ func toOpenAiMessage(content *genai.Content, index int32) (*openai.Message, erro
 		Role: "assistant",
 	}
 	parts := make([]openai.Part, 0, len(content.Parts))
+	var thinking strings.Builder
 	toolCalls := make([]openai.ToolCall, 0, len(content.Parts))
 	for partIndex, part := range content.Parts {
+		if part == nil {
+			continue
+		}
 		switch {
+		case part.Thought && part.Text != "":
+			thinking.WriteString(part.Text)
 		case part.Text != "":
+			text := strings.TrimSpace(part.Text)
 			parts = append(parts, openai.Part{
 				Type: "text",
+				Text: &text,
 				Content: openai.Content{
 					TextContent: &openai.TextContent{
-						Text: strings.TrimSpace(part.Text),
+						Text: text,
 					},
 				},
 			})
@@ -775,23 +1059,29 @@ func toOpenAiMessage(content *genai.Content, index int32) (*openai.Message, erro
 			return nil, fmt.Errorf("unsupported part type: %T", part)
 		}
 	}
+	if thinking.Len() > 0 {
+		thinkingStr := thinking.String()
+		message.ReasoningContent = &thinkingStr
+	}
 	if len(parts) > 0 {
-		if len(parts) == 1 && parts[0].Content.TextContent != nil {
+		if len(parts) == 1 && parts[0].HasText() {
+			text := parts[0].GetText()
 			message.Content = &openai.MessageContent{
-				String: &parts[0].Content.TextContent.Text,
+				String: &text,
 			}
-			return message, nil
+		} else {
+			message.Content = &openai.MessageContent{
+				Parts: parts,
+			}
 		}
-		message.Content = &openai.MessageContent{
-			Parts: parts,
-		}
-		return message, nil
 	}
 	if len(toolCalls) > 0 {
 		message.ToolCalls = toolCalls
-		return message, nil
 	}
-	return nil, fmt.Errorf("message must have content or tool calls")
+	if message.Content == nil && len(message.ToolCalls) == 0 && message.ReasoningContent == nil {
+		return nil, fmt.Errorf("message must have content or tool calls")
+	}
+	return message, nil
 }
 
 func toOpenAiFinishReason(finishReason genai.FinishReason) string {
@@ -801,9 +1091,6 @@ func toOpenAiFinishReason(finishReason genai.FinishReason) string {
 	case genai.FinishReasonMaxTokens:
 		return "length"
 	default:
-		// The finish reasons are not 1:1 between OpenAI API and Gemini API.
-		// Since the libraries usually handle only 3 finish reasons,
-		// we return "content_filter" for the rest of the cases.
 		return "content_filter"
 	}
 }
