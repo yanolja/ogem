@@ -115,6 +115,7 @@ const (
 	minAdaptiveHedgeSample = 10
 	minAdaptiveHedgeDelay  = 10 * time.Millisecond
 	maxAdaptiveHedgeDelay  = 5 * time.Second
+	throughputTPSAlpha     = 0.2
 )
 
 // EndpointMetrics tracks performance metrics for an endpoint
@@ -129,6 +130,7 @@ type EndpointMetrics struct {
 	AverageLatency time.Duration `json:"average_latency"`
 	AverageCost    float64       `json:"average_cost"`
 	ThroughputRPM  float64       `json:"throughput_rpm"`
+	ThroughputTPS  float64       `json:"throughput_tps"`
 
 	// Time-windowed metrics (last 5 minutes)
 	RecentLatency     time.Duration `json:"recent_latency"`
@@ -149,6 +151,7 @@ type EndpointMetrics struct {
 	// Internal tracking
 	windowStart    time.Time
 	windowRequests int64
+	tpsSamples     int64
 	lastUpdated    time.Time
 	mutex          sync.RWMutex
 }
@@ -454,6 +457,9 @@ func (r *Router) UpdateConfig(patch ConfigPatch) (RoutingConfig, error) {
 // ResetCircuitBreaker resets circuit breaker counters for provider/region.
 // Returns true iff the endpoint existed in metrics (2-state output).
 func (r *Router) ResetCircuitBreaker(provider, region string) bool {
+	if r == nil {
+		return false
+	}
 	endpointKey := fmt.Sprintf("%s/%s", provider, region)
 
 	r.mutex.RLock()
@@ -781,6 +787,46 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 	}
 
 	metrics.lastUpdated = now
+}
+
+// RecordOutputTokens records observed generated output tokens over duration for
+// provider/region, updating EndpointMetrics.ThroughputTPS as a rolling EMA in
+// output tokens per second. Non-positive token counts or durations are ignored.
+func (r *Router) RecordOutputTokens(provider, region string, outputTokens int, duration time.Duration) {
+	if r == nil || outputTokens <= 0 || duration <= 0 {
+		return
+	}
+	sampleTPS := float64(outputTokens) / duration.Seconds()
+	if math.IsNaN(sampleTPS) || math.IsInf(sampleTPS, 0) || sampleTPS <= 0 {
+		return
+	}
+
+	endpointKey := fmt.Sprintf("%s/%s", provider, region)
+
+	r.mutex.RLock()
+	metrics, exists := r.endpointMetrics[endpointKey]
+	r.mutex.RUnlock()
+
+	if !exists {
+		r.mutex.Lock()
+		metrics, exists = r.endpointMetrics[endpointKey]
+		if !exists {
+			metrics = &EndpointMetrics{
+				CircuitState: CircuitClosed,
+			}
+			r.endpointMetrics[endpointKey] = metrics
+		}
+		r.mutex.Unlock()
+	}
+
+	metrics.mutex.Lock()
+	if metrics.tpsSamples == 0 {
+		metrics.ThroughputTPS = sampleTPS
+	} else {
+		metrics.ThroughputTPS = metrics.ThroughputTPS*(1-throughputTPSAlpha) + sampleTPS*throughputTPSAlpha
+	}
+	metrics.tpsSamples++
+	metrics.mutex.Unlock()
 }
 
 // routeByLatency routes to endpoint with lowest latency without mutating the caller's slice.
@@ -1349,6 +1395,7 @@ func (r *Router) GetEndpointMetrics(endpoint *EndpointStatus) *EndpointMetrics {
 			AverageLatency:       metrics.AverageLatency,
 			AverageCost:          metrics.AverageCost,
 			ThroughputRPM:        metrics.ThroughputRPM,
+			ThroughputTPS:        metrics.ThroughputTPS,
 			RecentLatency:        metrics.RecentLatency,
 			RecentSuccessRate:    metrics.RecentSuccessRate,
 			RecentCost:           metrics.RecentCost,

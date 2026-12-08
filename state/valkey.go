@@ -8,6 +8,11 @@ import (
 	"github.com/valkey-io/valkey-go"
 )
 
+var (
+	_ Manager         = (*ValkeyManager)(nil)
+	_ RateLimitPeeker = (*ValkeyManager)(nil)
+)
+
 type ValkeyManager struct {
 	client valkey.Client
 }
@@ -60,6 +65,53 @@ func (r *ValkeyManager) Allow(ctx context.Context, provider string, region strin
 		return false, 0, fmt.Errorf("unexpected valkey allow script response length: %d", len(result))
 	}
 	return false, time.Duration(result[1]) * time.Microsecond, nil
+}
+
+// CanAllow reports whether the model in the provider/region is currently
+// eligible to be allowed without mutating Valkey state or consuming quota.
+func (r *ValkeyManager) CanAllow(ctx context.Context, provider string, region string, model string, interval time.Duration) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+	if r == nil || r.client == nil {
+		return false, fmt.Errorf("valkey client is not initialized")
+	}
+
+	key := fmt.Sprintf("ogem:disabled:%s:%s:%s", provider, region, model)
+
+	script := `
+		local t = redis.call('TIME')
+		local current_time_micro = tonumber(t[1]) * 1000000 + tonumber(t[2])
+		local disabled_until_micro = redis.call('GET', KEYS[1])
+
+		if not disabled_until_micro then
+			return 1
+		end
+		local disabled_num = tonumber(disabled_until_micro)
+		if not disabled_num then
+			return 0
+		end
+		if disabled_num <= current_time_micro then
+			return 1
+		end
+		return 0
+	`
+
+	resp := r.client.Do(ctx, r.client.B().Eval().Script(script).Numkeys(1).Key(key).Build())
+	allowed, err := resp.AsInt64()
+	if err != nil {
+		return false, err
+	}
+	switch allowed {
+	case 1:
+		return true, nil
+	case 0:
+		return false, nil
+	default:
+		return false, fmt.Errorf("unexpected valkey can_allow script response: %d", allowed)
+	}
 }
 
 func (r *ValkeyManager) Disable(ctx context.Context, provider string, region string, model string, duration time.Duration) error {

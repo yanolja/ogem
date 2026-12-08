@@ -96,11 +96,87 @@ func TestCircuitBreakerRegistry_NilSafe(t *testing.T) {
 	assert.Equal(t, BreakerClosed, reg.State("openai", "us-east-1"))
 	assert.Empty(t, reg.Snapshot())
 	assert.NotPanics(t, func() {
+		reg.ReleaseProbe("openai", "us-east-1")
 		reg.RecordSuccess("openai", "us-east-1")
 		reg.RecordFailure("openai", "us-east-1")
 		reg.Reset("openai", "us-east-1")
 		reg.UpdateConfig(BreakerConfig{Enabled: true})
 	})
+}
+
+func TestCircuitBreakerRegistry_ReleaseProbePreventsHalfOpenWedge(t *testing.T) {
+	start := time.Date(2026, 12, 8, 13, 30, 0, 0, time.UTC)
+	clk := newFakeClock(start)
+
+	reg := NewCircuitBreakerRegistry(BreakerConfig{
+		Enabled:             true,
+		FailureThreshold:    2,
+		SuccessThreshold:    2,
+		OpenTimeout:         10 * time.Second,
+		HalfOpenMaxInFlight: 1,
+	})
+	reg.now = clk.Now
+
+	// Safe no-op on unknown and Closed endpoints.
+	reg.ReleaseProbe("openai", "us-east-1")
+	assert.Empty(t, reg.Snapshot())
+
+	// Trip to Open.
+	reg.RecordFailure("openai", "us-east-1")
+	reg.RecordFailure("openai", "us-east-1")
+	require.Equal(t, BreakerOpen, reg.State("openai", "us-east-1"))
+
+	// ReleaseProbe while Open is a safe no-op.
+	reg.ReleaseProbe("openai", "us-east-1")
+	assert.Equal(t, BreakerOpen, reg.State("openai", "us-east-1"))
+
+	// Advance past OpenTimeout and consume the sole HalfOpen probe slot.
+	clk.Advance(10 * time.Second)
+	require.True(t, reg.Allow("openai", "us-east-1"))
+	require.Equal(t, BreakerHalfOpen, reg.State("openai", "us-east-1"))
+	assert.False(t, reg.Allow("openai", "us-east-1"), "second caller must wait while probe is in flight")
+
+	// Simulate local admission rejection / pre-dispatch cancellation: release probe slot.
+	reg.ReleaseProbe("openai", "us-east-1")
+	// Extra releases must clamp cleanly at 0 without changing state or counters.
+	reg.ReleaseProbe("openai", "us-east-1")
+
+	snap := reg.Snapshot()["openai:us-east-1"]
+	assert.Equal(t, BreakerHalfOpen, snap.State)
+	assert.Equal(t, 0, snap.ConsecutiveSuccesses)
+	assert.Equal(t, 0, snap.ConsecutiveFailures)
+	assert.Equal(t, int64(1), snap.TotalTrips)
+
+	// Next request can acquire the released probe slot and recover to Closed.
+	require.True(t, reg.Allow("openai", "us-east-1"))
+	assert.False(t, reg.Allow("openai", "us-east-1"))
+	reg.RecordSuccess("openai", "us-east-1")
+	assert.Equal(t, BreakerHalfOpen, reg.State("openai", "us-east-1"))
+
+	require.True(t, reg.Allow("openai", "us-east-1"))
+	reg.RecordSuccess("openai", "us-east-1")
+	assert.Equal(t, BreakerClosed, reg.State("openai", "us-east-1"))
+	assert.True(t, reg.Allow("openai", "us-east-1"))
+
+	// Verify multi-slot HalfOpenMaxInFlight partial release.
+	reg2 := NewCircuitBreakerRegistry(BreakerConfig{
+		Enabled:             true,
+		FailureThreshold:    1,
+		SuccessThreshold:    1,
+		OpenTimeout:         5 * time.Second,
+		HalfOpenMaxInFlight: 2,
+	})
+	reg2.now = clk.Now
+	reg2.RecordFailure("claude", "us-west-2")
+	clk.Advance(5 * time.Second)
+	require.True(t, reg2.Allow("claude", "us-west-2"))
+	require.True(t, reg2.Allow("claude", "us-west-2"))
+	assert.False(t, reg2.Allow("claude", "us-west-2"))
+	reg2.ReleaseProbe("claude", "us-west-2")
+	require.True(t, reg2.Allow("claude", "us-west-2"))
+	assert.False(t, reg2.Allow("claude", "us-west-2"))
+	reg2.RecordSuccess("claude", "us-west-2")
+	assert.Equal(t, BreakerClosed, reg2.State("claude", "us-west-2"))
 }
 
 func TestCircuitBreakerRegistry_FullLifecycleTransitions(t *testing.T) {
@@ -347,9 +423,12 @@ func TestCircuitBreakerRegistry_ConcurrentStress(t *testing.T) {
 				ep := endpoints[(id+i)%len(endpoints)]
 				if reg.Allow(ep[0], ep[1]) {
 					allowedCount.Add(1)
-					if (id+i)%4 == 0 {
+					switch (id + i) % 5 {
+					case 0:
 						reg.RecordFailure(ep[0], ep[1])
-					} else {
+					case 1:
+						reg.ReleaseProbe(ep[0], ep[1])
+					default:
 						reg.RecordSuccess(ep[0], ep[1])
 					}
 				}

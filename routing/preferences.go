@@ -162,10 +162,99 @@ func (p *DataPolicy) UnmarshalJSON(data []byte) error {
 }
 
 // PriceLimit caps maximum accepted pricing in USD per 1,000,000 tokens.
-// Positive values enforce ceilings; zero leaves that dimension uncapped.
+// A prompt ceiling is enforced when HasPrompt is true or Prompt > 0; a
+// completion ceiling is enforced when HasCompletion is true or Completion > 0.
+// Use NewPriceLimit or JSON decoding (e.g. {"prompt": 0}) to distinguish an
+// explicit $0.00 free-only ceiling from an omitted (uncapped) dimension.
 type PriceLimit struct {
-	Prompt     float64 `json:"prompt,omitempty"`
-	Completion float64 `json:"completion,omitempty"`
+	Prompt        float64 `json:"prompt,omitempty"`
+	Completion    float64 `json:"completion,omitempty"`
+	HasPrompt     bool    `json:"-"`
+	HasCompletion bool    `json:"-"`
+}
+
+// NewPriceLimit constructs a PriceLimit from optional per-1M token USD ceilings.
+// A nil pointer leaves that dimension uncapped, whereas a non-nil pointer to 0.0
+// explicitly enforces a $0.00 (free-only) ceiling. Returns nil when both are nil.
+func NewPriceLimit(prompt, completion *float64) *PriceLimit {
+	if prompt == nil && completion == nil {
+		return nil
+	}
+	pl := &PriceLimit{}
+	if prompt != nil {
+		pl.Prompt = *prompt
+		pl.HasPrompt = true
+	}
+	if completion != nil {
+		pl.Completion = *completion
+		pl.HasCompletion = true
+	}
+	return pl
+}
+
+func (p *PriceLimit) hasPromptCeiling() bool {
+	return p != nil && (p.HasPrompt || p.Prompt > 0)
+}
+
+func (p *PriceLimit) hasCompletionCeiling() bool {
+	return p != nil && (p.HasCompletion || p.Completion > 0)
+}
+
+// MarshalJSON encodes PriceLimit while preserving explicit zero ceilings.
+func (p PriceLimit) MarshalJSON() ([]byte, error) {
+	if !isValidPriceCeiling(p.Prompt) {
+		return nil, fmt.Errorf("invalid max_price.prompt: must be a non-negative finite number")
+	}
+	if !isValidPriceCeiling(p.Completion) {
+		return nil, fmt.Errorf("invalid max_price.completion: must be a non-negative finite number")
+	}
+	var out struct {
+		Prompt     *float64 `json:"prompt,omitempty"`
+		Completion *float64 `json:"completion,omitempty"`
+	}
+	if p.hasPromptCeiling() {
+		v := p.Prompt
+		out.Prompt = &v
+	}
+	if p.hasCompletionCeiling() {
+		v := p.Completion
+		out.Completion = &v
+	}
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON decodes JSON into PriceLimit, recording HasPrompt/HasCompletion
+// whenever the corresponding key is present and non-null (including 0).
+func (p *PriceLimit) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*p = PriceLimit{}
+		return nil
+	}
+	var raw struct {
+		Prompt     *float64 `json:"prompt"`
+		Completion *float64 `json:"completion"`
+	}
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return fmt.Errorf("invalid max_price: %w", err)
+	}
+	var next PriceLimit
+	if raw.Prompt != nil {
+		if !isValidPriceCeiling(*raw.Prompt) {
+			return fmt.Errorf("invalid max_price.prompt: must be a non-negative finite number")
+		}
+		next.Prompt = *raw.Prompt
+		next.HasPrompt = true
+	}
+	if raw.Completion != nil {
+		if !isValidPriceCeiling(*raw.Completion) {
+			return fmt.Errorf("invalid max_price.completion: must be a non-negative finite number")
+		}
+		next.Completion = *raw.Completion
+		next.HasCompletion = true
+	}
+	*p = next
+	return nil
 }
 
 // ProviderPreferences carries OpenRouter-compatible per-request provider
@@ -183,11 +272,18 @@ type ProviderPreferences struct {
 
 // EndpointCandidate is an immutable metadata snapshot of a candidate provider
 // endpoint used for pure preference filtering and ranking.
+//
+// HasPricing indicates that InputPricePer1M and OutputPricePer1M represent known
+// pricing metadata (including known $0.00 free endpoints). When HasPricing is
+// false and both prices are zero (or non-finite/negative), pricing is unknown:
+// the candidate is excluded whenever MaxPrice specifies a ceiling and sorted
+// after all known-pricing candidates when Sort == SortPrice.
 type EndpointCandidate struct {
 	Index             int
 	Provider          string
 	Region            string
 	ZeroDataRetention bool
+	HasPricing        bool
 	InputPricePer1M   float64
 	OutputPricePer1M  float64
 	Latency           time.Duration
@@ -290,19 +386,30 @@ func candidateOrderRank(c EndpointCandidate, ranks map[string]int) int {
 	return best
 }
 
+func candidateHasKnownPricing(c EndpointCandidate) bool {
+	if !isValidPriceCeiling(c.InputPricePer1M) || !isValidPriceCeiling(c.OutputPricePer1M) {
+		return false
+	}
+	return c.HasPricing || c.InputPricePer1M > 0 || c.OutputPricePer1M > 0
+}
+
 func exceedsPriceLimit(c EndpointCandidate, limit *PriceLimit) bool {
 	if limit == nil {
 		return false
 	}
-	if limit.Prompt > 0 {
-		if math.IsNaN(c.InputPricePer1M) || math.IsInf(c.InputPricePer1M, 0) || c.InputPricePer1M > limit.Prompt {
-			return true
-		}
+	checkPrompt := limit.hasPromptCeiling()
+	checkCompletion := limit.hasCompletionCeiling()
+	if !checkPrompt && !checkCompletion {
+		return false
 	}
-	if limit.Completion > 0 {
-		if math.IsNaN(c.OutputPricePer1M) || math.IsInf(c.OutputPricePer1M, 0) || c.OutputPricePer1M > limit.Completion {
-			return true
-		}
+	if !candidateHasKnownPricing(c) {
+		return true
+	}
+	if checkPrompt && c.InputPricePer1M > limit.Prompt {
+		return true
+	}
+	if checkCompletion && c.OutputPricePer1M > limit.Completion {
+		return true
 	}
 	return false
 }
@@ -395,10 +502,19 @@ func FilterAndRankCandidates(candidates []EndpointCandidate, prefs ProviderPrefe
 		}
 		switch prefs.Sort {
 		case SortPrice:
-			totalA := a.candidate.InputPricePer1M + a.candidate.OutputPricePer1M
-			totalB := b.candidate.InputPricePer1M + b.candidate.OutputPricePer1M
-			if c := compareFloatAsc(totalA, totalB); c != 0 {
-				return c
+			knownA := candidateHasKnownPricing(a.candidate)
+			knownB := candidateHasKnownPricing(b.candidate)
+			switch {
+			case knownA && !knownB:
+				return -1
+			case !knownA && knownB:
+				return 1
+			case knownA && knownB:
+				totalA := a.candidate.InputPricePer1M + a.candidate.OutputPricePer1M
+				totalB := b.candidate.InputPricePer1M + b.candidate.OutputPricePer1M
+				if c := compareFloatAsc(totalA, totalB); c != 0 {
+					return c
+				}
 			}
 		case SortLatency:
 			if c := cmp.Compare(a.candidate.Latency, b.candidate.Latency); c != 0 {
@@ -414,6 +530,10 @@ func FilterAndRankCandidates(candidates []EndpointCandidate, prefs ProviderPrefe
 		}
 		return cmp.Compare(a.inputPos, b.inputPos)
 	})
+
+	if disallowFallbacks && len(survivors) > 1 {
+		survivors = survivors[:1]
+	}
 
 	result := make([]EndpointCandidate, len(survivors))
 	for i, s := range survivors {

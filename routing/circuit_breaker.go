@@ -219,6 +219,28 @@ func (r *CircuitBreakerRegistry) Allow(provider, region string) bool {
 	}
 }
 
+// ReleaseProbe releases a previously acquired HalfOpen probe slot without
+// recording a success or failure. Call this when an allowed HalfOpen attempt
+// is rejected locally or canceled before upstream dispatch so the endpoint
+// does not stay wedged in HalfOpen. Safe to call on nil receivers or when no
+// probe slot is held (clamped at 0).
+func (r *CircuitBreakerRegistry) ReleaseProbe(provider, region string) {
+	if r == nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	entry, exists := r.entries[circuitEndpointKey(provider, region)]
+	if !exists {
+		return
+	}
+	if entry.halfOpenInFlight > 0 {
+		entry.halfOpenInFlight--
+	}
+}
+
 // RecordSuccess records a successful request outcome for (provider, region).
 // In Closed state it resets the consecutive failure counter; in HalfOpen state
 // it releases a probe slot and closes the circuit once SuccessThreshold
@@ -322,8 +344,12 @@ func (r *CircuitBreakerRegistry) State(provider, region string) BreakerState {
 // Reset manually returns the endpoint's circuit breaker to BreakerClosed and
 // clears consecutive failure/success counters and any open window.
 func (r *CircuitBreakerRegistry) Reset(provider, region string) {
+	_ = r.resetExisting(provider, region)
+}
+
+func (r *CircuitBreakerRegistry) resetExisting(provider, region string) bool {
 	if r == nil {
-		return
+		return false
 	}
 
 	r.mu.Lock()
@@ -331,7 +357,7 @@ func (r *CircuitBreakerRegistry) Reset(provider, region string) {
 
 	entry, exists := r.entries[circuitEndpointKey(provider, region)]
 	if !exists {
-		return
+		return false
 	}
 
 	entry.state = BreakerClosed
@@ -340,6 +366,23 @@ func (r *CircuitBreakerRegistry) Reset(provider, region string) {
 	entry.halfOpenInFlight = 0
 	entry.openedUntil = time.Time{}
 	entry.lastStateChange = r.currentTime()
+	return true
+}
+
+func (r *CircuitBreakerRegistry) snapshotEndpoint(provider, region string) (CircuitSnapshot, bool) {
+	if r == nil {
+		return CircuitSnapshot{}, false
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	key := circuitEndpointKey(provider, region)
+	entry, exists := r.entries[key]
+	if !exists {
+		return CircuitSnapshot{}, false
+	}
+	return snapshotFromEntry(key, entry), true
 }
 
 // Snapshot returns a point-in-time copy of all tracked endpoint circuits.
@@ -353,21 +396,25 @@ func (r *CircuitBreakerRegistry) Snapshot() map[string]CircuitSnapshot {
 
 	out := make(map[string]CircuitSnapshot, len(r.entries))
 	for key, entry := range r.entries {
-		snap := CircuitSnapshot{
-			Endpoint:             key,
-			State:                entry.state,
-			ConsecutiveFailures:  entry.consecutiveFailures,
-			ConsecutiveSuccesses: entry.consecutiveSuccesses,
-			TotalTrips:           entry.totalTrips,
-			LastStateChange:      entry.lastStateChange,
-		}
-		if entry.state == BreakerOpen && !entry.openedUntil.IsZero() {
-			until := entry.openedUntil
-			snap.OpenedUntil = &until
-		}
-		out[key] = snap
+		out[key] = snapshotFromEntry(key, entry)
 	}
 	return out
+}
+
+func snapshotFromEntry(key string, entry *circuitEntry) CircuitSnapshot {
+	snap := CircuitSnapshot{
+		Endpoint:             key,
+		State:                entry.state,
+		ConsecutiveFailures:  entry.consecutiveFailures,
+		ConsecutiveSuccesses: entry.consecutiveSuccesses,
+		TotalTrips:           entry.totalTrips,
+		LastStateChange:      entry.lastStateChange,
+	}
+	if entry.state == BreakerOpen && !entry.openedUntil.IsZero() {
+		until := entry.openedUntil
+		snap.OpenedUntil = &until
+	}
+	return snap
 }
 
 func (r *CircuitBreakerRegistry) currentTime() time.Time {

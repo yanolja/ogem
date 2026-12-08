@@ -19,3 +19,9 @@ type Manager interface {
 	// Loads the cache for a given key.
 	LoadCache(ctx context.Context, key string) ([]byte, error)
 }
+
+// RateLimitPeeker is an optional interface implemented by state Managers that
+// support non-mutating rate-limit readiness inspection without consuming quota.
+type RateLimitPeeker interface {
+	CanAllow(ctx context.Context, provider, region, model string, interval time.Duration) (bool, error)
+}

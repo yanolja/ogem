@@ -11,6 +11,8 @@ import (
 
 func boolPtr(v bool) *bool { return &v }
 
+func floatPtr(v float64) *float64 { return &v }
+
 func TestSortOrderParseStringJSON(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -208,6 +210,7 @@ func sampleCandidates() []EndpointCandidate {
 			Provider:          "openai",
 			Region:            "us-east",
 			ZeroDataRetention: false,
+			HasPricing:        true,
 			InputPricePer1M:   2.0,
 			OutputPricePer1M:  10.0,
 			Latency:           120 * time.Millisecond,
@@ -218,6 +221,7 @@ func sampleCandidates() []EndpointCandidate {
 			Provider:          "anthropic",
 			Region:            "us-west",
 			ZeroDataRetention: true,
+			HasPricing:        true,
 			InputPricePer1M:   3.0,
 			OutputPricePer1M:  15.0,
 			Latency:           90 * time.Millisecond,
@@ -228,6 +232,7 @@ func sampleCandidates() []EndpointCandidate {
 			Provider:          "vertex",
 			Region:            "us-central1",
 			ZeroDataRetention: true,
+			HasPricing:        true,
 			InputPricePer1M:   1.5,
 			OutputPricePer1M:  6.0,
 			Latency:           150 * time.Millisecond,
@@ -238,6 +243,7 @@ func sampleCandidates() []EndpointCandidate {
 			Provider:          "groq",
 			Region:            "us-east",
 			ZeroDataRetention: false,
+			HasPricing:        true,
 			InputPricePer1M:   0.5,
 			OutputPricePer1M:  1.0,
 			Latency:           40 * time.Millisecond,
@@ -339,21 +345,62 @@ func TestFilterAndRankCandidates(t *testing.T) {
 			wantIdx: []int{2, 1, 0, 3},
 		},
 		{
-			name:       "order with allow_fallbacks false excludes non-ordered",
+			name:       "order with allow_fallbacks false truncates to single top-ranked ordered candidate",
 			candidates: sampleCandidates(),
 			prefs: ProviderPreferences{
 				Order:          []string{"anthropic", "openai"},
 				AllowFallbacks: boolPtr(false),
 			},
-			wantIdx: []int{1, 0},
+			wantIdx: []int{1},
 		},
 		{
-			name:       "allow_fallbacks false without order leaves all eligible",
+			name:       "order with allow_fallbacks true keeps fallbacks",
+			candidates: sampleCandidates(),
+			prefs: ProviderPreferences{
+				Order:          []string{"anthropic", "openai"},
+				AllowFallbacks: boolPtr(true),
+			},
+			wantIdx: []int{1, 0, 2, 3},
+		},
+		{
+			name:       "order with allow_fallbacks false and no matching ordered provider fails closed",
+			candidates: sampleCandidates(),
+			prefs: ProviderPreferences{
+				Order:          []string{"nonexistent"},
+				AllowFallbacks: boolPtr(false),
+			},
+			wantErr: ErrNoMatchingProvider,
+		},
+		{
+			name:       "allow_fallbacks false without order truncates to single top-ranked candidate",
 			candidates: sampleCandidates(),
 			prefs: ProviderPreferences{
 				AllowFallbacks: boolPtr(false),
 			},
-			wantIdx: []int{0, 1, 2, 3},
+			wantIdx: []int{0},
+		},
+		{
+			name:       "allow_fallbacks false without order respects sort and returns single best candidate",
+			candidates: sampleCandidates(),
+			prefs: ProviderPreferences{
+				AllowFallbacks: boolPtr(false),
+				Sort:           SortLatency,
+			},
+			wantIdx: []int{3},
+		},
+		{
+			name: "allow_fallbacks false with multi-region order and sort returns single best region",
+			candidates: []EndpointCandidate{
+				{Index: 0, Provider: "openai", Region: "us-east", HasPricing: true, InputPricePer1M: 4, OutputPricePer1M: 12},
+				{Index: 1, Provider: "openai", Region: "eu-west", HasPricing: true, InputPricePer1M: 2, OutputPricePer1M: 6},
+				{Index: 2, Provider: "groq", Region: "us-east", HasPricing: true, InputPricePer1M: 0.5, OutputPricePer1M: 0.5},
+			},
+			prefs: ProviderPreferences{
+				Order:          []string{"openai"},
+				Sort:           SortPrice,
+				AllowFallbacks: boolPtr(false),
+			},
+			wantIdx: []int{1},
 		},
 		{
 			name:       "sort by price ascending",
@@ -537,4 +584,145 @@ func TestFilterAndRankCandidatesNaNMetricsAndProviderRegionOrder(t *testing.T) {
 	if !reflect.DeepEqual(candidateIndices(byRegionOrder), []int{2, 1, 0}) {
 		t.Fatalf("region order = %v, want [2 1 0]", candidateIndices(byRegionOrder))
 	}
+}
+
+func TestPriceLimitZeroCeilingAndUnknownPricing(t *testing.T) {
+	t.Run("NewPriceLimit nil and explicit zero", func(t *testing.T) {
+		if pl := NewPriceLimit(nil, nil); pl != nil {
+			t.Fatalf("NewPriceLimit(nil, nil) = %+v, want nil", pl)
+		}
+		pl := NewPriceLimit(floatPtr(0), nil)
+		if pl == nil || !pl.HasPrompt || pl.Prompt != 0 || pl.HasCompletion {
+			t.Fatalf("NewPriceLimit(&0, nil) = %+v", pl)
+		}
+		plBoth := NewPriceLimit(floatPtr(0), floatPtr(0))
+		if plBoth == nil || !plBoth.HasPrompt || !plBoth.HasCompletion || plBoth.Prompt != 0 || plBoth.Completion != 0 {
+			t.Fatalf("NewPriceLimit(&0, &0) = %+v", plBoth)
+		}
+	})
+
+	t.Run("PriceLimit JSON preserves explicit zero ceilings and rejects invalid values", func(t *testing.T) {
+		var prefs ProviderPreferences
+		if err := json.Unmarshal([]byte(`{"max_price":{"prompt":0}}`), &prefs); err != nil {
+			t.Fatalf("Unmarshal explicit zero prompt failed: %v", err)
+		}
+		if prefs.MaxPrice == nil || !prefs.MaxPrice.HasPrompt || prefs.MaxPrice.Prompt != 0 || prefs.MaxPrice.HasCompletion {
+			t.Fatalf("unexpected MaxPrice after unmarshal: %+v", prefs.MaxPrice)
+		}
+		raw, err := json.Marshal(prefs)
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		var rt ProviderPreferences
+		if err := json.Unmarshal(raw, &rt); err != nil {
+			t.Fatalf("Re-unmarshal failed: %v", err)
+		}
+		if !reflect.DeepEqual(prefs, rt) {
+			t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", rt, prefs)
+		}
+
+		// Empty object imposes no ceilings.
+		var emptyPL PriceLimit
+		if err := json.Unmarshal([]byte(`{}`), &emptyPL); err != nil {
+			t.Fatalf("Unmarshal empty PriceLimit failed: %v", err)
+		}
+		if emptyPL.HasPrompt || emptyPL.HasCompletion {
+			t.Fatalf("empty PriceLimit should have no ceilings: %+v", emptyPL)
+		}
+
+		// Null resets cleanly.
+		nonEmpty := PriceLimit{Prompt: 1.5, HasPrompt: true}
+		if err := json.Unmarshal([]byte(`null`), &nonEmpty); err != nil {
+			t.Fatalf("Unmarshal null PriceLimit failed: %v", err)
+		}
+		if nonEmpty.HasPrompt || nonEmpty.Prompt != 0 {
+			t.Fatalf("null should clear PriceLimit: %+v", nonEmpty)
+		}
+
+		// Invalid JSON / negative values fail closed.
+		for _, bad := range []string{`{"prompt":-1}`, `{"completion":-0.01}`, `{"prompt":"free"}`, `123`} {
+			var p PriceLimit
+			if err := json.Unmarshal([]byte(bad), &p); err == nil {
+				t.Fatalf("Unmarshal(%s) expected error, got %+v", bad, p)
+			}
+		}
+		if _, err := json.Marshal(PriceLimit{Prompt: -1}); err == nil {
+			t.Fatal("Marshal negative prompt expected error")
+		}
+		if _, err := json.Marshal(PriceLimit{Completion: math.NaN()}); err == nil {
+			t.Fatal("Marshal NaN completion expected error")
+		}
+	})
+
+	candidates := []EndpointCandidate{
+		{Index: 0, Provider: "unknown-a", Region: "us-east", HasPricing: false, InputPricePer1M: 0, OutputPricePer1M: 0},
+		{Index: 1, Provider: "paid-cheap", Region: "us-east", HasPricing: true, InputPricePer1M: 0.5, OutputPricePer1M: 1.0},
+		{Index: 2, Provider: "free-local", Region: "local", HasPricing: true, InputPricePer1M: 0, OutputPricePer1M: 0},
+		{Index: 3, Provider: "free-prompt-paid-out", Region: "us-west", HasPricing: true, InputPricePer1M: 0, OutputPricePer1M: 4.0},
+		{Index: 4, Provider: "unknown-b", Region: "eu-west", HasPricing: false, InputPricePer1M: 0, OutputPricePer1M: 0},
+		{Index: 5, Provider: "legacy-paid", Region: "ap-east", HasPricing: false, InputPricePer1M: 2.0, OutputPricePer1M: 8.0},
+	}
+
+	t.Run("explicit zero prompt+completion ceiling accepts only known free endpoints", func(t *testing.T) {
+		got, err := FilterAndRankCandidates(candidates, ProviderPreferences{
+			MaxPrice: NewPriceLimit(floatPtr(0), floatPtr(0)),
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(candidateIndices(got), []int{2}) {
+			t.Fatalf("got %v, want [2] (only known $0/$0 endpoint)", candidateIndices(got))
+		}
+	})
+
+	t.Run("explicit zero prompt ceiling leaves completion uncapped and excludes unknown pricing", func(t *testing.T) {
+		var prefs ProviderPreferences
+		if err := json.Unmarshal([]byte(`{"max_price":{"prompt":0}}`), &prefs); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		got, err := FilterAndRankCandidates(candidates, prefs)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(candidateIndices(got), []int{2, 3}) {
+			t.Fatalf("got %v, want [2 3]", candidateIndices(got))
+		}
+	})
+
+	t.Run("positive ceiling excludes unknown pricing rather than treating it as $0", func(t *testing.T) {
+		got, err := FilterAndRankCandidates(candidates, ProviderPreferences{
+			MaxPrice: &PriceLimit{Prompt: 100.0, Completion: 100.0},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(candidateIndices(got), []int{1, 2, 3, 5}) {
+			t.Fatalf("got %v, want [1 2 3 5]", candidateIndices(got))
+		}
+	})
+
+	t.Run("empty MaxPrice imposes no ceiling so unknown pricing survives", func(t *testing.T) {
+		got, err := FilterAndRankCandidates(candidates, ProviderPreferences{
+			MaxPrice: &PriceLimit{},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(candidateIndices(got), []int{0, 1, 2, 3, 4, 5}) {
+			t.Fatalf("got %v, want [0 1 2 3 4 5]", candidateIndices(got))
+		}
+	})
+
+	t.Run("SortPrice ranks known pricing ascending and places unknown pricing strictly last", func(t *testing.T) {
+		got, err := FilterAndRankCandidates(candidates, ProviderPreferences{
+			Sort: SortPrice,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		// Known ascending: 2 ($0), 1 ($1.5), 3 ($4), 5 ($10); unknown last by Index: 0, 4.
+		if !reflect.DeepEqual(candidateIndices(got), []int{2, 1, 3, 5, 0, 4}) {
+			t.Fatalf("SortPrice = %v, want [2 1 3 5 0 4]", candidateIndices(got))
+		}
+	})
 }

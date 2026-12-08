@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -141,6 +142,108 @@ func TestValkeyManager(t *testing.T) {
 
 			err = manager.Disable(ctx, "google", "us-central1", "gemini-3.8-flash", 250*time.Microsecond)
 			assert.NoError(t, err)
+		})
+	})
+
+	t.Run("CanAllow method", func(t *testing.T) {
+		t.Run("returns true when eligible and executes strictly read-only script", func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockClient := valkeymock.NewClient(ctrl)
+			var peeker RateLimitPeeker = NewValkeyManager(mockClient)
+			ctx := context.Background()
+
+			mockClient.EXPECT().
+				Do(ctx, valkeymock.MatchFn(func(cmd []string) bool {
+					if len(cmd) < 4 || cmd[0] != "EVAL" {
+						return false
+					}
+					script := strings.ToUpper(cmd[1])
+					// Must inspect TIME + GET without mutating state via SET/PEXPIRE/DEL.
+					return cmd[2] == "1" &&
+						cmd[3] == "ogem:disabled:openai:us-east1:gpt-6.2-sol" &&
+						strings.Contains(script, "TIME") &&
+						strings.Contains(script, "GET") &&
+						!strings.Contains(script, "SET") &&
+						!strings.Contains(script, "PEXPIRE") &&
+						!strings.Contains(script, "DEL")
+				}, "read-only EVAL script with correct key")).
+				Return(valkeymock.Result(valkeymock.ValkeyInt64(1))).
+				Times(3)
+
+			// Repeated CanAllow calls must all succeed without mutating Valkey state.
+			for i := 0; i < 3; i++ {
+				allowed, err := peeker.CanAllow(ctx, "openai", "us-east1", "gpt-6.2-sol", 100*time.Millisecond)
+				assert.NoError(t, err)
+				assert.True(t, allowed)
+			}
+		})
+
+		t.Run("returns false when rate-limited or disabled", func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockClient := valkeymock.NewClient(ctrl)
+			manager := NewValkeyManager(mockClient)
+			ctx := context.Background()
+
+			mockClient.EXPECT().
+				Do(ctx, valkeymock.MatchFn(func(cmd []string) bool {
+					return len(cmd) >= 4 &&
+						cmd[0] == "EVAL" &&
+						cmd[3] == "ogem:disabled:anthropic:us-east1:claude-sonnet-5-5"
+				}, "read-only EVAL script for disabled key")).
+				Return(valkeymock.Result(valkeymock.ValkeyInt64(0)))
+
+			allowed, err := manager.CanAllow(ctx, "anthropic", "us-east1", "claude-sonnet-5-5", 100*time.Millisecond)
+			assert.NoError(t, err)
+			assert.False(t, allowed)
+		})
+
+		t.Run("handles errors, unexpected responses, canceled context, and nil client", func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockClient := valkeymock.NewClient(ctrl)
+			manager := NewValkeyManager(mockClient)
+			ctx := context.Background()
+
+			// Valkey error fails closed.
+			mockClient.EXPECT().
+				Do(ctx, gomock.Any()).
+				Return(valkeymock.ErrorResult(fmt.Errorf("valkey unreachable")))
+
+			allowed, err := manager.CanAllow(ctx, "google", "us-central1", "gemini-3.8-flash", 100*time.Millisecond)
+			assert.Error(t, err)
+			assert.False(t, allowed)
+
+			// Unexpected response code fails closed.
+			mockClient.EXPECT().
+				Do(ctx, gomock.Any()).
+				Return(valkeymock.Result(valkeymock.ValkeyInt64(99)))
+
+			allowed, err = manager.CanAllow(ctx, "google", "us-central1", "gemini-3.8-flash", 100*time.Millisecond)
+			assert.Error(t, err)
+			assert.False(t, allowed)
+
+			// Canceled context fails closed without calling client.Do.
+			canceledCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			allowed, err = manager.CanAllow(canceledCtx, "google", "us-central1", "gemini-3.8-flash", 100*time.Millisecond)
+			assert.ErrorIs(t, err, context.Canceled)
+			assert.False(t, allowed)
+
+			// Nil manager / nil client fails closed.
+			var nilManager *ValkeyManager
+			allowed, err = nilManager.CanAllow(ctx, "google", "us-central1", "gemini-3.8-flash", 100*time.Millisecond)
+			assert.Error(t, err)
+			assert.False(t, allowed)
+
+			emptyManager := NewValkeyManager(nil)
+			allowed, err = emptyManager.CanAllow(ctx, "google", "us-central1", "gemini-3.8-flash", 100*time.Millisecond)
+			assert.Error(t, err)
+			assert.False(t, allowed)
 		})
 	})
 
