@@ -813,15 +813,59 @@ func toOpenAiFinishReason(claudeStopReason anthropic.MessageStopReason) string {
 }
 
 func standardizeModelName(model string) string {
-	switch strings.TrimRight(model, "0123456789@-") {
-	case "claude-3-5-sonnet":
-		return "claude-3-5-sonnet@20240620"
-	case "claude-3-opus":
-		return "claude-3-opus@20240229"
-	case "claude-3-sonnet":
-		return "claude-3-sonnet@20240229"
-	case "claude-3-haiku":
-		return "claude-3-haiku@20240307"
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return model
 	}
-	return model
+
+	lower := strings.ToLower(trimmed)
+	base, date := splitDateSuffix(lower)
+	if canonical, ok := canonicalClaudeModel(base); ok {
+		if date != "" {
+			return canonical + "@" + date
+		}
+		return canonical
+	}
+	if date != "" && strings.HasPrefix(base, "claude-") {
+		return base + "@" + date
+	}
+	return trimmed
+}
+
+func canonicalClaudeModel(base string) (string, bool) {
+	switch strings.TrimSuffix(base, "-latest") {
+	case "claude-fable", "claude-fable-5-2", "claude-fable-5.2", "claude-5-2-fable", "claude-5.2-fable":
+		return "claude-fable-5-2", true
+	case "claude-opus", "claude-opus-5-5", "claude-opus-5.5", "claude-5-5-opus", "claude-5.5-opus":
+		return "claude-opus-5-5", true
+	case "claude-sonnet", "claude-sonnet-5-5", "claude-sonnet-5.5", "claude-5-5-sonnet", "claude-5.5-sonnet":
+		return "claude-sonnet-5-5", true
+	case "claude-haiku", "claude-haiku-5-5", "claude-haiku-5.5", "claude-5-5-haiku", "claude-5.5-haiku":
+		return "claude-haiku-5-5", true
+	case "claude-opus-4-8", "claude-opus-4.8", "claude-4-8-opus", "claude-4.8-opus":
+		return "claude-opus-4-8", true
+	case "claude-sonnet-4-6", "claude-sonnet-4.6", "claude-4-6-sonnet", "claude-4.6-sonnet":
+		return "claude-sonnet-4-6", true
+	case "claude-haiku-4-5", "claude-haiku-4.5", "claude-4-5-haiku", "claude-4.5-haiku":
+		return "claude-haiku-4-5", true
+	default:
+		return "", false
+	}
+}
+
+func splitDateSuffix(model string) (string, string) {
+	if len(model) < 10 {
+		return model, ""
+	}
+	sepIdx := len(model) - 9
+	if sep := model[sepIdx]; sep != '-' && sep != '@' {
+		return model, ""
+	}
+	date := model[sepIdx+1:]
+	for i := 0; i < len(date); i++ {
+		if date[i] < '0' || date[i] > '9' {
+			return model, ""
+		}
+	}
+	return model[:sepIdx], date
 }

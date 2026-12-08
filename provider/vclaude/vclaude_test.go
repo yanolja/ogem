@@ -129,3 +129,46 @@ func TestVClaudeStreamingThinkingAndPing(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, anthropic.Model("claude-haiku-5-5"), pingedModel)
 }
+
+func TestStandardizeModelName(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"canonical fable 5.2", "claude-fable-5-2", "claude-fable-5-2"},
+		{"canonical opus 5.5", "claude-opus-5-5", "claude-opus-5-5"},
+		{"canonical sonnet 5.5", "claude-sonnet-5-5", "claude-sonnet-5-5"},
+		{"canonical haiku 5.5", "claude-haiku-5-5", "claude-haiku-5-5"},
+		{"canonical opus 4.8", "claude-opus-4-8", "claude-opus-4-8"},
+		{"canonical sonnet 4.6", "claude-sonnet-4-6", "claude-sonnet-4-6"},
+		{"canonical haiku 4.5", "claude-haiku-4-5", "claude-haiku-4-5"},
+		{"dot alias fable", "claude-fable-5.2", "claude-fable-5-2"},
+		{"dot alias opus 5.5", "claude-opus-5.5", "claude-opus-5-5"},
+		{"dot alias sonnet 5.5", "claude-sonnet-5.5", "claude-sonnet-5-5"},
+		{"dot alias haiku 5.5", "claude-haiku-5.5", "claude-haiku-5-5"},
+		{"dot alias opus 4.8", "claude-opus-4.8", "claude-opus-4-8"},
+		{"dot alias sonnet 4.6", "claude-sonnet-4.6", "claude-sonnet-4-6"},
+		{"dot alias haiku 4.5", "claude-haiku-4.5", "claude-haiku-4-5"},
+		{"reversed alias sonnet 5.5", "claude-5-5-sonnet", "claude-sonnet-5-5"},
+		{"reversed alias opus 4.8", "claude-4.8-opus", "claude-opus-4-8"},
+		{"family default fable", "claude-fable", "claude-fable-5-2"},
+		{"family default opus", "claude-opus", "claude-opus-5-5"},
+		{"family default sonnet", "claude-sonnet", "claude-sonnet-5-5"},
+		{"family default haiku", "claude-haiku", "claude-haiku-5-5"},
+		{"latest alias sonnet", "claude-sonnet-latest", "claude-sonnet-5-5"},
+		{"latest versioned alias sonnet 4.6", "claude-sonnet-4-6-latest", "claude-sonnet-4-6"},
+		{"preserves vertex at-date suffix", "claude-sonnet-5-5@20261015", "claude-sonnet-5-5@20261015"},
+		{"normalizes anthropic hyphen-date to vertex at-date", "claude-sonnet-5-5-20261015", "claude-sonnet-5-5@20261015"},
+		{"normalizes dot and hyphen-date", "claude-haiku-4.5-20251001", "claude-haiku-4-5@20251001"},
+		{"normalizes future claude hyphen-date", "claude-sonnet-6-0-20270101", "claude-sonnet-6-0@20270101"},
+		{"passes through unknown model", "custom-model", "custom-model"},
+		{"passes through empty", "", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, standardizeModelName(tt.input))
+		})
+	}
+}

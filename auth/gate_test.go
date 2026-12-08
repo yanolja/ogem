@@ -308,27 +308,27 @@ func TestMatchesAllowedModel(t *testing.T) {
 		requested string
 		want      bool
 	}{
-		{"exact match", "gpt-4", "gpt-4", true},
-		{"provider-prefixed exact match", "gpt-4", "openai/openai/gpt-4", true},
-		{"region-prefixed exact match", "gpt-4", "openai/us-east-1/gpt-4", true},
-		{"rejects gpt-4o for gpt-4", "gpt-4", "gpt-4o", false},
-		{"rejects gpt-4.5-preview for gpt-4", "gpt-4", "gpt-4.5-preview", false},
-		{"rejects provider-prefixed gpt-4o for gpt-4", "gpt-4", "openai/openai/gpt-4o", false},
-		{"rejects substring suffix match", "gpt-4", "custom-gpt-4", false},
-		{"rejects prefix before slash", "gpt-4", "gpt-4/other", false},
-		{"prefix wildcard matches exact base", "gpt-4*", "gpt-4", true},
-		{"prefix wildcard matches gpt-4o", "gpt-4*", "gpt-4o", true},
-		{"prefix wildcard matches gpt-4.5-preview", "gpt-4*", "gpt-4.5-preview", true},
-		{"prefix wildcard matches provider-prefixed model", "gpt-4*", "openai/openai/gpt-4o", true},
-		{"prefix wildcard rejects unrelated model", "gpt-4*", "gpt-3.5-turbo", false},
-		{"wildcard matches all plain", "*", "claude-3-5-sonnet", true},
-		{"wildcard matches all prefixed", "*", "anthropic/us-east-1/claude-3-5-sonnet", true},
-		{"provider-qualified exact match", "openai/openai/gpt-4", "openai/openai/gpt-4", true},
-		{"provider-qualified rejects different provider", "openai/openai/gpt-4", "azure/eastus/gpt-4", false},
-		{"provider-qualified wildcard matches", "openai/*", "openai/openai/gpt-4o", true},
-		{"provider-qualified wildcard rejects different provider", "openai/*", "anthropic/us-east-1/claude-3", false},
-		{"empty allow entry rejects", "", "gpt-4", false},
-		{"trailing slash in requested rejected", "gpt-4", "openai/", false},
+		{"exact match", "gpt-6", "gpt-6", true},
+		{"provider-prefixed exact match", "gpt-6", "openai/openai/gpt-6", true},
+		{"region-prefixed exact match", "gpt-6", "openai/us-east-1/gpt-6", true},
+		{"rejects gpt-6.2-sol for gpt-6", "gpt-6", "gpt-6.2-sol", false},
+		{"rejects gpt-6-mini for gpt-6", "gpt-6", "gpt-6-mini", false},
+		{"rejects provider-prefixed gpt-6.2-sol for gpt-6", "gpt-6", "openai/openai/gpt-6.2-sol", false},
+		{"rejects substring suffix match", "gpt-6", "custom-gpt-6", false},
+		{"rejects prefix before slash", "gpt-6", "gpt-6/other", false},
+		{"prefix wildcard matches exact base", "gpt-6*", "gpt-6", true},
+		{"prefix wildcard matches gpt-6.2-sol", "gpt-6*", "gpt-6.2-sol", true},
+		{"prefix wildcard matches gpt-6-mini", "gpt-6*", "gpt-6-mini", true},
+		{"prefix wildcard matches provider-prefixed model", "gpt-6*", "openai/openai/gpt-6.2-sol", true},
+		{"prefix wildcard rejects unrelated model", "gpt-6*", "gpt-5.4", false},
+		{"wildcard matches all plain", "*", "claude-sonnet-5-5", true},
+		{"wildcard matches all prefixed", "*", "anthropic/us-east-1/claude-sonnet-5-5", true},
+		{"provider-qualified exact match", "openai/openai/gpt-6", "openai/openai/gpt-6", true},
+		{"provider-qualified rejects different provider", "openai/openai/gpt-6", "azure/eastus/gpt-6", false},
+		{"provider-qualified wildcard matches", "openai/*", "openai/openai/gpt-6.2-sol", true},
+		{"provider-qualified wildcard rejects different provider", "openai/*", "anthropic/us-east-1/claude-sonnet-5-5", false},
+		{"empty allow entry rejects", "", "gpt-6", false},
+		{"trailing slash in requested rejected", "gpt-6", "openai/", false},
 	}
 
 	for _, tt := range tests {
@@ -344,41 +344,41 @@ func TestMemoryManager_ValidateKey_ModelAllowlist(t *testing.T) {
 
 	t.Run("exact model allowlist blocks prefix-adjacent models", func(t *testing.T) {
 		vk, err := vkm.CreateKey(ctx, &KeyRequest{
-			Name:   "gpt4-only",
-			Models: []string{"gpt-4"},
+			Name:   "gpt6-only",
+			Models: []string{"gpt-6"},
 		})
 		require.NoError(t, err)
 
-		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-4")
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-6")
 		assert.NoError(t, err)
 
-		_, err = vkm.ValidateKey(ctx, vk.Key, "openai/openai/gpt-4")
+		_, err = vkm.ValidateKey(ctx, vk.Key, "openai/openai/gpt-6")
 		assert.NoError(t, err)
 
-		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-4o")
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-6.2-sol")
 		assert.Error(t, err)
 
-		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-4.5-preview")
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-6-mini")
 		assert.Error(t, err)
 
-		_, err = vkm.ValidateKey(ctx, vk.Key, "openai/openai/gpt-4o")
+		_, err = vkm.ValidateKey(ctx, vk.Key, "openai/openai/gpt-6.2-sol")
 		assert.Error(t, err)
 	})
 
 	t.Run("prefix wildcard allowlist matches family", func(t *testing.T) {
 		vk, err := vkm.CreateKey(ctx, &KeyRequest{
-			Name:   "gpt4-family",
-			Models: []string{"gpt-4*"},
+			Name:   "gpt6-family",
+			Models: []string{"gpt-6*"},
 		})
 		require.NoError(t, err)
 
-		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-4o")
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-6.2-sol")
 		assert.NoError(t, err)
 
-		_, err = vkm.ValidateKey(ctx, vk.Key, "openai/openai/gpt-4o")
+		_, err = vkm.ValidateKey(ctx, vk.Key, "openai/openai/gpt-6.2-sol")
 		assert.NoError(t, err)
 
-		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-3.5-turbo")
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-5.4")
 		assert.Error(t, err)
 	})
 
@@ -389,10 +389,10 @@ func TestMemoryManager_ValidateKey_ModelAllowlist(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-4o")
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-6.2-sol")
 		assert.NoError(t, err)
 
-		_, err = vkm.ValidateKey(ctx, vk.Key, "anthropic/us-east-1/claude-3-opus")
+		_, err = vkm.ValidateKey(ctx, vk.Key, "anthropic/us-east-1/claude-opus-5-5")
 		assert.NoError(t, err)
 	})
 }
