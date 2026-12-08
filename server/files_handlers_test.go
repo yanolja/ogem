@@ -620,7 +620,7 @@ func TestFineTuningJobs_CrossTenantIsolation(t *testing.T) {
 	mockEP.jobs["ftjob-upstream-orphan"] = &openai.FineTuningJob{
 		ID:     "ftjob-upstream-orphan",
 		Object: "fine_tuning.job",
-		Model:  "gpt-4o-mini",
+		Model:  "gpt-5.4-mini",
 		Status: "running",
 	}
 
@@ -679,7 +679,7 @@ func TestFineTuningJobs_CrossTenantIsolation(t *testing.T) {
 
 	// Tenant A creates jobA
 	wCreateA := createJobAs(keyA.Key, openai.FineTuningJobRequest{
-		Model:        "gpt-4o-mini",
+		Model:        "gpt-5.4-mini",
 		TrainingFile: fileA.ID,
 	})
 	require.Equal(t, http.StatusOK, wCreateA.Code)
@@ -689,7 +689,7 @@ func TestFineTuningJobs_CrossTenantIsolation(t *testing.T) {
 
 	// Tenant B creates jobB
 	wCreateB := createJobAs(keyB.Key, openai.FineTuningJobRequest{
-		Model:        "gpt-4o-mini",
+		Model:        "gpt-5.4-mini",
 		TrainingFile: fileB.ID,
 	})
 	require.Equal(t, http.StatusOK, wCreateB.Code)
@@ -699,13 +699,13 @@ func TestFineTuningJobs_CrossTenantIsolation(t *testing.T) {
 
 	// Tenant B cannot create a job referencing Tenant A's training or validation file
 	wCrossTrain := createJobAs(keyB.Key, openai.FineTuningJobRequest{
-		Model:        "gpt-4o-mini",
+		Model:        "gpt-5.4-mini",
 		TrainingFile: fileA.ID,
 	})
 	assert.Equal(t, http.StatusBadRequest, wCrossTrain.Code)
 
 	wCrossVal := createJobAs(keyB.Key, openai.FineTuningJobRequest{
-		Model:          "gpt-4o-mini",
+		Model:          "gpt-5.4-mini",
 		TrainingFile:   fileB.ID,
 		ValidationFile: &fileA.ID,
 	})
@@ -783,7 +783,7 @@ func TestFineTuningJobs_CrossTenantIsolation(t *testing.T) {
 		body    string
 		handler http.HandlerFunc
 	}{
-		{"create", http.MethodPost, "/v1/fine_tuning/jobs", `{"model":"gpt-4o-mini","training_file":"f"}`, proxy.HandleFineTuningJobCreate},
+		{"create", http.MethodPost, "/v1/fine_tuning/jobs", `{"model":"gpt-5.4-mini","training_file":"f"}`, proxy.HandleFineTuningJobCreate},
 		{"get", http.MethodGet, "/v1/fine_tuning/jobs/" + jobA.ID, "", proxy.HandleFineTuningJobGet},
 		{"list", http.MethodGet, "/v1/fine_tuning/jobs", "", proxy.HandleFineTuningJobList},
 		{"cancel", http.MethodPost, "/v1/fine_tuning/jobs/" + jobA.ID + "/cancel", "", proxy.HandleFineTuningJobCancel},

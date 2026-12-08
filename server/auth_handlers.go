@@ -7,29 +7,55 @@ import (
 	"github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/auth"
+	"github.com/yanolja/ogem/protocol"
 )
 
 func (s *ModelProxy) getAuthGate() *auth.Gate {
-	if s.authGate != nil {
-		return s.authGate
+	s.mutex.RLock()
+	gate := s.authGate
+	cfg := s.config
+	authMgr := s.authManager
+	s.mutex.RUnlock()
+
+	if gate != nil {
+		return gate
 	}
-	var apiKey, masterKey auth.Secret
-	var enableVirtualKeys bool
-	if s.config != nil {
-		apiKey = auth.NewSecret(s.config.OgemApiKey)
-		masterKey = auth.NewSecret(s.config.MasterApiKey)
-		enableVirtualKeys = s.config.EnableVirtualKeys
-	}
-	return auth.NewGate(auth.GateConfig{
-		APIKey:            apiKey,
-		MasterKey:         masterKey,
-		VirtualKeys:       s.authManager,
-		EnableVirtualKeys: enableVirtualKeys,
-	})
+	return buildAuthGate(cfg, authMgr)
 }
 
 func (s *ModelProxy) HandleAuthentication(handler http.HandlerFunc) http.HandlerFunc {
-	return s.getAuthGate().Middleware(handler)
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, decision := s.getAuthGate().Authenticate(r)
+		if !decision.WriteRejection(w) {
+			return
+		}
+		authedReq := r.WithContext(auth.WithIdentity(r.Context(), id))
+		if !s.enforceInboundRateLimit(w, authedReq, false) {
+			return
+		}
+		handler(w, authedReq)
+	}
+}
+
+// HandleAnthropicAuthentication authenticates requests for /v1/messages* endpoints
+// and writes Anthropic-native JSON error envelopes on auth or rate-limit rejections.
+func (s *ModelProxy) HandleAnthropicAuthentication(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, decision := s.getAuthGate().Authenticate(r)
+		if decision != auth.DecisionAllow {
+			if decision == auth.DecisionForbidden {
+				protocol.WriteAnthropicError(w, http.StatusForbidden, "permission_error", "Forbidden")
+			} else {
+				protocol.WriteAnthropicError(w, http.StatusUnauthorized, "authentication_error", "Unauthorized")
+			}
+			return
+		}
+		authedReq := r.WithContext(auth.WithIdentity(r.Context(), id))
+		if !s.enforceInboundRateLimit(w, authedReq, true) {
+			return
+		}
+		handler(w, authedReq)
+	}
 }
 
 func keyToResponse(key *auth.VirtualKey, mask bool) auth.KeyResponse {
@@ -38,19 +64,21 @@ func keyToResponse(key *auth.VirtualKey, mask bool) auth.KeyResponse {
 		keyValue = auth.MaskKey(keyValue)
 	}
 	return auth.KeyResponse{
-		ID:          key.ID,
-		Key:         keyValue,
-		Name:        key.Name,
-		Description: key.Description,
-		Models:      key.Models,
-		MaxTokens:   key.MaxTokens,
-		MaxRequests: key.MaxRequests,
-		Budget:      key.Budget,
-		Metadata:    key.Metadata,
-		CreatedAt:   key.CreatedAt,
-		ExpiresAt:   key.ExpiresAt,
-		IsActive:    key.IsActive,
-		UsageStats:  key.UsageStats,
+		ID:             key.ID,
+		Key:            keyValue,
+		Name:           key.Name,
+		Description:    key.Description,
+		Models:         key.Models,
+		MaxTokens:      key.MaxTokens,
+		MaxRequests:    key.MaxRequests,
+		Budget:         key.Budget,
+		BudgetDuration: key.BudgetDuration,
+		BudgetResetAt:  key.BudgetResetAt,
+		Metadata:       key.Metadata,
+		CreatedAt:      key.CreatedAt,
+		ExpiresAt:      key.ExpiresAt,
+		IsActive:       key.IsActive,
+		UsageStats:     key.UsageStats,
 	}
 }
 
@@ -63,32 +91,35 @@ func (s *ModelProxy) HandleCreateKey(httpResponse http.ResponseWriter, httpReque
 	if !auth.Enforce(s.getAuthGate().MasterGuard(), httpResponse, httpRequest) {
 		return
 	}
+	if s.authManager == nil {
+		protocol.WriteOpenAIError(httpResponse, http.StatusServiceUnavailable, "server_error", "virtual_keys_disabled", "Virtual key manager not configured")
+		return
+	}
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxControlBodyBytes)
 	if err != nil {
-		s.logger.Warnw("Failed to read request body", "error", err)
+		s.logger.Warnw("Failed to read create key request body", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
 	}
 
 	var keyRequest auth.KeyRequest
 	if err := json.Unmarshal(bodyBytes, &keyRequest); err != nil {
-		s.logger.Warnw("Invalid request body", "error", err, "body", string(bodyBytes))
-		http.Error(httpResponse, "Invalid request body", http.StatusBadRequest)
+		s.logger.Warnw("Invalid create key request JSON", "error", err)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
 
 	virtualKey, err := s.authManager.CreateKey(httpRequest.Context(), &keyRequest)
 	if err != nil {
 		s.logger.Errorw("Failed to create virtual key", "error", err)
-		http.Error(httpResponse, "Failed to create key", http.StatusInternalServerError)
+		protocol.WriteOpenAIError(httpResponse, http.StatusInternalServerError, "server_error", "key_create_failed", "Failed to create key")
 		return
 	}
 
 	response := keyToResponse(virtualKey, false)
 	if err := writeJSON(httpResponse, response); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode create key response", "error", err)
 	}
 }
 
@@ -97,11 +128,15 @@ func (s *ModelProxy) HandleListKeys(httpResponse http.ResponseWriter, httpReques
 	if !auth.Enforce(s.getAuthGate().MasterGuard(), httpResponse, httpRequest) {
 		return
 	}
+	if s.authManager == nil {
+		protocol.WriteOpenAIError(httpResponse, http.StatusServiceUnavailable, "server_error", "virtual_keys_disabled", "Virtual key manager not configured")
+		return
+	}
 
 	keys, err := s.authManager.ListKeys(httpRequest.Context())
 	if err != nil {
 		s.logger.Errorw("Failed to list virtual keys", "error", err)
-		http.Error(httpResponse, "Failed to list keys", http.StatusInternalServerError)
+		protocol.WriteOpenAIError(httpResponse, http.StatusInternalServerError, "server_error", "key_list_failed", "Failed to list keys")
 		return
 	}
 
@@ -111,8 +146,7 @@ func (s *ModelProxy) HandleListKeys(httpResponse http.ResponseWriter, httpReques
 	}
 
 	if err := writeJSON(httpResponse, responses); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode key list response", "error", err)
 	}
 }
 
@@ -120,7 +154,7 @@ func (s *ModelProxy) HandleGetKey(httpResponse http.ResponseWriter, httpRequest 
 	// Allow both master key and the key owner to view key details
 	keyID := strings.TrimPrefix(httpRequest.URL.Path, "/v1/keys/")
 	if keyID == "" {
-		http.Error(httpResponse, "Key ID required", http.StatusBadRequest)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_key_id", "Key ID required")
 		return
 	}
 
@@ -132,22 +166,25 @@ func (s *ModelProxy) HandleGetKey(httpResponse http.ResponseWriter, httpRequest 
 			return
 		}
 		if id.Role() != auth.RoleVirtualKey || id.KeyID() != keyID {
-			http.Error(httpResponse, "Forbidden", http.StatusForbidden)
+			protocol.WriteOpenAIError(httpResponse, http.StatusForbidden, "permission_error", "insufficient_permissions", "Forbidden")
 			return
 		}
+	}
+	if s.authManager == nil {
+		protocol.WriteOpenAIError(httpResponse, http.StatusServiceUnavailable, "server_error", "virtual_keys_disabled", "Virtual key manager not configured")
+		return
 	}
 
 	key, err := s.authManager.GetKey(httpRequest.Context(), keyID)
 	if err != nil {
-		s.logger.Errorw("Failed to get virtual key", "error", err, "key_id", keyID)
-		http.Error(httpResponse, "Key not found", http.StatusNotFound)
+		s.logger.Warnw("Virtual key not found", "key_id", keyID)
+		protocol.WriteOpenAIError(httpResponse, http.StatusNotFound, "not_found_error", "key_not_found", "Key not found")
 		return
 	}
 
 	response := keyToResponse(key, true)
 	if err := writeJSON(httpResponse, response); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode key response", "error", err)
 	}
 }
 
@@ -156,17 +193,21 @@ func (s *ModelProxy) HandleDeleteKey(httpResponse http.ResponseWriter, httpReque
 	if !auth.Enforce(s.getAuthGate().MasterGuard(), httpResponse, httpRequest) {
 		return
 	}
+	if s.authManager == nil {
+		protocol.WriteOpenAIError(httpResponse, http.StatusServiceUnavailable, "server_error", "virtual_keys_disabled", "Virtual key manager not configured")
+		return
+	}
 
 	keyID := strings.TrimPrefix(httpRequest.URL.Path, "/v1/keys/")
 	if keyID == "" {
-		http.Error(httpResponse, "Key ID required", http.StatusBadRequest)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_key_id", "Key ID required")
 		return
 	}
 
 	err := s.authManager.DeleteKey(httpRequest.Context(), keyID)
 	if err != nil {
-		s.logger.Errorw("Failed to delete virtual key", "error", err, "key_id", keyID)
-		http.Error(httpResponse, "Failed to delete key", http.StatusInternalServerError)
+		s.logger.Warnw("Failed to delete virtual key", "error", err, "key_id", keyID)
+		protocol.WriteOpenAIError(httpResponse, http.StatusInternalServerError, "server_error", "key_delete_failed", "Failed to delete key")
 		return
 	}
 

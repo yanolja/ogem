@@ -3,16 +3,16 @@ package server
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/goccy/go-json"
 
-	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/protocol"
 )
 
 func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequest *http.Request) {
@@ -22,133 +22,67 @@ func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequ
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxInferenceBodyBytes)
 	if err != nil {
-		s.logger.Warnw("Failed to read request body", "error", err)
+		s.logger.Warnw("Failed to read embeddings request body", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
 	}
 
 	var embeddingRequest openai.EmbeddingRequest
 	if err := json.Unmarshal(bodyBytes, &embeddingRequest); err != nil {
-		s.logger.Warnw("Invalid request body", "error", err, "body", string(bodyBytes))
-		http.Error(httpResponse, "Invalid request body", http.StatusBadRequest)
+		s.logger.Warnw("Invalid embeddings request JSON", "error", err)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
-	}
-
-	models := strings.Split(embeddingRequest.Model, ",")
-	s.logger.Infow("Received embeddings request", "models", models)
-
-	var embeddingResponse *openai.EmbeddingResponse
-	var lastError error
-	lastIndex := len(models) - 1
-	for index, model := range models {
-		embeddingRequest.Model = strings.TrimSpace(model)
-		embeddingResponse, err = s.generateEmbedding(httpRequest.Context(), &embeddingRequest, index == lastIndex)
-		if err != nil {
-			s.logger.Warnw("Failed to get embeddings", "error", err, "model", model)
-			lastError = err
-			continue
-		}
-		break
-	}
-
-	if embeddingResponse == nil {
-		handleError(httpResponse, lastError)
-		return
-	}
-
-	if err := writeJSON(httpResponse, embeddingResponse); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
-	}
-}
-
-func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest, keepRetry bool) (*openai.EmbeddingResponse, error) {
-	endpointProvider, endpointRegion, modelOrAlias, err := parseModelIdentifier(embeddingRequest.Model)
-	if err != nil {
-		s.logger.Warnw("Invalid model name", "error", err, "model", embeddingRequest.Model)
-		return nil, BadRequestError{fmt.Errorf("invalid model name: %s", embeddingRequest.Model)}
 	}
 
 	if len(embeddingRequest.Input) == 0 {
-		s.logger.Warn("No input provided")
-		return nil, BadRequestError{fmt.Errorf("no input provided")}
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_input", "No input provided")
+		return
+	}
+	if strings.TrimSpace(embeddingRequest.Model) == "" {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_model", "Model is required")
+		return
 	}
 
-	// Check virtual key permissions if using virtual key authentication
-	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-		if _, err := s.authManager.ValidateKey(ctx, key.Key, embeddingRequest.Model); err != nil {
-			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", embeddingRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
-		}
+	estTokens := 0
+	for _, item := range embeddingRequest.Input {
+		estTokens += protocol.EstimateTextTokens(item)
 	}
 
-	endpoints, err := s.sortedEndpoints(endpointProvider, endpointRegion, modelOrAlias)
-	if err != nil || len(endpoints) == 0 {
-		s.logger.Warnw("Failed to select endpoint", "error", err, "provider", endpointProvider, "region", endpointRegion, "model", modelOrAlias)
-		return nil, UnavailableError{fmt.Errorf("no available endpoints")}
+	embeddingResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.EmbeddingResponse]{
+		EndpointPath:    "/v1/embeddings",
+		RawModel:        embeddingRequest.Model,
+		EstimatedTokens: estTokens,
+		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.EmbeddingResponse], error) {
+			reqCopy := embeddingRequest
+			reqCopy.Model = resolvedModel
+			resp, callErr := ep.endpoint.GenerateEmbedding(callCtx, &reqCopy)
+			if callErr != nil {
+				return endpointCallResult[*openai.EmbeddingResponse]{}, callErr
+			}
+			if resp == nil {
+				return endpointCallResult[*openai.EmbeddingResponse]{}, fmt.Errorf("empty embedding response")
+			}
+			totalTokens := int64(resp.Usage.TotalTokens)
+			if totalTokens == 0 {
+				totalTokens = int64(resp.Usage.PromptTokens)
+			}
+			calcCost := cost.CalculateEmbeddingCost(resolvedModel, resp.Usage)
+			return endpointCallResult[*openai.EmbeddingResponse]{
+				Value:       resp,
+				InputTokens: int64(resp.Usage.PromptTokens),
+				TotalTokens: totalTokens,
+				CostUSD:     calcCost,
+			}, nil
+		},
+	})
+	if err != nil {
+		handleError(httpResponse, err)
+		return
 	}
 
-	for {
-		var bestEndpoint *endpointStatus
-		var shortestWaiting time.Duration
-		for _, endpoint := range endpoints {
-			if ctx.Err() != nil {
-				s.logger.Warn("Request canceled")
-				return nil, RequestTimeoutError{fmt.Errorf("request canceled")}
-			}
-
-			accepted, waiting, err := s.stateManager.Allow(
-				ctx,
-				endpoint.endpoint.Provider(),
-				endpoint.endpoint.Region(),
-				modelOrAlias,
-				requestInterval(endpoint.modelStatus),
-			)
-			if err != nil {
-				s.logger.Warnw("Failed to check rate limit", "error", err, "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias)
-				return nil, InternalServerError{fmt.Errorf("rate limit check failed")}
-			}
-			if !accepted {
-				if bestEndpoint == nil || waiting < shortestWaiting {
-					bestEndpoint = endpoint
-					shortestWaiting = waiting
-				}
-				s.logger.Infow("Rate limit exceeded", "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias, "waiting", waiting)
-				continue
-			}
-
-			embeddingRequest.Model = endpoint.modelStatus.Name
-			embeddingResponse, err := endpoint.endpoint.GenerateEmbedding(ctx, embeddingRequest)
-			if err != nil {
-				if isRateLimitError(err) {
-					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
-					continue
-				}
-				s.logger.Warnw("Failed to generate embedding", "error", err, "request", embeddingRequest, "response", embeddingResponse)
-				return nil, InternalServerError{fmt.Errorf("failed to generate embedding")}
-			}
-
-			// Update virtual key usage if using virtual key authentication
-			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-				tokens := int64(embeddingResponse.Usage.TotalTokens)
-				calculatedCost := cost.CalculateEmbeddingCost(embeddingRequest.Model, embeddingResponse.Usage)
-				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
-					s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
-				}
-			}
-
-			return embeddingResponse, nil
-		}
-		if bestEndpoint == nil {
-			if keepRetry {
-				s.logger.Warnw("No available endpoints", "waiting", s.retryInterval)
-				time.Sleep(s.retryInterval)
-				continue
-			}
-			s.logger.Warn("No available endpoints")
-			return nil, UnavailableError{fmt.Errorf("no available endpoints")}
-		}
-		time.Sleep(shortestWaiting)
+	writeAttributionHeaders(httpResponse, meta)
+	if err := writeJSON(httpResponse, embeddingResponse); err != nil {
+		s.logger.Errorw("Failed to encode embeddings response", "error", err)
 	}
 }
 
@@ -159,151 +93,81 @@ func (s *ModelProxy) HandleImages(httpResponse http.ResponseWriter, httpRequest 
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxInferenceBodyBytes)
 	if err != nil {
-		s.logger.Warnw("Failed to read request body", "error", err)
+		s.logger.Warnw("Failed to read images request body", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
 	}
 
 	var imageRequest openai.ImageGenerationRequest
 	if err := json.Unmarshal(bodyBytes, &imageRequest); err != nil {
-		s.logger.Warnw("Invalid request body", "error", err, "body", string(bodyBytes))
-		http.Error(httpResponse, "Invalid request body", http.StatusBadRequest)
+		s.logger.Warnw("Invalid images request JSON", "error", err)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
 
-	// Set default model if not specified
-	if imageRequest.Model == nil {
-		defaultModel := "dall-e-3"
+	if imageRequest.Model == nil || strings.TrimSpace(*imageRequest.Model) == "" {
+		defaultModel := "gpt-image-1.5"
 		imageRequest.Model = &defaultModel
 	}
 
-	models := strings.Split(*imageRequest.Model, ",")
-	s.logger.Infow("Received image generation request", "models", models)
-
-	var imageResponse *openai.ImageGenerationResponse
-	var lastError error
-	lastIndex := len(models) - 1
-	for index, model := range models {
-		*imageRequest.Model = strings.TrimSpace(model)
-		imageResponse, err = s.generateImage(httpRequest.Context(), &imageRequest, index == lastIndex)
-		if err != nil {
-			s.logger.Warnw("Failed to generate image", "error", err, "model", model)
-			lastError = err
-			continue
-		}
-		break
-	}
-
-	if imageResponse == nil {
-		handleError(httpResponse, lastError)
+	imageResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.ImageGenerationResponse]{
+		EndpointPath:    "/v1/images/generations",
+		RawModel:        *imageRequest.Model,
+		EstimatedTokens: protocol.EstimateTextTokens(imageRequest.Prompt),
+		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ImageGenerationResponse], error) {
+			reqCopy := imageRequest
+			modelCopy := resolvedModel
+			reqCopy.Model = &modelCopy
+			resp, callErr := ep.endpoint.GenerateImage(callCtx, &reqCopy)
+			if callErr != nil {
+				return endpointCallResult[*openai.ImageGenerationResponse]{}, callErr
+			}
+			if resp == nil {
+				return endpointCallResult[*openai.ImageGenerationResponse]{}, fmt.Errorf("empty image generation response")
+			}
+			numImages := len(resp.Data)
+			calcCost := cost.CalculateImageCost(resolvedModel, &reqCopy, numImages)
+			return endpointCallResult[*openai.ImageGenerationResponse]{
+				Value:       resp,
+				TotalTokens: int64(numImages),
+				CostUSD:     calcCost,
+			}, nil
+		},
+	})
+	if err != nil {
+		handleError(httpResponse, err)
 		return
 	}
 
+	writeAttributionHeaders(httpResponse, meta)
 	if err := writeJSON(httpResponse, imageResponse); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode image generation response", "error", err)
 	}
 }
 
-func (s *ModelProxy) generateImage(ctx context.Context, imageRequest *openai.ImageGenerationRequest, keepRetry bool) (*openai.ImageGenerationResponse, error) {
-	endpointProvider, endpointRegion, modelOrAlias, err := parseModelIdentifier(*imageRequest.Model)
+// readBoundedAudioUpload reads an uploaded multipart audio file safely within maxInferenceBodyBytes.
+func readBoundedAudioUpload(file io.Reader) ([]byte, bool, error) {
+	data, err := io.ReadAll(io.LimitReader(file, maxInferenceBodyBytes+1))
 	if err != nil {
-		s.logger.Warnw("Invalid model name", "error", err, "model", *imageRequest.Model)
-		return nil, BadRequestError{fmt.Errorf("invalid model name: %s", *imageRequest.Model)}
+		return nil, false, err
 	}
-
-	// Check virtual key permissions if using virtual key authentication
-	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-		if _, err := s.authManager.ValidateKey(ctx, key.Key, *imageRequest.Model); err != nil {
-			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", *imageRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
-		}
+	if int64(len(data)) > maxInferenceBodyBytes {
+		return nil, true, nil
 	}
-
-	endpoints, err := s.sortedEndpoints(endpointProvider, endpointRegion, modelOrAlias)
-	if err != nil || len(endpoints) == 0 {
-		s.logger.Warnw("Failed to select endpoint", "error", err, "provider", endpointProvider, "region", endpointRegion, "model", modelOrAlias)
-		return nil, UnavailableError{fmt.Errorf("no available endpoints")}
-	}
-
-	for {
-		var bestEndpoint *endpointStatus
-		var shortestWaiting time.Duration
-		for _, endpoint := range endpoints {
-			if ctx.Err() != nil {
-				s.logger.Warn("Request canceled")
-				return nil, RequestTimeoutError{fmt.Errorf("request canceled")}
-			}
-
-			accepted, waiting, err := s.stateManager.Allow(
-				ctx,
-				endpoint.endpoint.Provider(),
-				endpoint.endpoint.Region(),
-				modelOrAlias,
-				requestInterval(endpoint.modelStatus),
-			)
-			if err != nil {
-				s.logger.Warnw("Failed to check rate limit", "error", err, "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias)
-				return nil, InternalServerError{fmt.Errorf("rate limit check failed")}
-			}
-			if !accepted {
-				if bestEndpoint == nil || waiting < shortestWaiting {
-					bestEndpoint = endpoint
-					shortestWaiting = waiting
-				}
-				s.logger.Infow("Rate limit exceeded", "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias, "waiting", waiting)
-				continue
-			}
-
-			*imageRequest.Model = endpoint.modelStatus.Name
-			imageResponse, err := endpoint.endpoint.GenerateImage(ctx, imageRequest)
-			if err != nil {
-				if isRateLimitError(err) {
-					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
-					continue
-				}
-				s.logger.Warnw("Failed to generate image", "error", err, "request", imageRequest, "response", imageResponse)
-				return nil, InternalServerError{fmt.Errorf("failed to generate image")}
-			}
-
-			// Update virtual key usage if using virtual key authentication
-			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-				numImages := len(imageResponse.Data)
-				tokens := int64(numImages) // Use number of images as token count for simplicity
-				calculatedCost := cost.CalculateImageCost(*imageRequest.Model, imageRequest, numImages)
-				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
-					s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
-				}
-			}
-
-			return imageResponse, nil
-		}
-		if bestEndpoint == nil {
-			if keepRetry {
-				s.logger.Warnw("No available endpoints", "waiting", s.retryInterval)
-				time.Sleep(s.retryInterval)
-				continue
-			}
-			s.logger.Warn("No available endpoints")
-			return nil, UnavailableError{fmt.Errorf("no available endpoints")}
-		}
-		time.Sleep(shortestWaiting)
-	}
+	return data, false, nil
 }
 
 func (s *ModelProxy) HandleAudioTranscriptions(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body == nil {
-		http.Error(httpResponse, "Invalid request body", http.StatusBadRequest)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
 		return
 	}
 	httpRequest.Body = http.MaxBytesReader(httpResponse, httpRequest.Body, maxInferenceBodyBytes)
 	defer func() { _ = httpRequest.Body.Close() }()
 
-	// Parse multipart form with hard request body cap
 	// #nosec G120 -- request body bounded by http.MaxBytesReader above
-	err := httpRequest.ParseMultipartForm(maxInferenceBodyBytes)
-	if err != nil {
-		s.logger.Warnw("Failed to parse multipart form", "error", err)
+	if err := httpRequest.ParseMultipartForm(maxInferenceBodyBytes); err != nil {
+		s.logger.Warnw("Failed to parse audio transcription multipart form", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
 	}
@@ -311,11 +175,9 @@ func (s *ModelProxy) HandleAudioTranscriptions(httpResponse http.ResponseWriter,
 		defer func() { _ = httpRequest.MultipartForm.RemoveAll() }()
 	}
 
-	// Extract form values
 	audioRequest := &openai.AudioTranscriptionRequest{
-		Model: httpRequest.FormValue("model"),
+		Model: strings.TrimSpace(httpRequest.FormValue("model")),
 	}
-
 	if language := httpRequest.FormValue("language"); language != "" {
 		audioRequest.Language = &language
 	}
@@ -332,147 +194,85 @@ func (s *ModelProxy) HandleAudioTranscriptions(httpResponse http.ResponseWriter,
 		}
 	}
 
-	// Handle file upload - for now just get the filename
 	file, handler, err := httpRequest.FormFile("file")
 	if err != nil {
-		s.logger.Warnw("Failed to get file from form", "error", err)
-		http.Error(httpResponse, "File required", http.StatusBadRequest)
+		s.logger.Warnw("Missing audio file in transcription request", "error", err)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_file", "File required")
 		return
 	}
 	defer func() { _ = file.Close() }()
-	audioRequest.File = handler.Filename
 
-	// Set default model if not specified
-	if audioRequest.Model == "" {
-		audioRequest.Model = "whisper-1"
+	audioData, tooLarge, err := readBoundedAudioUpload(file)
+	if err != nil {
+		s.logger.Warnw("Failed to read audio transcription upload", "error", err)
+		writeBodyReadError(httpResponse, err)
+		return
 	}
-
-	models := strings.Split(audioRequest.Model, ",")
-	s.logger.Infow("Received audio transcription request", "models", models)
-
-	var audioResponse *openai.AudioTranscriptionResponse
-	var lastError error
-	lastIndex := len(models) - 1
-	for index, model := range models {
-		audioRequest.Model = strings.TrimSpace(model)
-		audioResponse, err = s.transcribeAudio(httpRequest.Context(), audioRequest, index == lastIndex)
-		if err != nil {
-			s.logger.Warnw("Failed to transcribe audio", "error", err, "model", model)
-			lastError = err
-			continue
-		}
-		break
+	if tooLarge {
+		protocol.WriteOpenAIError(httpResponse, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Audio file exceeds maximum allowed size")
+		return
 	}
-
-	if audioResponse == nil {
-		handleError(httpResponse, lastError)
+	if len(audioData) == 0 {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "empty_file", "Audio file must not be empty")
 		return
 	}
 
-	if err := writeJSON(httpResponse, audioResponse); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
-	}
-}
+	audioRequest.File = handler.Filename
+	audioRequest.Filename = handler.Filename
+	audioRequest.AudioData = audioData
+	audioRequest.ContentType = handler.Header.Get("Content-Type")
 
-func (s *ModelProxy) transcribeAudio(ctx context.Context, audioRequest *openai.AudioTranscriptionRequest, keepRetry bool) (*openai.AudioTranscriptionResponse, error) {
-	endpointProvider, endpointRegion, modelOrAlias, err := parseModelIdentifier(audioRequest.Model)
+	if audioRequest.Model == "" {
+		audioRequest.Model = "gpt-4o-transcribe"
+	}
+
+	audioResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.AudioTranscriptionResponse]{
+		EndpointPath:    "/v1/audio/transcriptions",
+		RawModel:        audioRequest.Model,
+		EstimatedTokens: 100,
+		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.AudioTranscriptionResponse], error) {
+			reqCopy := *audioRequest
+			reqCopy.Model = resolvedModel
+			resp, callErr := ep.endpoint.TranscribeAudio(callCtx, &reqCopy)
+			if callErr != nil {
+				return endpointCallResult[*openai.AudioTranscriptionResponse]{}, callErr
+			}
+			if resp == nil {
+				return endpointCallResult[*openai.AudioTranscriptionResponse]{}, fmt.Errorf("empty transcription response")
+			}
+			estMinutes := max(float64(len(reqCopy.AudioData))/(16000.0*60.0), 0.1)
+			calcCost := cost.CalculateAudioCost(ep.endpoint.Provider(), resolvedModel, estMinutes, 0)
+			tokens := int64(max(protocol.EstimateTextTokens(resp.Text), 1))
+			return endpointCallResult[*openai.AudioTranscriptionResponse]{
+				Value:        resp,
+				OutputTokens: tokens,
+				TotalTokens:  tokens,
+				CostUSD:      calcCost,
+			}, nil
+		},
+	})
 	if err != nil {
-		s.logger.Warnw("Invalid model name", "error", err, "model", audioRequest.Model)
-		return nil, BadRequestError{fmt.Errorf("invalid model name: %s", audioRequest.Model)}
+		handleError(httpResponse, err)
+		return
 	}
 
-	// Check virtual key permissions if using virtual key authentication
-	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-		if _, err := s.authManager.ValidateKey(ctx, key.Key, audioRequest.Model); err != nil {
-			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", audioRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
-		}
-	}
-
-	endpoints, err := s.sortedEndpoints(endpointProvider, endpointRegion, modelOrAlias)
-	if err != nil || len(endpoints) == 0 {
-		s.logger.Warnw("Failed to select endpoint", "error", err, "provider", endpointProvider, "region", endpointRegion, "model", modelOrAlias)
-		return nil, UnavailableError{fmt.Errorf("no available endpoints")}
-	}
-
-	for {
-		var bestEndpoint *endpointStatus
-		var shortestWaiting time.Duration
-		for _, endpoint := range endpoints {
-			if ctx.Err() != nil {
-				s.logger.Warn("Request canceled")
-				return nil, RequestTimeoutError{fmt.Errorf("request canceled")}
-			}
-
-			accepted, waiting, err := s.stateManager.Allow(
-				ctx,
-				endpoint.endpoint.Provider(),
-				endpoint.endpoint.Region(),
-				modelOrAlias,
-				requestInterval(endpoint.modelStatus),
-			)
-			if err != nil {
-				s.logger.Warnw("Failed to check rate limit", "error", err, "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias)
-				return nil, InternalServerError{fmt.Errorf("rate limit check failed")}
-			}
-			if !accepted {
-				if bestEndpoint == nil || waiting < shortestWaiting {
-					bestEndpoint = endpoint
-					shortestWaiting = waiting
-				}
-				s.logger.Infow("Rate limit exceeded", "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias, "waiting", waiting)
-				continue
-			}
-
-			audioRequest.Model = endpoint.modelStatus.Name
-			audioResponse, err := endpoint.endpoint.TranscribeAudio(ctx, audioRequest)
-			if err != nil {
-				if isRateLimitError(err) {
-					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
-					continue
-				}
-				s.logger.Warnw("Failed to transcribe audio", "error", err, "request", audioRequest, "response", audioResponse)
-				return nil, InternalServerError{fmt.Errorf("failed to transcribe audio")}
-			}
-
-			// Update virtual key usage if using virtual key authentication
-			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-				tokens := int64(100) // Approximate token usage for audio transcription
-				calculatedCost := cost.CalculateChatCost(audioRequest.Model, openai.Usage{PromptTokens: clampInt32(tokens)})
-				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
-					s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
-				}
-			}
-
-			return audioResponse, nil
-		}
-		if bestEndpoint == nil {
-			if keepRetry {
-				s.logger.Warnw("No available endpoints", "waiting", s.retryInterval)
-				time.Sleep(s.retryInterval)
-				continue
-			}
-			s.logger.Warn("No available endpoints")
-			return nil, UnavailableError{fmt.Errorf("no available endpoints")}
-		}
-		time.Sleep(shortestWaiting)
+	writeAttributionHeaders(httpResponse, meta)
+	if err := writeJSON(httpResponse, audioResponse); err != nil {
+		s.logger.Errorw("Failed to encode transcription response", "error", err)
 	}
 }
 
 func (s *ModelProxy) HandleAudioTranslations(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body == nil {
-		http.Error(httpResponse, "Invalid request body", http.StatusBadRequest)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
 		return
 	}
 	httpRequest.Body = http.MaxBytesReader(httpResponse, httpRequest.Body, maxInferenceBodyBytes)
 	defer func() { _ = httpRequest.Body.Close() }()
 
-	// Parse multipart form with hard request body cap
 	// #nosec G120 -- request body bounded by http.MaxBytesReader above
-	err := httpRequest.ParseMultipartForm(maxInferenceBodyBytes)
-	if err != nil {
-		s.logger.Warnw("Failed to parse multipart form", "error", err)
+	if err := httpRequest.ParseMultipartForm(maxInferenceBodyBytes); err != nil {
+		s.logger.Warnw("Failed to parse audio translation multipart form", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
 	}
@@ -480,11 +280,9 @@ func (s *ModelProxy) HandleAudioTranslations(httpResponse http.ResponseWriter, h
 		defer func() { _ = httpRequest.MultipartForm.RemoveAll() }()
 	}
 
-	// Extract form values
 	audioRequest := &openai.AudioTranslationRequest{
-		Model: httpRequest.FormValue("model"),
+		Model: strings.TrimSpace(httpRequest.FormValue("model")),
 	}
-
 	if prompt := httpRequest.FormValue("prompt"); prompt != "" {
 		audioRequest.Prompt = &prompt
 	}
@@ -498,131 +296,94 @@ func (s *ModelProxy) HandleAudioTranslations(httpResponse http.ResponseWriter, h
 		}
 	}
 
-	// Handle file upload - for now just get the filename
 	file, handler, err := httpRequest.FormFile("file")
 	if err != nil {
-		s.logger.Warnw("Failed to get file from form", "error", err)
-		http.Error(httpResponse, "File required", http.StatusBadRequest)
+		s.logger.Warnw("Missing audio file in translation request", "error", err)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_file", "File required")
 		return
 	}
 	defer func() { _ = file.Close() }()
-	audioRequest.File = handler.Filename
 
-	// Set default model if not specified
-	if audioRequest.Model == "" {
-		audioRequest.Model = "whisper-1"
+	audioData, tooLarge, err := readBoundedAudioUpload(file)
+	if err != nil {
+		s.logger.Warnw("Failed to read audio translation upload", "error", err)
+		writeBodyReadError(httpResponse, err)
+		return
 	}
-
-	models := strings.Split(audioRequest.Model, ",")
-	s.logger.Infow("Received audio translation request", "models", models)
-
-	var audioResponse *openai.AudioTranslationResponse
-	var lastError error
-	lastIndex := len(models) - 1
-	for index, model := range models {
-		audioRequest.Model = strings.TrimSpace(model)
-		audioResponse, err = s.translateAudio(httpRequest.Context(), audioRequest, index == lastIndex)
-		if err != nil {
-			s.logger.Warnw("Failed to translate audio", "error", err, "model", model)
-			lastError = err
-			continue
-		}
-		break
+	if tooLarge {
+		protocol.WriteOpenAIError(httpResponse, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Audio file exceeds maximum allowed size")
+		return
 	}
-
-	if audioResponse == nil {
-		handleError(httpResponse, lastError)
+	if len(audioData) == 0 {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "empty_file", "Audio file must not be empty")
 		return
 	}
 
+	audioRequest.File = handler.Filename
+	audioRequest.Filename = handler.Filename
+	audioRequest.AudioData = audioData
+	audioRequest.ContentType = handler.Header.Get("Content-Type")
+
+	if audioRequest.Model == "" {
+		audioRequest.Model = "gpt-4o-transcribe"
+	}
+
+	audioResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.AudioTranslationResponse]{
+		EndpointPath:    "/v1/audio/translations",
+		RawModel:        audioRequest.Model,
+		EstimatedTokens: 100,
+		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.AudioTranslationResponse], error) {
+			reqCopy := *audioRequest
+			reqCopy.Model = resolvedModel
+			resp, callErr := ep.endpoint.TranslateAudio(callCtx, &reqCopy)
+			if callErr != nil {
+				return endpointCallResult[*openai.AudioTranslationResponse]{}, callErr
+			}
+			if resp == nil {
+				return endpointCallResult[*openai.AudioTranslationResponse]{}, fmt.Errorf("empty translation response")
+			}
+			estMinutes := max(float64(len(reqCopy.AudioData))/(16000.0*60.0), 0.1)
+			calcCost := cost.CalculateAudioCost(ep.endpoint.Provider(), resolvedModel, estMinutes, 0)
+			tokens := int64(max(protocol.EstimateTextTokens(resp.Text), 1))
+			return endpointCallResult[*openai.AudioTranslationResponse]{
+				Value:        resp,
+				OutputTokens: tokens,
+				TotalTokens:  tokens,
+				CostUSD:      calcCost,
+			}, nil
+		},
+	})
+	if err != nil {
+		handleError(httpResponse, err)
+		return
+	}
+
+	writeAttributionHeaders(httpResponse, meta)
 	if err := writeJSON(httpResponse, audioResponse); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode translation response", "error", err)
 	}
 }
 
-func (s *ModelProxy) translateAudio(ctx context.Context, audioRequest *openai.AudioTranslationRequest, keepRetry bool) (*openai.AudioTranslationResponse, error) {
-	endpointProvider, endpointRegion, modelOrAlias, err := parseModelIdentifier(audioRequest.Model)
-	if err != nil {
-		s.logger.Warnw("Invalid model name", "error", err, "model", audioRequest.Model)
-		return nil, BadRequestError{fmt.Errorf("invalid model name: %s", audioRequest.Model)}
+// ttsContentType maps OpenAI speech response_format values to accurate audio MIME types.
+func ttsContentType(format *string) string {
+	if format == nil {
+		return "audio/mpeg"
 	}
-
-	// Check virtual key permissions if using virtual key authentication
-	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-		if _, err := s.authManager.ValidateKey(ctx, key.Key, audioRequest.Model); err != nil {
-			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", audioRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
-		}
-	}
-
-	endpoints, err := s.sortedEndpoints(endpointProvider, endpointRegion, modelOrAlias)
-	if err != nil || len(endpoints) == 0 {
-		s.logger.Warnw("Failed to select endpoint", "error", err, "provider", endpointProvider, "region", endpointRegion, "model", modelOrAlias)
-		return nil, UnavailableError{fmt.Errorf("no available endpoints")}
-	}
-
-	for {
-		var bestEndpoint *endpointStatus
-		var shortestWaiting time.Duration
-		for _, endpoint := range endpoints {
-			if ctx.Err() != nil {
-				s.logger.Warn("Request canceled")
-				return nil, RequestTimeoutError{fmt.Errorf("request canceled")}
-			}
-
-			accepted, waiting, err := s.stateManager.Allow(
-				ctx,
-				endpoint.endpoint.Provider(),
-				endpoint.endpoint.Region(),
-				modelOrAlias,
-				requestInterval(endpoint.modelStatus),
-			)
-			if err != nil {
-				s.logger.Warnw("Failed to check rate limit", "error", err, "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias)
-				return nil, InternalServerError{fmt.Errorf("rate limit check failed")}
-			}
-			if !accepted {
-				if bestEndpoint == nil || waiting < shortestWaiting {
-					bestEndpoint = endpoint
-					shortestWaiting = waiting
-				}
-				s.logger.Infow("Rate limit exceeded", "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias, "waiting", waiting)
-				continue
-			}
-
-			audioRequest.Model = endpoint.modelStatus.Name
-			audioResponse, err := endpoint.endpoint.TranslateAudio(ctx, audioRequest)
-			if err != nil {
-				if isRateLimitError(err) {
-					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
-					continue
-				}
-				s.logger.Warnw("Failed to translate audio", "error", err, "request", audioRequest, "response", audioResponse)
-				return nil, InternalServerError{fmt.Errorf("failed to translate audio")}
-			}
-
-			// Update virtual key usage if using virtual key authentication
-			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-				tokens := int64(100) // Approximate token usage for audio translation
-				calculatedCost := cost.CalculateChatCost(audioRequest.Model, openai.Usage{PromptTokens: clampInt32(tokens)})
-				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
-					s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
-				}
-			}
-
-			return audioResponse, nil
-		}
-		if bestEndpoint == nil {
-			if keepRetry {
-				s.logger.Warnw("No available endpoints", "waiting", s.retryInterval)
-				time.Sleep(s.retryInterval)
-				continue
-			}
-			s.logger.Warn("No available endpoints")
-			return nil, UnavailableError{fmt.Errorf("no available endpoints")}
-		}
-		time.Sleep(shortestWaiting)
+	switch strings.ToLower(strings.TrimSpace(*format)) {
+	case "", "mp3":
+		return "audio/mpeg"
+	case "opus":
+		return "audio/opus"
+	case "aac":
+		return "audio/aac"
+	case "flac":
+		return "audio/flac"
+	case "wav":
+		return "audio/wav"
+	case "pcm":
+		return "audio/pcm"
+	default:
+		return "audio/mpeg"
 	}
 }
 
@@ -633,136 +394,58 @@ func (s *ModelProxy) HandleAudioSpeech(httpResponse http.ResponseWriter, httpReq
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxInferenceBodyBytes)
 	if err != nil {
-		s.logger.Warnw("Failed to read request body", "error", err)
+		s.logger.Warnw("Failed to read speech request body", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
 	}
 
 	var speechRequest openai.TextToSpeechRequest
 	if err := json.Unmarshal(bodyBytes, &speechRequest); err != nil {
-		s.logger.Warnw("Invalid request body", "error", err, "body", string(bodyBytes))
-		http.Error(httpResponse, "Invalid request body", http.StatusBadRequest)
+		s.logger.Warnw("Invalid speech request JSON", "error", err)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
 
-	// Set default model if not specified
-	if speechRequest.Model == "" {
-		speechRequest.Model = "tts-1"
+	if strings.TrimSpace(speechRequest.Model) == "" {
+		speechRequest.Model = "gpt-4o-mini-tts"
 	}
 
-	models := strings.Split(speechRequest.Model, ",")
-	s.logger.Infow("Received speech generation request", "models", models)
+	estTokens := protocol.EstimateTextTokens(speechRequest.Input)
 
-	var speechResponse *openai.TextToSpeechResponse
-	var lastError error
-	lastIndex := len(models) - 1
-	for index, model := range models {
-		speechRequest.Model = strings.TrimSpace(model)
-		speechResponse, err = s.generateSpeech(httpRequest.Context(), &speechRequest, index == lastIndex)
-		if err != nil {
-			s.logger.Warnw("Failed to generate speech", "error", err, "model", model)
-			lastError = err
-			continue
-		}
-		break
-	}
-
-	if speechResponse == nil {
-		handleError(httpResponse, lastError)
+	speechResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.TextToSpeechResponse]{
+		EndpointPath:    "/v1/audio/speech",
+		RawModel:        speechRequest.Model,
+		EstimatedTokens: estTokens,
+		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.TextToSpeechResponse], error) {
+			reqCopy := speechRequest
+			reqCopy.Model = resolvedModel
+			resp, callErr := ep.endpoint.GenerateSpeech(callCtx, &reqCopy)
+			if callErr != nil {
+				return endpointCallResult[*openai.TextToSpeechResponse]{}, callErr
+			}
+			if resp == nil {
+				return endpointCallResult[*openai.TextToSpeechResponse]{}, fmt.Errorf("empty speech response")
+			}
+			charCount := len(reqCopy.Input)
+			calcCost := cost.CalculateAudioCost(ep.endpoint.Provider(), resolvedModel, 0, charCount)
+			return endpointCallResult[*openai.TextToSpeechResponse]{
+				Value:       resp,
+				InputTokens: int64(estTokens),
+				TotalTokens: int64(estTokens),
+				CostUSD:     calcCost,
+			}, nil
+		},
+	})
+	if err != nil {
+		handleError(httpResponse, err)
 		return
 	}
 
-	// Return raw audio data
-	httpResponse.Header().Set("Content-Type", "audio/mpeg")
+	writeAttributionHeaders(httpResponse, meta)
+	httpResponse.Header().Set("Content-Type", ttsContentType(speechRequest.ResponseFormat))
+	// #nosec G705 -- binary audio synthesis response with explicit audio/* Content-Type and nosniff
 	if _, err := httpResponse.Write(speechResponse.Data); err != nil {
 		s.logger.Warnw("Failed to write speech response", "error", err)
-	}
-}
-
-func (s *ModelProxy) generateSpeech(ctx context.Context, speechRequest *openai.TextToSpeechRequest, keepRetry bool) (*openai.TextToSpeechResponse, error) {
-	endpointProvider, endpointRegion, modelOrAlias, err := parseModelIdentifier(speechRequest.Model)
-	if err != nil {
-		s.logger.Warnw("Invalid model name", "error", err, "model", speechRequest.Model)
-		return nil, BadRequestError{fmt.Errorf("invalid model name: %s", speechRequest.Model)}
-	}
-
-	// Check virtual key permissions if using virtual key authentication
-	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-		if _, err := s.authManager.ValidateKey(ctx, key.Key, speechRequest.Model); err != nil {
-			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", speechRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
-		}
-	}
-
-	endpoints, err := s.sortedEndpoints(endpointProvider, endpointRegion, modelOrAlias)
-	if err != nil || len(endpoints) == 0 {
-		s.logger.Warnw("Failed to select endpoint", "error", err, "provider", endpointProvider, "region", endpointRegion, "model", modelOrAlias)
-		return nil, UnavailableError{fmt.Errorf("no available endpoints")}
-	}
-
-	for {
-		var bestEndpoint *endpointStatus
-		var shortestWaiting time.Duration
-		for _, endpoint := range endpoints {
-			if ctx.Err() != nil {
-				s.logger.Warn("Request canceled")
-				return nil, RequestTimeoutError{fmt.Errorf("request canceled")}
-			}
-
-			accepted, waiting, err := s.stateManager.Allow(
-				ctx,
-				endpoint.endpoint.Provider(),
-				endpoint.endpoint.Region(),
-				modelOrAlias,
-				requestInterval(endpoint.modelStatus),
-			)
-			if err != nil {
-				s.logger.Warnw("Failed to check rate limit", "error", err, "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias)
-				return nil, InternalServerError{fmt.Errorf("rate limit check failed")}
-			}
-			if !accepted {
-				if bestEndpoint == nil || waiting < shortestWaiting {
-					bestEndpoint = endpoint
-					shortestWaiting = waiting
-				}
-				s.logger.Infow("Rate limit exceeded", "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias, "waiting", waiting)
-				continue
-			}
-
-			speechRequest.Model = endpoint.modelStatus.Name
-			speechResponse, err := endpoint.endpoint.GenerateSpeech(ctx, speechRequest)
-			if err != nil {
-				if isRateLimitError(err) {
-					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
-					continue
-				}
-				s.logger.Warnw("Failed to generate speech", "error", err, "request", speechRequest, "response", speechResponse)
-				return nil, InternalServerError{fmt.Errorf("failed to generate speech")}
-			}
-
-			// Update virtual key usage if using virtual key authentication
-			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-				// Estimate token usage based on input text length
-				inputLength := len(speechRequest.Input)
-				tokens := int64(inputLength) // Approximate token usage
-				calculatedCost := cost.CalculateChatCost(speechRequest.Model, openai.Usage{PromptTokens: clampInt32(tokens)})
-				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
-					s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
-				}
-			}
-
-			return speechResponse, nil
-		}
-		if bestEndpoint == nil {
-			if keepRetry {
-				s.logger.Warnw("No available endpoints", "waiting", s.retryInterval)
-				time.Sleep(s.retryInterval)
-				continue
-			}
-			s.logger.Warn("No available endpoints")
-			return nil, UnavailableError{fmt.Errorf("no available endpoints")}
-		}
-		time.Sleep(shortestWaiting)
 	}
 }
 
@@ -773,139 +456,59 @@ func (s *ModelProxy) HandleModerations(httpResponse http.ResponseWriter, httpReq
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxInferenceBodyBytes)
 	if err != nil {
-		s.logger.Warnw("Failed to read request body", "error", err)
+		s.logger.Warnw("Failed to read moderation request body", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
 	}
 
 	var moderationRequest openai.ModerationRequest
 	if err := json.Unmarshal(bodyBytes, &moderationRequest); err != nil {
-		s.logger.Warnw("Invalid request body", "error", err, "body", string(bodyBytes))
-		http.Error(httpResponse, "Invalid request body", http.StatusBadRequest)
+		s.logger.Warnw("Invalid moderation request JSON", "error", err)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
 
-	// Set default model if not specified
-	if moderationRequest.Model == nil {
-		defaultModel := "text-moderation-latest"
+	if moderationRequest.Model == nil || strings.TrimSpace(*moderationRequest.Model) == "" {
+		defaultModel := "omni-moderation-latest"
 		moderationRequest.Model = &defaultModel
 	}
 
-	models := strings.Split(*moderationRequest.Model, ",")
-	s.logger.Infow("Received moderation request", "models", models)
-
-	var moderationResponse *openai.ModerationResponse
-	var lastError error
-	lastIndex := len(models) - 1
-	for index, model := range models {
-		*moderationRequest.Model = strings.TrimSpace(model)
-		moderationResponse, err = s.moderateContent(httpRequest.Context(), &moderationRequest, index == lastIndex)
-		if err != nil {
-			s.logger.Warnw("Failed to moderate content", "error", err, "model", model)
-			lastError = err
-			continue
-		}
-		break
+	estTokens := 0
+	for _, input := range moderationRequest.Input {
+		estTokens += protocol.EstimateTextTokens(input)
 	}
 
-	if moderationResponse == nil {
-		handleError(httpResponse, lastError)
+	moderationResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.ModerationResponse]{
+		EndpointPath:    "/v1/moderations",
+		RawModel:        *moderationRequest.Model,
+		EstimatedTokens: estTokens,
+		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ModerationResponse], error) {
+			reqCopy := moderationRequest
+			modelCopy := resolvedModel
+			reqCopy.Model = &modelCopy
+			resp, callErr := ep.endpoint.ModerateContent(callCtx, &reqCopy)
+			if callErr != nil {
+				return endpointCallResult[*openai.ModerationResponse]{}, callErr
+			}
+			if resp == nil {
+				return endpointCallResult[*openai.ModerationResponse]{}, fmt.Errorf("empty moderation response")
+			}
+			return endpointCallResult[*openai.ModerationResponse]{
+				Value:       resp,
+				InputTokens: int64(estTokens),
+				TotalTokens: int64(estTokens),
+				CostUSD:     0,
+			}, nil
+		},
+	})
+	if err != nil {
+		handleError(httpResponse, err)
 		return
 	}
 
+	writeAttributionHeaders(httpResponse, meta)
 	if err := writeJSON(httpResponse, moderationResponse); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
-	}
-}
-
-func (s *ModelProxy) moderateContent(ctx context.Context, moderationRequest *openai.ModerationRequest, keepRetry bool) (*openai.ModerationResponse, error) {
-	endpointProvider, endpointRegion, modelOrAlias, err := parseModelIdentifier(*moderationRequest.Model)
-	if err != nil {
-		s.logger.Warnw("Invalid model name", "error", err, "model", *moderationRequest.Model)
-		return nil, BadRequestError{fmt.Errorf("invalid model name: %s", *moderationRequest.Model)}
-	}
-
-	// Check virtual key permissions if using virtual key authentication
-	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-		if _, err := s.authManager.ValidateKey(ctx, key.Key, *moderationRequest.Model); err != nil {
-			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", *moderationRequest.Model)
-			return nil, BadRequestError{fmt.Errorf("key validation failed: %w", err)}
-		}
-	}
-
-	endpoints, err := s.sortedEndpoints(endpointProvider, endpointRegion, modelOrAlias)
-	if err != nil || len(endpoints) == 0 {
-		s.logger.Warnw("Failed to select endpoint", "error", err, "provider", endpointProvider, "region", endpointRegion, "model", modelOrAlias)
-		return nil, UnavailableError{fmt.Errorf("no available endpoints")}
-	}
-
-	for {
-		var bestEndpoint *endpointStatus
-		var shortestWaiting time.Duration
-		for _, endpoint := range endpoints {
-			if ctx.Err() != nil {
-				s.logger.Warn("Request canceled")
-				return nil, RequestTimeoutError{fmt.Errorf("request canceled")}
-			}
-
-			accepted, waiting, err := s.stateManager.Allow(
-				ctx,
-				endpoint.endpoint.Provider(),
-				endpoint.endpoint.Region(),
-				modelOrAlias,
-				requestInterval(endpoint.modelStatus),
-			)
-			if err != nil {
-				s.logger.Warnw("Failed to check rate limit", "error", err, "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias)
-				return nil, InternalServerError{fmt.Errorf("rate limit check failed")}
-			}
-			if !accepted {
-				if bestEndpoint == nil || waiting < shortestWaiting {
-					bestEndpoint = endpoint
-					shortestWaiting = waiting
-				}
-				s.logger.Infow("Rate limit exceeded", "provider", endpoint.endpoint.Provider(), "region", endpoint.endpoint.Region(), "model", modelOrAlias, "waiting", waiting)
-				continue
-			}
-
-			*moderationRequest.Model = endpoint.modelStatus.Name
-			moderationResponse, err := endpoint.endpoint.ModerateContent(ctx, moderationRequest)
-			if err != nil {
-				if isRateLimitError(err) {
-					s.disableRateLimitedEndpoint(ctx, endpoint, modelOrAlias)
-					continue
-				}
-				s.logger.Warnw("Failed to moderate content", "error", err, "request", moderationRequest, "response", moderationResponse)
-				return nil, InternalServerError{fmt.Errorf("failed to moderate content")}
-			}
-
-			// Update virtual key usage if using virtual key authentication
-			if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
-				// Estimate token usage based on input text length
-				totalInputLength := 0
-				for _, input := range moderationRequest.Input {
-					totalInputLength += len(input)
-				}
-				tokens := int64(totalInputLength / 4) // Rough token estimate (4 chars per token)
-				calculatedCost := cost.CalculateChatCost(*moderationRequest.Model, openai.Usage{PromptTokens: clampInt32(tokens)})
-				if err := s.authManager.UpdateUsage(ctx, key.Key, tokens, calculatedCost); err != nil {
-					s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
-				}
-			}
-
-			return moderationResponse, nil
-		}
-		if bestEndpoint == nil {
-			if keepRetry {
-				s.logger.Warnw("No available endpoints", "waiting", s.retryInterval)
-				time.Sleep(s.retryInterval)
-				continue
-			}
-			s.logger.Warn("No available endpoints")
-			return nil, UnavailableError{fmt.Errorf("no available endpoints")}
-		}
-		time.Sleep(shortestWaiting)
+		s.logger.Errorw("Failed to encode moderation response", "error", err)
 	}
 }
 
@@ -916,32 +519,31 @@ func (s *ModelProxy) HandleCostEstimate(httpResponse http.ResponseWriter, httpRe
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxEstimateBodyBytes)
 	if err != nil {
-		s.logger.Warnw("Failed to read request body", "error", err)
+		s.logger.Warnw("Failed to read cost estimate request body", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
 	}
 
 	var costRequest cost.CostEstimateRequest
 	if err := json.Unmarshal(bodyBytes, &costRequest); err != nil {
-		s.logger.Warnw("Invalid request body", "error", err, "body", string(bodyBytes))
-		http.Error(httpResponse, "Invalid request body", http.StatusBadRequest)
+		s.logger.Warnw("Invalid cost estimate request JSON", "error", err)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
 
-	if costRequest.Model == "" {
-		http.Error(httpResponse, "Model is required", http.StatusBadRequest)
+	if strings.TrimSpace(costRequest.Model) == "" {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_model", "Model is required")
 		return
 	}
 
 	costResponse, err := cost.EstimateCost(costRequest)
 	if err != nil {
 		s.logger.Warnw("Failed to estimate cost", "error", err, "model", costRequest.Model)
-		http.Error(httpResponse, fmt.Sprintf("Failed to estimate cost: %v", err), http.StatusBadRequest)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "estimate_failed", "Failed to estimate cost")
 		return
 	}
 
 	if err := writeJSON(httpResponse, costResponse); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode cost estimate response", "error", err)
 	}
 }
