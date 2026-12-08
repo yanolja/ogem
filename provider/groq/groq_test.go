@@ -17,32 +17,84 @@ import (
 	"github.com/yanolja/ogem/openai"
 )
 
-func TestGroqStreamAudioAndPing(t *testing.T) {
+func TestGroqEndpointValidation(t *testing.T) {
+	t.Run("default base URL and metadata", func(t *testing.T) {
+		ep, err := NewEndpoint("us-east", "", "groq-key")
+		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
+
+		assert.Equal(t, defaultBaseURL, ep.baseUrl.String())
+		assert.Equal(t, "groq", ep.Provider())
+		assert.Equal(t, "us-east", ep.Region())
+	})
+
+	t.Run("invalid URL and non-http scheme rejected", func(t *testing.T) {
+		_, err := NewEndpoint("groq", "://bad", "groq-key")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid endpoint")
+
+		_, err = NewEndpoint("groq", "ftp://api.groq.com/openai/v1", "groq-key")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "must use http or https scheme")
+	})
+}
+
+func TestGroqChatStreamAudioPingAndErrors(t *testing.T) {
 	audioPayload := []byte{0x49, 0x44, 0x33, 0x03, 0x00, 0x01}
+	statusCode := http.StatusOK
+	bodyOverride := ""
+	var lastAudioFields map[string]string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer groq-key", r.Header.Get("Authorization"))
+
+		if statusCode != http.StatusOK {
+			w.WriteHeader(statusCode)
+			_, _ = w.Write([]byte(bodyOverride))
+			return
+		}
+		if bodyOverride != "" {
+			_, _ = w.Write([]byte(bodyOverride))
+			return
+		}
+
 		switch r.URL.Path {
 		case "/chat/completions":
 			var req openai.ChatCompletionRequest
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
 			if req.Stream != nil && *req.Stream {
+				assert.Equal(t, "text/event-stream", r.Header.Get("Accept"))
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = w.Write([]byte(
 					"data: {\"id\":\"grq-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-oss-120b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"fast\"}}]}\n\n" +
+						"data: {\"id\":\"grq-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-oss-120b\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_grq\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}]}\n\n" +
+						"data: {\"id\":\"grq-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-oss-120b\",\"choices\":[],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":2,\"total_tokens\":8}}\n\n" +
 						"data: [DONE]\n\n",
 				))
 				return
 			}
-			assert.Equal(t, "openai/gpt-oss-20b", req.Model)
+			reply := "pong"
+			if req.Model == "openai/gpt-oss-120b" {
+				assert.NotNil(t, req.Stream)
+				assert.False(t, *req.Stream)
+				reply = "groq chat ok"
+			} else {
+				assert.Equal(t, "openai/gpt-oss-20b", req.Model)
+			}
 			_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
-				Id: "ping-1", Object: "chat.completion", Model: req.Model,
+				Id:     "grq-chat-1",
+				Object: "chat.completion",
+				Model:  req.Model,
+				Choices: []openai.Choice{
+					{Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{String: &reply}}, FinishReason: "stop"},
+				},
 			})
 		case "/audio/transcriptions", "/audio/translations":
 			assert.True(t, strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data"))
 			mr, err := r.MultipartReader()
 			require.NoError(t, err)
 			var got []byte
+			fields := make(map[string]string)
 			for {
 				p, err := mr.NextPart()
 				if errors.Is(err, io.EOF) {
@@ -53,8 +105,11 @@ func TestGroqStreamAudioAndPing(t *testing.T) {
 				require.NoError(t, err)
 				if p.FormName() == "file" {
 					got = data
+				} else {
+					fields[p.FormName()] = string(data)
 				}
 			}
+			lastAudioFields = fields
 			assert.True(t, bytes.Equal(audioPayload, got))
 			_ = json.NewEncoder(w).Encode(map[string]string{"text": "whisper ok"})
 		default:
@@ -67,43 +122,255 @@ func TestGroqStreamAudioAndPing(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = ep.Shutdown() }()
 
-	// Stream
 	hi := "hi"
-	respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+	chatReq := &openai.ChatCompletionRequest{
 		Model:    "openai/gpt-oss-120b",
 		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &hi}}},
-	})
-	var sb strings.Builder
-	for c := range respCh {
-		if len(c.Choices) > 0 && c.Choices[0].Delta.Content != nil {
-			sb.WriteString(*c.Choices[0].Delta.Content)
-		}
 	}
-	assert.NoError(t, <-errCh)
-	assert.Equal(t, "fast", sb.String())
 
-	// Audio multipart
-	_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{Model: "whisper-large-v3-turbo"})
+	t.Run("chat completion happy path and errors", func(t *testing.T) {
+		_, err := ep.GenerateChatCompletion(context.Background(), nil)
+		require.Error(t, err)
+
+		resp, err := ep.GenerateChatCompletion(context.Background(), chatReq)
+		require.NoError(t, err)
+		assert.Equal(t, "groq chat ok", *resp.Choices[0].Message.Content.String)
+
+		statusCode = http.StatusTooManyRequests
+		bodyOverride = `{"error":{"message":"tokens per minute limit"}}`
+		_, err = ep.GenerateChatCompletion(context.Background(), chatReq)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "quota")
+
+		statusCode = http.StatusOK
+		bodyOverride = `{bad-json`
+		_, err = ep.GenerateChatCompletion(context.Background(), chatReq)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to decode response")
+		bodyOverride = ""
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = ep.GenerateChatCompletion(ctx, chatReq)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to send request")
+	})
+
+	t.Run("chat stream happy path and errors", func(t *testing.T) {
+		respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), nil)
+		for range respCh {
+		}
+		require.Error(t, <-errCh)
+
+		respCh, errCh = ep.GenerateChatCompletionStream(context.Background(), chatReq)
+		var sb strings.Builder
+		var sawToolCall bool
+		var totalTokens int32
+		for c := range respCh {
+			if len(c.Choices) > 0 {
+				if c.Choices[0].Delta.Content != nil {
+					sb.WriteString(*c.Choices[0].Delta.Content)
+				}
+				if len(c.Choices[0].Delta.ToolCalls) > 0 {
+					sawToolCall = true
+				}
+			}
+			if c.Usage != nil {
+				totalTokens = c.Usage.TotalTokens
+			}
+		}
+		assert.NoError(t, <-errCh)
+		assert.Equal(t, "fast", sb.String())
+		assert.True(t, sawToolCall)
+		assert.Equal(t, int32(8), totalTokens)
+
+		statusCode = http.StatusInternalServerError
+		bodyOverride = `{"error":{"message":"server fail"}}`
+		respCh, errCh = ep.GenerateChatCompletionStream(context.Background(), chatReq)
+		for range respCh {
+		}
+		err := <-errCh
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "500")
+		statusCode = http.StatusOK
+		bodyOverride = ""
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		respCh, errCh = ep.GenerateChatCompletionStream(ctx, chatReq)
+		for range respCh {
+		}
+		err = <-errCh
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to send request")
+	})
+
+	t.Run("audio transcription default model, optional fields, and errors", func(t *testing.T) {
+		_, err := ep.TranscribeAudio(context.Background(), nil)
+		require.Error(t, err)
+
+		_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{Model: "whisper-large-v3-turbo"})
+		require.Error(t, err)
+
+		lang := "en"
+		prompt := "podcast"
+		rf := "json"
+		temp := float32(0.1)
+		tr, err := ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+			Model:          "",
+			Filename:       "clip.mp3",
+			AudioData:      audioPayload,
+			Language:       &lang,
+			Prompt:         &prompt,
+			ResponseFormat: &rf,
+			Temperature:    &temp,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "whisper ok", tr.Text)
+		assert.Equal(t, "whisper-large-v3-turbo", lastAudioFields["model"])
+		assert.Equal(t, "en", lastAudioFields["language"])
+		assert.Equal(t, "podcast", lastAudioFields["prompt"])
+		assert.Equal(t, "json", lastAudioFields["response_format"])
+		assert.Equal(t, "0.10", lastAudioFields["temperature"])
+
+		statusCode = http.StatusTooManyRequests
+		bodyOverride = `{"error":{"message":"audio quota"}}`
+		_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{AudioData: audioPayload})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "quota")
+
+		statusCode = http.StatusOK
+		bodyOverride = `{bad-json`
+		_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{AudioData: audioPayload})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to decode response")
+		bodyOverride = ""
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = ep.TranscribeAudio(ctx, &openai.AudioTranscriptionRequest{AudioData: audioPayload})
+		require.Error(t, err)
+	})
+
+	t.Run("audio translation default model, optional fields, and errors", func(t *testing.T) {
+		_, err := ep.TranslateAudio(context.Background(), nil)
+		require.Error(t, err)
+
+		_, err = ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{Model: "whisper-large-v3-turbo"})
+		require.Error(t, err)
+
+		prompt := "translate"
+		rf := "json"
+		temp := float32(0.2)
+		tl, err := ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{
+			Model:          "",
+			Filename:       "clip.mp3",
+			AudioData:      audioPayload,
+			Prompt:         &prompt,
+			ResponseFormat: &rf,
+			Temperature:    &temp,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "whisper ok", tl.Text)
+		assert.Equal(t, "whisper-large-v3-turbo", lastAudioFields["model"])
+		assert.Equal(t, "translate", lastAudioFields["prompt"])
+		assert.Equal(t, "json", lastAudioFields["response_format"])
+		assert.Equal(t, "0.20", lastAudioFields["temperature"])
+
+		statusCode = http.StatusBadRequest
+		bodyOverride = `{"error":{"message":"invalid audio"}}`
+		_, err = ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{AudioData: audioPayload})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "400")
+
+		statusCode = http.StatusOK
+		bodyOverride = `{bad-json`
+		_, err = ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{AudioData: audioPayload})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to decode response")
+		bodyOverride = ""
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = ep.TranslateAudio(ctx, &openai.AudioTranslationRequest{AudioData: audioPayload})
+		require.Error(t, err)
+	})
+
+	t.Run("ping success, failure, and cancelled context", func(t *testing.T) {
+		lat, err := ep.Ping(context.Background())
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, lat, int64(0))
+
+		statusCode = http.StatusUnauthorized
+		bodyOverride = `{"error":{"message":"invalid key"}}`
+		_, err = ep.Ping(context.Background())
+		statusCode = http.StatusOK
+		bodyOverride = ""
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "401")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = ep.Ping(ctx)
+		require.Error(t, err)
+	})
+
+	t.Run("unsupported capabilities return explicit errors", func(t *testing.T) {
+		_, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not supported")
+
+		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{})
+		require.Error(t, err)
+
+		_, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{})
+		require.Error(t, err)
+
+		_, err = ep.ModerateContent(context.Background(), &openai.ModerationRequest{})
+		require.Error(t, err)
+
+		_, err = ep.CreateFineTuningJob(context.Background(), &openai.FineTuningJobRequest{})
+		require.Error(t, err)
+
+		_, err = ep.GetFineTuningJob(context.Background(), "job-1")
+		require.Error(t, err)
+
+		_, err = ep.ListFineTuningJobs(context.Background(), nil, nil)
+		require.Error(t, err)
+
+		_, err = ep.CancelFineTuningJob(context.Background(), "job-1")
+		require.Error(t, err)
+	})
+}
+
+func TestGroqTruncatedBodyReadErrors(t *testing.T) {
+	audioPayload := []byte{0x49, 0x44, 0x33, 0x03, 0x00, 0x01}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"par`))
+	}))
+	defer server.Close()
+
+	ep, err := NewEndpoint("groq", server.URL, "groq-key")
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	_, err = ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{Model: "openai/gpt-oss-120b"})
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to read response body")
 
-	tr, err := ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+	_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
 		Model:     "whisper-large-v3-turbo",
-		Filename:  "clip.mp3",
 		AudioData: audioPayload,
 	})
-	require.NoError(t, err)
-	assert.Equal(t, "whisper ok", tr.Text)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to read response body")
 
-	tl, err := ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{
+	_, err = ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{
 		Model:     "whisper-large-v3-turbo",
-		Filename:  "clip.mp3",
 		AudioData: audioPayload,
 	})
-	require.NoError(t, err)
-	assert.Equal(t, "whisper ok", tl.Text)
-
-	// Ping with openai/gpt-oss-20b
-	lat, err := ep.Ping(context.Background())
-	require.NoError(t, err)
-	assert.GreaterOrEqual(t, lat, int64(0))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to read response body")
 }
