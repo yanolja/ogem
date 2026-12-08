@@ -1060,5 +1060,165 @@ func TestEdgeCasesAndFullBranchCoverage(t *testing.T) {
 		// Direct NaN/Inf validation checks.
 		assert.Error(t, validateModelPricing("nan", ModelPricing{InputTokenPrice: math.NaN()}))
 		assert.Error(t, validateModelPricing("inf", ModelPricing{OutputTokenPrice: math.Inf(1)}))
+		assert.Error(t, validateModelPricing("neg-cache-create", ModelPricing{CacheCreationTokenCost: -0.5}))
 	})
+}
+
+func TestProviderAwareCostCalculation(t *testing.T) {
+	t.Cleanup(ResetDefaultCatalog)
+	ResetDefaultCatalog()
+
+	usage := openai.Usage{
+		PromptTokens:     1_000_000,
+		CompletionTokens: 1_000_000,
+	}
+
+	// qwen/qwen3.8-27b: groq = $0.80 + $4.00 = $4.80; dashscope/together = $0.40 + $1.60 = $2.00; ollama = $0.00.
+	assert.InDelta(t, 4.80, CalculateChatCostForProvider("groq", "qwen/qwen3.8-27b", usage), 1e-9)
+	assert.InDelta(t, 2.00, CalculateChatCostForProvider("dashscope", "qwen/qwen3.8-27b", usage), 1e-9)
+	assert.InDelta(t, 2.00, CalculateChatCostForProvider("together", "qwen/qwen3.8-27b", usage), 1e-9)
+	assert.Equal(t, 0.0, CalculateChatCostForProvider("ollama", "qwen/qwen3.8-27b", usage))
+	assert.InDelta(t, CalculateChatCost("gpt-6.2-sol", usage), CalculateChatCostForProvider("", "gpt-6.2-sol", usage), 1e-9)
+
+	// Provider-aware embedding pricing (local zero-cost + provider override).
+	embedUsage := openai.EmbeddingUsage{TotalTokens: 1_000_000}
+	assert.Equal(t, 0.0, CalculateEmbeddingCostForProvider("ollama", "text-embedding-3-large", embedUsage))
+	assert.Equal(t, 0.0, CalculateEmbeddingCostForProvider("vllm", "text-embedding-3-large", embedUsage))
+	assert.Equal(t, 0.0, CalculateEmbeddingCostForProvider("openai", "text-embedding-3-large", openai.EmbeddingUsage{TotalTokens: 0}))
+
+	UpdateModelPricing("azure", "text-embedding-3-large", ModelPricing{InputTokenPrice: 0.25})
+	assert.InDelta(t, 0.25, CalculateEmbeddingCostForProvider("azure", "text-embedding-3-large", embedUsage), 1e-9)
+	assert.InDelta(t, 0.13, CalculateEmbeddingCostForProvider("openai", "text-embedding-3-large", embedUsage), 1e-9)
+}
+
+func TestCacheCreationPricingAndClamping(t *testing.T) {
+	t.Cleanup(ResetDefaultCatalog)
+	ResetDefaultCatalog()
+
+	t.Run("defaults cache creation rate to 1.25x input when CachedInputTokenCost > 0", func(t *testing.T) {
+		// claude-sonnet-5-5: input $2.00/M, cached read $0.10/M, cache write defaults to 1.25 * $2.00 = $2.50/M, output $10.00/M.
+		// 1,000,000 input = 400k uncached ($0.80) + 400k cached read ($0.04) + 200k cache creation ($0.50) = $1.34
+		// + 100k output ($1.00) = $2.34
+		got := CalculateDetailedCostWithCache("anthropic", "claude-sonnet-5-5", 1_000_000, 400_000, 200_000, 100_000, 0)
+		assert.InDelta(t, 2.34, got, 1e-9)
+	})
+
+	t.Run("falls back to input rate when model has no cache discount", func(t *testing.T) {
+		// codestral-latest: input $0.30/M, CachedInputTokenCost == 0 -> cache creation falls back to $0.30/M.
+		got := CalculateDetailedCostWithCache("mistral", "codestral-latest", 1_000_000, 0, 500_000, 0, 0)
+		assert.InDelta(t, 0.30, got, 1e-9)
+	})
+
+	t.Run("clamps cachedReadTokens + cacheCreationTokens <= inputTokens and negative counts", func(t *testing.T) {
+		// 1M input, 700k cached read + 500k cache creation -> clamps creation to 300k, uncached = 0.
+		// claude-sonnet-5-5: 700k * $0.10 ($0.07) + 300k * $2.50 ($0.75) = $0.82.
+		got := CalculateDetailedCostWithCache("anthropic", "claude-sonnet-5-5", 1_000_000, 700_000, 500_000, 0, 0)
+		assert.InDelta(t, 0.82, got, 1e-9)
+
+		// Negative cacheCreationTokens clamps to 0.
+		gotNeg := CalculateDetailedCostWithCache("anthropic", "claude-sonnet-5-5", 1_000_000, 0, -500, 0, 0)
+		assert.InDelta(t, 2.00, gotNeg, 1e-9)
+	})
+
+	t.Run("uses explicit CacheCreationTokenCost from native and LiteLLM pricing files", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "cache-create.json")
+		content := `{
+			"native-cache-model": {
+				"input_token_price": 2.00,
+				"output_token_price": 10.00,
+				"cached_input_token_cost": 0.20,
+				"cache_creation_token_cost": 4.00
+			},
+			"litellm-cache-model": {
+				"input_cost_per_token": 0.000003,
+				"output_cost_per_token": 0.000015,
+				"cache_read_input_token_cost": 0.0000003,
+				"cache_creation_input_token_cost": 0.00000375
+			}
+		}`
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+		require.NoError(t, LoadPricingFile(path))
+
+		// native-cache-model: 500k uncached ($1.00) + 250k read ($0.05) + 250k write ($1.00) = $2.05.
+		assert.InDelta(t, 2.05, CalculateDetailedCostWithCache("", "native-cache-model", 1_000_000, 250_000, 250_000, 0, 0), 1e-9)
+		// litellm-cache-model: 1M cache creation @ $3.75/M = $3.75.
+		assert.InDelta(t, 3.75, CalculateDetailedCostWithCache("", "litellm-cache-model", 1_000_000, 0, 1_000_000, 0, 0), 1e-9)
+	})
+}
+
+func TestAtomicPricingCatalogReloadAndRevert(t *testing.T) {
+	t.Cleanup(ResetDefaultCatalog)
+	ResetDefaultCatalog()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pricing.json")
+
+	// Version 1 overrides gpt-6.2-sol and adds custom-v1.
+	v1 := `{
+		"gpt-6.2-sol": {
+			"input_token_price": 9.99,
+			"output_token_price": 19.99
+		},
+		"custom-v1": {
+			"input_token_price": 1.25,
+			"output_token_price": 2.50
+		}
+	}`
+	require.NoError(t, os.WriteFile(path, []byte(v1), 0600))
+
+	cat1, err := BuildCatalogFromFile(path)
+	require.NoError(t, err)
+	require.NotNil(t, cat1)
+
+	// BuildCatalogFromFile must NOT mutate active catalog before SwapDefaultCatalog.
+	beforeSwap, err := GetModelPricing("gpt-6.2-sol")
+	require.NoError(t, err)
+	assert.InDelta(t, 2.00, beforeSwap.InputTokenPrice, 1e-9)
+
+	// SwapDefaultCatalog(nil) is a safe no-op.
+	SwapDefaultCatalog(nil)
+	stillDefault, err := GetModelPricing("gpt-6.2-sol")
+	require.NoError(t, err)
+	assert.InDelta(t, 2.00, stillDefault.InputTokenPrice, 1e-9)
+
+	// Publish cat1 atomically.
+	SwapDefaultCatalog(cat1)
+	overridden, err := GetModelPricing("gpt-6.2-sol")
+	require.NoError(t, err)
+	assert.InDelta(t, 9.99, overridden.InputTokenPrice, 1e-9)
+	_, err = GetModelPricing("custom-v1")
+	require.NoError(t, err)
+
+	// Version 2 removes both gpt-6.2-sol override and custom-v1; LoadPricingFile must cleanly revert!
+	v2 := `{
+		"custom-v2": {
+			"input_token_price": 0.50,
+			"output_token_price": 1.00
+		}
+	}`
+	require.NoError(t, os.WriteFile(path, []byte(v2), 0600))
+	require.NoError(t, LoadPricingFile(path))
+
+	reverted, err := GetModelPricing("gpt-6.2-sol")
+	require.NoError(t, err)
+	assert.InDelta(t, 2.00, reverted.InputTokenPrice, 1e-9, "removing override must revert to built-in pricing")
+	_, err = GetModelPricing("custom-v1")
+	assert.Error(t, err, "removed custom model must no longer exist after reload")
+	_, err = GetModelPricing("custom-v2")
+	require.NoError(t, err)
+
+	// Failed reload (invalid file) leaves live catalog untouched.
+	require.NoError(t, os.WriteFile(path, []byte(`{"custom-v2": {"input_token_price": -5}}`), 0600))
+	assert.Error(t, LoadPricingFile(path))
+	stillV2, err := GetModelPricing("custom-v2")
+	require.NoError(t, err)
+	assert.InDelta(t, 0.50, stillV2.InputTokenPrice, 1e-9)
+
+	// cloneCatalog(nil) safely returns default catalog.
+	assert.NotNil(t, cloneCatalog(nil))
+
+	// ResetDefaultCatalog discards all overrides cleanly.
+	ResetDefaultCatalog()
+	_, err = GetModelPricing("custom-v2")
+	assert.Error(t, err)
 }

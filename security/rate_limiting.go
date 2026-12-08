@@ -23,6 +23,12 @@ type RateLimitConfig struct {
 	// Per-user rate limits
 	UserLimits []RateLimit `yaml:"user_limits,omitempty"`
 
+	// Per-IP rate limits
+	IPLimits []RateLimit `yaml:"ip_limits,omitempty"`
+
+	// Per-tenant rate limits
+	TenantLimits []RateLimit `yaml:"tenant_limits,omitempty"`
+
 	// Per-endpoint rate limits
 	EndpointLimits map[string][]RateLimit `yaml:"endpoint_limits,omitempty"`
 
@@ -42,10 +48,36 @@ type RateLimitConfig struct {
 	AccessControl *AccessControlConfig `yaml:"access_control,omitempty"`
 }
 
+// LimitScope defines the bucket dimension used to aggregate rate-limit counters.
+type LimitScope string
+
+const (
+	ScopeGlobal   LimitScope = "global"
+	ScopeUser     LimitScope = "user"
+	ScopeIP       LimitScope = "ip"
+	ScopeEndpoint LimitScope = "endpoint"
+	ScopeModel    LimitScope = "model"
+	ScopeTenant   LimitScope = "tenant"
+)
+
+// RateLimitRequest holds caller and target dimensions for scoped rate-limit evaluation.
+type RateLimitRequest struct {
+	UserID     string
+	ClientIP   string
+	TenantID   string
+	Endpoint   string
+	Model      string
+	TokenCount int64
+	Cost       float64
+}
+
 // RateLimit defines a rate limiting rule
 type RateLimit struct {
 	// Limit type
 	Type RateLimitType `yaml:"type"`
+
+	// Optional explicit scope override; when empty, inferred from the rule group.
+	Scope LimitScope `yaml:"scope,omitempty"`
 
 	// Maximum requests allowed
 	Limit int64 `yaml:"limit"`
@@ -337,12 +369,43 @@ func DefaultRateLimitConfig() *RateLimitConfig {
 
 // CheckRateLimit checks if a request should be rate limited
 func (r *AdvancedRateLimiter) CheckRateLimit(ctx context.Context, userID, endpoint, model string, tokenCount int64, cost float64) (*RateLimitResult, error) {
+	req := RateLimitRequest{
+		UserID:     userID,
+		Endpoint:   endpoint,
+		Model:      model,
+		TokenCount: tokenCount,
+		Cost:       cost,
+	}
+	if ctx != nil {
+		if clientIP, ok := ctx.Value(contextKeyClientIP).(string); ok {
+			req.ClientIP = clientIP
+		}
+		if tenantID, ok := ctx.Value(contextKeyTenantID).(string); ok {
+			req.TenantID = tenantID
+		}
+	}
+	return r.CheckRateLimitRequest(ctx, req)
+}
+
+// CheckRateLimitRequest evaluates all applicable scoped rate limits for req.
+func (r *AdvancedRateLimiter) CheckRateLimitRequest(ctx context.Context, req RateLimitRequest) (*RateLimitResult, error) {
 	if !r.config.Enabled {
 		return &RateLimitResult{Allowed: true}, nil
 	}
 
+	if req.ClientIP == "" && ctx != nil {
+		if clientIP, ok := ctx.Value(contextKeyClientIP).(string); ok {
+			req.ClientIP = clientIP
+		}
+	}
+	if req.TenantID == "" && ctx != nil {
+		if tenantID, ok := ctx.Value(contextKeyTenantID).(string); ok {
+			req.TenantID = tenantID
+		}
+	}
+
 	// Check access control first
-	if !r.checkAccessControl(ctx) {
+	if !r.checkAccessControlIP(req.ClientIP) {
 		return &RateLimitResult{
 			Allowed:      false,
 			Action:       RateLimitActionBlock,
@@ -350,26 +413,29 @@ func (r *AdvancedRateLimiter) CheckRateLimit(ctx context.Context, userID, endpoi
 		}, nil
 	}
 
-	// Collect all applicable rate limits
-	limits := r.getApplicableLimits(userID, endpoint, model)
+	// Collect all applicable scoped rate limits
+	limits := r.getApplicableLimits(req)
 	if len(limits) == 0 {
 		return &RateLimitResult{Allowed: true}, nil
 	}
 
-	// Check each limit
-	for _, limit := range limits {
-		key := r.generateKey(limit, userID, endpoint, model)
-		result := r.checkLimit(key, limit, tokenCount, cost)
+	// Check each limit using its own scope-preserving counter key
+	for _, scoped := range limits {
+		key := r.generateLimitKey(scoped.limit, scoped.scope, req)
+		result := r.checkLimit(key, scoped.limit, req.TokenCount, req.Cost)
 
 		if !result.Allowed {
 			if r.logger != nil {
 				r.logger.Infow("Rate limit exceeded",
-					"user_id", userID,
-					"endpoint", endpoint,
-					"model", model,
-					"limit_type", limit.Type,
+					"user_id", req.UserID,
+					"client_ip", req.ClientIP,
+					"tenant_id", req.TenantID,
+					"endpoint", req.Endpoint,
+					"model", req.Model,
+					"scope", scoped.scope,
+					"limit_type", scoped.limit.Type,
 					"current", result.Current,
-					"limit", limit.Limit)
+					"limit", scoped.limit.Limit)
 			}
 
 			return result, nil
@@ -562,20 +628,34 @@ func (r *AdvancedRateLimiter) checkConcurrentLimit(state *RateLimitState, limit 
 	}
 }
 
-// ReleaseResource decrements concurrent request counter
+// ReleaseResource decrements concurrent request counters for matching rules.
 func (r *AdvancedRateLimiter) ReleaseResource(userID, endpoint, model string) {
-	concurrentLimit := RateLimit{Type: RateLimitTypeConcurrent}
-	key := r.generateKey(concurrentLimit, userID, endpoint, model)
+	r.ReleaseResourceRequest(RateLimitRequest{
+		UserID:   userID,
+		Endpoint: endpoint,
+		Model:    model,
+	})
+}
+
+// ReleaseResourceRequest decrements concurrent request counters for all applicable scoped rules.
+func (r *AdvancedRateLimiter) ReleaseResourceRequest(req RateLimitRequest) {
+	limits := r.getApplicableLimits(req)
 
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
-	if state, exists := r.states[key]; exists {
-		state.mutex.Lock()
-		if state.Concurrent > 0 {
-			state.Concurrent--
+	for _, scoped := range limits {
+		if scoped.limit.Type != RateLimitTypeConcurrent {
+			continue
 		}
-		state.mutex.Unlock()
+		key := r.generateLimitKey(scoped.limit, scoped.scope, req)
+		if state, exists := r.states[key]; exists {
+			state.mutex.Lock()
+			if state.Concurrent > 0 {
+				state.Concurrent--
+			}
+			state.mutex.Unlock()
+		}
 	}
 }
 
@@ -615,66 +695,186 @@ func (r *AdvancedRateLimiter) updateSlidingWindow(state *RateLimitState, now tim
 	state.History[subWindowIndex] += increment
 }
 
-// getApplicableLimits returns all rate limits applicable to the request
-func (r *AdvancedRateLimiter) getApplicableLimits(userID, endpoint, model string) []RateLimit {
-	var limits []RateLimit
+type scopedRateLimit struct {
+	limit RateLimit
+	scope LimitScope
+}
+
+func resolveLimitScope(rule RateLimit, defaultScope LimitScope) LimitScope {
+	if rule.Scope != "" {
+		return rule.Scope
+	}
+	return defaultScope
+}
+
+// getApplicableLimits returns all rate limits applicable to req along with their preserved scopes.
+func (r *AdvancedRateLimiter) getApplicableLimits(req RateLimitRequest) []scopedRateLimit {
+	var limits []scopedRateLimit
 
 	// Global limits
-	limits = append(limits, r.config.GlobalLimits...)
-
-	// User limits
-	if userID != "" {
-		limits = append(limits, r.config.UserLimits...)
+	for _, rule := range r.config.GlobalLimits {
+		limits = append(limits, scopedRateLimit{
+			limit: rule,
+			scope: resolveLimitScope(rule, ScopeGlobal),
+		})
 	}
 
-	// Endpoint limits
-	if endpointLimits, exists := r.config.EndpointLimits[endpoint]; exists {
-		limits = append(limits, endpointLimits...)
+	// User limits (falls back to client IP when UserID is empty so anonymous traffic cannot bypass)
+	if req.UserID != "" || req.ClientIP != "" {
+		for _, rule := range r.config.UserLimits {
+			limits = append(limits, scopedRateLimit{
+				limit: rule,
+				scope: resolveLimitScope(rule, ScopeUser),
+			})
+		}
+	}
+
+	// IP limits
+	if req.ClientIP != "" {
+		for _, rule := range r.config.IPLimits {
+			limits = append(limits, scopedRateLimit{
+				limit: rule,
+				scope: resolveLimitScope(rule, ScopeIP),
+			})
+		}
+	}
+
+	// Tenant limits
+	if req.TenantID != "" {
+		for _, rule := range r.config.TenantLimits {
+			limits = append(limits, scopedRateLimit{
+				limit: rule,
+				scope: resolveLimitScope(rule, ScopeTenant),
+			})
+		}
+	}
+
+	// Endpoint limits (matches exact or normalized path so dynamic IDs share one endpoint rule)
+	if len(r.config.EndpointLimits) > 0 && req.Endpoint != "" {
+		normEP := normalizeRateLimitEndpoint(req.Endpoint)
+		if endpointLimits, exists := r.config.EndpointLimits[req.Endpoint]; exists {
+			for _, rule := range endpointLimits {
+				limits = append(limits, scopedRateLimit{
+					limit: rule,
+					scope: resolveLimitScope(rule, ScopeEndpoint),
+				})
+			}
+		} else if normEP != req.Endpoint {
+			if endpointLimits, exists := r.config.EndpointLimits[normEP]; exists {
+				for _, rule := range endpointLimits {
+					limits = append(limits, scopedRateLimit{
+						limit: rule,
+						scope: resolveLimitScope(rule, ScopeEndpoint),
+					})
+				}
+			}
+		}
 	}
 
 	// Model limits
-	if modelLimits, exists := r.config.ModelLimits[model]; exists {
-		limits = append(limits, modelLimits...)
+	if req.Model != "" {
+		if modelLimits, exists := r.config.ModelLimits[req.Model]; exists {
+			for _, rule := range modelLimits {
+				limits = append(limits, scopedRateLimit{
+					limit: rule,
+					scope: resolveLimitScope(rule, ScopeModel),
+				})
+			}
+		}
 	}
 
 	return limits
 }
 
-// generateKey generates a unique key for rate limit tracking
-func (r *AdvancedRateLimiter) generateKey(limit RateLimit, userID, endpoint, model string) string {
-	var keyParts []string
+// normalizeRateLimitEndpoint strips query strings and collapses dynamic resource IDs
+// so per-resource paths (e.g. /v1/files/file-a and /v1/files/file-b) map to /v1/files/:id.
+func normalizeRateLimitEndpoint(path string) string {
+	if path == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	parts := strings.Split(path, "/")
+	for i := 0; i < len(parts); i++ {
+		if i > 0 && isRateLimitDynamicParent(parts[i-1]) && parts[i] != "" && !isRateLimitKnownSubresource(parts[i]) {
+			parts[i] = ":id"
+		}
+	}
+	return strings.Join(parts, "/")
+}
 
-	switch limit.Type {
-	case RateLimitTypeRequests, RateLimitTypeTokens, RateLimitTypeCost:
-		keyParts = append(keyParts, string(limit.Type))
-		if userID != "" {
-			keyParts = append(keyParts, "user", userID)
+func isRateLimitDynamicParent(segment string) bool {
+	switch segment {
+	case "files", "batches", "models", "tenants", "jobs", "keys", "entries", "threads", "runs", "assistants":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRateLimitKnownSubresource(segment string) bool {
+	switch segment {
+	case "content", "cancel", "events", "checkpoints", "stats", "clear", "config", "state", "strategy":
+		return true
+	default:
+		return false
+	}
+}
+
+// generateLimitKey constructs a scope-preserving counter key so global/user/IP/tenant
+// quotas cannot be bypassed by varying endpoints, resource IDs, or model names.
+func (r *AdvancedRateLimiter) generateLimitKey(limit RateLimit, scope LimitScope, req RateLimitRequest) string {
+	keyParts := []string{string(limit.Type)}
+
+	switch scope {
+	case ScopeGlobal:
+		keyParts = append(keyParts, "global")
+	case ScopeUser:
+		caller := req.UserID
+		if caller == "" {
+			caller = req.ClientIP
 		}
-		if endpoint != "" {
-			keyParts = append(keyParts, "endpoint", endpoint)
+		if caller == "" {
+			caller = "anonymous"
 		}
-		if model != "" {
-			keyParts = append(keyParts, "model", model)
+		keyParts = append(keyParts, "user", caller)
+	case ScopeIP:
+		ip := req.ClientIP
+		if ip == "" {
+			ip = "unknown"
 		}
-	case RateLimitTypeConcurrent:
-		keyParts = []string{"concurrent", userID, endpoint, model}
+		keyParts = append(keyParts, "ip", ip)
+	case ScopeEndpoint:
+		normEP := normalizeRateLimitEndpoint(req.Endpoint)
+		keyParts = append(keyParts, "endpoint", normEP)
+		if req.UserID != "" {
+			keyParts = append(keyParts, "user", req.UserID)
+		} else if req.ClientIP != "" {
+			keyParts = append(keyParts, "ip", req.ClientIP)
+		}
+	case ScopeModel:
+		keyParts = append(keyParts, "model", req.Model)
+		if req.UserID != "" {
+			keyParts = append(keyParts, "user", req.UserID)
+		}
+	case ScopeTenant:
+		tenant := req.TenantID
+		if tenant == "" {
+			tenant = "default"
+		}
+		keyParts = append(keyParts, "tenant", tenant)
+	default:
+		keyParts = append(keyParts, "global")
 	}
 
 	return fmt.Sprintf("ratelimit:%s:%d", strings.Join(keyParts, ":"), limit.Window.Nanoseconds())
 }
 
-// checkAccessControl checks IP-based access control
-func (r *AdvancedRateLimiter) checkAccessControl(ctx context.Context) bool {
+// checkAccessControlIP checks IP-based access control
+func (r *AdvancedRateLimiter) checkAccessControlIP(ip string) bool {
 	if r.config.AccessControl == nil {
 		return true
-	}
-
-	// Extract IP from context
-	ip := ""
-	if clientIP := ctx.Value(contextKeyClientIP); clientIP != nil {
-		if ipStr, ok := clientIP.(string); ok {
-			ip = ipStr
-		}
 	}
 
 	if ip == "" {
@@ -782,6 +982,8 @@ func (r *AdvancedRateLimiter) GetRateLimitStats() map[string]interface{} {
 		"active_states":    len(r.states),
 		"global_limits":    len(r.config.GlobalLimits),
 		"user_limits":      len(r.config.UserLimits),
+		"ip_limits":        len(r.config.IPLimits),
+		"tenant_limits":    len(r.config.TenantLimits),
 		"endpoint_limits":  len(r.config.EndpointLimits),
 		"model_limits":     len(r.config.ModelLimits),
 		"burst_enabled":    burstEnabled,

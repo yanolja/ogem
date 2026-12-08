@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -73,6 +74,10 @@ func (api *TenantAPI) RegisterRoutes(router *mux.Router) {
 
 	// Access control
 	router.HandleFunc("/tenants/{tenant_id}/access-check", auth.Protect(api.guard, api.CheckTenantAccess)).Methods("POST")
+
+	// Metadata management
+	router.HandleFunc("/tenants/{tenant_id}/metadata", auth.Protect(api.guard, api.PatchTenantMetadata)).Methods("PATCH")
+	router.HandleFunc("/tenants/{tenant_id}/metadata/{key}", auth.Protect(api.guard, api.DeleteTenantMetadataKey)).Methods("DELETE")
 
 	// Analytics (also has tenant_id)
 	router.HandleFunc("/tenants/{tenant_id}/analytics", auth.Protect(api.guard, api.GetTenantAnalytics)).Methods("GET")
@@ -149,14 +154,30 @@ func (api *TenantAPI) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get existing tenant
+	// Fast atomic path for metadata-only updates to avoid lost updates under concurrency.
+	if isMetadataOnlyUpdate(&req) {
+		updated, err := api.tenantManager.PatchTenantMetadata(r.Context(), tenantID, req.Metadata)
+		if err != nil {
+			if isTenantNotFoundErr(err) {
+				api.writeError(w, http.StatusNotFound, "tenant_not_found", "Tenant not found")
+				return
+			}
+			api.logger.Errorw("Failed to patch tenant metadata", "error", err, "tenant_id", tenantID)
+			api.writeError(w, http.StatusInternalServerError, "update_failed", "Failed to update tenant")
+			return
+		}
+		api.writeJSON(w, http.StatusOK, updated)
+		return
+	}
+
+	// Get existing tenant (deep copy)
 	tenant, err := api.tenantManager.GetTenant(r.Context(), tenantID)
 	if err != nil {
 		api.writeError(w, http.StatusNotFound, "tenant_not_found", "Tenant not found")
 		return
 	}
 
-	// Apply updates
+	// Apply updates to isolated copy
 	api.applyTenantUpdates(tenant, &req)
 
 	// Update tenant
@@ -167,6 +188,74 @@ func (api *TenantAPI) UpdateTenant(w http.ResponseWriter, r *http.Request) {
 	}
 
 	api.writeJSON(w, http.StatusOK, tenant)
+}
+
+// PatchTenantMetadata handles PATCH /tenants/{tenant_id}/metadata
+func (api *TenantAPI) PatchTenantMetadata(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
+	tenantID := mux.Vars(r)["tenant_id"]
+
+	var patch map[string]string
+	if !api.decodeJSONBody(w, r, &patch) {
+		return
+	}
+
+	updated, err := api.tenantManager.PatchTenantMetadata(r.Context(), tenantID, patch)
+	if err != nil {
+		if isTenantNotFoundErr(err) {
+			api.writeError(w, http.StatusNotFound, "tenant_not_found", "Tenant not found")
+			return
+		}
+		api.logger.Errorw("Failed to patch tenant metadata", "error", err, "tenant_id", tenantID)
+		api.writeError(w, http.StatusInternalServerError, "update_failed", "Failed to patch tenant metadata")
+		return
+	}
+
+	api.writeJSON(w, http.StatusOK, updated)
+}
+
+// DeleteTenantMetadataKey handles DELETE /tenants/{tenant_id}/metadata/{key}
+func (api *TenantAPI) DeleteTenantMetadataKey(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
+	vars := mux.Vars(r)
+	tenantID := vars["tenant_id"]
+	key := vars["key"]
+
+	updated, err := api.tenantManager.DeleteTenantMetadataKey(r.Context(), tenantID, key)
+	if err != nil {
+		if isTenantNotFoundErr(err) {
+			api.writeError(w, http.StatusNotFound, "tenant_not_found", "Tenant not found")
+			return
+		}
+		api.logger.Errorw("Failed to delete tenant metadata key", "error", err, "tenant_id", tenantID, "key", key)
+		api.writeError(w, http.StatusInternalServerError, "update_failed", "Failed to delete tenant metadata key")
+		return
+	}
+
+	api.writeJSON(w, http.StatusOK, updated)
+}
+
+func isMetadataOnlyUpdate(req *UpdateTenantRequest) bool {
+	return req != nil &&
+		req.Metadata != nil &&
+		req.Name == nil &&
+		req.DisplayName == nil &&
+		req.Description == nil &&
+		req.Type == nil &&
+		req.Status == nil &&
+		req.Settings == nil &&
+		req.Limits == nil &&
+		req.Security == nil &&
+		req.Organization == nil &&
+		req.Subscription == nil
+}
+
+func isTenantNotFoundErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "not found")
 }
 
 // DeleteTenant handles DELETE /tenants/{tenant_id}

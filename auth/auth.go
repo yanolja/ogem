@@ -199,6 +199,23 @@ type Manager interface {
 	UpdateUsage(ctx context.Context, keyValue string, tokens int64, cost float64) error
 }
 
+// QuotaReservation represents an active in-flight quota reservation held against a virtual key.
+type QuotaReservation struct {
+	ID               string
+	KeyID            string
+	ReservedTokens   int64
+	ReservedCost     float64
+	ReservedRequests int64
+}
+
+// QuotaReserver is an optional interface implemented by virtual key managers that
+// atomically reserve quota before upstream dispatch and settle actual usage afterward.
+type QuotaReserver interface {
+	ReserveUsage(ctx context.Context, keyValue, model string, estTokens int64, estCost float64) (*VirtualKey, QuotaReservation, error)
+	SettleUsage(ctx context.Context, res QuotaReservation, actualTokens int64, actualCost float64) error
+	ReleaseReservation(ctx context.Context, res QuotaReservation)
+}
+
 func GenerateAPIKey() (string, error) {
 	bytes := make([]byte, 32)
 	if _, err := rand.Read(bytes); err != nil {

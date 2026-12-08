@@ -185,8 +185,10 @@ func (s *FileKeyStore) Save(ctx context.Context, keys []*VirtualKey) error {
 	return nil
 }
 
-// StateKeyStore persists virtual keys via a shared CacheStore (e.g. state.ValkeyManager
-// or state.MemoryManager) for multi-replica HA deployments.
+// StateKeyStore persists virtual keys as a snapshot via a shared CacheStore.
+// For single-replica persistence or tests it remains supported; for multi-replica
+// HA deployments, use ValkeyKeyManager so per-key revocations and usage updates
+// never overwrite each other.
 type StateKeyStore struct {
 	store      CacheStore
 	storageKey string

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -25,6 +26,7 @@ const (
 
 // CacheAPI provides REST API endpoints for cache management
 type CacheAPI struct {
+	mu           sync.RWMutex
 	cacheManager *CacheManager
 	guard        auth.Guard
 	logger       *zap.SugaredLogger
@@ -41,6 +43,35 @@ func NewCacheAPI(cacheManager *CacheManager, guard auth.Guard, logger *zap.Sugar
 		guard:        guard,
 		logger:       logger,
 	}
+}
+
+// SetManager atomically swaps the active CacheManager targeted by /cache/* endpoints.
+func (api *CacheAPI) SetManager(cm *CacheManager) {
+	if api == nil {
+		return
+	}
+	api.mu.Lock()
+	api.cacheManager = cm
+	api.mu.Unlock()
+}
+
+func (api *CacheAPI) manager() *CacheManager {
+	if api == nil {
+		return nil
+	}
+	api.mu.RLock()
+	cm := api.cacheManager
+	api.mu.RUnlock()
+	return cm
+}
+
+func (api *CacheAPI) requireManager(w http.ResponseWriter) *CacheManager {
+	cm := api.manager()
+	if cm == nil {
+		api.writeError(w, http.StatusServiceUnavailable, "cache_unavailable", "Cache manager is not available")
+		return nil
+	}
+	return cm
 }
 
 // RegisterRoutes registers all cache API routes guarded by api.guard.
@@ -80,7 +111,11 @@ func (api *CacheAPI) GetCacheStats(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
-	stats := api.cacheManager.GetStats()
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
+	}
+	stats := cm.GetStats()
 	api.writeJSON(w, http.StatusOK, stats)
 }
 
@@ -89,9 +124,13 @@ func (api *CacheAPI) GetTenantCacheStats(w http.ResponseWriter, r *http.Request)
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 
-	stats := api.cacheManager.GetStats()
+	stats := cm.GetStats()
 	tenantStats, exists := stats.TenantStats[tenantID]
 	if !exists {
 		api.writeError(w, http.StatusNotFound, "tenant_not_found", "Tenant cache statistics not found")
@@ -111,7 +150,11 @@ func (api *CacheAPI) ClearCache(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
-	if err := api.cacheManager.Clear(); err != nil {
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
+	}
+	if err := cm.Clear(); err != nil {
 		if api.logger != nil {
 			api.logger.Errorw("Failed to clear cache", "error", err)
 		}
@@ -132,9 +175,13 @@ func (api *CacheAPI) ClearTenantCache(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 
-	if err := api.cacheManager.ClearTenant(tenantID); err != nil {
+	if err := cm.ClearTenant(tenantID); err != nil {
 		if api.logger != nil {
 			api.logger.Errorw("Failed to clear tenant cache", "error", err, "tenant_id", tenantID)
 		}
@@ -156,12 +203,16 @@ func (api *CacheAPI) GetCacheConfig(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
-	api.cacheManager.mutex.RLock()
-	var cfgCopy CacheConfig
-	if api.cacheManager.config != nil {
-		cfgCopy = *api.cacheManager.config
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
 	}
-	api.cacheManager.mutex.RUnlock()
+	cm.mutex.RLock()
+	var cfgCopy CacheConfig
+	if cm.config != nil {
+		cfgCopy = *cm.config
+	}
+	cm.mutex.RUnlock()
 
 	api.writeJSON(w, http.StatusOK, &cfgCopy)
 }
@@ -169,6 +220,10 @@ func (api *CacheAPI) GetCacheConfig(w http.ResponseWriter, r *http.Request) {
 // UpdateCacheConfig handles PUT /cache/config
 func (api *CacheAPI) UpdateCacheConfig(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
+	cm := api.requireManager(w)
+	if cm == nil {
 		return
 	}
 	var config CacheConfig
@@ -184,9 +239,9 @@ func (api *CacheAPI) UpdateCacheConfig(w http.ResponseWriter, r *http.Request) {
 
 	// Store an immutable copy under mutex so concurrent readers never race.
 	cfgCopy := config
-	api.cacheManager.mutex.Lock()
-	api.cacheManager.config = &cfgCopy
-	api.cacheManager.mutex.Unlock()
+	cm.mutex.Lock()
+	cm.config = &cfgCopy
+	cm.mutex.Unlock()
 
 	if api.logger != nil {
 		api.logger.Infow("Cache configuration updated")
@@ -197,6 +252,10 @@ func (api *CacheAPI) UpdateCacheConfig(w http.ResponseWriter, r *http.Request) {
 // ListCacheEntries handles GET /cache/entries
 func (api *CacheAPI) ListCacheEntries(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
+	cm := api.requireManager(w)
+	if cm == nil {
 		return
 	}
 	// Parse query parameters
@@ -219,7 +278,7 @@ func (api *CacheAPI) ListCacheEntries(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get cache entries
-	entries := api.getCacheEntries(tenantID, model, strategy, limit, offset)
+	entries := api.getCacheEntries(cm, tenantID, model, strategy, limit, offset)
 
 	response := ListCacheEntriesResponse{
 		Entries: entries,
@@ -238,18 +297,22 @@ func (api *CacheAPI) GetCacheEntry(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
+	}
 	key := mux.Vars(r)["key"]
 
-	api.cacheManager.mutex.RLock()
-	entry, exists := api.cacheManager.memoryCache[key]
-	api.cacheManager.mutex.RUnlock()
+	cm.mutex.RLock()
+	entry, exists := cm.memoryCache[key]
+	cm.mutex.RUnlock()
 
 	if !exists {
 		api.writeError(w, http.StatusNotFound, "entry_not_found", "Cache entry not found")
 		return
 	}
 
-	materialized, err := api.cacheManager.materializeEntry(entry)
+	materialized, err := cm.materializeEntry(entry)
 	if err != nil {
 		if api.logger != nil {
 			api.logger.Errorw("Failed to materialize cache entry", "error", err, "key", key)
@@ -266,15 +329,19 @@ func (api *CacheAPI) DeleteCacheEntry(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
+	}
 	key := mux.Vars(r)["key"]
 
-	api.cacheManager.mutex.Lock()
-	_, exists := api.cacheManager.memoryCache[key]
+	cm.mutex.Lock()
+	_, exists := cm.memoryCache[key]
 	if exists {
-		delete(api.cacheManager.memoryCache, key)
-		api.cacheManager.removeFromAccessOrder(key)
+		delete(cm.memoryCache, key)
+		cm.removeFromAccessOrder(key)
 	}
-	api.cacheManager.mutex.Unlock()
+	cm.mutex.Unlock()
 
 	if !exists {
 		api.writeError(w, http.StatusNotFound, "entry_not_found", "Cache entry not found")
@@ -295,21 +362,25 @@ func (api *CacheAPI) GetAdaptiveState(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
-	if api.cacheManager.adaptiveState == nil {
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
+	}
+	if cm.adaptiveState == nil {
 		api.writeError(w, http.StatusNotFound, "adaptive_disabled", "Adaptive caching is not enabled")
 		return
 	}
 
-	api.cacheManager.adaptiveState.mutex.RLock()
-	defer api.cacheManager.adaptiveState.mutex.RUnlock()
+	cm.adaptiveState.mutex.RLock()
+	defer cm.adaptiveState.mutex.RUnlock()
 
 	// Create a copy to avoid race conditions
 	state := AdaptiveStateResponse{
-		CurrentStrategy:  api.cacheManager.adaptiveState.CurrentStrategy,
-		LastEvaluation:   api.cacheManager.adaptiveState.LastEvaluation,
-		SampleCount:      api.cacheManager.adaptiveState.SampleCount,
-		StrategyHistory:  api.cacheManager.adaptiveState.StrategyHistory,
-		PatternDetection: api.cacheManager.adaptiveState.PatternDetection,
+		CurrentStrategy:  cm.adaptiveState.CurrentStrategy,
+		LastEvaluation:   cm.adaptiveState.LastEvaluation,
+		SampleCount:      cm.adaptiveState.SampleCount,
+		StrategyHistory:  cm.adaptiveState.StrategyHistory,
+		PatternDetection: cm.adaptiveState.PatternDetection,
 	}
 
 	api.writeJSON(w, http.StatusOK, state)
@@ -320,7 +391,11 @@ func (api *CacheAPI) SetAdaptiveStrategy(w http.ResponseWriter, r *http.Request)
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
-	if api.cacheManager.adaptiveState == nil {
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
+	}
+	if cm.adaptiveState == nil {
 		api.writeError(w, http.StatusBadRequest, "adaptive_disabled", "Adaptive caching is not enabled")
 		return
 	}
@@ -336,9 +411,9 @@ func (api *CacheAPI) SetAdaptiveStrategy(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	api.cacheManager.adaptiveState.mutex.Lock()
-	oldStrategy := api.cacheManager.adaptiveState.CurrentStrategy
-	api.cacheManager.adaptiveState.CurrentStrategy = req.Strategy
+	cm.adaptiveState.mutex.Lock()
+	oldStrategy := cm.adaptiveState.CurrentStrategy
+	cm.adaptiveState.CurrentStrategy = req.Strategy
 
 	// Record strategy change
 	change := StrategyChange{
@@ -346,10 +421,10 @@ func (api *CacheAPI) SetAdaptiveStrategy(w http.ResponseWriter, r *http.Request)
 		FromStrategy: oldStrategy,
 		ToStrategy:   req.Strategy,
 		Reason:       "manual_override",
-		HitRate:      api.cacheManager.GetStats().HitRate,
+		HitRate:      cm.GetStats().HitRate,
 	}
-	api.cacheManager.adaptiveState.StrategyHistory = append(api.cacheManager.adaptiveState.StrategyHistory, change)
-	api.cacheManager.adaptiveState.mutex.Unlock()
+	cm.adaptiveState.StrategyHistory = append(cm.adaptiveState.StrategyHistory, change)
+	cm.adaptiveState.mutex.Unlock()
 
 	if api.logger != nil {
 		api.logger.Infow("Cache strategy manually changed",
@@ -372,6 +447,10 @@ func (api *CacheAPI) SetAdaptiveStrategy(w http.ResponseWriter, r *http.Request)
 // WarmCache handles POST /cache/warm
 func (api *CacheAPI) WarmCache(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
+	cm := api.requireManager(w)
+	if cm == nil {
 		return
 	}
 	var req WarmCacheRequest
@@ -413,7 +492,7 @@ func (api *CacheAPI) WarmCache(w http.ResponseWriter, r *http.Request) {
 	var errs []string
 
 	for i, entry := range req.Entries {
-		if err := api.storePreloadEntry(r.Context(), i, entry, req.TenantID, defaultTTL); err != nil {
+		if err := api.storePreloadEntry(r.Context(), cm, i, entry, req.TenantID, defaultTTL); err != nil {
 			failed++
 			errs = append(errs, err.Error())
 		} else {
@@ -424,7 +503,7 @@ func (api *CacheAPI) WarmCache(w http.ResponseWriter, r *http.Request) {
 	patternIdx := 0
 	for _, pattern := range req.Patterns {
 		for _, model := range models {
-			if err := api.warmPatternEntry(r.Context(), patternIdx, pattern, model, req.TenantID, defaultTTL); err != nil {
+			if err := api.warmPatternEntry(r.Context(), cm, patternIdx, pattern, model, req.TenantID, defaultTTL); err != nil {
 				failed++
 				errs = append(errs, err.Error())
 			} else {
@@ -451,6 +530,10 @@ func (api *CacheAPI) PreloadCache(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
+	}
 	var req PreloadCacheRequest
 	if !api.decodeJSONBody(w, r, &req) {
 		return
@@ -470,7 +553,7 @@ func (api *CacheAPI) PreloadCache(w http.ResponseWriter, r *http.Request) {
 	var errs []string
 
 	for i, entry := range req.Entries {
-		if err := api.storePreloadEntry(r.Context(), i, entry, req.TenantID, 0); err != nil {
+		if err := api.storePreloadEntry(r.Context(), cm, i, entry, req.TenantID, 0); err != nil {
 			failed++
 			errs = append(errs, err.Error())
 		} else {
@@ -495,7 +578,11 @@ func (api *CacheAPI) GetCacheAnalysis(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
-	analysis := api.generateCacheAnalysis()
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
+	}
+	analysis := api.generateCacheAnalysis(cm)
 	api.writeJSON(w, http.StatusOK, analysis)
 }
 
@@ -504,7 +591,11 @@ func (api *CacheAPI) GetCacheInsights(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
-	insights := api.generateCacheInsights()
+	cm := api.requireManager(w)
+	if cm == nil {
+		return
+	}
+	insights := api.generateCacheInsights(cm)
 	api.writeJSON(w, http.StatusOK, insights)
 }
 
@@ -673,7 +764,7 @@ type PredictionData struct {
 
 // Helper methods
 
-func (api *CacheAPI) storePreloadEntry(ctx context.Context, idx int, entry PreloadEntry, tenantID string, defaultTTL time.Duration) error {
+func (api *CacheAPI) storePreloadEntry(ctx context.Context, cm *CacheManager, idx int, entry PreloadEntry, tenantID string, defaultTTL time.Duration) error {
 	model := strings.TrimSpace(entry.Model)
 	if model == "" {
 		return fmt.Errorf("entry %d: model is required", idx)
@@ -735,13 +826,13 @@ func (api *CacheAPI) storePreloadEntry(ctx context.Context, idx int, entry Prelo
 		Model:    model,
 		Messages: messages,
 	}
-	if err := api.cacheManager.Set(ctx, chatReq, resp, tenantID, ttl); err != nil {
+	if err := cm.Set(ctx, chatReq, resp, tenantID, ttl); err != nil {
 		return fmt.Errorf("entry %d: failed to store entry", idx)
 	}
 	return nil
 }
 
-func (api *CacheAPI) warmPatternEntry(ctx context.Context, idx int, pattern, model, tenantID string, ttl time.Duration) error {
+func (api *CacheAPI) warmPatternEntry(ctx context.Context, cm *CacheManager, idx int, pattern, model, tenantID string, ttl time.Duration) error {
 	trimmedPattern := strings.TrimSpace(pattern)
 	if trimmedPattern == "" {
 		return fmt.Errorf("pattern %d: pattern must not be empty", idx)
@@ -750,11 +841,11 @@ func (api *CacheAPI) warmPatternEntry(ctx context.Context, idx int, pattern, mod
 	trimmedModel := strings.TrimSpace(model)
 
 	// Find an existing matching cached entry for this tenant/model and refresh it via Set.
-	api.cacheManager.mutex.RLock()
+	cm.mutex.RLock()
 	var matched *CacheEntry
 	now := time.Now()
-	for _, entry := range api.cacheManager.memoryCache {
-		if tenantID != "" && entry.TenantID != tenantID {
+	for _, entry := range cm.memoryCache {
+		if entry.TenantID != tenantID {
 			continue
 		}
 		if now.After(entry.ExpiresAt) || entry.Request == nil {
@@ -768,22 +859,28 @@ func (api *CacheAPI) warmPatternEntry(ctx context.Context, idx int, pattern, mod
 			break
 		}
 	}
-	api.cacheManager.mutex.RUnlock()
+	cm.mutex.RUnlock()
 
 	if matched == nil {
 		return fmt.Errorf("pattern %d: no matching cached entry found", idx)
 	}
 
-	materialized, err := api.cacheManager.materializeEntry(matched)
+	materialized, err := cm.materializeEntry(matched)
 	if err != nil || materialized.Response == nil {
 		return fmt.Errorf("pattern %d: failed to materialize cached entry", idx)
 	}
 
 	chatReq := &openai.ChatCompletionRequest{
-		Model:    materialized.Request.Model,
-		Messages: materialized.Request.Messages,
+		Model:          materialized.Request.Model,
+		Messages:       materialized.Request.Messages,
+		Tools:          materialized.Request.Tools,
+		ToolChoice:     materialized.Request.ToolChoice,
+		ResponseFormat: materialized.Request.ResponseFormat,
+		Seed:           materialized.Request.Seed,
+		StopSequences:  materialized.Request.Stop,
+		Provider:       materialized.Request.ProviderPrefs,
 	}
-	if err := api.cacheManager.Set(ctx, chatReq, materialized.Response, materialized.TenantID, ttl); err != nil {
+	if err := cm.Set(ctx, chatReq, materialized.Response, materialized.TenantID, ttl); err != nil {
 		return fmt.Errorf("pattern %d: failed to refresh cached entry", idx)
 	}
 	return nil
@@ -798,7 +895,7 @@ func entryMatchesPattern(req *CacheRequest, lowerPattern string) bool {
 			return true
 		}
 		for _, part := range msg.Content.Parts {
-			if part.Content.TextContent != nil && strings.Contains(strings.ToLower(part.Content.TextContent.Text), lowerPattern) {
+			if part.HasText() && strings.Contains(strings.ToLower(part.GetText()), lowerPattern) {
 				return true
 			}
 		}
@@ -806,14 +903,14 @@ func entryMatchesPattern(req *CacheRequest, lowerPattern string) bool {
 	return false
 }
 
-func (api *CacheAPI) getCacheEntries(tenantID, model, strategy string, limit, offset int) []*CacheEntryInfo {
-	api.cacheManager.mutex.RLock()
-	defer api.cacheManager.mutex.RUnlock()
+func (api *CacheAPI) getCacheEntries(cm *CacheManager, tenantID, model, strategy string, limit, offset int) []*CacheEntryInfo {
+	cm.mutex.RLock()
+	defer cm.mutex.RUnlock()
 
 	var entries []*CacheEntryInfo
 	count := 0
 
-	for _, entry := range api.cacheManager.memoryCache {
+	for _, entry := range cm.memoryCache {
 		// Apply filters
 		if tenantID != "" && entry.TenantID != tenantID {
 			continue
@@ -880,8 +977,8 @@ func (api *CacheAPI) isValidStrategy(strategy CacheStrategy) bool {
 	return false
 }
 
-func (api *CacheAPI) generateCacheAnalysis() *CacheAnalysis {
-	stats := api.cacheManager.GetStats()
+func (api *CacheAPI) generateCacheAnalysis(cm *CacheManager) *CacheAnalysis {
+	stats := cm.GetStats()
 
 	// Generate summary
 	summary := AnalysisSummary{
@@ -889,7 +986,7 @@ func (api *CacheAPI) generateCacheAnalysis() *CacheAnalysis {
 		MemoryUsageMB:    stats.MemoryUsageMB,
 		HitRate:          stats.HitRate,
 		AverageLatency:   stats.AverageLatency.String(),
-		ActiveStrategies: []string{string(api.cacheManager.getActiveStrategy())},
+		ActiveStrategies: []string{string(cm.getActiveStrategy())},
 	}
 
 	// Generate performance analysis safely (guarding against 0/0 NaN)
@@ -902,11 +999,11 @@ func (api *CacheAPI) generateCacheAnalysis() *CacheAnalysis {
 		},
 		CacheEfficiency:  stats.HitRate,
 		EvictionRate:     safeRatio(stats.Evictions, stats.Stores),
-		CompressionRatio: api.computeCompressionRatio(),
+		CompressionRatio: api.computeCompressionRatio(cm),
 	}
 
 	// Generate usage analysis
-	usage := api.generateUsageAnalysis()
+	usage := api.generateUsageAnalysis(cm)
 
 	// Generate recommendations
 	recommendations := api.generateRecommendations(stats)
@@ -916,17 +1013,17 @@ func (api *CacheAPI) generateCacheAnalysis() *CacheAnalysis {
 		Performance:     performance,
 		Usage:           usage,
 		Recommendations: recommendations,
-		TenantAnalysis:  api.generateTenantAnalysis(stats),
+		TenantAnalysis:  api.generateTenantAnalysis(cm, stats),
 		GeneratedAt:     time.Now(),
 	}
 }
 
-func (api *CacheAPI) computeCompressionRatio() float64 {
-	api.cacheManager.mutex.RLock()
-	defer api.cacheManager.mutex.RUnlock()
+func (api *CacheAPI) computeCompressionRatio(cm *CacheManager) float64 {
+	cm.mutex.RLock()
+	defer cm.mutex.RUnlock()
 
 	var totalOriginal, totalCompressed int64
-	for _, entry := range api.cacheManager.memoryCache {
+	for _, entry := range cm.memoryCache {
 		if entry.Compressed && entry.OriginalSize > 0 && entry.CompressedSize > 0 {
 			totalOriginal += entry.OriginalSize
 			totalCompressed += entry.CompressedSize
@@ -935,25 +1032,25 @@ func (api *CacheAPI) computeCompressionRatio() float64 {
 	return safeRatio(totalCompressed, totalOriginal)
 }
 
-func (api *CacheAPI) generateUsageAnalysis() UsageAnalysis {
-	api.cacheManager.mutex.RLock()
-	defer api.cacheManager.mutex.RUnlock()
+func (api *CacheAPI) generateUsageAnalysis(cm *CacheManager) UsageAnalysis {
+	cm.mutex.RLock()
+	defer cm.mutex.RUnlock()
 
 	modelCount := make(map[string]int64)
 	modelHits := make(map[string]int64)
 	modelAccesses := make(map[string]int64)
 	timeCount := make(map[string]int64)
 	tenantCount := make(map[string]int64)
-	querySizes := make([]int, 0, len(api.cacheManager.memoryCache))
+	querySizes := make([]int, 0, len(cm.memoryCache))
 
-	for _, entry := range api.cacheManager.memoryCache {
+	for _, entry := range cm.memoryCache {
 		if entry.Request != nil {
 			modelCount[entry.Request.Model]++
 			modelAccesses[entry.Request.Model] += entry.AccessCount
 			if entry.AccessCount > 1 {
 				modelHits[entry.Request.Model] += entry.AccessCount - 1
 			}
-			querySizes = append(querySizes, api.cacheManager.estimateQueryLength(entry.Request))
+			querySizes = append(querySizes, cm.estimateQueryLength(entry.Request))
 		}
 
 		hour := entry.CreatedAt.Format("15")
@@ -1016,10 +1113,10 @@ func (api *CacheAPI) generateRecommendations(stats *CacheStats) []Recommendation
 	return recommendations
 }
 
-func (api *CacheAPI) generateTenantAnalysis(stats *CacheStats) map[string]*TenantAnalysis {
+func (api *CacheAPI) generateTenantAnalysis(cm *CacheManager, stats *CacheStats) map[string]*TenantAnalysis {
 	tenantModels := make(map[string]map[string]int64)
-	api.cacheManager.mutex.RLock()
-	for _, entry := range api.cacheManager.memoryCache {
+	cm.mutex.RLock()
+	for _, entry := range cm.memoryCache {
 		if entry.TenantID == "" || entry.Request == nil {
 			continue
 		}
@@ -1028,7 +1125,7 @@ func (api *CacheAPI) generateTenantAnalysis(stats *CacheStats) map[string]*Tenan
 		}
 		tenantModels[entry.TenantID][entry.Request.Model]++
 	}
-	api.cacheManager.mutex.RUnlock()
+	cm.mutex.RUnlock()
 
 	tenantAnalysis := make(map[string]*TenantAnalysis)
 
@@ -1065,9 +1162,9 @@ func (api *CacheAPI) generateTenantAnalysis(stats *CacheStats) map[string]*Tenan
 	return tenantAnalysis
 }
 
-func (api *CacheAPI) generateCacheInsights() *CacheInsights {
-	stats := api.cacheManager.GetStats()
-	usage := api.generateUsageAnalysis()
+func (api *CacheAPI) generateCacheInsights(cm *CacheManager) *CacheInsights {
+	stats := cm.GetStats()
+	usage := api.generateUsageAnalysis(cm)
 
 	hitRateTrend := "stable"
 	if stats.HitRate >= 0.7 {

@@ -113,6 +113,9 @@ type CacheConfig struct {
 	PerTenantLimits    bool                     `yaml:"per_tenant_limits"`
 	TenantTTLOverrides map[string]time.Duration `yaml:"tenant_ttl_overrides,omitempty"`
 
+	// PolicyVersion namespaces cache keys across policy or guardrail revisions.
+	PolicyVersion string `yaml:"policy_version,omitempty"`
+
 	// Monitoring
 	EnableMetrics   bool          `yaml:"enable_metrics"`
 	MetricsInterval time.Duration `yaml:"metrics_interval"`
@@ -255,9 +258,16 @@ type Embedder interface {
 
 // CacheRequest represents a cacheable request
 type CacheRequest struct {
-	Model    string                 `json:"model"`
-	Messages []openai.Message       `json:"messages"`
-	Settings map[string]interface{} `json:"settings,omitempty"`
+	Model          string                       `json:"model"`
+	Messages       []openai.Message             `json:"messages"`
+	Settings       map[string]interface{}       `json:"settings,omitempty"`
+	Tools          []openai.Tool                `json:"tools,omitempty"`
+	ToolChoice     *openai.ToolChoice           `json:"tool_choice,omitempty"`
+	ResponseFormat *openai.ResponseFormat       `json:"response_format,omitempty"`
+	Seed           *int32                       `json:"seed,omitempty"`
+	Stop           *openai.StopSequences        `json:"stop,omitempty"`
+	ProviderPrefs  *openai.ProviderRoutingPrefs `json:"provider_prefs,omitempty"`
+	PolicyVersion  string                       `json:"policy_version,omitempty"`
 }
 
 // CacheManager provides intelligent caching capabilities
@@ -271,6 +281,7 @@ type CacheManager struct {
 	backend       CacheBackend
 	strategy      CacheStrategy
 	embedder      Embedder
+	policyVersion string
 	monitor       *monitoring.MonitoringManager
 	logger        *zap.SugaredLogger
 
@@ -286,6 +297,27 @@ func (cm *CacheManager) getConfig() *CacheConfig {
 	cfg := cm.config
 	cm.mutex.RUnlock()
 	return cfg
+}
+
+// SetPolicyVersion sets an active policy version mixed into all cache keys
+// so policy/guardrail updates cleanly invalidate prior cached entries.
+func (cm *CacheManager) SetPolicyVersion(version string) {
+	if cm == nil {
+		return
+	}
+	cm.mutex.Lock()
+	cm.policyVersion = version
+	cm.mutex.Unlock()
+}
+
+func (cm *CacheManager) getPolicyVersion() string {
+	cm.mutex.RLock()
+	v := cm.policyVersion
+	if v == "" && cm.config != nil {
+		v = cm.config.PolicyVersion
+	}
+	cm.mutex.RUnlock()
+	return v
 }
 
 // SetEmbedder configures the embedding provider used by semantic and hybrid
@@ -551,8 +583,14 @@ func (cm *CacheManager) Set(ctx context.Context, request *openai.ChatCompletionR
 	// Convert request to cacheable format
 	cacheReq := cm.convertToCacheRequest(request)
 
-	// Generate cache key
+	// Generate cache key (fail closed by skipping cache if canonical marshaling fails)
 	key := cm.generateCacheKey(cacheReq, tenantID)
+	if key == "" {
+		if cm.logger != nil {
+			cm.logger.Warnw("Skipping cache store: failed to build canonical cache key", "model", request.Model)
+		}
+		return nil
+	}
 
 	// Calculate TTL
 	if ttl <= 0 {
@@ -677,9 +715,16 @@ func (cm *CacheManager) GetStats() *CacheStats {
 
 func (cm *CacheManager) convertToCacheRequest(req *openai.ChatCompletionRequest) *CacheRequest {
 	cacheReq := &CacheRequest{
-		Model:    req.Model,
-		Messages: req.Messages,
-		Settings: make(map[string]interface{}),
+		Model:          req.Model,
+		Messages:       req.Messages,
+		Settings:       make(map[string]interface{}),
+		Tools:          req.Tools,
+		ToolChoice:     req.ToolChoice,
+		ResponseFormat: req.ResponseFormat,
+		Seed:           req.Seed,
+		Stop:           req.StopSequences,
+		ProviderPrefs:  req.Provider,
+		PolicyVersion:  cm.getPolicyVersion(),
 	}
 
 	// Include relevant settings that affect response
@@ -701,55 +746,120 @@ func (cm *CacheManager) convertToCacheRequest(req *openai.ChatCompletionRequest)
 	if req.PresencePenalty != nil {
 		cacheReq.Settings["presence_penalty"] = *req.PresencePenalty
 	}
+	if req.CandidateCount != nil {
+		cacheReq.Settings["n"] = *req.CandidateCount
+	}
+	if len(req.LogitBias) > 0 {
+		cacheReq.Settings["logit_bias"] = req.LogitBias
+	}
+	if req.Logprobs != nil {
+		cacheReq.Settings["logprobs"] = *req.Logprobs
+	}
+	if req.TopLogprobs != nil {
+		cacheReq.Settings["top_logprobs"] = *req.TopLogprobs
+	}
+	if req.ParallelToolCalls != nil {
+		cacheReq.Settings["parallel_tool_calls"] = *req.ParallelToolCalls
+	}
+	if req.ReasoningEffort != nil {
+		cacheReq.Settings["reasoning_effort"] = *req.ReasoningEffort
+	}
+	if req.Thinking != nil {
+		cacheReq.Settings["thinking"] = req.Thinking
+	}
+	if req.Modalities != nil {
+		cacheReq.Settings["modalities"] = *req.Modalities
+	}
+	if req.Audio != nil {
+		cacheReq.Settings["audio"] = req.Audio
+	}
+	if req.WebSearchOptions != nil {
+		cacheReq.Settings["web_search_options"] = req.WebSearchOptions
+	}
+	if req.ServiceTier != nil {
+		cacheReq.Settings["service_tier"] = *req.ServiceTier
+	}
+	if req.FunctionCall != nil {
+		cacheReq.Settings["function_call"] = req.FunctionCall
+	}
+	if len(req.Functions) > 0 {
+		cacheReq.Settings["functions"] = req.Functions
+	}
+	if len(req.Models) > 0 {
+		cacheReq.Settings["models"] = req.Models
+	}
+	if len(req.Transforms) > 0 {
+		cacheReq.Settings["transforms"] = req.Transforms
+	}
 
 	return cacheReq
 }
 
+type canonicalCachePayload struct {
+	TenantID       string                       `json:"tenant_id,omitempty"`
+	Model          string                       `json:"model"`
+	Messages       []openai.Message             `json:"messages"`
+	Settings       map[string]interface{}       `json:"settings,omitempty"`
+	Tools          []openai.Tool                `json:"tools,omitempty"`
+	ToolChoice     *openai.ToolChoice           `json:"tool_choice,omitempty"`
+	ResponseFormat *openai.ResponseFormat       `json:"response_format,omitempty"`
+	Seed           *int32                       `json:"seed,omitempty"`
+	Stop           *openai.StopSequences        `json:"stop,omitempty"`
+	ProviderPrefs  *openai.ProviderRoutingPrefs `json:"provider_prefs,omitempty"`
+	PolicyVersion  string                       `json:"policy_version,omitempty"`
+}
+
 func (cm *CacheManager) generateCacheKey(req *CacheRequest, tenantID string) string {
-	// Create a deterministic key based on request content
-	keyData := map[string]interface{}{
-		"model":     req.Model,
-		"messages":  req.Messages,
-		"settings":  req.Settings,
-		"tenant_id": tenantID,
+	if req == nil {
+		return ""
+	}
+	payload := canonicalCachePayload{
+		TenantID:       tenantID,
+		Model:          req.Model,
+		Messages:       req.Messages,
+		Tools:          req.Tools,
+		ToolChoice:     req.ToolChoice,
+		ResponseFormat: req.ResponseFormat,
+		Seed:           req.Seed,
+		Stop:           req.Stop,
+		ProviderPrefs:  req.ProviderPrefs,
+		PolicyVersion:  req.PolicyVersion,
+	}
+	if len(req.Settings) > 0 {
+		payload.Settings = req.Settings
 	}
 
-	jsonData, err := json.Marshal(keyData)
+	jsonData, err := json.Marshal(payload)
 	if err != nil {
-		// Fallback to simple string-based key if marshaling fails
-		var messageContent string
-		if len(req.Messages) > 0 && req.Messages[0].Content != nil && req.Messages[0].Content.String != nil {
-			content := *req.Messages[0].Content.String
-			if len(content) > 50 {
-				messageContent = content[:50]
-			} else {
-				messageContent = content
-			}
-		} else {
-			messageContent = "empty"
-		}
-		fallbackKey := fmt.Sprintf("%s:%s:%s", req.Model, tenantID, messageContent)
-		hash := sha256.Sum256([]byte(fallbackKey))
-		return hex.EncodeToString(hash[:])
+		// Fail closed: return empty key so caller skips cache instead of using a lossy fallback hash.
+		return ""
 	}
 	hash := sha256.Sum256(jsonData)
 	return hex.EncodeToString(hash[:])
 }
 
 func (cm *CacheManager) generateHash(req *CacheRequest) string {
-	// Generate a hash for content matching
-	contentData := map[string]interface{}{
-		"model":    req.Model,
-		"messages": req.Messages,
-		"settings": req.Settings,
+	if req == nil {
+		return ""
+	}
+	payload := canonicalCachePayload{
+		Model:          req.Model,
+		Messages:       req.Messages,
+		Tools:          req.Tools,
+		ToolChoice:     req.ToolChoice,
+		ResponseFormat: req.ResponseFormat,
+		Seed:           req.Seed,
+		Stop:           req.Stop,
+		ProviderPrefs:  req.ProviderPrefs,
+		PolicyVersion:  req.PolicyVersion,
+	}
+	if len(req.Settings) > 0 {
+		payload.Settings = req.Settings
 	}
 
-	jsonData, err := json.Marshal(contentData)
+	jsonData, err := json.Marshal(payload)
 	if err != nil {
-		// Fallback to model name + timestamp if marshaling fails
-		fallbackData := fmt.Sprintf("%s:%d", req.Model, time.Now().Unix())
-		hash := sha256.Sum256([]byte(fallbackData))
-		return hex.EncodeToString(hash[:])[:16]
+		return ""
 	}
 	hash := sha256.Sum256(jsonData)
 	return hex.EncodeToString(hash[:])[:16] // Shortened hash for display

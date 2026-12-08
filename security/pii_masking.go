@@ -222,12 +222,18 @@ func (m *PIIMasker) maskMessageContent(content *openai.MessageContent) (*openai.
 		maskedParts := make([]openai.Part, len(content.Parts))
 		for i, part := range content.Parts {
 			maskedPart := part
-			if part.Content.TextContent != nil {
-				maskedText, textDetections, err := m.maskText(part.Content.TextContent.Text)
+			if part.HasText() || part.Text != nil || part.Content.TextContent != nil || part.Type == "text" {
+				maskedText, textDetections, err := m.maskText(part.GetText())
 				if err != nil {
 					return nil, nil, err
 				}
-				maskedPart.Content.TextContent = &openai.TextContent{Text: maskedText}
+				if part.Text != nil || part.Type == "text" {
+					textCopy := maskedText
+					maskedPart.Text = &textCopy
+				}
+				if part.Content.TextContent != nil {
+					maskedPart.Content.TextContent = &openai.TextContent{Text: maskedText}
+				}
 				detections = append(detections, textDetections...)
 			}
 			maskedParts[i] = maskedPart

@@ -3,6 +3,7 @@ package tenancy
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -166,39 +167,42 @@ func (tm *TenantManager) CreateTenant(ctx context.Context, tenant *Tenant) error
 		tenant.Security = tm.getDefaultTenantSecurity()
 	}
 
-	// Store tenant
-	tm.tenants[tenant.ID] = tenant
+	// Store an isolated deep copy so caller mutations cannot race with live state.
+	stored := cloneTenant(tenant)
+	tm.tenants[stored.ID] = stored
 
 	// Initialize usage tracking
 	if tm.config.TrackUsage {
-		tm.usageTracking[tenant.ID] = &UsageMetrics{
+		tm.usageTracking[stored.ID] = &UsageMetrics{
 			LastUpdated: now,
 		}
 	}
 
 	// Persist to storage
-	if err := tm.persistTenant(tenant); err != nil {
-		delete(tm.tenants, tenant.ID)
-		delete(tm.usageTracking, tenant.ID)
+	if err := tm.persistTenant(stored); err != nil {
+		delete(tm.tenants, stored.ID)
+		delete(tm.usageTracking, stored.ID)
 		return fmt.Errorf("failed to persist tenant: %w", err)
 	}
 
 	// Log tenant creation
-	tm.logger.Infow("Tenant created",
-		"tenant_id", tenant.ID,
-		"tenant_name", tenant.Name,
-		"tenant_type", tenant.Type,
-		"status", tenant.Status)
+	if tm.logger != nil {
+		tm.logger.Infow("Tenant created",
+			"tenant_id", stored.ID,
+			"tenant_name", stored.Name,
+			"tenant_type", stored.Type,
+			"status", stored.Status)
+	}
 
 	// Record metrics
 	if tm.monitor != nil {
-		tm.recordTenantMetric("tenant_created", tenant)
+		tm.recordTenantMetric("tenant_created", stored)
 	}
 
 	return nil
 }
 
-// GetTenant retrieves a tenant by ID
+// GetTenant retrieves a deep copy of a tenant by ID.
 func (tm *TenantManager) GetTenant(ctx context.Context, tenantID string) (*Tenant, error) {
 	tm.mutex.RLock()
 	defer tm.mutex.RUnlock()
@@ -208,12 +212,10 @@ func (tm *TenantManager) GetTenant(ctx context.Context, tenantID string) (*Tenan
 		return nil, fmt.Errorf("tenant %s not found", tenantID)
 	}
 
-	// Return a copy to prevent modification
-	tenantCopy := *tenant
-	return &tenantCopy, nil
+	return cloneTenant(tenant), nil
 }
 
-// UpdateTenant updates an existing tenant
+// UpdateTenant updates an existing tenant with an isolated deep copy.
 func (tm *TenantManager) UpdateTenant(ctx context.Context, tenant *Tenant) error {
 	if !tm.config.Enabled {
 		return fmt.Errorf("multi-tenancy is disabled")
@@ -237,23 +239,102 @@ func (tm *TenantManager) UpdateTenant(ctx context.Context, tenant *Tenant) error
 	tenant.CreatedAt = existing.CreatedAt
 	tenant.UpdatedAt = time.Now()
 
-	// Update tenant
-	tm.tenants[tenant.ID] = tenant
+	// Store an isolated deep copy
+	stored := cloneTenant(tenant)
+	tm.tenants[stored.ID] = stored
 
 	// Persist to storage
-	if err := tm.persistTenant(tenant); err != nil {
+	if err := tm.persistTenant(stored); err != nil {
+		tm.tenants[stored.ID] = existing
 		return fmt.Errorf("failed to persist tenant: %w", err)
 	}
 
-	tm.logger.Infow("Tenant updated",
-		"tenant_id", tenant.ID,
-		"tenant_name", tenant.Name)
+	if tm.logger != nil {
+		tm.logger.Infow("Tenant updated",
+			"tenant_id", stored.ID,
+			"tenant_name", stored.Name)
+	}
 
+	if tm.monitor != nil {
+		tm.recordTenantMetric("tenant_updated", stored)
+	}
+
+	return nil
+}
+
+// PatchTenantMetadata atomically merges patch into a tenant's metadata map under lock
+// and returns an isolated deep copy of the updated tenant.
+func (tm *TenantManager) PatchTenantMetadata(ctx context.Context, tenantID string, patch map[string]string) (*Tenant, error) {
+	if !tm.config.Enabled {
+		return nil, fmt.Errorf("multi-tenancy is disabled")
+	}
+
+	tm.mutex.Lock()
+	defer tm.mutex.Unlock()
+
+	tenant, exists := tm.tenants[tenantID]
+	if !exists {
+		return nil, fmt.Errorf("tenant %s not found", tenantID)
+	}
+
+	previous := cloneTenant(tenant)
+	if tenant.Metadata == nil {
+		tenant.Metadata = make(map[string]string, len(patch))
+	}
+	for k, v := range patch {
+		tenant.Metadata[k] = v
+	}
+	tenant.UpdatedAt = time.Now()
+
+	if err := tm.persistTenant(tenant); err != nil {
+		tm.tenants[tenantID] = previous
+		return nil, fmt.Errorf("failed to persist tenant metadata patch: %w", err)
+	}
+
+	if tm.logger != nil {
+		tm.logger.Infow("Tenant metadata patched", "tenant_id", tenantID)
+	}
 	if tm.monitor != nil {
 		tm.recordTenantMetric("tenant_updated", tenant)
 	}
 
-	return nil
+	return cloneTenant(tenant), nil
+}
+
+// DeleteTenantMetadataKey atomically deletes key from a tenant's metadata map under lock
+// and returns an isolated deep copy of the updated tenant.
+func (tm *TenantManager) DeleteTenantMetadataKey(ctx context.Context, tenantID, key string) (*Tenant, error) {
+	if !tm.config.Enabled {
+		return nil, fmt.Errorf("multi-tenancy is disabled")
+	}
+
+	tm.mutex.Lock()
+	defer tm.mutex.Unlock()
+
+	tenant, exists := tm.tenants[tenantID]
+	if !exists {
+		return nil, fmt.Errorf("tenant %s not found", tenantID)
+	}
+
+	previous := cloneTenant(tenant)
+	if tenant.Metadata != nil {
+		delete(tenant.Metadata, key)
+	}
+	tenant.UpdatedAt = time.Now()
+
+	if err := tm.persistTenant(tenant); err != nil {
+		tm.tenants[tenantID] = previous
+		return nil, fmt.Errorf("failed to persist tenant metadata key deletion: %w", err)
+	}
+
+	if tm.logger != nil {
+		tm.logger.Infow("Tenant metadata key deleted", "tenant_id", tenantID, "key", key)
+	}
+	if tm.monitor != nil {
+		tm.recordTenantMetric("tenant_updated", tenant)
+	}
+
+	return cloneTenant(tenant), nil
 }
 
 // DeleteTenant soft deletes a tenant
@@ -301,8 +382,7 @@ func (tm *TenantManager) ListTenants(ctx context.Context, filter *TenantFilter) 
 
 	for _, tenant := range tm.tenants {
 		if filter == nil || tm.matchesFilter(tenant, filter) {
-			tenantCopy := *tenant
-			tenants = append(tenants, &tenantCopy)
+			tenants = append(tenants, cloneTenant(tenant))
 		}
 	}
 
@@ -387,6 +467,111 @@ type LimitResult struct {
 	Current    int64   `json:"current"`
 	Limit      int64   `json:"limit"`
 	Percentage float64 `json:"percentage"`
+}
+
+// AdmitRequest atomically checks that tenantID exists, is active, is not expired,
+// allows model, and has remaining request, token, and spend quota across hourly,
+// daily, and monthly windows for an incoming request with estTokens and estCost.
+func (tm *TenantManager) AdmitRequest(ctx context.Context, tenantID, model string, estTokens int64, estCost float64) error {
+	if tm == nil || tm.config == nil || !tm.config.Enabled {
+		return nil
+	}
+	if estTokens < 0 {
+		estTokens = 0
+	}
+	if estCost < 0 || math.IsNaN(estCost) || math.IsInf(estCost, 0) {
+		estCost = 0
+	}
+
+	tm.mutex.RLock()
+	defer tm.mutex.RUnlock()
+
+	tenant, exists := tm.tenants[tenantID]
+	if !exists {
+		return fmt.Errorf("tenant %s not found", tenantID)
+	}
+	if tenant.Status != TenantStatusActive {
+		return fmt.Errorf("tenant %s is not active (status: %s)", tenantID, tenant.Status)
+	}
+	if tenant.IsExpired() {
+		return fmt.Errorf("tenant %s subscription expired", tenantID)
+	}
+	if model != "" && !tenant.IsModelAllowed(model) {
+		return fmt.Errorf("model %s is not allowed for tenant %s", model, tenantID)
+	}
+
+	limits := tenant.GetEffectiveLimits()
+	if model != "" && limits != nil && limits.ModelLimits != nil {
+		if ml, ok := limits.ModelLimits[model]; ok && ml != nil {
+			if !ml.Enabled {
+				return fmt.Errorf("model %s is disabled for tenant %s", model, tenantID)
+			}
+			if ml.MaxTokensPerRequest > 0 && estTokens > int64(ml.MaxTokensPerRequest) {
+				return fmt.Errorf("estimated tokens %d exceeds model %s max_tokens_per_request %d", estTokens, model, ml.MaxTokensPerRequest)
+			}
+		}
+	}
+
+	if tm.config.EnforceLimits {
+		limitRes := tm.checkUsageLimitsWithDeltaLocked(tenant, tm.usageTracking[tenantID], 1, estTokens, estCost)
+		if limitRes != nil && !limitRes.Allowed {
+			return fmt.Errorf("tenant %s quota exceeded: %s", tenantID, limitRes.Reason)
+		}
+	}
+
+	return nil
+}
+
+// RecordInferenceUsage atomically records request, token, and cost usage for an inference call.
+func (tm *TenantManager) RecordInferenceUsage(ctx context.Context, tenantID, model string, tokens int64, cost float64) error {
+	if tm == nil || tm.config == nil || !tm.config.Enabled || !tm.config.TrackUsage {
+		return nil
+	}
+	if tenantID == "" {
+		return fmt.Errorf("tenant ID is required")
+	}
+	if tokens < 0 {
+		tokens = 0
+	}
+	if cost < 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
+		cost = 0
+	}
+
+	now := time.Now()
+
+	tm.mutex.Lock()
+	if _, exists := tm.tenants[tenantID]; !exists {
+		tm.mutex.Unlock()
+		return fmt.Errorf("tenant %s not found", tenantID)
+	}
+	metrics, exists := tm.usageTracking[tenantID]
+	if !exists || metrics == nil {
+		metrics = &UsageMetrics{LastUpdated: now}
+		tm.usageTracking[tenantID] = metrics
+	}
+	metrics.RequestsThisHour++
+	metrics.RequestsThisDay++
+	metrics.RequestsThisMonth++
+	metrics.TokensThisHour += tokens
+	metrics.TokensThisDay += tokens
+	metrics.TokensThisMonth += tokens
+	metrics.CostThisHour += cost
+	metrics.CostThisDay += cost
+	metrics.CostThisMonth += cost
+	metrics.LastUpdated = now
+	monitor := tm.monitor
+	tm.mutex.Unlock()
+
+	if monitor != nil {
+		tm.recordUsageMetric(tenantID, &UsageRecord{Type: "request", Count: 1, Model: model, Timestamp: now})
+		if tokens > 0 {
+			tm.recordUsageMetric(tenantID, &UsageRecord{Type: "token", Count: tokens, Model: model, Timestamp: now})
+		}
+		if cost > 0 {
+			tm.recordUsageMetric(tenantID, &UsageRecord{Type: "cost", Amount: cost, Model: model, Timestamp: now})
+		}
+	}
+	return nil
 }
 
 // RecordUsage records usage for a tenant
@@ -559,46 +744,143 @@ func (tm *TenantManager) matchesFilter(tenant *Tenant, filter *TenantFilter) boo
 }
 
 func (tm *TenantManager) checkUsageLimits(tenant *Tenant, resource string) (*LimitResult, error) {
-	limits := tenant.GetEffectiveLimits()
+	if tenant == nil {
+		return &LimitResult{
+			Allowed:   false,
+			Reason:    "tenant not found",
+			LimitType: "tenant_status",
+		}, nil
+	}
 
 	tm.mutex.RLock()
-	usage, exists := tm.usageTracking[tenant.ID]
-	var requestsThisHour int64
-	if exists && usage != nil {
-		requestsThisHour = usage.RequestsThisHour
+	usage := tm.usageTracking[tenant.ID]
+	var usageCopy *UsageMetrics
+	if usage != nil {
+		cp := *usage
+		usageCopy = &cp
 	}
 	tm.mutex.RUnlock()
 
-	if !exists {
-		return nil, nil // No usage yet, allow
+	return tm.checkUsageLimitsWithDeltaLocked(tenant, usageCopy, 0, 0, 0), nil
+}
+
+func (tm *TenantManager) checkUsageLimitsWithDeltaLocked(
+	tenant *Tenant,
+	usage *UsageMetrics,
+	deltaRequests int64,
+	deltaTokens int64,
+	deltaCost float64,
+) *LimitResult {
+	if tenant == nil {
+		return &LimitResult{
+			Allowed:   false,
+			Reason:    "tenant not found",
+			LimitType: "tenant_status",
+		}
+	}
+	if tenant.Status != TenantStatusActive {
+		return &LimitResult{
+			Allowed:   false,
+			Reason:    fmt.Sprintf("tenant status is %s", tenant.Status),
+			LimitType: "tenant_status",
+		}
+	}
+	if tenant.IsExpired() {
+		return &LimitResult{
+			Allowed:   false,
+			Reason:    "tenant subscription expired",
+			LimitType: "subscription_expired",
+		}
 	}
 
-	// Check hourly request limit
-	if limits.RequestsPerHour > 0 {
-		percentage := float64(requestsThisHour) / float64(limits.RequestsPerHour)
-		if percentage >= 1.0 {
+	limits := tenant.GetEffectiveLimits()
+	if limits == nil {
+		return nil
+	}
+	if usage == nil {
+		usage = &UsageMetrics{}
+	}
+
+	intChecks := []struct {
+		current   int64
+		delta     int64
+		limit     int64
+		limitType string
+		reason    string
+	}{
+		{usage.RequestsThisHour, deltaRequests, limits.RequestsPerHour, "requests_per_hour", "hourly request limit exceeded"},
+		{usage.RequestsThisDay, deltaRequests, limits.RequestsPerDay, "requests_per_day", "daily request limit exceeded"},
+		{usage.RequestsThisMonth, deltaRequests, limits.RequestsPerMonth, "requests_per_month", "monthly request limit exceeded"},
+		{usage.TokensThisHour, deltaTokens, limits.TokensPerHour, "tokens_per_hour", "hourly token limit exceeded"},
+		{usage.TokensThisDay, deltaTokens, limits.TokensPerDay, "tokens_per_day", "daily token limit exceeded"},
+		{usage.TokensThisMonth, deltaTokens, limits.TokensPerMonth, "tokens_per_month", "monthly token limit exceeded"},
+	}
+
+	for _, c := range intChecks {
+		if c.limit <= 0 {
+			continue
+		}
+		projected := c.current + c.delta
+		pct := float64(projected) / float64(c.limit)
+		if c.current >= c.limit || (c.delta > 0 && projected > c.limit) {
 			return &LimitResult{
 				Allowed:    false,
-				Reason:     "hourly request limit exceeded",
-				LimitType:  "requests_per_hour",
-				Current:    requestsThisHour,
-				Limit:      limits.RequestsPerHour,
-				Percentage: percentage * 100,
-			}, nil
+				Reason:     c.reason,
+				LimitType:  c.limitType,
+				Current:    c.current,
+				Limit:      c.limit,
+				Percentage: pct * 100,
+			}
 		}
-		if percentage >= tm.config.SoftLimitThreshold && tm.logger != nil {
-			tm.logger.Warnw("Approaching hourly request limit",
+		if tm.config != nil && tm.config.SoftLimitThreshold > 0 && pct >= tm.config.SoftLimitThreshold && tm.logger != nil {
+			tm.logger.Warnw("Approaching tenant quota limit",
 				"tenant_id", tenant.ID,
-				"current", requestsThisHour,
-				"limit", limits.RequestsPerHour,
-				"percentage", percentage*100)
+				"limit_type", c.limitType,
+				"current", c.current,
+				"limit", c.limit,
+				"percentage", pct*100)
 		}
 	}
 
-	// Check other limits (tokens, cost, etc.) similarly...
-	// This is a simplified implementation
+	costChecks := []struct {
+		current   float64
+		delta     float64
+		limit     float64
+		limitType string
+		reason    string
+	}{
+		{usage.CostThisHour, deltaCost, limits.CostPerHour, "cost_per_hour", "hourly cost limit exceeded"},
+		{usage.CostThisDay, deltaCost, limits.CostPerDay, "cost_per_day", "daily cost limit exceeded"},
+		{usage.CostThisMonth, deltaCost, limits.CostPerMonth, "cost_per_month", "monthly cost limit exceeded"},
+	}
 
-	return nil, nil
+	for _, c := range costChecks {
+		if c.limit <= 0 {
+			continue
+		}
+		projected := c.current + c.delta
+		pct := projected / c.limit
+		if c.current >= c.limit || (c.delta > 0 && projected > c.limit) {
+			return &LimitResult{
+				Allowed:    false,
+				Reason:     c.reason,
+				LimitType:  c.limitType,
+				Current:    int64(math.Round(c.current * 1000)),
+				Limit:      int64(math.Round(c.limit * 1000)),
+				Percentage: pct * 100,
+			}
+		}
+		if tm.config != nil && tm.config.SoftLimitThreshold > 0 && pct >= tm.config.SoftLimitThreshold && tm.logger != nil {
+			tm.logger.Warnw("Approaching tenant cost limit",
+				"tenant_id", tenant.ID,
+				"limit_type", c.limitType,
+				"current", c.current,
+				"limit", c.limit,
+				"percentage", pct*100)
+		}
+	}
+
+	return nil
 }
 
 func (tm *TenantManager) initializeStorage() error {
