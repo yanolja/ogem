@@ -17,17 +17,25 @@ import (
 )
 
 func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, executionMeta, error) {
-	if embeddingRequest == nil || len(embeddingRequest.Input) == 0 {
+	if embeddingRequest == nil || !embeddingRequest.HasInput() {
 		return nil, executionMeta{}, BadRequestError{fmt.Errorf("no input provided")}
 	}
 	if strings.TrimSpace(embeddingRequest.Model) == "" {
 		return nil, executionMeta{}, BadRequestError{fmt.Errorf("model is required")}
+	}
+	if embeddingRequest.EncodingFormat != nil {
+		switch strings.ToLower(strings.TrimSpace(*embeddingRequest.EncodingFormat)) {
+		case "", "float", "base64":
+		default:
+			return nil, executionMeta{}, BadRequestError{fmt.Errorf("unsupported encoding_format: must be float or base64")}
+		}
 	}
 
 	estTokens := 0
 	for _, item := range embeddingRequest.Input {
 		estTokens += protocol.EstimateTextTokens(item)
 	}
+	estTokens += embeddingRequest.TokenInputCount()
 
 	return executeModelOperation(ctx, s, modelExecOptions[*openai.EmbeddingResponse]{
 		EndpointPath:    "/v1/embeddings",
@@ -47,7 +55,7 @@ func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *op
 			if totalTokens == 0 {
 				totalTokens = int64(resp.Usage.PromptTokens)
 			}
-			calcCost := cost.CalculateEmbeddingCost(resolvedModel, resp.Usage)
+			calcCost := cost.CalculateEmbeddingCostForProvider(ep.endpoint.Provider(), resolvedModel, resp.Usage)
 			return endpointCallResult[*openai.EmbeddingResponse]{
 				Value:       resp,
 				InputTokens: int64(resp.Usage.PromptTokens),
@@ -72,12 +80,12 @@ func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequ
 
 	var embeddingRequest openai.EmbeddingRequest
 	if err := json.Unmarshal(bodyBytes, &embeddingRequest); err != nil {
-		s.logger.Warnw("Invalid embeddings request JSON", "error", err)
+		s.logger.Warnw("Invalid embeddings request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
 
-	if len(embeddingRequest.Input) == 0 {
+	if !embeddingRequest.HasInput() {
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_input", "No input provided")
 		return
 	}
@@ -85,11 +93,23 @@ func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequ
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_model", "Model is required")
 		return
 	}
+	if embeddingRequest.EncodingFormat != nil {
+		switch strings.ToLower(strings.TrimSpace(*embeddingRequest.EncodingFormat)) {
+		case "", "float", "base64":
+		default:
+			protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_encoding_format", "Unsupported encoding_format: must be float or base64")
+			return
+		}
+	}
 
 	embeddingResponse, meta, err := s.generateEmbedding(httpRequest.Context(), &embeddingRequest)
 	if err != nil {
 		handleError(httpResponse, err)
 		return
+	}
+
+	if embeddingRequest.EncodingFormat != nil && strings.TrimSpace(*embeddingRequest.EncodingFormat) != "" {
+		embeddingResponse.ApplyEncodingFormat(*embeddingRequest.EncodingFormat)
 	}
 
 	writeAttributionHeaders(httpResponse, meta)
@@ -112,7 +132,7 @@ func (s *ModelProxy) HandleImages(httpResponse http.ResponseWriter, httpRequest 
 
 	var imageRequest openai.ImageGenerationRequest
 	if err := json.Unmarshal(bodyBytes, &imageRequest); err != nil {
-		s.logger.Warnw("Invalid images request JSON", "error", err)
+		s.logger.Warnw("Invalid images request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
@@ -169,11 +189,9 @@ func (s *ModelProxy) HandleImageEdits(httpResponse http.ResponseWriter, httpRequ
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
 		return
 	}
-	httpRequest.Body = http.MaxBytesReader(httpResponse, httpRequest.Body, maxUploadBodyBytes)
 	defer func() { _ = httpRequest.Body.Close() }()
 
-	// #nosec G120 -- request body bounded by http.MaxBytesReader above
-	if err := httpRequest.ParseMultipartForm(maxUploadBodyBytes); err != nil {
+	if err := parseBoundedMultipartForm(httpResponse, httpRequest, maxUploadBodyBytes); err != nil {
 		s.logger.Warnw("Failed to parse image edits multipart form", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
@@ -317,11 +335,9 @@ func (s *ModelProxy) HandleAudioTranscriptions(httpResponse http.ResponseWriter,
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
 		return
 	}
-	httpRequest.Body = http.MaxBytesReader(httpResponse, httpRequest.Body, maxInferenceBodyBytes)
 	defer func() { _ = httpRequest.Body.Close() }()
 
-	// #nosec G120 -- request body bounded by http.MaxBytesReader above
-	if err := httpRequest.ParseMultipartForm(maxInferenceBodyBytes); err != nil {
+	if err := parseBoundedMultipartForm(httpResponse, httpRequest, maxInferenceBodyBytes); err != nil {
 		s.logger.Warnw("Failed to parse audio transcription multipart form", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
@@ -422,11 +438,9 @@ func (s *ModelProxy) HandleAudioTranslations(httpResponse http.ResponseWriter, h
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
 		return
 	}
-	httpRequest.Body = http.MaxBytesReader(httpResponse, httpRequest.Body, maxInferenceBodyBytes)
 	defer func() { _ = httpRequest.Body.Close() }()
 
-	// #nosec G120 -- request body bounded by http.MaxBytesReader above
-	if err := httpRequest.ParseMultipartForm(maxInferenceBodyBytes); err != nil {
+	if err := parseBoundedMultipartForm(httpResponse, httpRequest, maxInferenceBodyBytes); err != nil {
 		s.logger.Warnw("Failed to parse audio translation multipart form", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
@@ -556,7 +570,7 @@ func (s *ModelProxy) HandleAudioSpeech(httpResponse http.ResponseWriter, httpReq
 
 	var speechRequest openai.TextToSpeechRequest
 	if err := json.Unmarshal(bodyBytes, &speechRequest); err != nil {
-		s.logger.Warnw("Invalid speech request JSON", "error", err)
+		s.logger.Warnw("Invalid speech request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
@@ -618,7 +632,7 @@ func (s *ModelProxy) HandleModerations(httpResponse http.ResponseWriter, httpReq
 
 	var moderationRequest openai.ModerationRequest
 	if err := json.Unmarshal(bodyBytes, &moderationRequest); err != nil {
-		s.logger.Warnw("Invalid moderation request JSON", "error", err)
+		s.logger.Warnw("Invalid moderation request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
@@ -681,7 +695,7 @@ func (s *ModelProxy) HandleCostEstimate(httpResponse http.ResponseWriter, httpRe
 
 	var costRequest cost.CostEstimateRequest
 	if err := json.Unmarshal(bodyBytes, &costRequest); err != nil {
-		s.logger.Warnw("Invalid cost estimate request JSON", "error", err)
+		s.logger.Warnw("Invalid cost estimate request JSON", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}

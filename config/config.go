@@ -155,9 +155,10 @@ type Config struct {
 	MCPServers []MCPServerConfig `yaml:"mcp_servers,omitempty"`
 
 	// WebSocket Realtime API proxy (/v1/realtime).
-	EnableRealtime         bool     `yaml:"enable_realtime"`
-	RealtimeUpstreamURL    string   `yaml:"realtime_upstream_url"`
-	RealtimeAllowedOrigins []string `yaml:"realtime_allowed_origins,omitempty"`
+	EnableRealtime         bool              `yaml:"enable_realtime"`
+	RealtimeUpstreamURL    string            `yaml:"realtime_upstream_url"`
+	RealtimeAllowedOrigins []string          `yaml:"realtime_allowed_origins,omitempty"`
+	RealtimeHeaders        map[string]string `yaml:"realtime_headers,omitempty"`
 
 	// OpenTelemetry distributed tracing configuration.
 	EnableOTelTracing bool   `yaml:"enable_otel_tracing"`
@@ -220,14 +221,15 @@ type Config struct {
 	AllowedOrigins []string `yaml:"allowed_origins"`
 
 	// Observability, security, rate-limiting, and caching feature flags.
-	EnableMetrics            bool   `yaml:"enable_metrics"`
-	EnablePIIMasking         bool   `yaml:"enable_pii_masking"`
-	EnableStreamPIIRedaction bool   `yaml:"enable_stream_pii_redaction"`
-	EnableRateLimiting       bool   `yaml:"enable_rate_limiting"`
-	RateLimitRPM             int    `yaml:"rate_limit_rpm"`
-	RateLimitTPM             int    `yaml:"rate_limit_tpm"`
-	EnableCache              bool   `yaml:"enable_cache"`
-	CacheTTL                 string `yaml:"cache_ttl"`
+	EnableMetrics              bool   `yaml:"enable_metrics"`
+	PrometheusIncludeUserLabel bool   `yaml:"prometheus_include_user_label"`
+	EnablePIIMasking           bool   `yaml:"enable_pii_masking"`
+	EnableStreamPIIRedaction   bool   `yaml:"enable_stream_pii_redaction"`
+	EnableRateLimiting         bool   `yaml:"enable_rate_limiting"`
+	RateLimitRPM               int    `yaml:"rate_limit_rpm"`
+	RateLimitTPM               int    `yaml:"rate_limit_tpm"`
+	EnableCache                bool   `yaml:"enable_cache"`
+	CacheTTL                   string `yaml:"cache_ttl"`
 }
 
 // Redacted returns a shallow copy of Config with all non-empty API secrets masked
@@ -301,6 +303,14 @@ func (c *Config) Redacted() Config {
 			redactedServers[i] = sCopy
 		}
 		cp.MCPServers = redactedServers
+	}
+
+	if c.RealtimeHeaders != nil {
+		redactedRT := make(map[string]string, len(c.RealtimeHeaders))
+		for k, v := range c.RealtimeHeaders {
+			redactedRT[k] = redact(v)
+		}
+		cp.RealtimeHeaders = redactedRT
 	}
 
 	return cp
@@ -462,6 +472,7 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 
 	// Observability, security, rate-limiting, and caching environment overrides.
 	config.EnableMetrics = env.OptionalBoolVariable("ENABLE_METRICS", config.EnableMetrics)
+	config.PrometheusIncludeUserLabel = env.OptionalBoolVariable("PROMETHEUS_INCLUDE_USER_LABEL", config.PrometheusIncludeUserLabel)
 	config.EnablePIIMasking = env.OptionalBoolVariable("ENABLE_PII_MASKING", config.EnablePIIMasking)
 	config.EnableStreamPIIRedaction = env.OptionalBoolVariable("ENABLE_STREAM_PII_REDACTION", config.EnableStreamPIIRedaction)
 	config.EnableRateLimiting = env.OptionalBoolVariable("ENABLE_RATE_LIMITING", config.EnableRateLimiting)

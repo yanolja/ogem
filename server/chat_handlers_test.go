@@ -15,6 +15,7 @@ import (
 
 	"github.com/yanolja/ogem"
 	"github.com/yanolja/ogem/auth"
+	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/state"
@@ -166,6 +167,7 @@ func TestChatResponseCache_CrossTenantIsolation(t *testing.T) {
 				},
 			},
 		},
+		config:       &config.Config{EnableCache: true},
 		stateManager: stateManager,
 		cleanup:      cleanup,
 		logger:       logger,

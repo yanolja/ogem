@@ -1,11 +1,13 @@
 package server
 
 import (
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/yanolja/ogem/files"
 	"github.com/yanolja/ogem/protocol"
+	"github.com/yanolja/ogem/provider"
 )
 
 // Closed request body-size tiers enforced across all HTTP handlers.
@@ -27,7 +30,12 @@ const (
 	maxInferenceBodyBytes int64 = 32 << 20 // 32 MiB
 	// maxUploadBodyBytes caps multipart file/image/audio upload payloads.
 	maxUploadBodyBytes int64 = maxInferenceBodyBytes
+	// defaultBodyReadTimeout bounds slow-body request reads while keeping SSE/WS open.
+	defaultBodyReadTimeout = 30 * time.Second
 )
+
+// bodyReadTimeout is the active ingress request-body deadline (overridable in package tests).
+var bodyReadTimeout = defaultBodyReadTimeout
 
 // cacheStatus is the closed 3-state cache disposition reported in X-Ogem-Cache.
 type cacheStatus string
@@ -88,13 +96,102 @@ func writeAttributionHeaders(w http.ResponseWriter, meta executionMeta) {
 	h.Set("X-Ogem-Hedged", strconv.FormatBool(meta.Hedged))
 }
 
-// readBoundedBody wraps r.Body with http.MaxBytesReader enforcing limit and reads the full payload.
+// applyBodyReadDeadline enforces a bounded read deadline for the request body phase
+// via http.ResponseController and returns a restore callback clearing the deadline
+// once reading completes so keep-alive connections and SSE/WebSocket upgrades remain healthy.
+func applyBodyReadDeadline(w http.ResponseWriter, timeout time.Duration) func() {
+	if w == nil {
+		return func() {}
+	}
+	if timeout <= 0 {
+		timeout = defaultBodyReadTimeout
+	}
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return func() {}
+	}
+	return func() {
+		_ = rc.SetReadDeadline(time.Time{})
+	}
+}
+
+// clearStreamDeadlines removes HTTP read/write deadlines before transitioning a
+// connection into a long-lived SSE stream or WebSocket session.
+func clearStreamDeadlines(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
+}
+
+// readBoundedBody wraps r.Body with http.MaxBytesReader enforcing limit and a bounded
+// body-phase read deadline, then reads the full payload.
 func readBoundedBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
 	if r.Body == nil {
 		return nil, errors.New("missing request body")
 	}
+	restore := applyBodyReadDeadline(w, bodyReadTimeout)
+	defer restore()
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	return io.ReadAll(r.Body)
+}
+
+// parseBoundedMultipartForm enforces a bounded body-phase read deadline and size cap
+// before parsing a multipart upload form.
+func parseBoundedMultipartForm(w http.ResponseWriter, r *http.Request, limit int64) error {
+	if r.Body == nil {
+		return errors.New("missing request body")
+	}
+	restore := applyBodyReadDeadline(w, bodyReadTimeout)
+	defer restore()
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	// #nosec G120 -- request body bounded by http.MaxBytesReader and read deadline above
+	return r.ParseMultipartForm(limit)
+}
+
+// classifyDecodeError returns a static, payload-free error classification for
+// logging malformed client JSON without ever leaking raw prompt or secret input.
+func classifyDecodeError(err error) string {
+	if err == nil {
+		return "none"
+	}
+	var goccySyntax *json.SyntaxError
+	if errors.As(err, &goccySyntax) {
+		return fmt.Sprintf("json_syntax_error_offset_%d", goccySyntax.Offset)
+	}
+	var stdSyntax *stdjson.SyntaxError
+	if errors.As(err, &stdSyntax) {
+		return fmt.Sprintf("json_syntax_error_offset_%d", stdSyntax.Offset)
+	}
+	var goccyType *json.UnmarshalTypeError
+	if errors.As(err, &goccyType) {
+		if goccyType.Field != "" {
+			return "json_type_mismatch:" + goccyType.Field
+		}
+		return "json_type_mismatch"
+	}
+	var stdType *stdjson.UnmarshalTypeError
+	if errors.As(err, &stdType) {
+		if stdType.Field != "" {
+			return "json_type_mismatch:" + stdType.Field
+		}
+		return "json_type_mismatch"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "json_unexpected_eof"
+	}
+	return "json_decode_error"
+}
+
+// isBodyReadTimeout reports whether err indicates an ingress body-read deadline timeout.
+func isBodyReadTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // isBodyTooLarge reports whether err indicates an exceeded request body limit.
@@ -107,10 +204,14 @@ func isBodyTooLarge(err error) bool {
 }
 
 // writeBodyReadError writes 413 Request Entity Too Large when the request body exceeded the limit,
-// and 400 Bad Request for all other body/form read errors using the OpenAI JSON error envelope.
+// 408 Request Timeout on slow-body read timeouts, and 400 Bad Request for all other body/form read errors.
 func writeBodyReadError(w http.ResponseWriter, err error) {
 	if isBodyTooLarge(err) {
 		protocol.WriteOpenAIError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+		return
+	}
+	if isBodyReadTimeout(err) {
+		protocol.WriteOpenAIError(w, http.StatusRequestTimeout, "timeout_error", "request_timeout", "Request body read timed out")
 		return
 	}
 	protocol.WriteOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
@@ -122,6 +223,10 @@ func writeAnthropicBodyReadError(w http.ResponseWriter, err error) {
 		protocol.WriteAnthropicError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body too large")
 		return
 	}
+	if isBodyReadTimeout(err) {
+		protocol.WriteAnthropicError(w, http.StatusRequestTimeout, "api_error", "Request body read timed out")
+		return
+	}
 	protocol.WriteAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "Invalid request body")
 }
 
@@ -129,6 +234,10 @@ func writeAnthropicBodyReadError(w http.ResponseWriter, err error) {
 func writeGeminiBodyReadError(w http.ResponseWriter, err error) {
 	if isBodyTooLarge(err) {
 		protocol.WriteGeminiError(w, http.StatusRequestEntityTooLarge, "INVALID_ARGUMENT", "Request body too large")
+		return
+	}
+	if isBodyReadTimeout(err) {
+		protocol.WriteGeminiError(w, http.StatusRequestTimeout, "DEADLINE_EXCEEDED", "Request body read timed out")
 		return
 	}
 	protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid request body")
@@ -168,6 +277,10 @@ func classifyError(err error) classifiedError {
 		return classifiedError{http.StatusForbidden, "permission_error", "access_denied", "permission_error", "Forbidden"}
 	case errors.Is(err, files.ErrNotFound):
 		return classifiedError{http.StatusNotFound, "not_found_error", "not_found", "not_found_error", "Not found"}
+	case errors.Is(err, provider.ErrStreamIdleTimeout):
+		return classifiedError{http.StatusGatewayTimeout, "timeout_error", "stream_idle_timeout", "api_error", "Upstream stream idle timeout"}
+	case errors.Is(err, provider.ErrStreamTruncated):
+		return classifiedError{http.StatusBadGateway, "server_error", "stream_truncated", "api_error", "Upstream stream terminated prematurely"}
 	}
 
 	var badReqErr BadRequestError

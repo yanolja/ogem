@@ -45,6 +45,7 @@ var (
 	_ provider.BatchEndpoint          = (*Endpoint)(nil)
 	_ provider.TextCompletionEndpoint = (*Endpoint)(nil)
 	_ provider.ImageEditEndpoint      = (*Endpoint)(nil)
+	_ provider.FileStagingEndpoint    = (*Endpoint)(nil)
 )
 
 type (
@@ -900,6 +901,28 @@ func (p *Endpoint) processBatchResultFile(content []byte, jobsByID map[string]*B
 	}
 
 	return nil
+}
+
+// UploadUpstreamFile implements provider.FileStagingEndpoint via multipart POST /v1/files.
+func (p *Endpoint) UploadUpstreamFile(ctx context.Context, filename string, purpose string, content []byte) (string, error) {
+	trimmedPurpose := strings.TrimSpace(purpose)
+	if trimmedPurpose == "" {
+		return "", fmt.Errorf("purpose is required")
+	}
+	safeName := sanitizeMultipartFilename(filename, "upload.jsonl")
+	fileID, err := p.uploadFileFromBuffer(ctx, bytes.NewBuffer(content), safeName, trimmedPurpose)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(fileID) == "" {
+		return "", fmt.Errorf("upstream file upload returned empty file ID")
+	}
+	return fileID, nil
+}
+
+// DownloadUpstreamFileContent implements provider.FileStagingEndpoint via bounded GET /v1/files/{id}/content.
+func (p *Endpoint) DownloadUpstreamFileContent(ctx context.Context, upstreamFileID string) ([]byte, error) {
+	return p.downloadFileContent(ctx, upstreamFileID)
 }
 
 func (p *Endpoint) downloadFileContent(ctx context.Context, fileID string) ([]byte, error) {

@@ -307,7 +307,7 @@ func buildHandler(proxy *server.ModelProxy, cfg *config.Config) http.Handler {
 	apiMux.HandleFunc("/v1/audio/translations", proxy.HandleAuthentication(proxy.HandleAudioTranslations))
 	apiMux.HandleFunc("/v1/audio/speech", proxy.HandleAuthentication(proxy.HandleAudioSpeech))
 	apiMux.HandleFunc("/v1/moderations", proxy.HandleAuthentication(proxy.HandleModerations))
-	apiMux.HandleFunc("/v1/cost/estimate", proxy.HandleCostEstimate) // Unauthenticated cost estimator
+	apiMux.Handle("/v1/cost/estimate", proxy.RateLimitMiddleware(http.HandlerFunc(proxy.HandleCostEstimate))) // Unauthenticated rate-limited cost estimator
 
 	// Native Google Gemini v1beta inbound endpoints (x-goog-api-key, ?key=, or Bearer auth)
 	apiMux.HandleFunc("/v1beta/models", proxy.HandleGeminiAuthentication(proxy.HandleGeminiListModels))

@@ -32,3 +32,11 @@ type TextCompletionEndpoint interface {
 type ImageEditEndpoint interface {
 	EditImage(ctx context.Context, req *openai.ImageEditRequest) (*openai.ImageGenerationResponse, error)
 }
+
+// FileStagingEndpoint is an optional capability interface implemented by
+// providers that support uploading local files to upstream storage for
+// Batch/Fine-Tuning jobs and downloading upstream result file contents.
+type FileStagingEndpoint interface {
+	UploadUpstreamFile(ctx context.Context, filename string, purpose string, content []byte) (string, error)
+	DownloadUpstreamFileContent(ctx context.Context, upstreamFileID string) ([]byte, error)
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,13 +14,19 @@ import (
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/routing"
+	"github.com/yanolja/ogem/state"
+	"github.com/yanolja/ogem/tenancy"
 )
 
 const (
 	maxLocalRateLimitWaits = 3
 	maxLocalRateLimitWait  = 10 * time.Second
+	usageSettleTimeout     = 3 * time.Second
 )
+
+var errHedgeAttemptSkipped = errors.New("hedge attempt skipped by local admission")
 
 // sleepWithContext blocks for d or until ctx is canceled. Never uses bare time.Sleep.
 func sleepWithContext(ctx context.Context, d time.Duration) error {
@@ -53,6 +60,24 @@ func newEndpointTPMTracker() *endpointTPMTracker {
 	return &endpointTPMTracker{
 		windows: make(map[string]*tpmWindow),
 	}
+}
+
+// CanAllow checks whether estimatedTokens would currently fit within limitTPM
+// for key without mutating any counters or window state.
+func (t *endpointTPMTracker) CanAllow(key string, limitTPM int, estimatedTokens int) bool {
+	if t == nil || limitTPM <= 0 || estimatedTokens <= 0 {
+		return true
+	}
+
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	w, ok := t.windows[key]
+	if !ok || now.Sub(w.start) >= time.Minute {
+		return estimatedTokens <= limitTPM
+	}
+	return w.used+estimatedTokens <= limitTPM
 }
 
 // Allow checks and reserves estimatedTokens against limitTPM for key.
@@ -120,6 +145,104 @@ func tpmKeyFor(ep *endpointStatus, modelOrAlias string) string {
 	return fmt.Sprintf("%s/%s/%s", ep.endpoint.Provider(), ep.endpoint.Region(), effectiveRateKey(ep.modelStatus, modelOrAlias))
 }
 
+func mapVirtualKeyError(err error) error {
+	if err == nil {
+		return nil
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "budget") ||
+		strings.Contains(lower, "token limit") ||
+		strings.Contains(lower, "request limit") {
+		return RateLimitError{err}
+	}
+	return ForbiddenError{err}
+}
+
+func mapTenantAdmissionError(err error) error {
+	if err == nil {
+		return nil
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "quota exceeded") ||
+		strings.Contains(lower, "max_tokens_per_request") {
+		return RateLimitError{err}
+	}
+	return ForbiddenError{err}
+}
+
+func mapUpstreamClientError(httpErr *provider.HTTPStatusError) error {
+	if httpErr == nil {
+		return BadRequestError{fmt.Errorf("invalid upstream request")}
+	}
+	msg := sanitizePublicErrorMessage(httpErr.Message, "Invalid request")
+	switch httpErr.StatusCode {
+	case http.StatusForbidden:
+		return ForbiddenError{fmt.Errorf("%s", msg)}
+	case http.StatusNotFound:
+		return NotFoundError{fmt.Errorf("%s", msg)}
+	default:
+		return BadRequestError{fmt.Errorf("%s", msg)}
+	}
+}
+
+// resolveTenantID resolves the verified tenant identifier bound to ctx:
+//  1. Explicit tenancy.TenantContext attached to ctx,
+//  2. Virtual key Metadata["tenant_id"],
+//  3. Virtual key Metadata["user_id"] or key ID when matching a managed tenant.
+func (s *ModelProxy) resolveTenantID(ctx context.Context) string {
+	if tc, ok := tenancy.GetTenantFromContext(ctx); ok && tc != nil && tc.Tenant != nil {
+		if tid := strings.TrimSpace(tc.Tenant.ID); tid != "" {
+			return tid
+		}
+	}
+	vk, ok := auth.IdentityFromContext(ctx).VirtualKey()
+	if !ok || vk == nil {
+		return ""
+	}
+	if vk.Metadata != nil {
+		if tid := strings.TrimSpace(vk.Metadata["tenant_id"]); tid != "" {
+			return tid
+		}
+	}
+	tm := s.getTenantManager()
+	if tm == nil {
+		return ""
+	}
+	if vk.Metadata != nil {
+		if uid := strings.TrimSpace(vk.Metadata["user_id"]); uid != "" {
+			if _, err := tm.GetTenant(ctx, uid); err == nil {
+				return uid
+			}
+		}
+	}
+	if vk.ID != "" {
+		if _, err := tm.GetTenant(ctx, vk.ID); err == nil {
+			return vk.ID
+		}
+	}
+	return ""
+}
+
+func (s *ModelProxy) estimateOperationCost(endpointPath, model string, estTokens int) float64 {
+	if estTokens <= 0 || strings.TrimSpace(model) == "" {
+		return 0
+	}
+	provHint, _, bareModel, err := s.resolveModelIdentifier(model)
+	if err != nil {
+		bareModel = model
+	}
+	if strings.HasPrefix(endpointPath, "/v1/embeddings") {
+		toks := clampInt32(int64(estTokens))
+		return cost.CalculateEmbeddingCostForProvider(provHint, bareModel, openai.EmbeddingUsage{
+			PromptTokens: toks,
+			TotalTokens:  toks,
+		})
+	}
+	return cost.CalculateChatCostForProvider(provHint, bareModel, openai.Usage{
+		PromptTokens: clampInt32(int64(estTokens)),
+	})
+}
+
 // validateVirtualKeyForModel checks virtual key authorization (active, expiry, model allowlist,
 // budget, max tokens, max requests) and maps failures to typed HTTP errors.
 func (s *ModelProxy) validateVirtualKeyForModel(ctx context.Context, model string) error {
@@ -131,19 +254,139 @@ func (s *ModelProxy) validateVirtualKeyForModel(ctx context.Context, model strin
 		if s.logger != nil {
 			s.logger.Warnw("Virtual key validation failed", "error", err, "key_id", key.ID, "model", model)
 		}
-		lower := strings.ToLower(err.Error())
-		if strings.Contains(lower, "budget") ||
-			strings.Contains(lower, "token limit") ||
-			strings.Contains(lower, "request limit") {
-			return RateLimitError{err}
-		}
-		return ForbiddenError{err}
+		return mapVirtualKeyError(err)
 	}
 	return nil
 }
 
-// recordInferenceOutcome records atomic proxy stats, Prometheus monitoring metrics, and
-// virtual key usage accounting for a completed inference request.
+// admitTenantRequest enforces tenant active status, expiry, model allowlist, and
+// hourly/daily/monthly request, token, and cost quotas when multi-tenancy is active.
+func (s *ModelProxy) admitTenantRequest(ctx context.Context, model string, estTokens int64, estCost float64) error {
+	tm := s.getTenantManager()
+	if tm == nil {
+		return nil
+	}
+	tenantID := s.resolveTenantID(ctx)
+	if tenantID == "" {
+		return nil
+	}
+	if err := tm.AdmitRequest(ctx, tenantID, model, estTokens, estCost); err != nil {
+		if s.logger != nil {
+			s.logger.Warnw("Tenant admission rejected", "error", err, "tenant_id", tenantID, "model", model)
+		}
+		return mapTenantAdmissionError(err)
+	}
+	return nil
+}
+
+// inferenceQuotaLease manages atomic virtual-key quota reservation/settlement and
+// tenant usage accounting for a single inference request (sync or streaming).
+// Either Settle or Release executes at most once via sync.Once using a bounded
+// background context so canceled client requests never drop usage settlement.
+type inferenceQuotaLease struct {
+	proxy       *ModelProxy
+	vk          *auth.VirtualKey
+	tenantID    string
+	reserver    auth.QuotaReserver
+	reservation auth.QuotaReservation
+	reserved    bool
+	once        sync.Once
+}
+
+func (s *ModelProxy) admitAndReserveInference(
+	ctx context.Context,
+	endpointPath string,
+	model string,
+	estTokens int64,
+) (*inferenceQuotaLease, error) {
+	if estTokens < 0 {
+		estTokens = 0
+	}
+	estCost := s.estimateOperationCost(endpointPath, model, int(estTokens))
+	lease := &inferenceQuotaLease{
+		proxy:    s,
+		tenantID: s.resolveTenantID(ctx),
+	}
+
+	if vk, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok && vk != nil && s.authManager != nil {
+		lease.vk = vk
+		if qr, ok := s.authManager.(auth.QuotaReserver); ok && qr != nil {
+			_, res, err := qr.ReserveUsage(ctx, vk.Key, model, estTokens, estCost)
+			if err != nil {
+				if s.logger != nil {
+					s.logger.Warnw("Virtual key quota reservation rejected", "error", err, "key_id", vk.ID, "model", model)
+				}
+				return nil, mapVirtualKeyError(err)
+			}
+			lease.reserver = qr
+			lease.reservation = res
+			lease.reserved = true
+		} else {
+			if err := s.validateVirtualKeyForModel(ctx, model); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if lease.tenantID != "" {
+		if tm := s.getTenantManager(); tm != nil {
+			if err := tm.AdmitRequest(ctx, lease.tenantID, model, estTokens, estCost); err != nil {
+				lease.Release()
+				if s.logger != nil {
+					s.logger.Warnw("Tenant admission rejected", "error", err, "tenant_id", lease.tenantID, "model", model)
+				}
+				return nil, mapTenantAdmissionError(err)
+			}
+		}
+	}
+
+	return lease, nil
+}
+
+func (l *inferenceQuotaLease) Settle(model string, actualTokens int64, actualCost float64) {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		settleCtx, cancel := context.WithTimeout(context.Background(), usageSettleTimeout)
+		defer cancel()
+
+		if l.reserved && l.reserver != nil {
+			if err := l.reserver.SettleUsage(settleCtx, l.reservation, actualTokens, actualCost); err != nil && l.proxy != nil && l.proxy.logger != nil {
+				l.proxy.logger.Warnw("Failed to settle virtual key quota reservation", "error", err, "key_id", l.reservation.KeyID)
+			}
+		} else if l.vk != nil && l.proxy != nil && l.proxy.authManager != nil {
+			if err := l.proxy.authManager.UpdateUsage(settleCtx, l.vk.Key, actualTokens, actualCost); err != nil && l.proxy.logger != nil {
+				l.proxy.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", l.vk.ID)
+			}
+		}
+
+		if l.tenantID != "" && l.proxy != nil {
+			if tm := l.proxy.getTenantManager(); tm != nil {
+				if err := tm.RecordInferenceUsage(settleCtx, l.tenantID, model, actualTokens, actualCost); err != nil && l.proxy.logger != nil {
+					l.proxy.logger.Warnw("Failed to record tenant inference usage", "error", err, "tenant_id", l.tenantID, "model", model)
+				}
+			}
+		}
+	})
+}
+
+func (l *inferenceQuotaLease) Release() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		if l.reserved && l.reserver != nil {
+			releaseCtx, cancel := context.WithTimeout(context.Background(), usageSettleTimeout)
+			defer cancel()
+			l.reserver.ReleaseReservation(releaseCtx, l.reservation)
+		}
+	})
+}
+
+// recordInferenceOutcome records atomic proxy stats and Prometheus monitoring metrics
+// for an inference request. Virtual-key and tenant quota settlement is handled atomically
+// by inferenceQuotaLease so usage is never double-counted or dropped.
 func (s *ModelProxy) recordInferenceOutcome(
 	ctx context.Context,
 	endpointPath string,
@@ -152,14 +395,8 @@ func (s *ModelProxy) recordInferenceOutcome(
 	meta executionMeta,
 	errMsg string,
 ) {
-	if statusCode < 400 {
+	if statusCode < 400 || meta.TotalTokens > 0 || meta.CostUSD > 0 {
 		s.recordCompletedStats(meta.TotalTokens, meta.CostUSD)
-
-		if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok && s.authManager != nil {
-			if err := s.authManager.UpdateUsage(ctx, key.Key, meta.TotalTokens, meta.CostUSD); err != nil && s.logger != nil {
-				s.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", key.ID)
-			}
-		}
 	}
 
 	if s.monitor != nil {
@@ -196,6 +433,35 @@ func (s *ModelProxy) recordInferenceOutcome(
 			})
 		}
 	}
+}
+
+// canAllowEndpointRateLimits performs a non-mutating readiness check for hedging
+// candidate selection without consuming RPM or TPM quota.
+func (s *ModelProxy) canAllowEndpointRateLimits(
+	ctx context.Context,
+	ep *endpointStatus,
+	modelOrAlias string,
+	estimatedTokens int,
+) (bool, error) {
+	rateKey := effectiveRateKey(ep.modelStatus, modelOrAlias)
+	if peeker, ok := s.stateManager.(state.RateLimitPeeker); ok && peeker != nil {
+		ready, err := peeker.CanAllow(
+			ctx,
+			ep.endpoint.Provider(),
+			ep.endpoint.Region(),
+			rateKey,
+			requestInterval(ep.modelStatus),
+		)
+		if err != nil || !ready {
+			return false, err
+		}
+	}
+	if ep.modelStatus != nil && ep.modelStatus.MaxTokensPerMinute > 0 && estimatedTokens > 0 {
+		if !s.getTPMTracker().CanAllow(tpmKeyFor(ep, modelOrAlias), ep.modelStatus.MaxTokensPerMinute, estimatedTokens) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (s *ModelProxy) checkEndpointRateLimits(
@@ -271,15 +537,18 @@ type modelExecOptions[T any] struct {
 	ProviderPrefs   *routing.ProviderPreferences
 	EstimatedTokens int
 	FilterEndpoint  func(ep *endpointStatus) bool
+	FilterRejectErr error
 	ChatRequest     *openai.ChatCompletionRequest
 	AllowHedge      bool
 	Invoke          func(ctx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[T], error)
 }
 
 // executeModelOperation is the single unified black-box execution pipeline for all
-// non-streaming inference APIs. It handles virtual-key policy checks, inbound TPM
-// limits, server-side fallback model chains, intelligent routing, speculative hedging,
-// per-endpoint RPM+TPM checks, non-429 endpoint failover, cancelable waits, and telemetry.
+// non-streaming inference APIs. It handles atomic virtual-key quota reservation,
+// tenant admission/settlement, inbound TPM limits, server-side fallback model chains,
+// intelligent routing, non-mutating hedging selection, per-endpoint RPM+TPM checks,
+// HalfOpen circuit breaker probe management, typed rate-limit & client-error handling,
+// cancelable waits, and telemetry.
 func executeModelOperation[T any](
 	ctx context.Context,
 	s *ModelProxy,
@@ -303,13 +572,15 @@ func executeModelOperation[T any](
 		return zero, meta, err
 	}
 
-	// Enforce virtual key authorization on the primary requested model first (fail-closed).
-	if err := s.validateVirtualKeyForModel(execCtx, models[0]); err != nil {
-		ce := classifyError(err)
+	// Atomically reserve virtual-key quota and check tenant admission BEFORE dispatching upstream.
+	lease, admitErr := s.admitAndReserveInference(execCtx, opts.EndpointPath, models[0], int64(opts.EstimatedTokens))
+	if admitErr != nil {
+		ce := classifyError(admitErr)
 		meta := executionMeta{Model: models[0], TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}
 		s.recordInferenceOutcome(ctx, opts.EndpointPath, "POST", ce.status, meta, ce.message)
-		return zero, meta, err
+		return zero, meta, admitErr
 	}
+	defer lease.Release()
 
 	// Enforce inbound per-key/per-IP TPM rate limit when configured.
 	if err := s.enforceInboundTokenRateLimit(execCtx, opts.EndpointPath, models[0], int64(opts.EstimatedTokens)); err != nil {
@@ -325,14 +596,18 @@ func executeModelOperation[T any](
 			break
 		}
 
-		// For server-side fallback models, ensure the caller's virtual key permits that fallback model.
+		// For server-side fallback models, ensure the caller's virtual key and tenant permit that model.
 		if modelIdx > 0 {
 			if err := s.validateVirtualKeyForModel(execCtx, candidateModel); err != nil {
 				continue
 			}
+			estCost := s.estimateOperationCost(opts.EndpointPath, candidateModel, opts.EstimatedTokens)
+			if err := s.admitTenantRequest(execCtx, candidateModel, int64(opts.EstimatedTokens), estCost); err != nil {
+				continue
+			}
 		}
 
-		desiredProvider, desiredRegion, modelOrAlias, err := parseModelIdentifier(candidateModel)
+		desiredProvider, desiredRegion, modelOrAlias, err := s.resolveModelIdentifier(candidateModel)
 		if err != nil {
 			if s.logger != nil {
 				s.logger.Warnw("Invalid model name", "error", err, "model", candidateModel)
@@ -396,7 +671,11 @@ func executeModelOperation[T any](
 			}
 			endpoints = filtered
 			if len(endpoints) == 0 {
-				lastErr = UnavailableError{fmt.Errorf("no available endpoints supporting this operation")}
+				if opts.FilterRejectErr != nil {
+					lastErr = opts.FilterRejectErr
+				} else {
+					lastErr = UnavailableError{fmt.Errorf("no available endpoints supporting this operation")}
+				}
 				continue
 			}
 		}
@@ -412,6 +691,7 @@ func executeModelOperation[T any](
 			opts,
 		)
 		if execErr == nil {
+			lease.Settle(meta.Model, meta.TotalTokens, meta.CostUSD)
 			s.recordInferenceOutcome(ctx, opts.EndpointPath, "POST", 200, meta, "")
 			return res, meta, nil
 		}
@@ -455,10 +735,11 @@ func executeAcrossEndpoints[T any](
 	}()
 
 	// Attempt speculative multi-region hedging across the top 2 ready endpoints when enabled.
+	// Uses non-mutating readiness inspection so RPM/TPM/breaker state is ONLY acquired when
+	// an attempt actually launches.
 	remainingEndpoints := endpoints
 	if opts.AllowHedge && s.hedgeExecutor != nil && s.hedgeExecutor.Policy().Enabled && len(endpoints) >= 2 {
 		ready := make([]*endpointStatus, 0, 2)
-		readyReserved := make([]bool, 0, 2)
 		rest := make([]*endpointStatus, 0, len(endpoints))
 
 		for _, ep := range endpoints {
@@ -467,10 +748,9 @@ func executeAcrossEndpoints[T any](
 					rest = append(rest, ep)
 					continue
 				}
-				ok, _, reserved, rlErr := s.checkEndpointRateLimits(ctx, ep, modelOrAlias, opts.EstimatedTokens)
+				ok, rlErr := s.canAllowEndpointRateLimits(ctx, ep, modelOrAlias, opts.EstimatedTokens)
 				if rlErr == nil && ok {
 					ready = append(ready, ep)
-					readyReserved = append(readyReserved, reserved)
 					continue
 				}
 			}
@@ -478,7 +758,7 @@ func executeAcrossEndpoints[T any](
 		}
 
 		if len(ready) == 2 {
-			val, meta, hedgeErr := executeHedgedPair(ctx, s, ready, readyReserved, selectedEP, &routerRecorded, modelOrAlias, reqStart, opts)
+			val, meta, hedgeErr := executeHedgedPair(ctx, s, ready, selectedEP, &routerRecorded, modelOrAlias, reqStart, opts)
 			if hedgeErr == nil {
 				return val, meta, nil
 			}
@@ -489,13 +769,6 @@ func executeAcrossEndpoints[T any](
 				return zero, executionMeta{}, hedgeErr
 			}
 			remainingEndpoints = rest
-		} else {
-			// Refund any single reserved endpoint so the sequential loop handles it uniformly.
-			for i, ep := range ready {
-				if readyReserved[i] {
-					s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), opts.EstimatedTokens, 0)
-				}
-			}
 		}
 	}
 
@@ -512,11 +785,12 @@ func executeAcrossEndpoints[T any](
 				return zero, executionMeta{}, RequestTimeoutError{fmt.Errorf("request canceled")}
 			}
 
-			if s.circuitBreakers != nil && !s.circuitBreakers.Allow(ep.endpoint.Provider(), ep.endpoint.Region()) {
+			prov, reg := ep.endpoint.Provider(), ep.endpoint.Region()
+			if s.circuitBreakers != nil && !s.circuitBreakers.Allow(prov, reg) {
 				if s.logger != nil {
 					s.logger.Infow("Endpoint skipped by circuit breaker",
-						"provider", ep.endpoint.Provider(),
-						"region", ep.endpoint.Region(),
+						"provider", prov,
+						"region", reg,
 						"model", ep.modelStatus.Name,
 					)
 				}
@@ -525,17 +799,23 @@ func executeAcrossEndpoints[T any](
 
 			accepted, waiting, tpmReserved, rlErr := s.checkEndpointRateLimits(ctx, ep, modelOrAlias, opts.EstimatedTokens)
 			if rlErr != nil {
+				if s.circuitBreakers != nil {
+					s.circuitBreakers.ReleaseProbe(prov, reg)
+				}
 				return zero, executionMeta{}, rlErr
 			}
 			if !accepted {
+				if s.circuitBreakers != nil {
+					s.circuitBreakers.ReleaseProbe(prov, reg)
+				}
 				if waiting > 0 && (bestEndpoint == nil || waiting < shortestWaiting) {
 					bestEndpoint = ep
 					shortestWaiting = waiting
 				}
 				if s.logger != nil {
 					s.logger.Infow("Endpoint rate limited locally",
-						"provider", ep.endpoint.Provider(),
-						"region", ep.endpoint.Region(),
+						"provider", prov,
+						"region", reg,
 						"model", ep.modelStatus.Name,
 						"waiting", waiting,
 					)
@@ -543,8 +823,18 @@ func executeAcrossEndpoints[T any](
 				continue
 			}
 
+			if ctx.Err() != nil {
+				if tpmReserved {
+					s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), opts.EstimatedTokens, 0)
+				}
+				if s.circuitBreakers != nil {
+					s.circuitBreakers.ReleaseProbe(prov, reg)
+				}
+				return zero, executionMeta{}, RequestTimeoutError{fmt.Errorf("request canceled")}
+			}
+
 			callStart := time.Now()
-			spanCtx, span := monitoring.StartGenAISpan(ctx, opName, ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name)
+			spanCtx, span := monitoring.StartGenAISpan(ctx, opName, prov, reg, ep.modelStatus.Name)
 			callRes, callErr := opts.Invoke(spanCtx, ep, ep.modelStatus.Name)
 			monitoring.RecordGenAISpanResult(
 				span,
@@ -565,28 +855,38 @@ func executeAcrossEndpoints[T any](
 				if tpmReserved {
 					s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), opts.EstimatedTokens, 0)
 				}
-				estCost := cost.CalculateChatCost(ep.modelStatus.Name, openai.Usage{PromptTokens: clampInt32(int64(opts.EstimatedTokens))})
+				estCost := cost.CalculateChatCostForProvider(prov, ep.modelStatus.Name, openai.Usage{PromptTokens: clampInt32(int64(opts.EstimatedTokens))})
 				s.recordRouterOutcome(ep, upstreamLatency, estCost, false, callErr.Error())
 
-				if s.circuitBreakers != nil && isCircuitBreakerFailure(callErr) {
-					s.circuitBreakers.RecordFailure(ep.endpoint.Provider(), ep.endpoint.Region())
+				if s.circuitBreakers != nil {
+					if isCircuitBreakerFailure(callErr) {
+						s.circuitBreakers.RecordFailure(prov, reg)
+					} else {
+						s.circuitBreakers.ReleaseProbe(prov, reg)
+					}
 				}
 
 				if ctx.Err() != nil {
 					return zero, executionMeta{}, RequestTimeoutError{fmt.Errorf("request canceled")}
 				}
 
-				if isRateLimitError(callErr) {
-					s.disableRateLimitedEndpoint(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias))
+				if retryAfter, isRL := classifyRateLimitError(callErr); isRL {
+					s.disableRateLimitedEndpointFor(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias), retryAfter)
 					lastErr = RateLimitError{fmt.Errorf("upstream rate limit exceeded")}
+					continue
+				}
+
+				var httpErr *provider.HTTPStatusError
+				if errors.As(callErr, &httpErr) && httpErr != nil && httpErr.IsClientError() {
+					lastErr = mapUpstreamClientError(httpErr)
 					continue
 				}
 
 				// Non-429 upstream error (5xx, timeout, connection error): fail over to next healthy endpoint.
 				if s.logger != nil {
 					s.logger.Warnw("Upstream endpoint failed, failing over",
-						"provider", ep.endpoint.Provider(),
-						"region", ep.endpoint.Region(),
+						"provider", prov,
+						"region", reg,
 						"model", ep.modelStatus.Name,
 						"error", callErr,
 					)
@@ -600,13 +900,16 @@ func executeAcrossEndpoints[T any](
 			}
 
 			if s.circuitBreakers != nil {
-				s.circuitBreakers.RecordSuccess(ep.endpoint.Provider(), ep.endpoint.Region())
+				s.circuitBreakers.RecordSuccess(prov, reg)
 			}
 			s.recordRouterOutcome(ep, upstreamLatency, callRes.CostUSD, true, "")
+			if s.router != nil && callRes.OutputTokens > 0 && upstreamLatency > 0 {
+				s.router.RecordOutputTokens(prov, reg, int(callRes.OutputTokens), upstreamLatency)
+			}
 
 			meta := executionMeta{
-				Provider:        ep.endpoint.Provider(),
-				Region:          ep.endpoint.Region(),
+				Provider:        prov,
+				Region:          reg,
 				Model:           ep.modelStatus.Name,
 				ResponseID:      callRes.ResponseID,
 				TotalLatency:    time.Since(reqStart),
@@ -648,7 +951,6 @@ func executeHedgedPair[T any](
 	ctx context.Context,
 	s *ModelProxy,
 	pair []*endpointStatus,
-	reserved []bool,
 	selectedEP *endpointStatus,
 	routerRecorded *atomic.Bool,
 	modelOrAlias string,
@@ -663,10 +965,12 @@ func executeHedgedPair[T any](
 	}
 
 	type attemptInfo struct {
-		mu       sync.Mutex
-		launched bool
-		latency  time.Duration
-		err      error
+		mu              sync.Mutex
+		launched        bool
+		tpmReserved     bool
+		breakerAcquired bool
+		latency         time.Duration
+		err             error
 	}
 	infos := [2]attemptInfo{}
 
@@ -678,12 +982,40 @@ func executeHedgedPair[T any](
 		candidates[idx] = routing.HedgeCandidate[endpointCallResult[T]]{
 			Name: fmt.Sprintf("%s/%s", ep.endpoint.Provider(), ep.endpoint.Region()),
 			Call: func(attemptCtx context.Context) (endpointCallResult[T], error) {
+				prov, reg := ep.endpoint.Provider(), ep.endpoint.Region()
+				if attemptCtx.Err() != nil {
+					return endpointCallResult[T]{}, attemptCtx.Err()
+				}
+
+				// Acquire RPM, TPM, and circuit breaker admission ONLY when this attempt launches.
+				accepted, _, tpmReserved, rlErr := s.checkEndpointRateLimits(attemptCtx, ep, modelOrAlias, opts.EstimatedTokens)
+				if rlErr != nil || !accepted {
+					return endpointCallResult[T]{}, errHedgeAttemptSkipped
+				}
+				if s.circuitBreakers != nil && !s.circuitBreakers.Allow(prov, reg) {
+					if tpmReserved {
+						s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), opts.EstimatedTokens, 0)
+					}
+					return endpointCallResult[T]{}, errHedgeAttemptSkipped
+				}
+				if attemptCtx.Err() != nil {
+					if tpmReserved {
+						s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), opts.EstimatedTokens, 0)
+					}
+					if s.circuitBreakers != nil {
+						s.circuitBreakers.ReleaseProbe(prov, reg)
+					}
+					return endpointCallResult[T]{}, attemptCtx.Err()
+				}
+
 				start := time.Now()
 				infos[idx].mu.Lock()
 				infos[idx].launched = true
+				infos[idx].tpmReserved = tpmReserved
+				infos[idx].breakerAcquired = s.circuitBreakers != nil
 				infos[idx].mu.Unlock()
 
-				spanCtx, span := monitoring.StartGenAISpan(attemptCtx, opName, ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name)
+				spanCtx, span := monitoring.StartGenAISpan(attemptCtx, opName, prov, reg, ep.modelStatus.Name)
 				res, err := opts.Invoke(spanCtx, ep, ep.modelStatus.Name)
 				monitoring.RecordGenAISpanResult(
 					span,
@@ -711,29 +1043,44 @@ func executeHedgedPair[T any](
 	if hedgeErr != nil {
 		// Refund TPM reservations and record router/circuit-breaker/rate-limit feedback for launched candidates.
 		var rateLimited bool
+		var clientErr error
 		for i := 0; i < 2; i++ {
 			ep := pair[i]
-			if reserved[i] {
-				s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), opts.EstimatedTokens, 0)
-			}
+			prov, reg := ep.endpoint.Provider(), ep.endpoint.Region()
 			infos[i].mu.Lock()
 			launched := infos[i].launched
+			tpmReserved := infos[i].tpmReserved
+			breakerAcquired := infos[i].breakerAcquired
 			dur := infos[i].latency
 			cErr := infos[i].err
 			infos[i].mu.Unlock()
+
+			if tpmReserved {
+				s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), opts.EstimatedTokens, 0)
+			}
 
 			if launched && cErr != nil {
 				if ep == selectedEP {
 					routerRecorded.Store(true)
 				}
 				s.recordRouterOutcome(ep, dur, 0, false, cErr.Error())
-				if s.circuitBreakers != nil && isCircuitBreakerFailure(cErr) {
-					s.circuitBreakers.RecordFailure(ep.endpoint.Provider(), ep.endpoint.Region())
+				if breakerAcquired && s.circuitBreakers != nil {
+					if isCircuitBreakerFailure(cErr) {
+						s.circuitBreakers.RecordFailure(prov, reg)
+					} else {
+						s.circuitBreakers.ReleaseProbe(prov, reg)
+					}
 				}
-				if isRateLimitError(cErr) {
+				if retryAfter, isRL := classifyRateLimitError(cErr); isRL {
 					rateLimited = true
-					s.disableRateLimitedEndpoint(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias))
+					s.disableRateLimitedEndpointFor(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias), retryAfter)
 				}
+				var httpErr *provider.HTTPStatusError
+				if errors.As(cErr, &httpErr) && httpErr != nil && httpErr.IsClientError() {
+					clientErr = mapUpstreamClientError(httpErr)
+				}
+			} else if breakerAcquired && s.circuitBreakers != nil {
+				s.circuitBreakers.ReleaseProbe(prov, reg)
 			}
 		}
 		if ctx.Err() != nil {
@@ -742,6 +1089,9 @@ func executeHedgedPair[T any](
 		if rateLimited {
 			return zero, executionMeta{}, RateLimitError{fmt.Errorf("upstream rate limit exceeded")}
 		}
+		if clientErr != nil {
+			return zero, executionMeta{}, clientErr
+		}
 		return zero, executionMeta{}, InternalServerError{fmt.Errorf("hedged upstream inference failed")}
 	}
 
@@ -749,45 +1099,65 @@ func executeHedgedPair[T any](
 	loserIdx := 1 - winnerIdx
 	winnerEP := pair[winnerIdx]
 	loserEP := pair[loserIdx]
+	winnerProv, winnerReg := winnerEP.endpoint.Provider(), winnerEP.endpoint.Region()
+	loserProv, loserReg := loserEP.endpoint.Provider(), loserEP.endpoint.Region()
 
-	// Reconcile winner TPM with actual tokens and refund loser's reservation.
-	if reserved[winnerIdx] {
+	infos[winnerIdx].mu.Lock()
+	winnerTPMReserved := infos[winnerIdx].tpmReserved
+	infos[winnerIdx].mu.Unlock()
+
+	if winnerTPMReserved {
 		s.getTPMTracker().Reconcile(tpmKeyFor(winnerEP, modelOrAlias), opts.EstimatedTokens, int(hedgeRes.Value.TotalTokens))
-	}
-	if reserved[loserIdx] {
-		s.getTPMTracker().Reconcile(tpmKeyFor(loserEP, modelOrAlias), opts.EstimatedTokens, 0)
 	}
 
 	if winnerEP == selectedEP {
 		routerRecorded.Store(true)
 	}
 	if s.circuitBreakers != nil {
-		s.circuitBreakers.RecordSuccess(winnerEP.endpoint.Provider(), winnerEP.endpoint.Region())
+		s.circuitBreakers.RecordSuccess(winnerProv, winnerReg)
 	}
 	s.recordRouterOutcome(winnerEP, hedgeRes.Latency, hedgeRes.Value.CostUSD, true, "")
+	if s.router != nil && hedgeRes.Value.OutputTokens > 0 && hedgeRes.Latency > 0 {
+		s.router.RecordOutputTokens(winnerProv, winnerReg, int(hedgeRes.Value.OutputTokens), hedgeRes.Latency)
+	}
 
-	// If loser failed with a real upstream error (not cancellation from hedge win), record it.
+	// Settle loser cleanly: refund TPM, release HalfOpen probe on neutral cancellation,
+	// and only record failure/cooldown on genuine upstream errors.
 	infos[loserIdx].mu.Lock()
 	loserLaunched := infos[loserIdx].launched
+	loserTPMReserved := infos[loserIdx].tpmReserved
+	loserBreakerAcquired := infos[loserIdx].breakerAcquired
 	loserDur := infos[loserIdx].latency
 	loserErr := infos[loserIdx].err
 	infos[loserIdx].mu.Unlock()
-	if loserLaunched && loserErr != nil && !errors.Is(loserErr, context.Canceled) {
-		if loserEP == selectedEP {
-			routerRecorded.Store(true)
-		}
-		s.recordRouterOutcome(loserEP, loserDur, 0, false, loserErr.Error())
-		if s.circuitBreakers != nil && isCircuitBreakerFailure(loserErr) {
-			s.circuitBreakers.RecordFailure(loserEP.endpoint.Provider(), loserEP.endpoint.Region())
-		}
-		if isRateLimitError(loserErr) {
-			s.disableRateLimitedEndpoint(ctx, loserEP, effectiveRateKey(loserEP.modelStatus, modelOrAlias))
+
+	if loserTPMReserved {
+		s.getTPMTracker().Reconcile(tpmKeyFor(loserEP, modelOrAlias), opts.EstimatedTokens, 0)
+	}
+	if loserLaunched {
+		if loserErr != nil && !errors.Is(loserErr, context.Canceled) && !errors.Is(loserErr, errHedgeAttemptSkipped) {
+			if loserEP == selectedEP {
+				routerRecorded.Store(true)
+			}
+			s.recordRouterOutcome(loserEP, loserDur, 0, false, loserErr.Error())
+			if loserBreakerAcquired && s.circuitBreakers != nil {
+				if isCircuitBreakerFailure(loserErr) {
+					s.circuitBreakers.RecordFailure(loserProv, loserReg)
+				} else {
+					s.circuitBreakers.ReleaseProbe(loserProv, loserReg)
+				}
+			}
+			if retryAfter, isRL := classifyRateLimitError(loserErr); isRL {
+				s.disableRateLimitedEndpointFor(ctx, loserEP, effectiveRateKey(loserEP.modelStatus, modelOrAlias), retryAfter)
+			}
+		} else if loserBreakerAcquired && s.circuitBreakers != nil {
+			s.circuitBreakers.ReleaseProbe(loserProv, loserReg)
 		}
 	}
 
 	meta := executionMeta{
-		Provider:        winnerEP.endpoint.Provider(),
-		Region:          winnerEP.endpoint.Region(),
+		Provider:        winnerProv,
+		Region:          winnerReg,
 		Model:           winnerEP.modelStatus.Name,
 		ResponseID:      hedgeRes.Value.ResponseID,
 		TotalLatency:    time.Since(reqStart),

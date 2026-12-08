@@ -570,16 +570,17 @@ func TestStatefulResponses_GenerationAndAuthKeyIsolation(t *testing.T) {
 	require.Equal(t, http.StatusOK, streamRespRec.Code)
 	assert.Contains(t, streamRespRec.Body.String(), "response.completed")
 
-	// Tenant A can inspect generation via GET /v1/generation?id=...; Tenant B gets 404; Master gets 200
+	// Tenant A can inspect generation via GET /v1/generation?id=... (OpenRouter wire envelope, zero owner_id exposure); Tenant B gets 404; Master gets 200
 	genAReq := httptest.NewRequest(http.MethodGet, "/v1/generation?id="+resp1.ID, nil)
 	genAReq.Header.Set("Authorization", "Bearer "+keyA.Key)
 	genARec := httptest.NewRecorder()
 	proxy.HandleAuthentication(proxy.HandleGetGeneration)(genARec, genAReq)
 	require.Equal(t, http.StatusOK, genARec.Code)
-	var genRec protocol.GenerationRecord
-	require.NoError(t, json.Unmarshal(genARec.Body.Bytes(), &genRec))
-	assert.Equal(t, "openai", genRec.Provider)
-	assert.Equal(t, int32(25), genRec.PromptTokens)
+	assert.NotContains(t, genARec.Body.String(), `"owner_id"`)
+	var genEnv protocol.OpenRouterGenerationEnvelope
+	require.NoError(t, json.Unmarshal(genARec.Body.Bytes(), &genEnv))
+	assert.Equal(t, "openai", genEnv.Data.ProviderName)
+	assert.Equal(t, int32(25), genEnv.Data.TokensPrompt)
 
 	genBReq := httptest.NewRequest(http.MethodGet, "/v1/generation?id="+resp1.ID, nil)
 	genBReq.Header.Set("Authorization", "Bearer "+keyB.Key)
@@ -1107,11 +1108,28 @@ func TestCompatPresetsModelGardenAndSemanticCacheEmbedder(t *testing.T) {
 	defer func() { _ = tgEP.Shutdown() }()
 	assert.Equal(t, "together", tgEP.Provider())
 
+	// Custom origin override on preset clears inherited ZeroDataRetention (fail-closed)
 	olEP, err := newEndpoint("ollama", "local", cfg)
 	require.NoError(t, err)
 	defer func() { _ = olEP.Shutdown() }()
 	assert.Equal(t, "ollama", olEP.Provider())
-	assert.True(t, isEndpointZDR(olEP))
+	assert.False(t, isEndpointZDR(olEP))
+
+	// Default preset origin retains ZeroDataRetention; custom origin requires explicit opt-in
+	olDefaultEP, err := newEndpoint("ollama", "local", &config.Config{})
+	require.NoError(t, err)
+	defer func() { _ = olDefaultEP.Shutdown() }()
+	assert.True(t, isEndpointZDR(olDefaultEP))
+
+	olExplicitZDR, err := compat.NewEndpoint(compat.Config{
+		ProviderName:      "ollama",
+		Region:            "local",
+		BaseURL:           "http://127.0.0.1:11434/v1",
+		ZeroDataRetention: true,
+	})
+	require.NoError(t, err)
+	defer func() { _ = olExplicitZDR.Shutdown() }()
+	assert.True(t, isEndpointZDR(olExplicitZDR))
 
 	// ModelGarden validation (missing project fails closed cleanly)
 	_, err = newEndpoint("modelgarden", "us-central1", &config.Config{})
@@ -1434,7 +1452,7 @@ func TestAudioTranslationsAndRateLimitSubsystems(t *testing.T) {
 	nextOK := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	rlHandler := proxy.RateLimitMiddleware(nextOK)
 
-	for _, tc := range []struct {
+	for idx, tc := range []struct {
 		path    string
 		wantSub string
 	}{
@@ -1442,22 +1460,38 @@ func TestAudioTranslationsAndRateLimitSubsystems(t *testing.T) {
 		{"/v1/messages", "rate_limit_error"},
 		{"/v1beta/models/gpt-6.2-sol:generateContent", "RESOURCE_EXHAUSTED"},
 	} {
-		// Exhaust the 2-RPM bucket for this path
+		// Use a distinct caller IP per protocol path because per-user/IP rate limits share ONE bucket across endpoints.
+		remoteAddr := fmt.Sprintf("10.0.0.%d:1234", idx+1)
 		for i := 0; i < 2; i++ {
 			w := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, tc.path, nil)
-			req.RemoteAddr = "10.0.0.1:1234"
+			req.RemoteAddr = remoteAddr
 			rlHandler.ServeHTTP(w, req)
 			assert.Equal(t, http.StatusOK, w.Code, "warmup %d for %s", i, tc.path)
 		}
 		// 3rd request -> 429 in protocol-specific format
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, tc.path, nil)
-		req.RemoteAddr = "10.0.0.1:1234"
+		req.RemoteAddr = remoteAddr
 		rlHandler.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusTooManyRequests, w.Code, "path %s", tc.path)
 		assert.Contains(t, w.Body.String(), tc.wantSub, "path %s", tc.path)
 	}
+
+	// Verify a single caller shares ONE per-user/IP bucket across different endpoints (cannot bypass by switching paths).
+	sharedIP := "10.0.0.99:4321"
+	for _, p := range []string{"/v1/chat/completions", "/v1/messages"} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, p, nil)
+		req.RemoteAddr = sharedIP
+		rlHandler.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code)
+	}
+	wSharedBlocked := httptest.NewRecorder()
+	reqSharedBlocked := httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-6.2-sol:generateContent", nil)
+	reqSharedBlocked.RemoteAddr = sharedIP
+	rlHandler.ServeHTTP(wSharedBlocked, reqSharedBlocked)
+	assert.Equal(t, http.StatusTooManyRequests, wSharedBlocked.Code)
 
 	// 4. Healthz / Readyz / Metrics + withRequestTimeout
 	wHZ := httptest.NewRecorder()
@@ -1717,8 +1751,8 @@ func TestHedgedPairAndHandlerEdgePaths(t *testing.T) {
 		Providers: ogem.ProvidersStatus{
 			"openai": {
 				Regions: map[string]*ogem.RegionStatus{
-					"us-east": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 1000}}},
-					"us-west": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 1000}}},
+					"us-east": {Latency: 1 * time.Millisecond, Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 1000}}},
+					"us-west": {Latency: 2 * time.Millisecond, Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 1000}}},
 				},
 			},
 		},

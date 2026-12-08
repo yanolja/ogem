@@ -1614,3 +1614,100 @@ func TestMarshalAndEndpointURLBuildErrors(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestOpenAIEndpoint_FileStagingEndpoint(t *testing.T) {
+	var uploadedPurpose, uploadedFilename, uploadedPayload string
+	var returnEmptyID bool
+	var failUpload bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/files":
+			if failUpload {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"error":{"message":"upstream down"}}`))
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			mr, err := r.MultipartReader()
+			require.NoError(t, err)
+			for {
+				part, pErr := mr.NextPart()
+				if errors.Is(pErr, io.EOF) {
+					break
+				}
+				require.NoError(t, pErr)
+				data, readErr := io.ReadAll(io.LimitReader(part, 1<<20))
+				require.NoError(t, readErr)
+				_ = part.Close()
+				switch part.FormName() {
+				case "purpose":
+					uploadedPurpose = string(data)
+				case "file":
+					uploadedFilename = part.FileName()
+					uploadedPayload = string(data)
+				}
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			if returnEmptyID {
+				_, _ = w.Write([]byte(`{"id":""}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"file-upstream-99"}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/files/file-upstream-99/content":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte(`{"result":"ok"}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/files/file-missing/content":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"not found"}}`))
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ep, err := NewEndpoint("openai", "openai", srv.URL+"/v1", "test-api-key")
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	// Empty purpose fails closed
+	_, err = ep.UploadUpstreamFile(context.Background(), "train.jsonl", "   ", []byte(`{}`))
+	require.Error(t, err)
+
+	// Successful upload sanitizes filename and returns upstream ID
+	id, err := ep.UploadUpstreamFile(context.Background(), "../../train.jsonl", "fine-tune", []byte(`{"messages":[]}`))
+	require.NoError(t, err)
+	assert.Equal(t, "file-upstream-99", id)
+	assert.Equal(t, "fine-tune", uploadedPurpose)
+	assert.Equal(t, "train.jsonl", uploadedFilename)
+	assert.Equal(t, `{"messages":[]}`, uploadedPayload)
+
+	// Empty upstream ID fails closed
+	returnEmptyID = true
+	_, err = ep.UploadUpstreamFile(context.Background(), "", "batch", []byte(`{}`))
+	require.Error(t, err)
+	returnEmptyID = false
+
+	// Upstream error propagates
+	failUpload = true
+	_, err = ep.UploadUpstreamFile(context.Background(), "b.jsonl", "batch", []byte(`{}`))
+	require.Error(t, err)
+	failUpload = false
+
+	// Download content succeeds
+	content, err := ep.DownloadUpstreamFileContent(context.Background(), "file-upstream-99")
+	require.NoError(t, err)
+	assert.Equal(t, `{"result":"ok"}`, string(content))
+
+	// Invalid file ID (path traversal) fails closed
+	_, err = ep.DownloadUpstreamFileContent(context.Background(), "../secret")
+	require.Error(t, err)
+
+	// Missing file returns error
+	_, err = ep.DownloadUpstreamFileContent(context.Background(), "file-missing")
+	require.Error(t, err)
+}

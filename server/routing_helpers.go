@@ -29,6 +29,69 @@ type endpointStatus struct {
 	modelStatus *ogem.SupportedModel
 }
 
+// hasExactConfiguredModel reports whether model matches an exact configured
+// model Name or OtherNames entry under the optional provider/region filter.
+func (s *ModelProxy) hasExactConfiguredModel(desiredProvider, desiredRegion, model string) bool {
+	if s == nil || model == "" {
+		return false
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+
+	found := false
+	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+		if desiredProvider != "" && desiredProvider != providerName {
+			return false
+		}
+		if desiredRegion != "" && desiredRegion != region {
+			return false
+		}
+		for _, m := range models {
+			if m == nil {
+				continue
+			}
+			if m.Name == model || array.Contains(m.OtherNames, model) {
+				found = true
+				return true
+			}
+		}
+		return false
+	})
+	return found
+}
+
+// resolveModelIdentifier resolves verbatim configured model IDs (including multi-slash
+// IDs like "accounts/fireworks/models/deepseek-v3p1", "@cf/meta/llama-4-scout-17b-16e-instruct",
+// and "openai/gpt-oss-120b") BEFORE falling back to slash-splitting provider/region/model.
+func (s *ModelProxy) resolveModelIdentifier(modelIdentifier string) (providerName string, region string, model string, err error) {
+	trimmed := strings.TrimSpace(modelIdentifier)
+	if trimmed == "" {
+		return "", "", "", fmt.Errorf("empty model name")
+	}
+
+	if s != nil {
+		if s.hasExactConfiguredModel("", "", trimmed) {
+			return "", "", trimmed, nil
+		}
+		if firstSlash := strings.IndexByte(trimmed, '/'); firstSlash > 0 && firstSlash < len(trimmed)-1 {
+			provCandidate := trimmed[:firstSlash]
+			rest := trimmed[firstSlash+1:]
+			if s.hasExactConfiguredModel(provCandidate, "", rest) {
+				return provCandidate, "", rest, nil
+			}
+			if secondSlash := strings.IndexByte(rest, '/'); secondSlash > 0 && secondSlash < len(rest)-1 {
+				regCandidate := rest[:secondSlash]
+				modelRest := rest[secondSlash+1:]
+				if s.hasExactConfiguredModel(provCandidate, regCandidate, modelRest) {
+					return provCandidate, regCandidate, modelRest, nil
+				}
+			}
+		}
+	}
+
+	return parseModelIdentifier(trimmed)
+}
+
 func parseModelIdentifier(modelIdentifier string) (providerName string, region string, model string, err error) {
 	trimmed := strings.TrimSpace(modelIdentifier)
 	if trimmed == "" {
@@ -136,6 +199,10 @@ func isEndpointZDR(ep provider.AiEndpoint) bool {
 }
 
 func parseProviderPreferences(raw *openai.ProviderRoutingPrefs) (*routing.ProviderPreferences, error) {
+	return parseProviderPreferencesWithPriceLimit(raw, nil)
+}
+
+func parseProviderPreferencesWithPriceLimit(raw *openai.ProviderRoutingPrefs, rawPriceLimit *routing.PriceLimit) (*routing.ProviderPreferences, error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -148,14 +215,30 @@ func parseProviderPreferences(raw *openai.ProviderRoutingPrefs) (*routing.Provid
 		return nil, BadRequestError{err}
 	}
 	var maxPrice *routing.PriceLimit
-	if raw.MaxPrice != nil {
+	if rawPriceLimit != nil {
+		if math.IsNaN(rawPriceLimit.Prompt) || math.IsInf(rawPriceLimit.Prompt, 0) || rawPriceLimit.Prompt < 0 ||
+			math.IsNaN(rawPriceLimit.Completion) || math.IsInf(rawPriceLimit.Completion, 0) || rawPriceLimit.Completion < 0 {
+			return nil, BadRequestError{fmt.Errorf("invalid max_price: values must be non-negative finite numbers")}
+		}
+		cp := *rawPriceLimit
+		maxPrice = &cp
+	} else if raw.MaxPrice != nil {
 		if math.IsNaN(raw.MaxPrice.Prompt) || math.IsInf(raw.MaxPrice.Prompt, 0) || raw.MaxPrice.Prompt < 0 ||
 			math.IsNaN(raw.MaxPrice.Completion) || math.IsInf(raw.MaxPrice.Completion, 0) || raw.MaxPrice.Completion < 0 {
 			return nil, BadRequestError{fmt.Errorf("invalid max_price: values must be non-negative finite numbers")}
 		}
+		hasPrompt := raw.MaxPrice.Prompt > 0
+		hasCompletion := raw.MaxPrice.Completion > 0
+		if !hasPrompt && !hasCompletion {
+			// Explicit non-nil MaxPrice struct with zero ceilings enforces free-only ($0.00).
+			hasPrompt = true
+			hasCompletion = true
+		}
 		maxPrice = &routing.PriceLimit{
-			Prompt:     raw.MaxPrice.Prompt,
-			Completion: raw.MaxPrice.Completion,
+			Prompt:        raw.MaxPrice.Prompt,
+			Completion:    raw.MaxPrice.Completion,
+			HasPrompt:     hasPrompt,
+			HasCompletion: hasCompletion,
 		}
 	}
 
@@ -186,9 +269,11 @@ func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs
 			modelName = ep.modelStatus.Name
 		}
 		inputPrice, outputPrice := 0.0, 0.0
+		hasPricing := false
 		if pricing, err := cost.GetModelPricingForProvider(ep.endpoint.Provider(), modelName); err == nil {
 			inputPrice = pricing.InputTokenPrice
 			outputPrice = pricing.OutputTokenPrice
+			hasPricing = true
 		}
 		latency := ep.latency
 		throughputTPS := 0.0
@@ -205,8 +290,8 @@ func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs
 						latency = metrics.AverageLatency
 					}
 				}
-				if metrics.ThroughputRPM > 0 {
-					throughputTPS = metrics.ThroughputRPM / 60.0
+				if metrics.ThroughputTPS > 0 {
+					throughputTPS = metrics.ThroughputTPS
 				}
 			}
 		}
@@ -216,6 +301,7 @@ func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs
 			Provider:          ep.endpoint.Provider(),
 			Region:            ep.endpoint.Region(),
 			ZeroDataRetention: isEndpointZDR(ep.endpoint),
+			HasPricing:        hasPricing,
 			InputPricePer1M:   inputPrice,
 			OutputPricePer1M:  outputPrice,
 			Latency:           latency,
@@ -246,6 +332,13 @@ func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs
 func isCircuitBreakerFailure(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false
+	}
+	var httpErr *provider.HTTPStatusError
+	if errors.As(err, &httpErr) && httpErr != nil {
+		if httpErr.IsRateLimit() || httpErr.IsClientError() {
+			return false
+		}
+		return httpErr.StatusCode == 0 || httpErr.IsRetryable()
 	}
 	if isRateLimitError(err) {
 		return false
@@ -404,6 +497,20 @@ func (s *ModelProxy) endpointLocked(providerName string, region string) (provide
 	return nil, fmt.Errorf("endpoint not found for provider: %s, region: %s", providerName, region)
 }
 
+func (s *ModelProxy) setEndpointPingHealth(providerName, region string, healthy bool) {
+	key := providerName + "/" + region
+	s.mutex.Lock()
+	if s.pingUnhealthy == nil {
+		s.pingUnhealthy = make(map[string]bool)
+	}
+	if healthy {
+		delete(s.pingUnhealthy, key)
+	} else {
+		s.pingUnhealthy[key] = true
+	}
+	s.mutex.Unlock()
+}
+
 func (s *ModelProxy) pingAllEndpoints(ctx context.Context) {
 	endpoints := s.snapshotEndpoints()
 	for _, endpoint := range endpoints {
@@ -412,11 +519,15 @@ func (s *ModelProxy) pingAllEndpoints(ctx context.Context) {
 		}
 		latency, err := endpoint.Ping(ctx)
 		if err != nil {
+			if ctx.Err() == nil {
+				s.setEndpointPingHealth(endpoint.Provider(), endpoint.Region(), false)
+			}
 			if s.logger != nil {
 				s.logger.Warnw("Failed to ping endpoint", "provider", endpoint.Provider(), "region", endpoint.Region(), "error", err)
 			}
 			continue
 		}
+		s.setEndpointPingHealth(endpoint.Provider(), endpoint.Region(), true)
 		s.updateEndpointStatus(endpoint.Provider(), endpoint.Region(), latency)
 	}
 }
@@ -434,16 +545,41 @@ func (s *ModelProxy) updateEndpointStatus(providerName string, region string, la
 	}
 }
 
+const (
+	defaultRateLimitCooldown = 1 * time.Minute
+	minRateLimitCooldown     = 1 * time.Second
+	maxRateLimitCooldown     = 5 * time.Minute
+)
+
+func clampRateLimitCooldown(retryAfter time.Duration) time.Duration {
+	if retryAfter <= 0 {
+		return defaultRateLimitCooldown
+	}
+	if retryAfter < minRateLimitCooldown {
+		return minRateLimitCooldown
+	}
+	if retryAfter > maxRateLimitCooldown {
+		return maxRateLimitCooldown
+	}
+	return retryAfter
+}
+
 func (s *ModelProxy) disableRateLimitedEndpoint(ctx context.Context, endpoint *endpointStatus, modelOrAlias string) {
-	if s.stateManager == nil {
+	s.disableRateLimitedEndpointFor(ctx, endpoint, modelOrAlias, 0)
+}
+
+func (s *ModelProxy) disableRateLimitedEndpointFor(ctx context.Context, endpoint *endpointStatus, modelOrAlias string, retryAfter time.Duration) {
+	if s.stateManager == nil || endpoint == nil {
 		return
 	}
-	if err := s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, 1*time.Minute); err != nil && s.logger != nil {
+	cooldown := clampRateLimitCooldown(retryAfter)
+	if err := s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, cooldown); err != nil && s.logger != nil {
 		s.logger.Warnw("Failed to disable rate-limited endpoint",
 			"error", err,
 			"provider", endpoint.endpoint.Provider(),
 			"region", endpoint.endpoint.Region(),
 			"model", modelOrAlias,
+			"cooldown", cooldown,
 		)
 	}
 }
@@ -465,17 +601,57 @@ func effectiveRateKey(modelStatus *ogem.SupportedModel, fallback string) string 
 	return fallback
 }
 
-func isRateLimitError(err error) bool {
+// classifyRateLimitError determines whether err is a verified upstream rate-limit
+// or throttling error, returning any parsed Retry-After duration.
+// Non-rate-limit HTTP 4xx errors (such as 400 context_length_exceeded) are NEVER
+// misclassified as rate limits.
+func classifyRateLimitError(err error) (time.Duration, bool) {
 	if err == nil {
+		return 0, false
+	}
+	if retryAfter, ok := provider.IsRateLimitError(err); ok {
+		return retryAfter, true
+	}
+	// If err is a typed HTTPStatusError that did NOT pass IsRateLimit(), trust it
+	// and never fall through to string matching (e.g., 400 context_length_exceeded).
+	var httpErr *provider.HTTPStatusError
+	if errors.As(err, &httpErr) && httpErr != nil {
+		return 0, false
+	}
+
+	lowered := strings.ToLower(err.Error())
+	if strings.Contains(lowered, "resource_exhausted") ||
+		strings.Contains(lowered, "throttlingexception") ||
+		strings.Contains(lowered, "throttling_exception") ||
+		strings.Contains(lowered, "rate_limit_exceeded") ||
+		strings.Contains(lowered, "rate_limit_error") ||
+		strings.Contains(lowered, "overloaded_error") ||
+		strings.Contains(lowered, "too many requests") ||
+		strings.Contains(lowered, "status 429") ||
+		strings.Contains(lowered, "status code: 429") ||
+		strings.Contains(lowered, "http 429") {
+		return 0, true
+	}
+	return 0, false
+}
+
+func isRateLimitError(err error) bool {
+	_, ok := classifyRateLimitError(err)
+	return ok
+}
+
+// isNativeGeminiEndpoint reports whether ep is a Google Gemini native backend
+// capable of enforcing Google safetySettings categories directly.
+func isNativeGeminiEndpoint(ep *endpointStatus) bool {
+	if ep == nil || ep.endpoint == nil {
 		return false
 	}
-	loweredError := strings.ToLower(err.Error())
-	return strings.Contains(loweredError, "429") ||
-		strings.Contains(loweredError, "quota") ||
-		strings.Contains(loweredError, "rate limit") ||
-		strings.Contains(loweredError, "exceeded") ||
-		strings.Contains(loweredError, "throughput") ||
-		strings.Contains(loweredError, "exhausted")
+	switch ep.endpoint.Provider() {
+	case "studio", "vertex":
+		return true
+	default:
+		return false
+	}
 }
 
 // virtualKeyAllowsModel mirrors auth.MemoryManager model allowlist rules so

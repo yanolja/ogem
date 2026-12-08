@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -257,6 +258,370 @@ func (s *ModelProxy) getBatchOwners() *jobOwnerStore {
 	return s.batchOwners
 }
 
+type persistedFileMappings struct {
+	LocalToUpstream map[string]string `json:"local_to_upstream,omitempty"`
+	UpstreamToLocal map[string]string `json:"upstream_to_local,omitempty"`
+}
+
+// upstreamFileMappingStore maintains durable tenant-isolated mappings between
+// caller-scoped local file IDs and provider-assigned upstream file IDs.
+type upstreamFileMappingStore struct {
+	mu              sync.RWMutex
+	persistMu       sync.Mutex
+	localToUpstream map[string]string
+	upstreamToLocal map[string]string
+	dir             string
+	fileName        string
+	fullPath        string
+}
+
+func newUpstreamFileMappingStore(persistPath string) *upstreamFileMappingStore {
+	store := &upstreamFileMappingStore{
+		localToUpstream: make(map[string]string),
+		upstreamToLocal: make(map[string]string),
+	}
+	cleaned := strings.TrimSpace(persistPath)
+	if cleaned != "" {
+		cleanPath := filepath.Clean(cleaned)
+		dir := filepath.Dir(cleanPath)
+		name := filepath.Base(cleanPath)
+		if name != "" && name != "." && name != string(filepath.Separator) {
+			store.dir = dir
+			store.fileName = name
+			store.fullPath = cleanPath
+			store.loadFromDisk()
+		}
+	}
+	return store
+}
+
+func (s *upstreamFileMappingStore) loadFromDisk() {
+	if s.dir == "" || s.fileName == "" {
+		return
+	}
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		return
+	}
+	defer func() { _ = root.Close() }()
+
+	data, err := root.ReadFile(s.fileName)
+	if err != nil {
+		return
+	}
+	var loaded persistedFileMappings
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return
+	}
+	for k, v := range loaded.LocalToUpstream {
+		if k != "" && v != "" {
+			s.localToUpstream[k] = v
+		}
+	}
+	for k, v := range loaded.UpstreamToLocal {
+		if k != "" && v != "" {
+			s.upstreamToLocal[k] = v
+		}
+	}
+}
+
+func (s *upstreamFileMappingStore) saveToDisk(snapshot persistedFileMappings) {
+	if s.fullPath == "" || s.dir == "" {
+		return
+	}
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return
+	}
+	data, err := json.MarshalIndent(snapshot, "", "  ")
+	if err != nil {
+		return
+	}
+	tmpFile, err := os.CreateTemp(s.dir, ".ogem-filemap-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, s.fullPath); err != nil {
+		return
+	}
+	cleanupTmp = false
+}
+
+func localMappingKey(providerName, region, localID string) string {
+	return providerName + "|" + region + "|" + localID
+}
+
+func upstreamMappingKey(ownerKey, providerName, region, upstreamID string) string {
+	return ownerKey + "|" + providerName + "|" + region + "|" + upstreamID
+}
+
+func fileOwnerMappingKey(scope files.Scope, ownerID string) string {
+	if scope == files.AdminScope() {
+		return "admin"
+	}
+	return "owner:" + ownerID
+}
+
+func (s *upstreamFileMappingStore) LookupUpstream(providerName, region, localID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, ok := s.localToUpstream[localMappingKey(providerName, region, localID)]
+	return v, ok && v != ""
+}
+
+func (s *upstreamFileMappingStore) LookupLocal(ownerKey, providerName, region, upstreamID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, ok := s.upstreamToLocal[upstreamMappingKey(ownerKey, providerName, region, upstreamID)]
+	return v, ok && v != ""
+}
+
+func (s *upstreamFileMappingStore) Record(ownerKey, providerName, region, localID, upstreamID string) {
+	if localID == "" || upstreamID == "" {
+		return
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	s.mu.Lock()
+	s.localToUpstream[localMappingKey(providerName, region, localID)] = upstreamID
+	if ownerKey != "" {
+		s.upstreamToLocal[upstreamMappingKey(ownerKey, providerName, region, upstreamID)] = localID
+	}
+	var snapshot *persistedFileMappings
+	if s.fullPath != "" {
+		l2u := make(map[string]string, len(s.localToUpstream))
+		for k, v := range s.localToUpstream {
+			l2u[k] = v
+		}
+		u2l := make(map[string]string, len(s.upstreamToLocal))
+		for k, v := range s.upstreamToLocal {
+			u2l[k] = v
+		}
+		snapshot = &persistedFileMappings{
+			LocalToUpstream: l2u,
+			UpstreamToLocal: u2l,
+		}
+	}
+	s.mu.Unlock()
+
+	if snapshot != nil {
+		s.saveToDisk(*snapshot)
+	}
+}
+
+func (s *ModelProxy) getUpstreamFileMappings() *upstreamFileMappingStore {
+	s.upstreamFilesOnce.Do(func() {
+		if s.upstreamFiles == nil {
+			s.upstreamFiles = newUpstreamFileMappingStore(s.ownerStorePath("upstream_file_mappings.json"))
+		}
+	})
+	return s.upstreamFiles
+}
+
+// stageLocalFileToUpstream verifies caller ownership of localFileID, uploads its bytes
+// to ep when ep implements provider.FileStagingEndpoint (reusing any cached mapping),
+// and returns the upstream file ID to send to the provider.
+func (s *ModelProxy) stageLocalFileToUpstream(
+	ctx context.Context,
+	scope files.Scope,
+	ownerID string,
+	ep provider.AiEndpoint,
+	localFileID string,
+	purpose string,
+) (string, error) {
+	if s.fileManager == nil || ep == nil {
+		return localFileID, nil
+	}
+	stager, ok := ep.(provider.FileStagingEndpoint)
+	if !ok {
+		return localFileID, nil
+	}
+
+	meta, err := s.retrieveFile(ctx, localFileID)
+	if err != nil {
+		return "", err
+	}
+
+	ownerKey := fileOwnerMappingKey(scope, ownerID)
+	mappings := s.getUpstreamFileMappings()
+	if existing, found := mappings.LookupUpstream(ep.Provider(), ep.Region(), localFileID); found {
+		mappings.Record(ownerKey, ep.Provider(), ep.Region(), localFileID, existing)
+		return existing, nil
+	}
+
+	content, err := s.getFileContent(ctx, localFileID)
+	if err != nil {
+		return "", err
+	}
+
+	filename := meta.Filename
+	if strings.TrimSpace(filename) == "" {
+		filename = localFileID + ".jsonl"
+	}
+	upstreamID, err := stager.UploadUpstreamFile(ctx, filename, purpose, content)
+	if err != nil {
+		return "", fmt.Errorf("failed to stage local file to upstream: %w", err)
+	}
+
+	mappings.Record(ownerKey, ep.Provider(), ep.Region(), localFileID, upstreamID)
+	return upstreamID, nil
+}
+
+// stageUpstreamFileToLocal maps an upstream file ID into the caller's tenant-scoped
+// local file namespace (downloading and storing result files on demand). When ep
+// supports FileStagingEndpoint, raw upstream IDs are NEVER leaked unmapped.
+func (s *ModelProxy) stageUpstreamFileToLocal(
+	ctx context.Context,
+	scope files.Scope,
+	ownerID string,
+	ep provider.AiEndpoint,
+	upstreamFileID string,
+	purpose string,
+	fallbackFilename string,
+) (string, bool) {
+	trimmed := strings.TrimSpace(upstreamFileID)
+	if trimmed == "" {
+		return "", false
+	}
+	if ep == nil {
+		return trimmed, true
+	}
+
+	ownerKey := fileOwnerMappingKey(scope, ownerID)
+	mappings := s.getUpstreamFileMappings()
+	if localID, ok := mappings.LookupLocal(ownerKey, ep.Provider(), ep.Region(), trimmed); ok {
+		return localID, true
+	}
+
+	stager, hasStager := ep.(provider.FileStagingEndpoint)
+	if !hasStager {
+		return trimmed, true
+	}
+	if s.fileManager == nil {
+		return "", false
+	}
+
+	content, err := stager.DownloadUpstreamFileContent(ctx, trimmed)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warnw("Failed to stage upstream result file locally",
+				"provider", ep.Provider(),
+				"region", ep.Region(),
+				"error", err,
+			)
+		}
+		return "", false
+	}
+
+	uploaded, err := s.fileManager.Upload(ctx, scope, fallbackFilename, bytes.NewReader(content), purpose)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warnw("Failed to store staged upstream file locally", "error", err)
+		}
+		return "", false
+	}
+	mappings.Record(ownerKey, ep.Provider(), ep.Region(), uploaded.ID, trimmed)
+	return uploaded.ID, true
+}
+
+func (s *ModelProxy) rewriteBatchObjectFiles(
+	ctx context.Context,
+	scope files.Scope,
+	ownerID string,
+	ep provider.AiEndpoint,
+	batch *openai.BatchObject,
+) *openai.BatchObject {
+	if batch == nil {
+		return nil
+	}
+	cp := *batch
+	ownerKey := fileOwnerMappingKey(scope, ownerID)
+	mappings := s.getUpstreamFileMappings()
+	_, hasStager := ep.(provider.FileStagingEndpoint)
+
+	if cp.InputFileID != "" && ep != nil {
+		if localID, ok := mappings.LookupLocal(ownerKey, ep.Provider(), ep.Region(), cp.InputFileID); ok {
+			cp.InputFileID = localID
+		}
+	}
+	if cp.OutputFileID != nil && strings.TrimSpace(*cp.OutputFileID) != "" {
+		if localID, ok := s.stageUpstreamFileToLocal(ctx, scope, ownerID, ep, *cp.OutputFileID, "batch", "batch-output.jsonl"); ok {
+			v := localID
+			cp.OutputFileID = &v
+		} else if hasStager {
+			cp.OutputFileID = nil
+		}
+	}
+	if cp.ErrorFileID != nil && strings.TrimSpace(*cp.ErrorFileID) != "" {
+		if localID, ok := s.stageUpstreamFileToLocal(ctx, scope, ownerID, ep, *cp.ErrorFileID, "batch", "batch-error.jsonl"); ok {
+			v := localID
+			cp.ErrorFileID = &v
+		} else if hasStager {
+			cp.ErrorFileID = nil
+		}
+	}
+	return &cp
+}
+
+func (s *ModelProxy) rewriteFineTuningJobFiles(
+	ctx context.Context,
+	scope files.Scope,
+	ownerID string,
+	ep provider.AiEndpoint,
+	job *openai.FineTuningJob,
+) *openai.FineTuningJob {
+	if job == nil {
+		return nil
+	}
+	cp := *job
+	ownerKey := fileOwnerMappingKey(scope, ownerID)
+	mappings := s.getUpstreamFileMappings()
+
+	if cp.TrainingFile != "" && ep != nil {
+		if localID, ok := mappings.LookupLocal(ownerKey, ep.Provider(), ep.Region(), cp.TrainingFile); ok {
+			cp.TrainingFile = localID
+		}
+	}
+	if cp.ValidationFile != nil && strings.TrimSpace(*cp.ValidationFile) != "" && ep != nil {
+		if localID, ok := mappings.LookupLocal(ownerKey, ep.Provider(), ep.Region(), *cp.ValidationFile); ok {
+			v := localID
+			cp.ValidationFile = &v
+		}
+	}
+	if len(cp.ResultFiles) > 0 {
+		mapped := make([]string, 0, len(cp.ResultFiles))
+		for i, rawID := range cp.ResultFiles {
+			if localID, ok := s.stageUpstreamFileToLocal(ctx, scope, ownerID, ep, rawID, "fine-tune", fmt.Sprintf("fine-tune-result-%d.csv", i)); ok {
+				mapped = append(mapped, localID)
+			}
+		}
+		cp.ResultFiles = mapped
+	}
+	return &cp
+}
+
 // File management methods translate verified auth.Identity into a closed files.Scope.
 
 func (s *ModelProxy) fileScopeAndOwner(ctx context.Context) (files.Scope, string) {
@@ -309,12 +674,9 @@ func (s *ModelProxy) HandleFilesUpload(httpResponse http.ResponseWriter, httpReq
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
 		return
 	}
-	httpRequest.Body = http.MaxBytesReader(httpResponse, httpRequest.Body, maxInferenceBodyBytes)
 	defer func() { _ = httpRequest.Body.Close() }()
 
-	// Parse multipart form with hard request body cap
-	// #nosec G120 -- request body bounded by http.MaxBytesReader above
-	if err := httpRequest.ParseMultipartForm(maxInferenceBodyBytes); err != nil {
+	if err := parseBoundedMultipartForm(httpResponse, httpRequest, maxInferenceBodyBytes); err != nil {
 		s.logger.Warnw("Failed to parse multipart form", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
@@ -453,7 +815,7 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 
 	var request openai.FineTuningJobRequest
 	if err := json.Unmarshal(bodyBytes, &request); err != nil {
-		s.logger.Warnw("Failed to decode fine-tuning job request", "error", err)
+		s.logger.Warnw("Failed to decode fine-tuning job request", "reason", classifyDecodeError(err))
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request format")
 		return
 	}
@@ -481,7 +843,25 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 		return
 	}
 
-	job, err := endpoint.CreateFineTuningJob(httpRequest.Context(), &request)
+	upstreamReq := request
+	stagedTrainID, err := s.stageLocalFileToUpstream(httpRequest.Context(), scope, ownerID, endpoint, request.TrainingFile, "fine-tune")
+	if err != nil {
+		s.logger.Warnw("Failed to stage training file to upstream", "error", err)
+		handleError(httpResponse, err)
+		return
+	}
+	upstreamReq.TrainingFile = stagedTrainID
+	if request.ValidationFile != nil && *request.ValidationFile != "" {
+		stagedValID, valErr := s.stageLocalFileToUpstream(httpRequest.Context(), scope, ownerID, endpoint, *request.ValidationFile, "fine-tune")
+		if valErr != nil {
+			s.logger.Warnw("Failed to stage validation file to upstream", "error", valErr)
+			handleError(httpResponse, valErr)
+			return
+		}
+		upstreamReq.ValidationFile = &stagedValID
+	}
+
+	job, err := endpoint.CreateFineTuningJob(httpRequest.Context(), &upstreamReq)
 	if err != nil {
 		s.logger.Warnw("Failed to create fine-tuning job", "error", err)
 		handleError(httpResponse, err)
@@ -490,6 +870,7 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 
 	if job != nil {
 		s.getJobOwners().RecordWithOwner(job.ID, scope, ownerID)
+		job = s.rewriteFineTuningJobFiles(httpRequest.Context(), scope, ownerID, endpoint, job)
 	}
 
 	if err := writeJSON(httpResponse, job); err != nil {
@@ -499,7 +880,7 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 
 // HandleFineTuningJobGet retrieves a fine-tuning job by ID
 func (s *ModelProxy) HandleFineTuningJobGet(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	scope := s.fileScope(httpRequest.Context())
+	scope, ownerID := s.fileScopeAndOwner(httpRequest.Context())
 	if scope == (files.Scope{}) {
 		handleError(httpResponse, files.ErrAccessDenied)
 		return
@@ -517,13 +898,14 @@ func (s *ModelProxy) HandleFineTuningJobGet(httpResponse http.ResponseWriter, ht
 		return
 	}
 
-	job, err := s.getFineTuningJob(httpRequest.Context(), jobID)
+	job, ep, err := s.getFineTuningJob(httpRequest.Context(), jobID)
 	if err != nil {
 		s.logger.Warnw("Failed to get fine-tuning job", "job_id", jobID, "error", err)
 		handleError(httpResponse, err)
 		return
 	}
 
+	job = s.rewriteFineTuningJobFiles(httpRequest.Context(), scope, ownerID, ep, job)
 	if err := writeJSON(httpResponse, job); err != nil {
 		s.logger.Errorw("Failed to encode fine-tuning job response", "error", err)
 	}
@@ -531,7 +913,7 @@ func (s *ModelProxy) HandleFineTuningJobGet(httpResponse http.ResponseWriter, ht
 
 // HandleFineTuningJobList lists fine-tuning jobs
 func (s *ModelProxy) HandleFineTuningJobList(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	scope := s.fileScope(httpRequest.Context())
+	scope, ownerID := s.fileScopeAndOwner(httpRequest.Context())
 	if scope == (files.Scope{}) {
 		handleError(httpResponse, files.ErrAccessDenied)
 		return
@@ -552,7 +934,7 @@ func (s *ModelProxy) HandleFineTuningJobList(httpResponse http.ResponseWriter, h
 		}
 	}
 
-	jobList, err := s.listFineTuningJobs(httpRequest.Context(), after, limit)
+	jobList, ep, err := s.listFineTuningJobs(httpRequest.Context(), after, limit)
 	if err != nil {
 		s.logger.Warnw("Failed to list fine-tuning jobs", "error", err)
 		handleError(httpResponse, err)
@@ -560,7 +942,14 @@ func (s *ModelProxy) HandleFineTuningJobList(httpResponse http.ResponseWriter, h
 	}
 
 	filteredList := *jobList
-	filteredList.Data = s.getJobOwners().FilterJobs(jobList.Data, scope)
+	filteredJobs := s.getJobOwners().FilterJobs(jobList.Data, scope)
+	rewritten := make([]openai.FineTuningJob, len(filteredJobs))
+	for i := range filteredJobs {
+		if j := s.rewriteFineTuningJobFiles(httpRequest.Context(), scope, ownerID, ep, &filteredJobs[i]); j != nil {
+			rewritten[i] = *j
+		}
+	}
+	filteredList.Data = rewritten
 
 	if err := writeJSON(httpResponse, &filteredList); err != nil {
 		s.logger.Errorw("Failed to encode fine-tuning job list response", "error", err)
@@ -569,7 +958,7 @@ func (s *ModelProxy) HandleFineTuningJobList(httpResponse http.ResponseWriter, h
 
 // HandleFineTuningJobCancel cancels a fine-tuning job
 func (s *ModelProxy) HandleFineTuningJobCancel(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	scope := s.fileScope(httpRequest.Context())
+	scope, ownerID := s.fileScopeAndOwner(httpRequest.Context())
 	if scope == (files.Scope{}) {
 		handleError(httpResponse, files.ErrAccessDenied)
 		return
@@ -587,13 +976,14 @@ func (s *ModelProxy) HandleFineTuningJobCancel(httpResponse http.ResponseWriter,
 		return
 	}
 
-	job, err := s.cancelFineTuningJob(httpRequest.Context(), jobID)
+	job, ep, err := s.cancelFineTuningJob(httpRequest.Context(), jobID)
 	if err != nil {
 		s.logger.Warnw("Failed to cancel fine-tuning job", "job_id", jobID, "error", err)
 		handleError(httpResponse, err)
 		return
 	}
 
+	job = s.rewriteFineTuningJobFiles(httpRequest.Context(), scope, ownerID, ep, job)
 	if err := writeJSON(httpResponse, job); err != nil {
 		s.logger.Errorw("Failed to encode fine-tuning job cancel response", "error", err)
 	}
@@ -611,40 +1001,41 @@ func (s *ModelProxy) selectFineTuningEndpoint(_ context.Context, model string) (
 	return nil, UnavailableError{fmt.Errorf("no endpoint supports fine-tuning for model: %s", model)}
 }
 
-func (s *ModelProxy) getFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, error) {
+func (s *ModelProxy) getFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, provider.AiEndpoint, error) {
 	endpoints := s.snapshotEndpoints()
 	for _, endpoint := range endpoints {
 		job, err := endpoint.GetFineTuningJob(ctx, jobID)
 		if err == nil {
-			return job, nil
+			return job, endpoint, nil
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, RequestTimeoutError{err}
+			return nil, nil, RequestTimeoutError{err}
 		}
 	}
-	return nil, NotFoundError{fmt.Errorf("fine-tuning job not found: %s", jobID)}
+	return nil, nil, NotFoundError{fmt.Errorf("fine-tuning job not found: %s", jobID)}
 }
 
-func (s *ModelProxy) listFineTuningJobs(ctx context.Context, after *string, limit *int32) (*openai.FineTuningJobList, error) {
+func (s *ModelProxy) listFineTuningJobs(ctx context.Context, after *string, limit *int32) (*openai.FineTuningJobList, provider.AiEndpoint, error) {
 	endpoints := s.snapshotEndpoints()
 	for _, endpoint := range endpoints {
 		if endpoint.Provider() == "openai" || endpoint.Provider() == "azure" {
-			return endpoint.ListFineTuningJobs(ctx, after, limit)
+			list, err := endpoint.ListFineTuningJobs(ctx, after, limit)
+			return list, endpoint, err
 		}
 	}
-	return nil, UnavailableError{fmt.Errorf("no endpoint available for listing fine-tuning jobs")}
+	return nil, nil, UnavailableError{fmt.Errorf("no endpoint available for listing fine-tuning jobs")}
 }
 
-func (s *ModelProxy) cancelFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, error) {
+func (s *ModelProxy) cancelFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, provider.AiEndpoint, error) {
 	endpoints := s.snapshotEndpoints()
 	for _, endpoint := range endpoints {
 		job, err := endpoint.CancelFineTuningJob(ctx, jobID)
 		if err == nil {
-			return job, nil
+			return job, endpoint, nil
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, RequestTimeoutError{err}
+			return nil, nil, RequestTimeoutError{err}
 		}
 	}
-	return nil, NotFoundError{fmt.Errorf("failed to cancel fine-tuning job: %s", jobID)}
+	return nil, nil, NotFoundError{fmt.Errorf("failed to cancel fine-tuning job: %s", jobID)}
 }

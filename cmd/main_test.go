@@ -609,3 +609,97 @@ ogem_api_key: "test-key"
 	err = run(badPortCfg, logger)
 	assert.Error(t, err)
 }
+
+func TestBuildHandler_CodexC2CircuitBreakerCacheReloadAndRateLimitedEstimate(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	sm, cleanup := state.NewMemoryManager(1024 * 1024)
+	defer cleanup()
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+	writeCfg := func(enableCache bool) {
+		body := `
+retry_interval: "1m"
+ping_interval: "0"
+file_storage_dir: "` + tmpDir + `"
+enable_metrics: true
+enable_cache: ` + map[bool]string{true: "true", false: "false"}[enableCache] + `
+enable_cache_api: true
+enable_rate_limiting: true
+rate_limit_rpm: 2
+circuit_breaker:
+  enabled: true
+  failure_threshold: 1
+  open_timeout: "1m"
+providers:
+  openai:
+    regions:
+      openai:
+        models:
+          - name: gpt-6.2-sol
+            max_requests_per_minute: 6000
+`
+		require.NoError(t, os.WriteFile(cfgPath, []byte(body), 0o600))
+	}
+	writeCfg(false)
+
+	t.Setenv("OPEN_GEMINI_API_KEY", "api-secret")
+	t.Setenv("MASTER_API_KEY", "master-secret")
+
+	cfg, err := config.LoadConfig(cfgPath, logger)
+	require.NoError(t, err)
+
+	proxy, err := server.NewProxyServer(sm, cleanup, cfg, auth.NewMemoryManager(), logger)
+	require.NoError(t, err)
+	defer proxy.Shutdown()
+	proxy.SetConfigPath(cfgPath)
+
+	handler := buildHandler(proxy, cfg)
+
+	// 1. P1 #18: Routing API shares the EXACT dispatch CircuitBreakerRegistry
+	proxy.CircuitBreakers().RecordFailure("openai", "openai")
+	wCB := httptest.NewRecorder()
+	reqCB := httptest.NewRequest(http.MethodGet, "/v1/routing/circuit-breakers/openai/openai", nil)
+	reqCB.Header.Set("Authorization", "Bearer master-secret")
+	handler.ServeHTTP(wCB, reqCB)
+	require.Equal(t, http.StatusOK, wCB.Code)
+	assert.Contains(t, wCB.Body.String(), `"open"`)
+
+	// Resetting via HTTP API clears the EXACT dispatch breaker
+	wReset := httptest.NewRecorder()
+	reqReset := httptest.NewRequest(http.MethodPost, "/v1/routing/circuit-breakers/openai/openai/reset", nil)
+	reqReset.Header.Set("Authorization", "Bearer master-secret")
+	handler.ServeHTTP(wReset, reqReset)
+	require.Equal(t, http.StatusOK, wReset.Code)
+	assert.True(t, proxy.CircuitBreakers().Allow("openai", "openai"))
+
+	// 2. P2 #7: /cache/stats starts 503 when cache disabled, then returns 200 immediately after Reload enables cache
+	wCacheBefore := httptest.NewRecorder()
+	reqCacheBefore := httptest.NewRequest(http.MethodGet, "/cache/stats", nil)
+	reqCacheBefore.Header.Set("Authorization", "Bearer master-secret")
+	handler.ServeHTTP(wCacheBefore, reqCacheBefore)
+	assert.Equal(t, http.StatusServiceUnavailable, wCacheBefore.Code)
+
+	writeCfg(true)
+	require.NoError(t, proxy.Reload(context.Background()))
+
+	wCacheAfter := httptest.NewRecorder()
+	reqCacheAfter := httptest.NewRequest(http.MethodGet, "/cache/stats", nil)
+	reqCacheAfter.Header.Set("Authorization", "Bearer master-secret")
+	handler.ServeHTTP(wCacheAfter, reqCacheAfter)
+	assert.Equal(t, http.StatusOK, wCacheAfter.Code)
+
+	// 3. P1 #16: /v1/cost/estimate is rate-limited by IP
+	for i := 0; i < 2; i++ {
+		wEst := httptest.NewRecorder()
+		reqEst := httptest.NewRequest(http.MethodPost, "/v1/cost/estimate", strings.NewReader(`{"model":"gpt-6.2-sol","input_tokens":10,"output_tokens":5}`))
+		reqEst.RemoteAddr = "198.51.100.10:5000"
+		handler.ServeHTTP(wEst, reqEst)
+		assert.Equal(t, http.StatusOK, wEst.Code)
+	}
+	wEst429 := httptest.NewRecorder()
+	reqEst429 := httptest.NewRequest(http.MethodPost, "/v1/cost/estimate", strings.NewReader(`{"model":"gpt-6.2-sol","input_tokens":10,"output_tokens":5}`))
+	reqEst429.RemoteAddr = "198.51.100.10:5000"
+	handler.ServeHTTP(wEst429, reqEst429)
+	assert.Equal(t, http.StatusTooManyRequests, wEst429.Code)
+}
