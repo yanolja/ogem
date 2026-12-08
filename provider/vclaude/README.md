@@ -1,16 +1,6 @@
 # vClaude Provider (Claude on Vertex AI)
 
-This directory contains the Vertex AI Claude provider (`vclaude`) and the generator script that derives `vclaude.go` from the direct Anthropic Claude provider (`provider/claude/claude.go`).
-
-## Code Generation
-
-To regenerate `provider/vclaude/vclaude.go` from the project root:
-
-```bash
-python3 provider/vclaude/vclaude_generator.py \
-  --srcs provider/claude/claude.go \
-  --outs provider/vclaude/vclaude.go
-```
+This directory contains the Vertex AI Claude provider (`vclaude`), maintained directly in Go with real upstream SSE streaming (`Messages.NewStreaming`), prompt caching (`cache_control`), thinking/reasoning token forwarding, and SSRF-safe multimodal image handling.
 
 ## Configuration & Authentication
 
