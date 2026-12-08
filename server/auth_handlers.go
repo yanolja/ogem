@@ -56,7 +56,7 @@ func keyToResponse(key *auth.VirtualKey, mask bool) auth.KeyResponse {
 
 func (s *ModelProxy) HandleCreateKey(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body != nil {
-		defer httpRequest.Body.Close()
+		defer func() { _ = httpRequest.Body.Close() }()
 	}
 
 	// Only allow master key to create virtual keys

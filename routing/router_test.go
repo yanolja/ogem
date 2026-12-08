@@ -12,7 +12,6 @@ import (
 	"github.com/yanolja/ogem/openai"
 )
 
-
 func TestNewRouter(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 
@@ -605,10 +604,10 @@ func TestRouter_CalculateDynamicWeight(t *testing.T) {
 	// Add metrics
 	endpointKey := router.getEndpointKey(endpoint)
 	router.endpointMetrics[endpointKey] = &EndpointMetrics{
-		TotalRequests:     100,
+		TotalRequests:      100,
 		SuccessfulRequests: 95,
-		RecentSuccessRate: 0.95,
-		RecentLatency:     100 * time.Millisecond,
+		RecentSuccessRate:  0.95,
+		RecentLatency:      100 * time.Millisecond,
 	}
 
 	weight = router.calculateDynamicWeight(endpoint)
@@ -634,7 +633,7 @@ func TestRouter_EstimateRequestCost(t *testing.T) {
 				},
 			},
 		},
-		MaxTokens: int32Ptr(100),
+		MaxCompletionTokens: int32Ptr(100),
 	}
 
 	cost, err := router.estimateRequestCost(endpoint, request)
@@ -726,7 +725,7 @@ func TestRouter_WeightNormalization(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	config := &RoutingConfig{
 		Strategy:          StrategyPerformanceBased,
-		CostWeight:        0.6,   // Total > 1.0
+		CostWeight:        0.6, // Total > 1.0
 		LatencyWeight:     0.8,
 		SuccessRateWeight: 0.4,
 		LoadWeight:        0.2,
@@ -765,14 +764,14 @@ func TestEndpointMetrics_Structure(t *testing.T) {
 		FailedRequests:       5,
 		ActiveConnections:    3,
 		AverageLatency:       150 * time.Millisecond,
-		AverageCost:         0.002,
-		ThroughputRPM:       60.0,
-		RecentLatency:       120 * time.Millisecond,
-		RecentSuccessRate:   0.96,
-		RecentCost:         0.0018,
-		CircuitState:        CircuitClosed,
-		LastFailureTime:     now,
-		ConsecutiveFailures: 0,
+		AverageCost:          0.002,
+		ThroughputRPM:        60.0,
+		RecentLatency:        120 * time.Millisecond,
+		RecentSuccessRate:    0.96,
+		RecentCost:           0.0018,
+		CircuitState:         CircuitClosed,
+		LastFailureTime:      now,
+		ConsecutiveFailures:  0,
 		ConsecutiveSuccesses: 5,
 	}
 
@@ -828,8 +827,8 @@ func TestAdaptiveState_Structure(t *testing.T) {
 func TestEndpointStatus_Structure(t *testing.T) {
 	endpoint := &mockEndpoint{provider: "openai", region: "us-east-1"}
 	modelStatus := &ogem.SupportedModel{
-		Name:     "gpt-3.5-turbo",
-		RateKey:  "gpt-3.5-turbo",
+		Name:    "gpt-3.5-turbo",
+		RateKey: "gpt-3.5-turbo",
 	}
 
 	status := &EndpointStatus{

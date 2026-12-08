@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/goccy/go-json"
 
@@ -14,6 +15,70 @@ import (
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
 )
+
+// jobOwnerStore tracks tenant ownership of fine-tuning jobs using the closed files.Scope capability.
+type jobOwnerStore struct {
+	mu     sync.RWMutex
+	owners map[string]files.Scope
+}
+
+func newJobOwnerStore() *jobOwnerStore {
+	return &jobOwnerStore{
+		owners: make(map[string]files.Scope),
+	}
+}
+
+// Record binds jobID to the caller's scope. Ignored for empty IDs or denied scopes.
+func (s *jobOwnerStore) Record(jobID string, scope files.Scope) {
+	if jobID == "" || scope == (files.Scope{}) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.owners[jobID] = scope
+}
+
+// CanAccess reports whether scope is authorized to access jobID (strict 2-state output).
+func (s *jobOwnerStore) CanAccess(jobID string, scope files.Scope) bool {
+	if scope == (files.Scope{}) {
+		return false
+	}
+	if scope == files.AdminScope() {
+		return true
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	owner, ok := s.owners[jobID]
+	return ok && owner == scope
+}
+
+// FilterJobs returns only the fine-tuning jobs accessible under scope.
+func (s *jobOwnerStore) FilterJobs(jobs []openai.FineTuningJob, scope files.Scope) []openai.FineTuningJob {
+	if scope == (files.Scope{}) {
+		return []openai.FineTuningJob{}
+	}
+	if scope == files.AdminScope() {
+		return jobs
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	filtered := make([]openai.FineTuningJob, 0)
+	for _, job := range jobs {
+		if owner, ok := s.owners[job.ID]; ok && owner == scope {
+			filtered = append(filtered, job)
+		}
+	}
+	return filtered
+}
+
+func (s *ModelProxy) getJobOwners() *jobOwnerStore {
+	s.jobOwnersOnce.Do(func() {
+		if s.jobOwners == nil {
+			s.jobOwners = newJobOwnerStore()
+		}
+	})
+	return s.jobOwners
+}
 
 // File management methods translate verified auth.Identity into a closed files.Scope.
 
@@ -60,16 +125,17 @@ func (s *ModelProxy) HandleFilesUpload(httpResponse http.ResponseWriter, httpReq
 		return
 	}
 	httpRequest.Body = http.MaxBytesReader(httpResponse, httpRequest.Body, maxInferenceBodyBytes)
-	defer httpRequest.Body.Close()
+	defer func() { _ = httpRequest.Body.Close() }()
 
 	// Parse multipart form with hard request body cap
+	// #nosec G120 -- request body bounded by http.MaxBytesReader above
 	if err := httpRequest.ParseMultipartForm(maxInferenceBodyBytes); err != nil {
 		s.logger.Warnw("Failed to parse multipart form", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
 	}
 	if httpRequest.MultipartForm != nil {
-		defer httpRequest.MultipartForm.RemoveAll()
+		defer func() { _ = httpRequest.MultipartForm.RemoveAll() }()
 	}
 
 	// Get file from form
@@ -79,7 +145,7 @@ func (s *ModelProxy) HandleFilesUpload(httpResponse http.ResponseWriter, httpReq
 		http.Error(httpResponse, "File is required", http.StatusBadRequest)
 		return
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	// Get purpose from form
 	purpose := httpRequest.FormValue("purpose")
@@ -180,19 +246,30 @@ func (s *ModelProxy) HandleFilesContent(httpResponse http.ResponseWriter, httpRe
 	}
 
 	httpResponse.Header().Set("Content-Type", "application/octet-stream")
-	httpResponse.Write(content)
+	httpResponse.Header().Set("X-Content-Type-Options", "nosniff")
+	httpResponse.Header().Set("Content-Disposition", "attachment")
+	// #nosec G705 -- binary attachment download with application/octet-stream and nosniff
+	if _, err := httpResponse.Write(content); err != nil {
+		s.logger.Warnw("Failed to write file content", "file_id", fileID, "error", err)
+	}
 }
 
 // HandleFineTuningJobCreate handles creating a new fine-tuning job
 func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body != nil {
-		defer httpRequest.Body.Close()
+		defer func() { _ = httpRequest.Body.Close() }()
 	}
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxEstimateBodyBytes)
 	if err != nil {
 		s.logger.Warnw("Failed to read request body", "error", err)
 		writeBodyReadError(httpResponse, err)
+		return
+	}
+
+	scope := s.fileScope(httpRequest.Context())
+	if scope == (files.Scope{}) {
+		handleError(httpResponse, files.ErrAccessDenied)
 		return
 	}
 
@@ -203,11 +280,20 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 		return
 	}
 
-	// Validate training file exists
+	// Validate training file exists within caller's scope
 	if _, err := s.retrieveFile(httpRequest.Context(), request.TrainingFile); err != nil {
 		s.logger.Warnw("Training file not found", "file_id", request.TrainingFile, "error", err)
 		http.Error(httpResponse, "Training file not found", http.StatusBadRequest)
 		return
+	}
+
+	// Validate optional validation file exists within caller's scope
+	if request.ValidationFile != nil && *request.ValidationFile != "" {
+		if _, err := s.retrieveFile(httpRequest.Context(), *request.ValidationFile); err != nil {
+			s.logger.Warnw("Validation file not found", "file_id", *request.ValidationFile, "error", err)
+			http.Error(httpResponse, "Validation file not found", http.StatusBadRequest)
+			return
+		}
 	}
 
 	// Select endpoint
@@ -226,6 +312,10 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 		return
 	}
 
+	if job != nil {
+		s.getJobOwners().Record(job.ID, scope)
+	}
+
 	if err := writeJSON(httpResponse, job); err != nil {
 		s.logger.Errorw("Failed to encode response", "error", err)
 		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
@@ -234,13 +324,24 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 
 // HandleFineTuningJobGet retrieves a fine-tuning job by ID
 func (s *ModelProxy) HandleFineTuningJobGet(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	scope := s.fileScope(httpRequest.Context())
+	if scope == (files.Scope{}) {
+		handleError(httpResponse, files.ErrAccessDenied)
+		return
+	}
+
 	// Extract job ID from URL path
 	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 5 {
+	if len(pathParts) < 5 || pathParts[4] == "" {
 		http.Error(httpResponse, "Job ID required", http.StatusBadRequest)
 		return
 	}
 	jobID := pathParts[4]
+
+	if !s.getJobOwners().CanAccess(jobID, scope) {
+		handleError(httpResponse, files.ErrNotFound)
+		return
+	}
 
 	// Try all endpoints until we find the job
 	job, err := s.getFineTuningJob(httpRequest.Context(), jobID)
@@ -258,6 +359,12 @@ func (s *ModelProxy) HandleFineTuningJobGet(httpResponse http.ResponseWriter, ht
 
 // HandleFineTuningJobList lists fine-tuning jobs
 func (s *ModelProxy) HandleFineTuningJobList(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	scope := s.fileScope(httpRequest.Context())
+	if scope == (files.Scope{}) {
+		handleError(httpResponse, files.ErrAccessDenied)
+		return
+	}
+
 	// Parse query parameters
 	query := httpRequest.URL.Query()
 	var after *string
@@ -282,7 +389,10 @@ func (s *ModelProxy) HandleFineTuningJobList(httpResponse http.ResponseWriter, h
 		return
 	}
 
-	if err := writeJSON(httpResponse, jobList); err != nil {
+	filteredList := *jobList
+	filteredList.Data = s.getJobOwners().FilterJobs(jobList.Data, scope)
+
+	if err := writeJSON(httpResponse, &filteredList); err != nil {
 		s.logger.Errorw("Failed to encode response", "error", err)
 		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
 	}
@@ -290,13 +400,24 @@ func (s *ModelProxy) HandleFineTuningJobList(httpResponse http.ResponseWriter, h
 
 // HandleFineTuningJobCancel cancels a fine-tuning job
 func (s *ModelProxy) HandleFineTuningJobCancel(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	scope := s.fileScope(httpRequest.Context())
+	if scope == (files.Scope{}) {
+		handleError(httpResponse, files.ErrAccessDenied)
+		return
+	}
+
 	// Extract job ID from URL path
 	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 6 {
+	if len(pathParts) < 6 || pathParts[4] == "" {
 		http.Error(httpResponse, "Job ID required", http.StatusBadRequest)
 		return
 	}
 	jobID := pathParts[4]
+
+	if !s.getJobOwners().CanAccess(jobID, scope) {
+		handleError(httpResponse, files.ErrNotFound)
+		return
+	}
 
 	// Cancel the job
 	job, err := s.cancelFineTuningJob(httpRequest.Context(), jobID)

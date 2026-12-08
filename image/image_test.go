@@ -70,7 +70,7 @@ func TestIsBlockedAddr(t *testing.T) {
 func TestDownloader_DefaultPolicyBlocksSSRF(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
-		w.Write(validPNG)
+		_, _ = w.Write(validPNG)
 	}))
 	defer srv.Close()
 
@@ -102,7 +102,7 @@ func TestDownloader_BlocksLoopbackEvenWithHTTPSAndDialControl(t *testing.T) {
 	// Even with HTTPS TLS test server on 127.0.0.1, default policy blocks loopback both at URL and dialer layer.
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
-		w.Write(validPNG)
+		_, _ = w.Write(validPNG)
 	}))
 	defer tlsSrv.Close()
 
@@ -122,7 +122,7 @@ func TestDownloader_EnforcesContentTypeAndSniffing(t *testing.T) {
 	t.Run("accepts valid raster image", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "image/png; charset=binary")
-			w.Write(validPNG)
+			_, _ = w.Write(validPNG)
 		}))
 		defer srv.Close()
 
@@ -139,7 +139,7 @@ func TestDownloader_EnforcesContentTypeAndSniffing(t *testing.T) {
 				if ct != "" {
 					w.Header().Set("Content-Type", ct)
 				}
-				w.Write([]byte(`{"secret":"token"}`))
+				_, _ = w.Write([]byte(`{"secret":"token"}`))
 			}))
 
 			d := NewDownloaderWithPolicy(nil, testPolicy)
@@ -158,7 +158,7 @@ func TestDownloader_EnforcesContentTypeAndSniffing(t *testing.T) {
 		for _, body := range bodies {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "image/png")
-				w.Write(body)
+				_, _ = w.Write(body)
 			}))
 
 			d := NewDownloaderWithPolicy(nil, testPolicy)
@@ -183,7 +183,7 @@ func TestDownloader_EnforcesSizeLimit(t *testing.T) {
 		w.Header().Set("Content-Type", "image/png")
 		// Stream more than MaxBytes without setting Content-Length (chunked)
 		payload := append(append([]byte{}, validPNG...), bytes.Repeat([]byte{0x00}, 2048)...)
-		w.Write(payload)
+		_, _ = w.Write(payload)
 	}))
 	defer srv.Close()
 

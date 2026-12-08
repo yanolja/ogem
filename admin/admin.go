@@ -95,7 +95,9 @@ func (a *AdminServer) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(data)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+	}
 }
 
 func (a *AdminServer) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
@@ -143,7 +145,9 @@ func (a *AdminServer) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(keyInfos)
+	if err := json.NewEncoder(w).Encode(keyInfos); err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+	}
 }
 
 func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
@@ -189,13 +193,15 @@ func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	if err := json.NewEncoder(w).Encode(map[string]interface{}{
 		"id":          virtualKey.ID,
 		"virtual_key": virtualKey.Key,
 		"budget":      virtualKey.Budget,
 		"permissions": virtualKey.Models,
 		"created_at":  virtualKey.CreatedAt,
-	})
+	}); err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+	}
 }
 
 func (a *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
@@ -219,7 +225,9 @@ func (a *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"status": "deleted"})
+	if err := json.NewEncoder(w).Encode(map[string]string{"status": "deleted"}); err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+	}
 }
 
 func (a *AdminServer) getDashboardData() (*DashboardData, error) {
