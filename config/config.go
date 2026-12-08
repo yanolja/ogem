@@ -14,13 +14,17 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yanolja/ogem"
+	"github.com/yanolja/ogem/provider/compat"
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/utils/env"
 )
 
 const (
-	defaultHedgeDelay   = "150ms"
-	defaultMaxHedgeRate = 0.10
+	defaultHedgeDelay      = "150ms"
+	defaultMaxHedgeRate    = 0.10
+	defaultImageTimeout    = "30s"
+	defaultImageCacheTTL   = "1h"
+	defaultOTelServiceName = "ogem"
 )
 
 // HedgeConfig configures speculative request hedging for tail-latency reduction.
@@ -29,6 +33,47 @@ type HedgeConfig struct {
 	Delay        string  `yaml:"delay" json:"delay"`
 	MaxHedgeRate float64 `yaml:"max_hedge_rate" json:"max_hedge_rate"`
 	Adaptive     bool    `yaml:"adaptive" json:"adaptive"`
+}
+
+// CircuitBreakerConfig configures per-endpoint 3-state circuit breakers.
+type CircuitBreakerConfig struct {
+	Enabled             bool   `yaml:"enabled" json:"enabled"`
+	FailureThreshold    int    `yaml:"failure_threshold,omitempty" json:"failure_threshold,omitempty"`
+	SuccessThreshold    int    `yaml:"success_threshold,omitempty" json:"success_threshold,omitempty"`
+	OpenTimeout         string `yaml:"open_timeout,omitempty" json:"open_timeout,omitempty"`
+	HalfOpenMaxInFlight int    `yaml:"half_open_max_in_flight,omitempty" json:"half_open_max_in_flight,omitempty"`
+}
+
+// GuardrailsConfig configures the pluggable pre/post/stream guardrails pipeline.
+type GuardrailsConfig struct {
+	Enabled              bool              `yaml:"enabled" json:"enabled"`
+	BlockPromptInjection bool              `yaml:"block_prompt_injection,omitempty" json:"block_prompt_injection,omitempty"`
+	BlockedKeywords      []string          `yaml:"blocked_keywords,omitempty" json:"blocked_keywords,omitempty"`
+	KeywordAction        string            `yaml:"keyword_action,omitempty" json:"keyword_action,omitempty"`
+	MaxInputChars        int               `yaml:"max_input_chars,omitempty" json:"max_input_chars,omitempty"`
+	MaxOutputChars       int               `yaml:"max_output_chars,omitempty" json:"max_output_chars,omitempty"`
+	WebhookURL           string            `yaml:"webhook_url,omitempty" json:"webhook_url,omitempty"`
+	WebhookHeaders       map[string]string `yaml:"webhook_headers,omitempty" json:"webhook_headers,omitempty"`
+	WebhookTimeout       string            `yaml:"webhook_timeout,omitempty" json:"webhook_timeout,omitempty"`
+	FailureMode          string            `yaml:"failure_mode,omitempty" json:"failure_mode,omitempty"`
+	AllowPrivateNetworks bool              `yaml:"allow_private_networks,omitempty" json:"allow_private_networks,omitempty"`
+}
+
+// MCPServerConfig configures an upstream Streamable-HTTP MCP server.
+type MCPServerConfig struct {
+	Name                 string            `yaml:"name" json:"name"`
+	URL                  string            `yaml:"url" json:"url"`
+	Headers              map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+	Timeout              string            `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	Enabled              bool              `yaml:"enabled" json:"enabled"`
+	AllowPrivateNetworks bool              `yaml:"allow_private_networks,omitempty" json:"allow_private_networks,omitempty"`
+}
+
+// AutoRouterConfig configures ordered model preferences for ogem/auto complexity tiers.
+type AutoRouterConfig struct {
+	FastModels     []string `yaml:"fast_models,omitempty" json:"fast_models,omitempty"`
+	BalancedModels []string `yaml:"balanced_models,omitempty" json:"balanced_models,omitempty"`
+	FrontierModels []string `yaml:"frontier_models,omitempty" json:"frontier_models,omitempty"`
 }
 
 // Config represents the full application configuration.
@@ -87,6 +132,45 @@ type Config struct {
 	// HuggingFace Inference API configuration.
 	HuggingFaceApiKey  string `yaml:"-"`
 	HuggingFaceBaseUrl string `yaml:"huggingface_base_url"`
+
+	// Vertex AI Model Garden MaaS configuration.
+	ModelGardenProject string `yaml:"model_garden_project"`
+	ModelGardenRegion  string `yaml:"model_garden_region"`
+
+	// Image downloader policy settings.
+	ImageTimeout  string `yaml:"image_timeout"`
+	ImageCacheTTL string `yaml:"image_cache_ttl"`
+
+	// Multi-account API keys and custom base URLs for OpenAI-compatible providers.
+	ProviderAPIKeys  map[string][]string `yaml:"provider_api_keys,omitempty"`
+	ProviderBaseURLs map[string]string   `yaml:"provider_base_urls,omitempty"`
+
+	// Per-endpoint 3-state circuit breakers.
+	CircuitBreaker *CircuitBreakerConfig `yaml:"circuit_breaker,omitempty"`
+
+	// Pluggable pre/post/stream guardrails pipeline.
+	Guardrails *GuardrailsConfig `yaml:"guardrails,omitempty"`
+
+	// Upstream MCP tool servers aggregated behind /v1/mcp and /v1/mcp/tools.
+	MCPServers []MCPServerConfig `yaml:"mcp_servers,omitempty"`
+
+	// WebSocket Realtime API proxy (/v1/realtime).
+	EnableRealtime         bool     `yaml:"enable_realtime"`
+	RealtimeUpstreamURL    string   `yaml:"realtime_upstream_url"`
+	RealtimeAllowedOrigins []string `yaml:"realtime_allowed_origins,omitempty"`
+
+	// OpenTelemetry distributed tracing configuration.
+	EnableOTelTracing bool   `yaml:"enable_otel_tracing"`
+	OTelEndpoint      string `yaml:"otel_endpoint"`
+	OTelServiceName   string `yaml:"otel_service_name"`
+	OTelInsecure      bool   `yaml:"otel_insecure"`
+
+	// Optional master-guarded control-plane API flags.
+	EnableTenancyAPI bool `yaml:"enable_tenancy_api"`
+	EnableCacheAPI   bool `yaml:"enable_cache_api"`
+
+	// Dynamic auto-routing model preferences (ogem/auto, openrouter/auto).
+	AutoRouter *AutoRouterConfig `yaml:"auto_router,omitempty"`
 
 	// Interval to retry when no available endpoints are found. E.g., 10m
 	RetryInterval string `yaml:"retry_interval"`
@@ -174,6 +258,51 @@ func (c *Config) Redacted() Config {
 	cp.BedrockSecretAccessKey = redact(cp.BedrockSecretAccessKey)
 	cp.BedrockSessionToken = redact(cp.BedrockSessionToken)
 	cp.HuggingFaceApiKey = redact(cp.HuggingFaceApiKey)
+
+	if c.ProviderAPIKeys != nil {
+		redactedKeys := make(map[string][]string, len(c.ProviderAPIKeys))
+		for providerName, keys := range c.ProviderAPIKeys {
+			masked := make([]string, len(keys))
+			for i, k := range keys {
+				masked[i] = redact(k)
+			}
+			redactedKeys[providerName] = masked
+		}
+		cp.ProviderAPIKeys = redactedKeys
+	}
+
+	if c.Guardrails != nil {
+		gCopy := *c.Guardrails
+		if c.Guardrails.BlockedKeywords != nil {
+			gCopy.BlockedKeywords = make([]string, len(c.Guardrails.BlockedKeywords))
+			copy(gCopy.BlockedKeywords, c.Guardrails.BlockedKeywords)
+		}
+		if c.Guardrails.WebhookHeaders != nil {
+			redactedHeaders := make(map[string]string, len(c.Guardrails.WebhookHeaders))
+			for k, v := range c.Guardrails.WebhookHeaders {
+				redactedHeaders[k] = redact(v)
+			}
+			gCopy.WebhookHeaders = redactedHeaders
+		}
+		cp.Guardrails = &gCopy
+	}
+
+	if c.MCPServers != nil {
+		redactedServers := make([]MCPServerConfig, len(c.MCPServers))
+		for i, srv := range c.MCPServers {
+			sCopy := srv
+			if srv.Headers != nil {
+				redactedHeaders := make(map[string]string, len(srv.Headers))
+				for k, v := range srv.Headers {
+					redactedHeaders[k] = redact(v)
+				}
+				sCopy.Headers = redactedHeaders
+			}
+			redactedServers[i] = sCopy
+		}
+		cp.MCPServers = redactedServers
+	}
+
 	return cp
 }
 
@@ -188,6 +317,9 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 		PingInterval:             "1h",
 		ShutdownTimeout:          "30s",
 		RequestTimeout:           "120s",
+		ImageTimeout:             defaultImageTimeout,
+		ImageCacheTTL:            defaultImageCacheTTL,
+		OTelServiceName:          defaultOTelServiceName,
 		Port:                     8080,
 		Providers:                ogem.ProvidersStatus{},
 		FileStorageDir:           "./data/files",
@@ -285,6 +417,37 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	config.HuggingFaceApiKey = env.OptionalStringVariable("HUGGINGFACE_API_KEY", config.HuggingFaceApiKey)
 	config.HuggingFaceBaseUrl = env.OptionalStringVariable("HUGGINGFACE_BASE_URL", config.HuggingFaceBaseUrl)
 
+	// Vertex AI Model Garden environment overrides.
+	config.ModelGardenProject = env.OptionalStringVariable("MODEL_GARDEN_PROJECT", config.ModelGardenProject)
+	config.ModelGardenRegion = env.OptionalStringVariable("MODEL_GARDEN_REGION", config.ModelGardenRegion)
+
+	// Image downloader policy environment overrides.
+	config.ImageTimeout = env.OptionalStringVariable("IMAGE_TIMEOUT", config.ImageTimeout)
+	config.ImageCacheTTL = env.OptionalStringVariable("IMAGE_CACHE_TTL", config.ImageCacheTTL)
+
+	// Normalize YAML provider maps and apply compat preset environment overrides.
+	applyCompatProviderEnvOverrides(&config)
+
+	// WebSocket Realtime API proxy environment overrides.
+	config.EnableRealtime = env.OptionalBoolVariable("ENABLE_REALTIME", config.EnableRealtime)
+	config.RealtimeUpstreamURL = env.OptionalStringVariable("REALTIME_UPSTREAM_URL", config.RealtimeUpstreamURL)
+	if rtOriginsEnv := env.OptionalStringVariable("REALTIME_ALLOWED_ORIGINS", ""); rtOriginsEnv != "" {
+		config.RealtimeAllowedOrigins = splitTrimmedCSV(rtOriginsEnv)
+	}
+
+	// OpenTelemetry distributed tracing environment overrides.
+	config.EnableOTelTracing = env.OptionalBoolVariable("ENABLE_OTEL_TRACING", config.EnableOTelTracing)
+	config.OTelEndpoint = env.OptionalStringVariable("OTEL_EXPORTER_OTLP_ENDPOINT", config.OTelEndpoint)
+	config.OTelServiceName = env.OptionalStringVariable("OTEL_SERVICE_NAME", config.OTelServiceName)
+	if strings.TrimSpace(config.OTelServiceName) == "" {
+		config.OTelServiceName = defaultOTelServiceName
+	}
+	config.OTelInsecure = env.OptionalBoolVariable("OTEL_INSECURE", config.OTelInsecure)
+
+	// Optional control-plane API environment overrides.
+	config.EnableTenancyAPI = env.OptionalBoolVariable("ENABLE_TENANCY_API", config.EnableTenancyAPI)
+	config.EnableCacheAPI = env.OptionalBoolVariable("ENABLE_CACHE_API", config.EnableCacheAPI)
+
 	// Runtime intervals, timeouts, and storage paths.
 	config.RetryInterval = env.OptionalStringVariable("RETRY_INTERVAL", config.RetryInterval)
 	config.PingInterval = env.OptionalStringVariable("PING_INTERVAL", config.PingInterval)
@@ -313,17 +476,79 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	}
 
 	if originsEnv := env.OptionalStringVariable("CORS_ALLOWED_ORIGINS", ""); originsEnv != "" {
-		rawOrigins := strings.Split(originsEnv, ",")
-		origins := make([]string, 0, len(rawOrigins))
-		for _, o := range rawOrigins {
-			if trimmed := strings.TrimSpace(o); trimmed != "" {
-				origins = append(origins, trimmed)
-			}
-		}
-		config.AllowedOrigins = origins
+		config.AllowedOrigins = splitTrimmedCSV(originsEnv)
 	}
 
 	return &config, nil
+}
+
+func splitTrimmedCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func applyCompatProviderEnvOverrides(cfg *Config) {
+	if len(cfg.ProviderAPIKeys) > 0 {
+		normalized := make(map[string][]string, len(cfg.ProviderAPIKeys))
+		for k, vals := range cfg.ProviderAPIKeys {
+			name := strings.ToLower(strings.TrimSpace(k))
+			if name == "" {
+				continue
+			}
+			cleaned := make([]string, 0, len(vals))
+			for _, v := range vals {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					cleaned = append(cleaned, trimmed)
+				}
+			}
+			if len(cleaned) > 0 {
+				normalized[name] = cleaned
+			}
+		}
+		cfg.ProviderAPIKeys = normalized
+	}
+
+	if len(cfg.ProviderBaseURLs) > 0 {
+		normalized := make(map[string]string, len(cfg.ProviderBaseURLs))
+		for k, v := range cfg.ProviderBaseURLs {
+			name := strings.ToLower(strings.TrimSpace(k))
+			val := strings.TrimSpace(v)
+			if name != "" && val != "" {
+				normalized[name] = val
+			}
+		}
+		cfg.ProviderBaseURLs = normalized
+	}
+
+	for _, preset := range compat.AllPresets() {
+		envPrefix := strings.ToUpper(preset.Name)
+		if multiRaw := strings.TrimSpace(os.Getenv(envPrefix + "_API_KEYS")); multiRaw != "" {
+			if keys := splitTrimmedCSV(multiRaw); len(keys) > 0 {
+				if cfg.ProviderAPIKeys == nil {
+					cfg.ProviderAPIKeys = make(map[string][]string)
+				}
+				cfg.ProviderAPIKeys[preset.Name] = keys
+			}
+		} else if singleRaw := strings.TrimSpace(os.Getenv(preset.EnvAPIKey)); singleRaw != "" {
+			if cfg.ProviderAPIKeys == nil {
+				cfg.ProviderAPIKeys = make(map[string][]string)
+			}
+			cfg.ProviderAPIKeys[preset.Name] = []string{singleRaw}
+		}
+
+		if baseURL := strings.TrimSpace(os.Getenv(preset.EnvBaseURL)); baseURL != "" {
+			if cfg.ProviderBaseURLs == nil {
+				cfg.ProviderBaseURLs = make(map[string]string)
+			}
+			cfg.ProviderBaseURLs[preset.Name] = baseURL
+		}
+	}
 }
 
 func applyHedgeEnvOverrides(cfg *Config) error {

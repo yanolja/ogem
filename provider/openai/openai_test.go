@@ -670,6 +670,103 @@ func TestFineTuningJobIDValidation(t *testing.T) {
 	assert.Equal(t, "cancelled", cancelled.Status)
 }
 
+func TestEditImage(t *testing.T) {
+	var (
+		gotPath     string
+		gotAuth     string
+		gotPrompt   string
+		gotModel    string
+		gotN        string
+		gotSize     string
+		gotFormat   string
+		gotUser     string
+		gotImgName  string
+		gotImgBytes []byte
+		gotMskName  string
+		gotMskBytes []byte
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+		// #nosec G120 -- request body bounded by http.MaxBytesReader above
+		require.NoError(t, r.ParseMultipartForm(4<<20))
+
+		gotPrompt = r.FormValue("prompt")
+		gotModel = r.FormValue("model")
+		gotN = r.FormValue("n")
+		gotSize = r.FormValue("size")
+		gotFormat = r.FormValue("response_format")
+		gotUser = r.FormValue("user")
+
+		imgFile, imgHdr, err := r.FormFile("image")
+		require.NoError(t, err)
+		gotImgName = imgHdr.Filename
+		gotImgBytes, err = io.ReadAll(imgFile)
+		require.NoError(t, err)
+		_ = imgFile.Close()
+
+		mskFile, mskHdr, err := r.FormFile("mask")
+		require.NoError(t, err)
+		gotMskName = mskHdr.Filename
+		gotMskBytes, err = io.ReadAll(mskFile)
+		require.NoError(t, err)
+		_ = mskFile.Close()
+
+		imgURL := "https://example.com/edited.png"
+		_ = json.NewEncoder(w).Encode(openai.ImageGenerationResponse{
+			Created: 1700000000,
+			Data:    []openai.ImageData{{URL: &imgURL}},
+		})
+	}))
+	defer srv.Close()
+
+	ep, err := NewEndpoint("openai", "openai", srv.URL+"/v1", "sk-test-edit")
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	// Validation checks (fail closed)
+	_, err = ep.EditImage(context.Background(), nil)
+	assert.Error(t, err)
+	_, err = ep.EditImage(context.Background(), &openai.ImageEditRequest{Prompt: "add hat"})
+	assert.Error(t, err)
+	_, err = ep.EditImage(context.Background(), &openai.ImageEditRequest{ImageData: []byte("png")})
+	assert.Error(t, err)
+
+	nVal := int32(2)
+	resp, err := ep.EditImage(context.Background(), &openai.ImageEditRequest{
+		Model:          "gpt-image-1.5",
+		Prompt:         "Add a sunset sky",
+		N:              &nVal,
+		Size:           stringPtr("1024x1024"),
+		ResponseFormat: stringPtr("url"),
+		User:           stringPtr("u-1"),
+		ImageData:      []byte{0x89, 'P', 'N', 'G', 1, 2, 3},
+		ImageFilename:  "../../photo.png",
+		MaskData:       []byte{0x89, 'P', 'N', 'G', 4, 5, 6},
+		MaskFilename:   "mask.png",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Len(t, resp.Data, 1)
+	require.NotNil(t, resp.Data[0].URL)
+	assert.Equal(t, "https://example.com/edited.png", *resp.Data[0].URL)
+
+	assert.Equal(t, "/v1/images/edits", gotPath)
+	assert.Equal(t, "Bearer sk-test-edit", gotAuth)
+	assert.Equal(t, "Add a sunset sky", gotPrompt)
+	assert.Equal(t, "gpt-image-1.5", gotModel)
+	assert.Equal(t, "2", gotN)
+	assert.Equal(t, "1024x1024", gotSize)
+	assert.Equal(t, "url", gotFormat)
+	assert.Equal(t, "u-1", gotUser)
+	assert.Equal(t, "photo.png", gotImgName)
+	assert.Equal(t, []byte{0x89, 'P', 'N', 'G', 1, 2, 3}, gotImgBytes)
+	assert.Equal(t, "mask.png", gotMskName)
+	assert.Equal(t, []byte{0x89, 'P', 'N', 'G', 4, 5, 6}, gotMskBytes)
+}
+
 func stringPtr(s string) *string {
 	return &s
 }

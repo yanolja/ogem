@@ -598,3 +598,49 @@ func TestFinalizeResponses(t *testing.T) {
 	assert.Equal(t, int64(1700000000), got2.Created)
 	assert.Equal(t, "chat.completion.chunk", got2.Object)
 }
+
+func TestChatCompletionRequest_StripGatewayExtensions(t *testing.T) {
+	var nilReq *ChatCompletionRequest
+	assert.Nil(t, nilReq.StripGatewayExtensions())
+
+	allowFallbacks := false
+	orig := &ChatCompletionRequest{
+		Model: "ogem/auto",
+		Messages: []Message{
+			{Role: "user", Content: &MessageContent{String: stringPtrForTest("hi")}},
+		},
+		Models: []string{"gpt-6.2-sol", "claude-sonnet-5-5"},
+		Provider: &ProviderRoutingPrefs{
+			Order:          []string{"openai", "claude"},
+			Only:           []string{"openai"},
+			Ignore:         []string{"novita"},
+			AllowFallbacks: &allowFallbacks,
+			Sort:           "price",
+			ZDR:            true,
+			DataCollection: "deny",
+			MaxPrice:       &ProviderMaxPrice{Prompt: 2.5, Completion: 12.0},
+		},
+		Transforms: []string{"middle-out"},
+	}
+
+	stripped := orig.StripGatewayExtensions()
+	assert.NotSame(t, orig, stripped)
+	assert.Nil(t, stripped.Models)
+	assert.Nil(t, stripped.Provider)
+	assert.Nil(t, stripped.Transforms)
+	assert.Equal(t, orig.Model, stripped.Model)
+
+	// Original request must not be mutated.
+	assert.Len(t, orig.Models, 2)
+	assert.NotNil(t, orig.Provider)
+	assert.Equal(t, []string{"middle-out"}, orig.Transforms)
+
+	// Wire JSON of stripped request must omit all gateway-only fields.
+	raw, err := json.Marshal(stripped)
+	assert.NoError(t, err)
+	assert.NotContains(t, string(raw), `"models"`)
+	assert.NotContains(t, string(raw), `"provider"`)
+	assert.NotContains(t, string(raw), `"transforms"`)
+}
+
+func stringPtrForTest(s string) *string { return &s }

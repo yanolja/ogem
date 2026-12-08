@@ -2,13 +2,16 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/yanolja/ogem"
 	"github.com/yanolja/ogem/auth"
+	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/routing"
@@ -58,13 +61,20 @@ func (s *ModelProxy) snapshotEndpoints() []provider.AiEndpoint {
 // resolveModelChain expands comma-separated client model lists with configured server-side
 // fallback chains while deduplicating and preventing cycles.
 func (s *ModelProxy) resolveModelChain(rawModel string) []string {
+	return s.resolveModelChainWithExtra(rawModel, nil)
+}
+
+// resolveModelChainWithExtra expands rawModel, caller-supplied extra fallback models
+// (e.g. OpenRouter `models: [...]` or `ogem/auto` fallbacks), and server-configured
+// fallback chains in priority order without duplicates.
+func (s *ModelProxy) resolveModelChainWithExtra(rawModel string, extraModels []string) []string {
 	parts := strings.Split(rawModel, ",")
-	seen := make(map[string]struct{}, len(parts)*2)
-	chain := make([]string, 0, len(parts)*2)
+	seen := make(map[string]struct{}, (len(parts)+len(extraModels))*2)
+	chain := make([]string, 0, (len(parts)+len(extraModels))*2)
 
 	addUnique := func(m string) {
 		m = strings.TrimSpace(m)
-		if m == "" {
+		if m == "" || routing.IsAutoModel(m) {
 			return
 		}
 		if _, exists := seen[m]; exists {
@@ -76,6 +86,9 @@ func (s *ModelProxy) resolveModelChain(rawModel string) []string {
 
 	for _, part := range parts {
 		addUnique(part)
+	}
+	for _, extra := range extraModels {
+		addUnique(extra)
 	}
 
 	s.mutex.RLock()
@@ -103,6 +116,174 @@ func (s *ModelProxy) resolveModelChain(rawModel string) []string {
 	s.mutex.RUnlock()
 
 	return chain
+}
+
+type zdrProvider interface {
+	ZeroDataRetention() bool
+}
+
+func isEndpointZDR(ep provider.AiEndpoint) bool {
+	if ep == nil {
+		return false
+	}
+	if z, ok := ep.(zdrProvider); ok {
+		return z.ZeroDataRetention()
+	}
+	if alias, ok := ep.(*regionAliasEndpoint); ok && alias != nil {
+		return isEndpointZDR(alias.AiEndpoint)
+	}
+	return false
+}
+
+func parseProviderPreferences(raw *openai.ProviderRoutingPrefs) (*routing.ProviderPreferences, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	sortOrder, err := routing.ParseSortOrder(raw.Sort)
+	if err != nil {
+		return nil, BadRequestError{err}
+	}
+	dataPolicy, err := routing.ParseDataPolicy(raw.DataCollection)
+	if err != nil {
+		return nil, BadRequestError{err}
+	}
+	var maxPrice *routing.PriceLimit
+	if raw.MaxPrice != nil {
+		if math.IsNaN(raw.MaxPrice.Prompt) || math.IsInf(raw.MaxPrice.Prompt, 0) || raw.MaxPrice.Prompt < 0 ||
+			math.IsNaN(raw.MaxPrice.Completion) || math.IsInf(raw.MaxPrice.Completion, 0) || raw.MaxPrice.Completion < 0 {
+			return nil, BadRequestError{fmt.Errorf("invalid max_price: values must be non-negative finite numbers")}
+		}
+		maxPrice = &routing.PriceLimit{
+			Prompt:     raw.MaxPrice.Prompt,
+			Completion: raw.MaxPrice.Completion,
+		}
+	}
+
+	var allowFallbacks *bool
+	if raw.AllowFallbacks != nil {
+		v := *raw.AllowFallbacks
+		allowFallbacks = &v
+	}
+
+	prefs := &routing.ProviderPreferences{
+		Order:          append([]string(nil), raw.Order...),
+		Only:           append([]string(nil), raw.Only...),
+		Ignore:         append([]string(nil), raw.Ignore...),
+		AllowFallbacks: allowFallbacks,
+		Sort:           sortOrder,
+		ZDR:            raw.ZDR,
+		DataCollection: dataPolicy,
+		MaxPrice:       maxPrice,
+	}
+	return prefs, nil
+}
+
+func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs routing.ProviderPreferences) ([]*endpointStatus, error) {
+	candidates := make([]routing.EndpointCandidate, len(endpoints))
+	for i, ep := range endpoints {
+		modelName := ""
+		if ep.modelStatus != nil {
+			modelName = ep.modelStatus.Name
+		}
+		inputPrice, outputPrice := 0.0, 0.0
+		if pricing, err := cost.GetModelPricingForProvider(ep.endpoint.Provider(), modelName); err == nil {
+			inputPrice = pricing.InputTokenPrice
+			outputPrice = pricing.OutputTokenPrice
+		}
+		latency := ep.latency
+		throughputTPS := 0.0
+		if s.router != nil {
+			if metrics := s.router.GetEndpointMetrics(&routing.EndpointStatus{
+				Endpoint:    ep.endpoint,
+				Latency:     ep.latency,
+				ModelStatus: ep.modelStatus,
+			}); metrics != nil {
+				if latency <= 0 {
+					if metrics.RecentLatency > 0 {
+						latency = metrics.RecentLatency
+					} else {
+						latency = metrics.AverageLatency
+					}
+				}
+				if metrics.ThroughputRPM > 0 {
+					throughputTPS = metrics.ThroughputRPM / 60.0
+				}
+			}
+		}
+
+		candidates[i] = routing.EndpointCandidate{
+			Index:             i,
+			Provider:          ep.endpoint.Provider(),
+			Region:            ep.endpoint.Region(),
+			ZeroDataRetention: isEndpointZDR(ep.endpoint),
+			InputPricePer1M:   inputPrice,
+			OutputPricePer1M:  outputPrice,
+			Latency:           latency,
+			ThroughputTPS:     throughputTPS,
+		}
+	}
+
+	ranked, err := routing.FilterAndRankCandidates(candidates, prefs)
+	if err != nil {
+		if errors.Is(err, routing.ErrNoMatchingProvider) {
+			return nil, UnavailableError{err}
+		}
+		return nil, BadRequestError{err}
+	}
+
+	out := make([]*endpointStatus, 0, len(ranked))
+	for _, c := range ranked {
+		if c.Index >= 0 && c.Index < len(endpoints) {
+			out = append(out, endpoints[c.Index])
+		}
+	}
+	return out, nil
+}
+
+// isCircuitBreakerFailure reports whether an upstream error indicates endpoint
+// health degradation (5xx, timeout, connection failure) rather than caller-side
+// cancellation, rate-limiting (429), or client 4xx validation errors.
+func isCircuitBreakerFailure(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if isRateLimitError(err) {
+		return false
+	}
+	var badReq BadRequestError
+	var forbidden ForbiddenError
+	var notFound NotFoundError
+	var guardrailErr GuardrailBlockedError
+	if errors.As(err, &badReq) || errors.As(err, &forbidden) || errors.As(err, &notFound) || errors.As(err, &guardrailErr) {
+		return false
+	}
+
+	msg := strings.ToLower(err.Error())
+	for _, code := range []string{"400", "401", "403", "404", "405", "409", "413", "415", "422"} {
+		if strings.Contains(msg, "status code: "+code) || strings.Contains(msg, "status "+code) || strings.Contains(msg, "http "+code) {
+			return false
+		}
+	}
+	return true
+}
+
+func operationNameFromEndpointPath(endpointPath string) string {
+	switch {
+	case strings.HasPrefix(endpointPath, "/v1/embeddings"):
+		return "embeddings"
+	case strings.HasPrefix(endpointPath, "/v1/images"):
+		return "images"
+	case strings.HasPrefix(endpointPath, "/v1/audio"):
+		return "audio"
+	case strings.HasPrefix(endpointPath, "/v1/rerank"):
+		return "rerank"
+	case strings.HasPrefix(endpointPath, "/v1/moderations"):
+		return "moderations"
+	case strings.HasPrefix(endpointPath, "/v1/completions"):
+		return "text_completion"
+	default:
+		return "chat"
+	}
 }
 
 func (s *ModelProxy) sortedEndpoints(desiredProvider string, desiredRegion string, model string) ([]*endpointStatus, error) {

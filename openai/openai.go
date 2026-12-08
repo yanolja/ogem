@@ -146,6 +146,25 @@ type ChatCompletionRequest struct {
 	Thinking *ThinkingConfig `json:"thinking,omitempty"`
 
 	WebSearchOptions *WebSearchOptions `json:"web_search_options,omitempty"`
+
+	// OpenRouter-compatible gateway extensions (stripped before upstream dispatch).
+	Models     []string              `json:"models,omitempty"`
+	Provider   *ProviderRoutingPrefs `json:"provider,omitempty"`
+	Transforms []string              `json:"transforms,omitempty"`
+}
+
+// StripGatewayExtensions returns a shallow copy of the request with gateway-only
+// routing and transform fields cleared so upstream providers that reject unknown
+// JSON keys never receive them.
+func (r *ChatCompletionRequest) StripGatewayExtensions() *ChatCompletionRequest {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.Models = nil
+	cp.Provider = nil
+	cp.Transforms = nil
+	return &cp
 }
 
 // CacheControl configures prompt caching hints on requests or content parts.
