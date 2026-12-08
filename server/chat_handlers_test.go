@@ -97,7 +97,7 @@ func TestGenerateCacheKey_TenantIsolation(t *testing.T) {
 	prompt := "Tell me a secret"
 	zero := float32(0)
 	req := &openai.ChatCompletionRequest{
-		Model:       "gpt-4o",
+		Model:       "gpt-6.2-sol",
 		Temperature: &zero,
 		Messages: []openai.Message{
 			{
@@ -160,7 +160,7 @@ func TestChatResponseCache_CrossTenantIsolation(t *testing.T) {
 				Regions: map[string]*ogem.RegionStatus{
 					"openai": {
 						Models: []*ogem.SupportedModel{
-							{Name: "gpt-4o", MaxRequestsPerMinute: 6000},
+							{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000},
 						},
 					},
 				},
@@ -176,7 +176,7 @@ func TestChatResponseCache_CrossTenantIsolation(t *testing.T) {
 		prompt := "deterministic prompt"
 		zero := float32(0)
 		return &openai.ChatCompletionRequest{
-			Model:       "gpt-4o",
+			Model:       "gpt-6.2-sol",
 			Temperature: &zero,
 			Messages: []openai.Message{
 				{

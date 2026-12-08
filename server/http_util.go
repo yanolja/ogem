@@ -2,25 +2,85 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"mime/multipart"
 	"net/http"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/files"
+	"github.com/yanolja/ogem/protocol"
 )
 
 // Closed request body-size tiers enforced across all HTTP handlers.
 const (
 	// maxControlBodyBytes caps control-plane JSON payloads (/v1/keys).
 	maxControlBodyBytes int64 = 64 << 10 // 64 KiB
-	// maxEstimateBodyBytes caps unauthenticated /v1/cost/estimate and /v1/fine_tuning/jobs JSON payloads.
+	// maxEstimateBodyBytes caps /v1/cost/estimate, /v1/fine_tuning/jobs, and /v1/batches JSON payloads.
 	maxEstimateBodyBytes int64 = 1 << 20 // 1 MiB
 	// maxInferenceBodyBytes caps inference JSON payloads and multipart uploads.
 	maxInferenceBodyBytes int64 = 32 << 20 // 32 MiB
 )
+
+// cacheStatus is the closed 3-state cache disposition reported in X-Ogem-Cache.
+type cacheStatus string
+
+const (
+	cacheStatusHit    cacheStatus = "HIT"
+	cacheStatusMiss   cacheStatus = "MISS"
+	cacheStatusBypass cacheStatus = "BYPASS"
+)
+
+// executionMeta holds immutable attribution and telemetry metadata for a completed inference call.
+type executionMeta struct {
+	Provider        string
+	Region          string
+	Model           string
+	TotalLatency    time.Duration
+	UpstreamLatency time.Duration
+	CostUSD         float64
+	Cache           cacheStatus
+	Hedged          bool
+	InputTokens     int64
+	OutputTokens    int64
+	TotalTokens     int64
+}
+
+// writeAttributionHeaders writes real-time proxy attribution headers before the first response byte.
+func writeAttributionHeaders(w http.ResponseWriter, meta executionMeta) {
+	if w == nil {
+		return
+	}
+	h := w.Header()
+	if meta.Provider != "" {
+		h.Set("X-Ogem-Provider", meta.Provider)
+	}
+	if meta.Region != "" {
+		h.Set("X-Ogem-Region", meta.Region)
+	}
+	if meta.Model != "" {
+		h.Set("X-Ogem-Model", meta.Model)
+	}
+	h.Set("X-Ogem-Latency-Ms", strconv.FormatInt(max(meta.TotalLatency.Milliseconds(), 0), 10))
+	overheadUs := (meta.TotalLatency - meta.UpstreamLatency).Microseconds()
+	if overheadUs < 0 {
+		overheadUs = 0
+	}
+	h.Set("X-Ogem-Overhead-Us", strconv.FormatInt(overheadUs, 10))
+	h.Set("X-Ogem-Cost-USD", fmt.Sprintf("%.6f", max(meta.CostUSD, 0)))
+
+	cacheDisp := meta.Cache
+	if cacheDisp == "" {
+		cacheDisp = cacheStatusBypass
+	}
+	h.Set("X-Ogem-Cache", string(cacheDisp))
+	h.Set("X-Ogem-Hedged", strconv.FormatBool(meta.Hedged))
+}
 
 // readBoundedBody wraps r.Body with http.MaxBytesReader enforcing limit and reads the full payload.
 func readBoundedBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
@@ -31,15 +91,32 @@ func readBoundedBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byt
 	return io.ReadAll(r.Body)
 }
 
-// writeBodyReadError writes 413 Request Entity Too Large when the request body exceeded the limit,
-// and 400 Bad Request for all other body/form read errors.
-func writeBodyReadError(w http.ResponseWriter, err error) {
+// isBodyTooLarge reports whether err indicates an exceeded request body limit.
+func isBodyTooLarge(err error) bool {
+	if err == nil {
+		return false
+	}
 	var maxBytesErr *http.MaxBytesError
-	if errors.As(err, &maxBytesErr) || errors.Is(err, multipart.ErrMessageTooLarge) {
-		http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+	return errors.As(err, &maxBytesErr) || errors.Is(err, multipart.ErrMessageTooLarge)
+}
+
+// writeBodyReadError writes 413 Request Entity Too Large when the request body exceeded the limit,
+// and 400 Bad Request for all other body/form read errors using the OpenAI JSON error envelope.
+func writeBodyReadError(w http.ResponseWriter, err error) {
+	if isBodyTooLarge(err) {
+		protocol.WriteOpenAIError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	http.Error(w, "Invalid request body", http.StatusBadRequest)
+	protocol.WriteOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
+}
+
+// writeAnthropicBodyReadError writes an Anthropic-native JSON error for body read failures.
+func writeAnthropicBodyReadError(w http.ResponseWriter, err error) {
+	if isBodyTooLarge(err) {
+		protocol.WriteAnthropicError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body too large")
+		return
+	}
+	protocol.WriteAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "Invalid request body")
 }
 
 // writeJSON sets the JSON Content-Type header and encodes v to w.
@@ -48,20 +125,39 @@ func writeJSON(w http.ResponseWriter, v any) error {
 	return json.NewEncoder(w).Encode(v)
 }
 
-func handleError(w http.ResponseWriter, err error) {
+type classifiedError struct {
+	status        int
+	openAIType    string
+	openAICode    string
+	anthropicType string
+	message       string
+}
+
+// classifyError maps domain/execution errors into an HTTP status code, OpenAI error type/code,
+// Anthropic error type, and a sanitized user-facing error message.
+func classifyError(err error) classifiedError {
+	if err == nil {
+		return classifiedError{
+			status:        http.StatusInternalServerError,
+			openAIType:    "server_error",
+			openAICode:    "internal_error",
+			anthropicType: "api_error",
+			message:       "Internal server error",
+		}
+	}
+
 	switch {
 	case errors.Is(err, files.ErrInvalidPurpose):
-		http.Error(w, "Invalid request", http.StatusBadRequest)
-		return
+		return classifiedError{http.StatusBadRequest, "invalid_request_error", "invalid_purpose", "invalid_request_error", "Invalid request"}
 	case errors.Is(err, files.ErrAccessDenied):
-		http.Error(w, "Forbidden", http.StatusForbidden)
-		return
+		return classifiedError{http.StatusForbidden, "permission_error", "access_denied", "permission_error", "Forbidden"}
 	case errors.Is(err, files.ErrNotFound):
-		http.Error(w, "Not found", http.StatusNotFound)
-		return
+		return classifiedError{http.StatusNotFound, "not_found_error", "not_found", "not_found_error", "Not found"}
 	}
 
 	var badReqErr BadRequestError
+	var forbiddenErr ForbiddenError
+	var notFoundErr NotFoundError
 	var unavailableErr UnavailableError
 	var rateLimitErr RateLimitError
 	var timeoutErr RequestTimeoutError
@@ -69,18 +165,47 @@ func handleError(w http.ResponseWriter, err error) {
 
 	switch {
 	case errors.As(err, &badReqErr):
-		http.Error(w, "Invalid request", http.StatusBadRequest)
-	case errors.As(err, &unavailableErr):
-		http.Error(w, "No available endpoints", http.StatusServiceUnavailable)
+		msg := sanitizePublicErrorMessage(badReqErr.Error(), "Invalid request")
+		return classifiedError{http.StatusBadRequest, "invalid_request_error", "invalid_request", "invalid_request_error", msg}
+	case errors.As(err, &forbiddenErr):
+		msg := sanitizePublicErrorMessage(forbiddenErr.Error(), "Forbidden")
+		return classifiedError{http.StatusForbidden, "permission_error", "insufficient_permissions", "permission_error", msg}
+	case errors.As(err, &notFoundErr):
+		msg := sanitizePublicErrorMessage(notFoundErr.Error(), "Not found")
+		return classifiedError{http.StatusNotFound, "not_found_error", "not_found", "not_found_error", msg}
 	case errors.As(err, &rateLimitErr):
-		http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
+		msg := sanitizePublicErrorMessage(rateLimitErr.Error(), "Rate limit exceeded")
+		return classifiedError{http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "rate_limit_error", msg}
+	case errors.As(err, &unavailableErr):
+		return classifiedError{http.StatusServiceUnavailable, "server_error", "service_unavailable", "overloaded_error", "No available endpoints"}
 	case errors.As(err, &timeoutErr):
-		http.Error(w, "Request timed out", http.StatusRequestTimeout)
+		return classifiedError{http.StatusRequestTimeout, "timeout_error", "request_timeout", "api_error", "Request timed out"}
 	case errors.As(err, &internalErr):
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return classifiedError{http.StatusInternalServerError, "server_error", "internal_error", "api_error", "Internal server error"}
 	default:
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return classifiedError{http.StatusInternalServerError, "server_error", "internal_error", "api_error", "Internal server error"}
 	}
+}
+
+func sanitizePublicErrorMessage(msg, fallback string) string {
+	cleaned := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(msg, "\r", " "), "\n", " "))
+	if cleaned == "" {
+		return fallback
+	}
+	if len(cleaned) > 256 {
+		return cleaned[:256]
+	}
+	return cleaned
+}
+
+func handleError(w http.ResponseWriter, err error) {
+	ce := classifyError(err)
+	protocol.WriteOpenAIError(w, ce.status, ce.openAIType, ce.openAICode, ce.message)
+}
+
+func handleAnthropicError(w http.ResponseWriter, err error) {
+	ce := classifyError(err)
+	protocol.WriteAnthropicError(w, ce.status, ce.anthropicType, ce.message)
 }
 
 // clampInt32 saturates n into the signed 32-bit integer range without overflow.

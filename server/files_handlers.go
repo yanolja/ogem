@@ -2,9 +2,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -13,33 +16,163 @@ import (
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/files"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/provider"
 )
 
-// jobOwnerStore tracks tenant ownership of fine-tuning jobs using the closed files.Scope capability.
+type persistedOwnerRecord struct {
+	Admin   bool   `json:"admin,omitempty"`
+	OwnerID string `json:"owner_id,omitempty"`
+}
+
+// jobOwnerStore tracks tenant ownership of fine-tuning jobs and batches using the closed
+// files.Scope capability, with optional atomic JSON persistence so tenant isolation survives restarts.
 type jobOwnerStore struct {
-	mu     sync.RWMutex
-	owners map[string]files.Scope
+	mu        sync.RWMutex
+	persistMu sync.Mutex
+	owners    map[string]files.Scope
+	records   map[string]persistedOwnerRecord
+	dir       string
+	fileName  string
+	fullPath  string
 }
 
-func newJobOwnerStore() *jobOwnerStore {
-	return &jobOwnerStore{
-		owners: make(map[string]files.Scope),
+func newJobOwnerStore(persistPath string) *jobOwnerStore {
+	store := &jobOwnerStore{
+		owners:  make(map[string]files.Scope),
+		records: make(map[string]persistedOwnerRecord),
 	}
+	cleaned := strings.TrimSpace(persistPath)
+	if cleaned != "" {
+		cleanPath := filepath.Clean(cleaned)
+		dir := filepath.Dir(cleanPath)
+		name := filepath.Base(cleanPath)
+		if name != "" && name != "." && name != string(filepath.Separator) {
+			store.dir = dir
+			store.fileName = name
+			store.fullPath = cleanPath
+			store.loadFromDisk()
+		}
+	}
+	return store
 }
 
-// Record binds jobID to the caller's scope. Ignored for empty IDs or denied scopes.
-func (s *jobOwnerStore) Record(jobID string, scope files.Scope) {
-	if jobID == "" || scope == (files.Scope{}) {
+func (s *jobOwnerStore) loadFromDisk() {
+	if s.dir == "" || s.fileName == "" {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.owners[jobID] = scope
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		return
+	}
+	defer func() { _ = root.Close() }()
+
+	data, err := root.ReadFile(s.fileName)
+	if err != nil {
+		return
+	}
+
+	var loaded map[string]persistedOwnerRecord
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return
+	}
+
+	for id, rec := range loaded {
+		if id == "" {
+			continue
+		}
+		if rec.Admin {
+			s.owners[id] = files.AdminScope()
+			s.records[id] = rec
+		} else if rec.OwnerID != "" {
+			s.owners[id] = files.OwnerScope(rec.OwnerID)
+			s.records[id] = rec
+		}
+	}
 }
 
-// CanAccess reports whether scope is authorized to access jobID (strict 2-state output).
-func (s *jobOwnerStore) CanAccess(jobID string, scope files.Scope) bool {
+func (s *jobOwnerStore) saveToDisk(snapshot map[string]persistedOwnerRecord) {
+	if s.fullPath == "" || s.dir == "" {
+		return
+	}
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return
+	}
+	data, err := json.MarshalIndent(snapshot, "", "  ")
+	if err != nil {
+		return
+	}
+
+	tmpFile, err := os.CreateTemp(s.dir, ".ogem-owners-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, s.fullPath); err != nil {
+		return
+	}
+	cleanupTmp = false
+}
+
+// Record binds resourceID to scope in memory (and persists AdminScope when backed by disk).
+func (s *jobOwnerStore) Record(resourceID string, scope files.Scope) {
+	s.RecordWithOwner(resourceID, scope, "")
+}
+
+// RecordWithOwner binds resourceID to scope and atomically persists ownership when configured.
+func (s *jobOwnerStore) RecordWithOwner(resourceID string, scope files.Scope, ownerKeyID string) {
+	if resourceID == "" || scope == (files.Scope{}) {
+		return
+	}
+
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	s.mu.Lock()
+	s.owners[resourceID] = scope
+	if scope == files.AdminScope() {
+		s.records[resourceID] = persistedOwnerRecord{Admin: true}
+	} else if ownerKeyID != "" {
+		s.records[resourceID] = persistedOwnerRecord{OwnerID: ownerKeyID}
+	}
+	var snapshot map[string]persistedOwnerRecord
+	if s.fullPath != "" {
+		snapshot = make(map[string]persistedOwnerRecord, len(s.records))
+		for k, v := range s.records {
+			snapshot[k] = v
+		}
+	}
+	s.mu.Unlock()
+
+	if snapshot != nil {
+		s.saveToDisk(snapshot)
+	}
+}
+
+// CanAccess reports whether scope is authorized to access resourceID (strict 2-state output).
+func (s *jobOwnerStore) CanAccess(resourceID string, scope files.Scope) bool {
 	if scope == (files.Scope{}) {
 		return false
 	}
@@ -48,7 +181,7 @@ func (s *jobOwnerStore) CanAccess(jobID string, scope files.Scope) bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	owner, ok := s.owners[jobID]
+	owner, ok := s.owners[resourceID]
 	return ok && owner == scope
 }
 
@@ -71,31 +204,83 @@ func (s *jobOwnerStore) FilterJobs(jobs []openai.FineTuningJob, scope files.Scop
 	return filtered
 }
 
+// FilterBatches returns only the batch jobs accessible under scope.
+func (s *jobOwnerStore) FilterBatches(batches []openai.BatchObject, scope files.Scope) []openai.BatchObject {
+	if scope == (files.Scope{}) {
+		return []openai.BatchObject{}
+	}
+	if scope == files.AdminScope() {
+		return batches
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	filtered := make([]openai.BatchObject, 0)
+	for _, b := range batches {
+		if owner, ok := s.owners[b.ID]; ok && owner == scope {
+			filtered = append(filtered, b)
+		}
+	}
+	return filtered
+}
+
+func (s *ModelProxy) ownerStorePath(filename string) string {
+	s.mutex.RLock()
+	cfg := s.config
+	s.mutex.RUnlock()
+	if cfg == nil {
+		return ""
+	}
+	if dir := strings.TrimSpace(cfg.FileStorageDir); dir != "" {
+		return filepath.Join(filepath.Clean(dir), filename)
+	}
+	if keyPath := strings.TrimSpace(cfg.KeyStorePath); keyPath != "" {
+		return filepath.Join(filepath.Dir(filepath.Clean(keyPath)), filename)
+	}
+	return ""
+}
+
 func (s *ModelProxy) getJobOwners() *jobOwnerStore {
 	s.jobOwnersOnce.Do(func() {
 		if s.jobOwners == nil {
-			s.jobOwners = newJobOwnerStore()
+			s.jobOwners = newJobOwnerStore(s.ownerStorePath("fine_tuning_owners.json"))
 		}
 	})
 	return s.jobOwners
 }
 
+func (s *ModelProxy) getBatchOwners() *jobOwnerStore {
+	s.batchOwnersOnce.Do(func() {
+		if s.batchOwners == nil {
+			s.batchOwners = newJobOwnerStore(s.ownerStorePath("batch_owners.json"))
+		}
+	})
+	return s.batchOwners
+}
+
 // File management methods translate verified auth.Identity into a closed files.Scope.
 
-func (s *ModelProxy) fileScope(ctx context.Context) files.Scope {
+func (s *ModelProxy) fileScopeAndOwner(ctx context.Context) (files.Scope, string) {
 	id := auth.IdentityFromContext(ctx)
 	switch id.Role() {
 	case auth.RoleMaster:
-		return files.AdminScope()
+		return files.AdminScope(), ""
 	case auth.RoleVirtualKey:
-		return files.OwnerScope(id.KeyID())
+		return files.OwnerScope(id.KeyID()), id.KeyID()
 	default:
+		s.mutex.RLock()
+		cfg := s.config
+		s.mutex.RUnlock()
 		// Fail closed whenever authentication is enabled.
-		if s.config != nil && (s.config.EnableVirtualKeys || s.config.OgemApiKey != "") {
-			return files.Scope{}
+		if cfg != nil && (cfg.EnableVirtualKeys || cfg.OgemApiKey != "") {
+			return files.Scope{}, ""
 		}
-		return files.AdminScope()
+		return files.AdminScope(), ""
 	}
+}
+
+func (s *ModelProxy) fileScope(ctx context.Context) files.Scope {
+	scope, _ := s.fileScopeAndOwner(ctx)
+	return scope
 }
 
 func (s *ModelProxy) uploadFile(ctx context.Context, filename string, content io.Reader, purpose string) (*openai.File, error) {
@@ -121,7 +306,7 @@ func (s *ModelProxy) getFileContent(ctx context.Context, fileID string) ([]byte,
 // HandleFilesUpload handles file upload requests
 func (s *ModelProxy) HandleFilesUpload(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Body == nil {
-		http.Error(httpResponse, "Invalid request body", http.StatusBadRequest)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
 		return
 	}
 	httpRequest.Body = http.MaxBytesReader(httpResponse, httpRequest.Body, maxInferenceBodyBytes)
@@ -142,7 +327,7 @@ func (s *ModelProxy) HandleFilesUpload(httpResponse http.ResponseWriter, httpReq
 	file, header, err := httpRequest.FormFile("file")
 	if err != nil {
 		s.logger.Warnw("Failed to get file from form", "error", err)
-		http.Error(httpResponse, "File is required", http.StatusBadRequest)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_file", "File is required")
 		return
 	}
 	defer func() { _ = file.Close() }()
@@ -162,8 +347,7 @@ func (s *ModelProxy) HandleFilesUpload(httpResponse http.ResponseWriter, httpReq
 	}
 
 	if err := writeJSON(httpResponse, fileMetadata); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode file upload response", "error", err)
 	}
 }
 
@@ -177,17 +361,15 @@ func (s *ModelProxy) HandleFilesList(httpResponse http.ResponseWriter, httpReque
 	}
 
 	if err := writeJSON(httpResponse, fileList); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode file list response", "error", err)
 	}
 }
 
 // HandleFilesRetrieve handles file metadata retrieval
 func (s *ModelProxy) HandleFilesRetrieve(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	// Extract file ID from URL path
 	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 4 {
-		http.Error(httpResponse, "File ID required", http.StatusBadRequest)
+	if len(pathParts) < 4 || pathParts[3] == "" {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_file_id", "File ID required")
 		return
 	}
 	fileID := pathParts[3]
@@ -200,17 +382,15 @@ func (s *ModelProxy) HandleFilesRetrieve(httpResponse http.ResponseWriter, httpR
 	}
 
 	if err := writeJSON(httpResponse, file); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode file retrieve response", "error", err)
 	}
 }
 
 // HandleFilesDelete handles file deletion
 func (s *ModelProxy) HandleFilesDelete(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	// Extract file ID from URL path
 	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 4 {
-		http.Error(httpResponse, "File ID required", http.StatusBadRequest)
+	if len(pathParts) < 4 || pathParts[3] == "" {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_file_id", "File ID required")
 		return
 	}
 	fileID := pathParts[3]
@@ -223,17 +403,15 @@ func (s *ModelProxy) HandleFilesDelete(httpResponse http.ResponseWriter, httpReq
 	}
 
 	if err := writeJSON(httpResponse, deleteResp); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode file delete response", "error", err)
 	}
 }
 
 // HandleFilesContent handles file content retrieval
 func (s *ModelProxy) HandleFilesContent(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	// Extract file ID from URL path
 	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 5 {
-		http.Error(httpResponse, "File ID required", http.StatusBadRequest)
+	if len(pathParts) < 5 || pathParts[3] == "" {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_file_id", "File ID required")
 		return
 	}
 	fileID := pathParts[3]
@@ -262,12 +440,12 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 
 	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxEstimateBodyBytes)
 	if err != nil {
-		s.logger.Warnw("Failed to read request body", "error", err)
+		s.logger.Warnw("Failed to read fine-tuning job request body", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
 	}
 
-	scope := s.fileScope(httpRequest.Context())
+	scope, ownerID := s.fileScopeAndOwner(httpRequest.Context())
 	if scope == (files.Scope{}) {
 		handleError(httpResponse, files.ErrAccessDenied)
 		return
@@ -275,15 +453,15 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 
 	var request openai.FineTuningJobRequest
 	if err := json.Unmarshal(bodyBytes, &request); err != nil {
-		s.logger.Warnw("Failed to decode request", "error", err)
-		http.Error(httpResponse, "Invalid request format", http.StatusBadRequest)
+		s.logger.Warnw("Failed to decode fine-tuning job request", "error", err)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request format")
 		return
 	}
 
 	// Validate training file exists within caller's scope
 	if _, err := s.retrieveFile(httpRequest.Context(), request.TrainingFile); err != nil {
 		s.logger.Warnw("Training file not found", "file_id", request.TrainingFile, "error", err)
-		http.Error(httpResponse, "Training file not found", http.StatusBadRequest)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "file_not_found", "Training file not found")
 		return
 	}
 
@@ -291,12 +469,11 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 	if request.ValidationFile != nil && *request.ValidationFile != "" {
 		if _, err := s.retrieveFile(httpRequest.Context(), *request.ValidationFile); err != nil {
 			s.logger.Warnw("Validation file not found", "file_id", *request.ValidationFile, "error", err)
-			http.Error(httpResponse, "Validation file not found", http.StatusBadRequest)
+			protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "file_not_found", "Validation file not found")
 			return
 		}
 	}
 
-	// Select endpoint
 	endpoint, err := s.selectFineTuningEndpoint(httpRequest.Context(), request.Model)
 	if err != nil {
 		s.logger.Warnw("Failed to select endpoint for fine-tuning", "model", request.Model, "error", err)
@@ -304,7 +481,6 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 		return
 	}
 
-	// Create fine-tuning job
 	job, err := endpoint.CreateFineTuningJob(httpRequest.Context(), &request)
 	if err != nil {
 		s.logger.Warnw("Failed to create fine-tuning job", "error", err)
@@ -313,12 +489,11 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 	}
 
 	if job != nil {
-		s.getJobOwners().Record(job.ID, scope)
+		s.getJobOwners().RecordWithOwner(job.ID, scope, ownerID)
 	}
 
 	if err := writeJSON(httpResponse, job); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode fine-tuning job response", "error", err)
 	}
 }
 
@@ -330,10 +505,9 @@ func (s *ModelProxy) HandleFineTuningJobGet(httpResponse http.ResponseWriter, ht
 		return
 	}
 
-	// Extract job ID from URL path
 	pathParts := strings.Split(httpRequest.URL.Path, "/")
 	if len(pathParts) < 5 || pathParts[4] == "" {
-		http.Error(httpResponse, "Job ID required", http.StatusBadRequest)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_job_id", "Job ID required")
 		return
 	}
 	jobID := pathParts[4]
@@ -343,7 +517,6 @@ func (s *ModelProxy) HandleFineTuningJobGet(httpResponse http.ResponseWriter, ht
 		return
 	}
 
-	// Try all endpoints until we find the job
 	job, err := s.getFineTuningJob(httpRequest.Context(), jobID)
 	if err != nil {
 		s.logger.Warnw("Failed to get fine-tuning job", "job_id", jobID, "error", err)
@@ -352,8 +525,7 @@ func (s *ModelProxy) HandleFineTuningJobGet(httpResponse http.ResponseWriter, ht
 	}
 
 	if err := writeJSON(httpResponse, job); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode fine-tuning job response", "error", err)
 	}
 }
 
@@ -365,7 +537,6 @@ func (s *ModelProxy) HandleFineTuningJobList(httpResponse http.ResponseWriter, h
 		return
 	}
 
-	// Parse query parameters
 	query := httpRequest.URL.Query()
 	var after *string
 	var limit *int32
@@ -381,7 +552,6 @@ func (s *ModelProxy) HandleFineTuningJobList(httpResponse http.ResponseWriter, h
 		}
 	}
 
-	// List jobs from first available endpoint
 	jobList, err := s.listFineTuningJobs(httpRequest.Context(), after, limit)
 	if err != nil {
 		s.logger.Warnw("Failed to list fine-tuning jobs", "error", err)
@@ -393,8 +563,7 @@ func (s *ModelProxy) HandleFineTuningJobList(httpResponse http.ResponseWriter, h
 	filteredList.Data = s.getJobOwners().FilterJobs(jobList.Data, scope)
 
 	if err := writeJSON(httpResponse, &filteredList); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode fine-tuning job list response", "error", err)
 	}
 }
 
@@ -406,10 +575,9 @@ func (s *ModelProxy) HandleFineTuningJobCancel(httpResponse http.ResponseWriter,
 		return
 	}
 
-	// Extract job ID from URL path
 	pathParts := strings.Split(httpRequest.URL.Path, "/")
 	if len(pathParts) < 6 || pathParts[4] == "" {
-		http.Error(httpResponse, "Job ID required", http.StatusBadRequest)
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_job_id", "Job ID required")
 		return
 	}
 	jobID := pathParts[4]
@@ -419,7 +587,6 @@ func (s *ModelProxy) HandleFineTuningJobCancel(httpResponse http.ResponseWriter,
 		return
 	}
 
-	// Cancel the job
 	job, err := s.cancelFineTuningJob(httpRequest.Context(), jobID)
 	if err != nil {
 		s.logger.Warnw("Failed to cancel fine-tuning job", "job_id", jobID, "error", err)
@@ -428,67 +595,56 @@ func (s *ModelProxy) HandleFineTuningJobCancel(httpResponse http.ResponseWriter,
 	}
 
 	if err := writeJSON(httpResponse, job); err != nil {
-		s.logger.Errorw("Failed to encode response", "error", err)
-		http.Error(httpResponse, "Internal server error", http.StatusInternalServerError)
+		s.logger.Errorw("Failed to encode fine-tuning job cancel response", "error", err)
 	}
 }
 
-// Helper methods for fine-tuning operations
+// Helper methods for fine-tuning operations — always snapshot endpoints BEFORE making remote HTTP calls.
 
-func (s *ModelProxy) selectFineTuningEndpoint(ctx context.Context, model string) (provider.AiEndpoint, error) {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	// Find endpoint that supports the model
-	for _, endpoint := range s.endpoints {
-		if endpoint.Provider() == "openai" {
+func (s *ModelProxy) selectFineTuningEndpoint(_ context.Context, model string) (provider.AiEndpoint, error) {
+	endpoints := s.snapshotEndpoints()
+	for _, endpoint := range endpoints {
+		if endpoint.Provider() == "openai" || endpoint.Provider() == "azure" {
 			return endpoint, nil
 		}
 	}
-
-	return nil, fmt.Errorf("no endpoint supports fine-tuning for model: %s", model)
+	return nil, UnavailableError{fmt.Errorf("no endpoint supports fine-tuning for model: %s", model)}
 }
 
 func (s *ModelProxy) getFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, error) {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	// Try each endpoint until we find the job
-	for _, endpoint := range s.endpoints {
+	endpoints := s.snapshotEndpoints()
+	for _, endpoint := range endpoints {
 		job, err := endpoint.GetFineTuningJob(ctx, jobID)
 		if err == nil {
 			return job, nil
 		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, RequestTimeoutError{err}
+		}
 	}
-
-	return nil, fmt.Errorf("fine-tuning job not found: %s", jobID)
+	return nil, NotFoundError{fmt.Errorf("fine-tuning job not found: %s", jobID)}
 }
 
 func (s *ModelProxy) listFineTuningJobs(ctx context.Context, after *string, limit *int32) (*openai.FineTuningJobList, error) {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	// Use first OpenAI endpoint
-	for _, endpoint := range s.endpoints {
-		if endpoint.Provider() == "openai" {
+	endpoints := s.snapshotEndpoints()
+	for _, endpoint := range endpoints {
+		if endpoint.Provider() == "openai" || endpoint.Provider() == "azure" {
 			return endpoint.ListFineTuningJobs(ctx, after, limit)
 		}
 	}
-
-	return nil, fmt.Errorf("no OpenAI endpoint available for listing fine-tuning jobs")
+	return nil, UnavailableError{fmt.Errorf("no endpoint available for listing fine-tuning jobs")}
 }
 
 func (s *ModelProxy) cancelFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, error) {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	// Try each endpoint until we can cancel the job
-	for _, endpoint := range s.endpoints {
+	endpoints := s.snapshotEndpoints()
+	for _, endpoint := range endpoints {
 		job, err := endpoint.CancelFineTuningJob(ctx, jobID)
 		if err == nil {
 			return job, nil
 		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, RequestTimeoutError{err}
+		}
 	}
-
-	return nil, fmt.Errorf("failed to cancel fine-tuning job: %s", jobID)
+	return nil, NotFoundError{fmt.Errorf("failed to cancel fine-tuning job: %s", jobID)}
 }
