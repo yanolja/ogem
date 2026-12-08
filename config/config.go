@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,7 +18,20 @@ import (
 	"github.com/yanolja/ogem/utils/env"
 )
 
-// Config represents the full application configuration
+const (
+	defaultHedgeDelay   = "150ms"
+	defaultMaxHedgeRate = 0.10
+)
+
+// HedgeConfig configures speculative request hedging for tail-latency reduction.
+type HedgeConfig struct {
+	Enabled      bool    `yaml:"enabled" json:"enabled"`
+	Delay        string  `yaml:"delay" json:"delay"`
+	MaxHedgeRate float64 `yaml:"max_hedge_rate" json:"max_hedge_rate"`
+	Adaptive     bool    `yaml:"adaptive" json:"adaptive"`
+}
+
+// Config represents the full application configuration.
 type Config struct {
 	// Valkey (open-source version of Redis) endpoint to store rate limiting information.
 	// E.g., localhost:6379
@@ -25,6 +39,10 @@ type Config struct {
 
 	// API key to access the Ogem service. The user should provide this key in the Authorization header with the Bearer scheme.
 	OgemApiKey string
+
+	// AllowUnauthenticated permits starting the proxy without OgemApiKey or virtual keys.
+	// Defaults to false (fail-closed) so misconfigured deployments never run open.
+	AllowUnauthenticated bool `yaml:"allow_unauthenticated"`
 
 	// Project ID of the Google Cloud project to use Vertex AI.
 	// E.g., my-project-12345
@@ -54,11 +72,33 @@ type Config struct {
 	// API key to access the Cohere service.
 	CohereApiKey string
 
+	// Azure OpenAI configuration.
+	AzureApiKey      string            `yaml:"-"`
+	AzureBaseUrl     string            `yaml:"azure_base_url"`
+	AzureApiVersion  string            `yaml:"azure_api_version"`
+	AzureDeployments map[string]string `yaml:"azure_deployments,omitempty"`
+
+	// AWS Bedrock configuration.
+	BedrockRegion          string `yaml:"bedrock_region"`
+	BedrockAccessKeyID     string `yaml:"-"`
+	BedrockSecretAccessKey string `yaml:"-"`
+	BedrockSessionToken    string `yaml:"-"`
+
+	// HuggingFace Inference API configuration.
+	HuggingFaceApiKey  string `yaml:"-"`
+	HuggingFaceBaseUrl string `yaml:"huggingface_base_url"`
+
 	// Interval to retry when no available endpoints are found. E.g., 10m
 	RetryInterval string `yaml:"retry_interval"`
 
 	// Interval to update the status of the providers. E.g., 1h30m
 	PingInterval string `yaml:"ping_interval"`
+
+	// Graceful HTTP server shutdown timeout. E.g., 30s
+	ShutdownTimeout string `yaml:"shutdown_timeout"`
+
+	// Per-request upstream timeout. E.g., 120s
+	RequestTimeout string `yaml:"request_timeout"`
 
 	// Port to listen for incoming requests.
 	Port int `yaml:"port"`
@@ -66,22 +106,44 @@ type Config struct {
 	// Configuration for each provider.
 	Providers ogem.ProvidersStatus `yaml:"providers"`
 
-	// Enable virtual key authentication system
+	// Ordered cross-model fallback chains (model -> ordered fallback models).
+	FallbackModels map[string][]string `yaml:"fallback_models,omitempty"`
+
+	// Enable virtual key authentication system.
 	EnableVirtualKeys bool `yaml:"enable_virtual_keys"`
 
-	// Master API key for managing virtual keys
+	// Master API key for managing virtual keys.
 	MasterApiKey string
 
-	// Advanced routing configuration
+	// Optional disk persistence path for virtual keys.
+	KeyStorePath string `yaml:"key_store_path"`
+
+	// Optional JSON pricing catalog override file (ogem or LiteLLM format).
+	PricingFile string `yaml:"pricing_file"`
+
+	// Advanced routing configuration.
 	Routing *routing.RoutingConfig `yaml:"routing,omitempty"`
 
-	// Directory path for file storage (uploads, fine-tuning files)
+	// Speculative request hedging configuration.
+	HedgeConfig *HedgeConfig `yaml:"hedge,omitempty"`
+
+	// Directory path for file storage (uploads, fine-tuning files).
 	FileStorageDir string `yaml:"file_storage_dir"`
 
 	// AllowedOrigins specifies explicit CORS origins for data-plane API routes.
 	// Empty by default (disables cross-origin browser requests). Control-plane
 	// routes (/admin/*, /v1/keys*, /v1/routing/*) never attach CORS headers.
 	AllowedOrigins []string `yaml:"allowed_origins"`
+
+	// Observability, security, rate-limiting, and caching feature flags.
+	EnableMetrics            bool   `yaml:"enable_metrics"`
+	EnablePIIMasking         bool   `yaml:"enable_pii_masking"`
+	EnableStreamPIIRedaction bool   `yaml:"enable_stream_pii_redaction"`
+	EnableRateLimiting       bool   `yaml:"enable_rate_limiting"`
+	RateLimitRPM             int    `yaml:"rate_limit_rpm"`
+	RateLimitTPM             int    `yaml:"rate_limit_tpm"`
+	EnableCache              bool   `yaml:"enable_cache"`
+	CacheTTL                 string `yaml:"cache_ttl"`
 }
 
 // Redacted returns a shallow copy of Config with all non-empty API secrets masked
@@ -107,20 +169,39 @@ func (c *Config) Redacted() Config {
 	cp.GroqApiKey = redact(cp.GroqApiKey)
 	cp.OpenRouterApiKey = redact(cp.OpenRouterApiKey)
 	cp.CohereApiKey = redact(cp.CohereApiKey)
+	cp.AzureApiKey = redact(cp.AzureApiKey)
+	cp.BedrockAccessKeyID = redact(cp.BedrockAccessKeyID)
+	cp.BedrockSecretAccessKey = redact(cp.BedrockSecretAccessKey)
+	cp.BedrockSessionToken = redact(cp.BedrockSessionToken)
+	cp.HuggingFaceApiKey = redact(cp.HuggingFaceApiKey)
 	return cp
 }
 
-// LoadConfig loads the configuration from the specified path
+// LoadConfig loads the configuration from the specified path.
 func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
-	// Setting default values
+	// Setting default values (fail-closed defaults for security features).
 	config := Config{
-		ValkeyEndpoint: "",
-		OgemApiKey:     "",
-		RetryInterval:  "1m",
-		PingInterval:   "1h",
-		Port:           8080,
-		Providers:      ogem.ProvidersStatus{},
-		FileStorageDir: "./data/files",
+		ValkeyEndpoint:           "",
+		OgemApiKey:               "",
+		AllowUnauthenticated:     false,
+		RetryInterval:            "1m",
+		PingInterval:             "1h",
+		ShutdownTimeout:          "30s",
+		RequestTimeout:           "120s",
+		Port:                     8080,
+		Providers:                ogem.ProvidersStatus{},
+		FileStorageDir:           "./data/files",
+		EnableMetrics:            true,
+		EnablePIIMasking:         false,
+		EnableStreamPIIRedaction: false,
+		EnableRateLimiting:       false,
+		EnableCache:              false,
+		HedgeConfig: &HedgeConfig{
+			Enabled:      false,
+			Delay:        defaultHedgeDelay,
+			MaxHedgeRate: defaultMaxHedgeRate,
+			Adaptive:     false,
+		},
 	}
 
 	// Checks if config is specified via environment variable.
@@ -146,10 +227,21 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 		return nil, fmt.Errorf("failed to parse config: %w", err)
 	}
 
+	// Ensure HedgeConfig defaults when configured in YAML with omitted fields.
+	if config.HedgeConfig != nil {
+		if config.HedgeConfig.Delay == "" {
+			config.HedgeConfig.Delay = defaultHedgeDelay
+		}
+		if config.HedgeConfig.MaxHedgeRate <= 0 {
+			config.HedgeConfig.MaxHedgeRate = defaultMaxHedgeRate
+		}
+	}
+
 	// Overrides config with environment variables.
 	// Therefore, the values from the environment variables precede the values from the YAML file.
 	config.ValkeyEndpoint = env.OptionalStringVariable("VALKEY_ENDPOINT", config.ValkeyEndpoint)
 	config.OgemApiKey = env.OptionalStringVariable("OPEN_GEMINI_API_KEY", config.OgemApiKey)
+	config.AllowUnauthenticated = env.OptionalBoolVariable("ALLOW_UNAUTHENTICATED", config.AllowUnauthenticated)
 	config.GoogleCloudProject = env.OptionalStringVariable("GOOGLE_CLOUD_PROJECT", config.GoogleCloudProject)
 	config.OpenAiApiKey = env.OptionalStringVariable("OPENAI_API_KEY", config.OpenAiApiKey)
 	config.GenaiStudioApiKey = env.OptionalStringVariable("GENAI_STUDIO_API_KEY", config.GenaiStudioApiKey)
@@ -159,12 +251,67 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	config.GroqApiKey = env.OptionalStringVariable("GROQ_API_KEY", config.GroqApiKey)
 	config.OpenRouterApiKey = env.OptionalStringVariable("OPENROUTER_API_KEY", config.OpenRouterApiKey)
 	config.CohereApiKey = env.OptionalStringVariable("COHERE_API_KEY", config.CohereApiKey)
+
+	// Azure OpenAI environment overrides.
+	config.AzureApiKey = env.OptionalStringVariable("AZURE_OPENAI_API_KEY", config.AzureApiKey)
+	config.AzureBaseUrl = env.OptionalStringVariable("AZURE_OPENAI_ENDPOINT", config.AzureBaseUrl)
+	config.AzureApiVersion = env.OptionalStringVariable("AZURE_OPENAI_API_VERSION", config.AzureApiVersion)
+	if deploymentsEnv := env.OptionalStringVariable("AZURE_OPENAI_DEPLOYMENTS", ""); deploymentsEnv != "" {
+		deployments := make(map[string]string)
+		for k, v := range config.AzureDeployments {
+			deployments[k] = v
+		}
+		for _, pair := range strings.Split(deploymentsEnv, ",") {
+			model, deployment, ok := strings.Cut(pair, "=")
+			if !ok {
+				continue
+			}
+			model = strings.TrimSpace(model)
+			deployment = strings.TrimSpace(deployment)
+			if model != "" && deployment != "" {
+				deployments[model] = deployment
+			}
+		}
+		config.AzureDeployments = deployments
+	}
+
+	// AWS Bedrock environment overrides.
+	config.BedrockRegion = env.OptionalStringVariable("AWS_REGION", config.BedrockRegion)
+	config.BedrockAccessKeyID = env.OptionalStringVariable("AWS_ACCESS_KEY_ID", config.BedrockAccessKeyID)
+	config.BedrockSecretAccessKey = env.OptionalStringVariable("AWS_SECRET_ACCESS_KEY", config.BedrockSecretAccessKey)
+	config.BedrockSessionToken = env.OptionalStringVariable("AWS_SESSION_TOKEN", config.BedrockSessionToken)
+
+	// HuggingFace environment overrides.
+	config.HuggingFaceApiKey = env.OptionalStringVariable("HUGGINGFACE_API_KEY", config.HuggingFaceApiKey)
+	config.HuggingFaceBaseUrl = env.OptionalStringVariable("HUGGINGFACE_BASE_URL", config.HuggingFaceBaseUrl)
+
+	// Runtime intervals, timeouts, and storage paths.
 	config.RetryInterval = env.OptionalStringVariable("RETRY_INTERVAL", config.RetryInterval)
 	config.PingInterval = env.OptionalStringVariable("PING_INTERVAL", config.PingInterval)
+	config.ShutdownTimeout = env.OptionalStringVariable("SHUTDOWN_TIMEOUT", config.ShutdownTimeout)
+	config.RequestTimeout = env.OptionalStringVariable("REQUEST_TIMEOUT", config.RequestTimeout)
 	config.Port = env.OptionalIntVariable("PORT", config.Port)
 	config.EnableVirtualKeys = env.OptionalBoolVariable("ENABLE_VIRTUAL_KEYS", config.EnableVirtualKeys)
 	config.MasterApiKey = env.OptionalStringVariable("MASTER_API_KEY", config.MasterApiKey)
+	config.KeyStorePath = env.OptionalStringVariable("KEY_STORE_PATH", config.KeyStorePath)
+	config.PricingFile = env.OptionalStringVariable("PRICING_FILE", config.PricingFile)
 	config.FileStorageDir = env.OptionalStringVariable("FILE_STORAGE_DIR", config.FileStorageDir)
+
+	// Observability, security, rate-limiting, and caching environment overrides.
+	config.EnableMetrics = env.OptionalBoolVariable("ENABLE_METRICS", config.EnableMetrics)
+	config.EnablePIIMasking = env.OptionalBoolVariable("ENABLE_PII_MASKING", config.EnablePIIMasking)
+	config.EnableStreamPIIRedaction = env.OptionalBoolVariable("ENABLE_STREAM_PII_REDACTION", config.EnableStreamPIIRedaction)
+	config.EnableRateLimiting = env.OptionalBoolVariable("ENABLE_RATE_LIMITING", config.EnableRateLimiting)
+	config.RateLimitRPM = env.OptionalIntVariable("RATE_LIMIT_RPM", config.RateLimitRPM)
+	config.RateLimitTPM = env.OptionalIntVariable("RATE_LIMIT_TPM", config.RateLimitTPM)
+	config.EnableCache = env.OptionalBoolVariable("ENABLE_CACHE", config.EnableCache)
+	config.CacheTTL = env.OptionalStringVariable("CACHE_TTL", config.CacheTTL)
+
+	// Optional hedging environment overrides.
+	if err := applyHedgeEnvOverrides(&config); err != nil {
+		return nil, err
+	}
+
 	if originsEnv := env.OptionalStringVariable("CORS_ALLOWED_ORIGINS", ""); originsEnv != "" {
 		rawOrigins := strings.Split(originsEnv, ",")
 		origins := make([]string, 0, len(rawOrigins))
@@ -177,6 +324,41 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	}
 
 	return &config, nil
+}
+
+func applyHedgeEnvOverrides(cfg *Config) error {
+	_, hasEnabled := os.LookupEnv("HEDGE_ENABLED")
+	delayEnv, hasDelay := os.LookupEnv("HEDGE_DELAY")
+	maxRateEnv, hasMaxRate := os.LookupEnv("HEDGE_MAX_RATE")
+	_, hasAdaptive := os.LookupEnv("HEDGE_ADAPTIVE")
+
+	if !hasEnabled && !hasDelay && !hasMaxRate && !hasAdaptive {
+		return nil
+	}
+
+	if cfg.HedgeConfig == nil {
+		cfg.HedgeConfig = &HedgeConfig{
+			Delay:        defaultHedgeDelay,
+			MaxHedgeRate: defaultMaxHedgeRate,
+		}
+	}
+	if hasEnabled {
+		cfg.HedgeConfig.Enabled = env.OptionalBoolVariable("HEDGE_ENABLED", cfg.HedgeConfig.Enabled)
+	}
+	if hasDelay && strings.TrimSpace(delayEnv) != "" {
+		cfg.HedgeConfig.Delay = strings.TrimSpace(delayEnv)
+	}
+	if hasMaxRate && strings.TrimSpace(maxRateEnv) != "" {
+		rate, err := strconv.ParseFloat(strings.TrimSpace(maxRateEnv), 64)
+		if err != nil || rate <= 0 || rate > 1 {
+			return fmt.Errorf("invalid HEDGE_MAX_RATE %q: must be a float in (0, 1]", maxRateEnv)
+		}
+		cfg.HedgeConfig.MaxHedgeRate = rate
+	}
+	if hasAdaptive {
+		cfg.HedgeConfig.Adaptive = env.OptionalBoolVariable("HEDGE_ADAPTIVE", cfg.HedgeConfig.Adaptive)
+	}
+	return nil
 }
 
 const maxRemoteConfigBytes = 10 << 20 // 10 MiB
@@ -195,6 +377,7 @@ func fetchRemoteConfig(url string, token string) ([]byte, error) {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
+	// #nosec G704 -- url is an operator-configured CONFIG_SOURCE remote config URL
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"gopkg.in/yaml.v3"
 )
 
 func TestLoadConfig(t *testing.T) {
@@ -24,34 +25,103 @@ func TestLoadConfig(t *testing.T) {
 port: 9090
 retry_interval: "2m"
 ping_interval: "30m"
+shutdown_timeout: "45s"
+request_timeout: "180s"
 valkey_endpoint: "localhost:6379"
 file_storage_dir: "/tmp/files"
+key_store_path: "/tmp/keys.json"
+pricing_file: "/tmp/pricing.json"
+allow_unauthenticated: true
+enable_metrics: false
+enable_pii_masking: true
+enable_stream_pii_redaction: true
+enable_rate_limiting: true
+rate_limit_rpm: 1200
+rate_limit_tpm: 5000000
+enable_cache: true
+cache_ttl: "10m"
+azure_base_url: "https://my-resource.openai.azure.com"
+azure_api_version: "2025-04-01-preview"
+azure_deployments:
+  gpt-6.2-sol: "gpt62-sol-prod"
+  gpt-5.4: "gpt54-prod"
+bedrock_region: "us-west-2"
+huggingface_base_url: "https://router.huggingface.co/v1"
+hedge:
+  enabled: true
+  adaptive: true
+fallback_models:
+  gpt-6.2-sol:
+    - claude-sonnet-5-5
+    - gemini-3.8-flash
 `
 		err := os.WriteFile(configFile, []byte(configContent), 0600)
 		require.NoError(t, err)
 
-		config, err := LoadConfig(configFile, logger)
+		cfg, err := LoadConfig(configFile, logger)
 		require.NoError(t, err)
-		assert.Equal(t, 9090, config.Port)
-		assert.Equal(t, "2m", config.RetryInterval)
-		assert.Equal(t, "30m", config.PingInterval)
-		assert.Equal(t, "localhost:6379", config.ValkeyEndpoint)
-		assert.Equal(t, "/tmp/files", config.FileStorageDir)
+		assert.Equal(t, 9090, cfg.Port)
+		assert.Equal(t, "2m", cfg.RetryInterval)
+		assert.Equal(t, "30m", cfg.PingInterval)
+		assert.Equal(t, "45s", cfg.ShutdownTimeout)
+		assert.Equal(t, "180s", cfg.RequestTimeout)
+		assert.Equal(t, "localhost:6379", cfg.ValkeyEndpoint)
+		assert.Equal(t, "/tmp/files", cfg.FileStorageDir)
+		assert.Equal(t, "/tmp/keys.json", cfg.KeyStorePath)
+		assert.Equal(t, "/tmp/pricing.json", cfg.PricingFile)
+		assert.True(t, cfg.AllowUnauthenticated)
+		assert.False(t, cfg.EnableMetrics)
+		assert.True(t, cfg.EnablePIIMasking)
+		assert.True(t, cfg.EnableStreamPIIRedaction)
+		assert.True(t, cfg.EnableRateLimiting)
+		assert.Equal(t, 1200, cfg.RateLimitRPM)
+		assert.Equal(t, 5000000, cfg.RateLimitTPM)
+		assert.True(t, cfg.EnableCache)
+		assert.Equal(t, "10m", cfg.CacheTTL)
+		assert.Equal(t, "https://my-resource.openai.azure.com", cfg.AzureBaseUrl)
+		assert.Equal(t, "2025-04-01-preview", cfg.AzureApiVersion)
+		assert.Equal(t, map[string]string{
+			"gpt-6.2-sol": "gpt62-sol-prod",
+			"gpt-5.4":     "gpt54-prod",
+		}, cfg.AzureDeployments)
+		assert.Equal(t, "us-west-2", cfg.BedrockRegion)
+		assert.Equal(t, "https://router.huggingface.co/v1", cfg.HuggingFaceBaseUrl)
+		require.NotNil(t, cfg.HedgeConfig)
+		assert.True(t, cfg.HedgeConfig.Enabled)
+		assert.True(t, cfg.HedgeConfig.Adaptive)
+		assert.Equal(t, "150ms", cfg.HedgeConfig.Delay)
+		assert.InDelta(t, 0.10, cfg.HedgeConfig.MaxHedgeRate, 1e-9)
+		assert.Equal(t, map[string][]string{
+			"gpt-6.2-sol": {"claude-sonnet-5-5", "gemini-3.8-flash"},
+		}, cfg.FallbackModels)
 	})
 
-	t.Run("uses default values", func(t *testing.T) {
+	t.Run("uses fail-closed default values", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		configFile := filepath.Join(tmpDir, "config.yaml")
 		configContent := `# empty config`
 		err := os.WriteFile(configFile, []byte(configContent), 0600)
 		require.NoError(t, err)
 
-		config, err := LoadConfig(configFile, logger)
+		cfg, err := LoadConfig(configFile, logger)
 		require.NoError(t, err)
-		assert.Equal(t, 8080, config.Port)
-		assert.Equal(t, "1m", config.RetryInterval)
-		assert.Equal(t, "1h", config.PingInterval)
-		assert.Equal(t, "./data/files", config.FileStorageDir)
+		assert.Equal(t, 8080, cfg.Port)
+		assert.Equal(t, "1m", cfg.RetryInterval)
+		assert.Equal(t, "1h", cfg.PingInterval)
+		assert.Equal(t, "30s", cfg.ShutdownTimeout)
+		assert.Equal(t, "120s", cfg.RequestTimeout)
+		assert.Equal(t, "./data/files", cfg.FileStorageDir)
+		assert.False(t, cfg.AllowUnauthenticated)
+		assert.True(t, cfg.EnableMetrics)
+		assert.False(t, cfg.EnablePIIMasking)
+		assert.False(t, cfg.EnableStreamPIIRedaction)
+		assert.False(t, cfg.EnableRateLimiting)
+		assert.False(t, cfg.EnableCache)
+		require.NotNil(t, cfg.HedgeConfig)
+		assert.False(t, cfg.HedgeConfig.Enabled)
+		assert.Equal(t, "150ms", cfg.HedgeConfig.Delay)
+		assert.InDelta(t, 0.10, cfg.HedgeConfig.MaxHedgeRate, 1e-9)
+		assert.False(t, cfg.HedgeConfig.Adaptive)
 	})
 
 	t.Run("overrides with environment variables", func(t *testing.T) {
@@ -69,13 +139,59 @@ valkey_endpoint: "file-value"
 		t.Setenv("VALKEY_ENDPOINT", "env-value")
 		t.Setenv("COHERE_API_KEY", "test-key")
 		t.Setenv("FILE_STORAGE_DIR", "/env/files")
+		t.Setenv("ALLOW_UNAUTHENTICATED", "true")
+		t.Setenv("KEY_STORE_PATH", "/env/keys.json")
+		t.Setenv("PRICING_FILE", "/env/pricing.json")
+		t.Setenv("SHUTDOWN_TIMEOUT", "60s")
+		t.Setenv("REQUEST_TIMEOUT", "90s")
+		t.Setenv("ENABLE_METRICS", "false")
+		t.Setenv("ENABLE_PII_MASKING", "true")
+		t.Setenv("ENABLE_STREAM_PII_REDACTION", "true")
+		t.Setenv("ENABLE_RATE_LIMITING", "true")
+		t.Setenv("RATE_LIMIT_RPM", "300")
+		t.Setenv("RATE_LIMIT_TPM", "250000")
+		t.Setenv("ENABLE_CACHE", "true")
+		t.Setenv("CACHE_TTL", "15m")
+		t.Setenv("HEDGE_ENABLED", "true")
+		t.Setenv("HEDGE_DELAY", "200ms")
+		t.Setenv("HEDGE_MAX_RATE", "0.25")
+		t.Setenv("HEDGE_ADAPTIVE", "true")
 
-		config, err := LoadConfig(configFile, logger)
+		cfg, err := LoadConfig(configFile, logger)
 		require.NoError(t, err)
-		assert.Equal(t, 9999, config.Port)
-		assert.Equal(t, "env-value", config.ValkeyEndpoint)
-		assert.Equal(t, "test-key", config.CohereApiKey)
-		assert.Equal(t, "/env/files", config.FileStorageDir)
+		assert.Equal(t, 9999, cfg.Port)
+		assert.Equal(t, "env-value", cfg.ValkeyEndpoint)
+		assert.Equal(t, "test-key", cfg.CohereApiKey)
+		assert.Equal(t, "/env/files", cfg.FileStorageDir)
+		assert.True(t, cfg.AllowUnauthenticated)
+		assert.Equal(t, "/env/keys.json", cfg.KeyStorePath)
+		assert.Equal(t, "/env/pricing.json", cfg.PricingFile)
+		assert.Equal(t, "60s", cfg.ShutdownTimeout)
+		assert.Equal(t, "90s", cfg.RequestTimeout)
+		assert.False(t, cfg.EnableMetrics)
+		assert.True(t, cfg.EnablePIIMasking)
+		assert.True(t, cfg.EnableStreamPIIRedaction)
+		assert.True(t, cfg.EnableRateLimiting)
+		assert.Equal(t, 300, cfg.RateLimitRPM)
+		assert.Equal(t, 250000, cfg.RateLimitTPM)
+		assert.True(t, cfg.EnableCache)
+		assert.Equal(t, "15m", cfg.CacheTTL)
+		require.NotNil(t, cfg.HedgeConfig)
+		assert.True(t, cfg.HedgeConfig.Enabled)
+		assert.Equal(t, "200ms", cfg.HedgeConfig.Delay)
+		assert.InDelta(t, 0.25, cfg.HedgeConfig.MaxHedgeRate, 1e-9)
+		assert.True(t, cfg.HedgeConfig.Adaptive)
+	})
+
+	t.Run("rejects invalid HEDGE_MAX_RATE", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "config.yaml")
+		require.NoError(t, os.WriteFile(configFile, []byte("port: 8080\n"), 0600))
+
+		t.Setenv("HEDGE_MAX_RATE", "1.5")
+		_, err := LoadConfig(configFile, logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "HEDGE_MAX_RATE")
 	})
 
 	t.Run("loads config from remote URL", func(t *testing.T) {
@@ -94,10 +210,10 @@ retry_interval: "5m"
 		// Set environment variable to use remote URL
 		t.Setenv("CONFIG_SOURCE", server.URL)
 
-		config, err := LoadConfig("local.yaml", logger)
+		cfg, err := LoadConfig("local.yaml", logger)
 		require.NoError(t, err)
-		assert.Equal(t, 7777, config.Port)
-		assert.Equal(t, "5m", config.RetryInterval)
+		assert.Equal(t, 7777, cfg.Port)
+		assert.Equal(t, "5m", cfg.RetryInterval)
 	})
 
 	t.Run("loads config with authentication token", func(t *testing.T) {
@@ -117,9 +233,9 @@ retry_interval: "5m"
 		t.Setenv("CONFIG_SOURCE", server.URL)
 		t.Setenv("CONFIG_TOKEN", "test-token")
 
-		config, err := LoadConfig("local.yaml", logger)
+		cfg, err := LoadConfig("local.yaml", logger)
 		require.NoError(t, err)
-		assert.Equal(t, 8888, config.Port)
+		assert.Equal(t, 8888, cfg.Port)
 	})
 
 	t.Run("fails on invalid YAML", func(t *testing.T) {
@@ -143,7 +259,7 @@ invalid yaml [[[
 		assert.Contains(t, err.Error(), "failed to get config data")
 	})
 
-	t.Run("handles all API keys from environment", func(t *testing.T) {
+	t.Run("handles all API keys and provider settings from environment", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		configFile := filepath.Join(tmpDir, "config.yaml")
 		err := os.WriteFile(configFile, []byte(`# minimal config`), 0600)
@@ -159,19 +275,42 @@ invalid yaml [[[
 		t.Setenv("GOOGLE_CLOUD_PROJECT", "project-123")
 		t.Setenv("MASTER_API_KEY", "master-key")
 		t.Setenv("ENABLE_VIRTUAL_KEYS", "true")
+		t.Setenv("AZURE_OPENAI_API_KEY", "azure-key")
+		t.Setenv("AZURE_OPENAI_ENDPOINT", "https://prod.openai.azure.com")
+		t.Setenv("AZURE_OPENAI_API_VERSION", "2025-04-01-preview")
+		t.Setenv("AZURE_OPENAI_DEPLOYMENTS", "gpt-6.2-sol=dep-sol,gpt-5.4-mini=dep-mini")
+		t.Setenv("AWS_REGION", "us-east-1")
+		t.Setenv("AWS_ACCESS_KEY_ID", "aws-access-key")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-key")
+		t.Setenv("AWS_SESSION_TOKEN", "aws-session-token")
+		t.Setenv("HUGGINGFACE_API_KEY", "hf-key")
+		t.Setenv("HUGGINGFACE_BASE_URL", "https://router.huggingface.co/v1")
 
-		config, err := LoadConfig(configFile, logger)
+		cfg, err := LoadConfig(configFile, logger)
 		require.NoError(t, err)
-		assert.Equal(t, "openai-key", config.OpenAiApiKey)
-		assert.Equal(t, "claude-key", config.ClaudeApiKey)
-		assert.Equal(t, "mistral-key", config.MistralApiKey)
-		assert.Equal(t, "xai-key", config.XAIApiKey)
-		assert.Equal(t, "groq-key", config.GroqApiKey)
-		assert.Equal(t, "openrouter-key", config.OpenRouterApiKey)
-		assert.Equal(t, "studio-key", config.GenaiStudioApiKey)
-		assert.Equal(t, "project-123", config.GoogleCloudProject)
-		assert.Equal(t, "master-key", config.MasterApiKey)
-		assert.True(t, config.EnableVirtualKeys)
+		assert.Equal(t, "openai-key", cfg.OpenAiApiKey)
+		assert.Equal(t, "claude-key", cfg.ClaudeApiKey)
+		assert.Equal(t, "mistral-key", cfg.MistralApiKey)
+		assert.Equal(t, "xai-key", cfg.XAIApiKey)
+		assert.Equal(t, "groq-key", cfg.GroqApiKey)
+		assert.Equal(t, "openrouter-key", cfg.OpenRouterApiKey)
+		assert.Equal(t, "studio-key", cfg.GenaiStudioApiKey)
+		assert.Equal(t, "project-123", cfg.GoogleCloudProject)
+		assert.Equal(t, "master-key", cfg.MasterApiKey)
+		assert.True(t, cfg.EnableVirtualKeys)
+		assert.Equal(t, "azure-key", cfg.AzureApiKey)
+		assert.Equal(t, "https://prod.openai.azure.com", cfg.AzureBaseUrl)
+		assert.Equal(t, "2025-04-01-preview", cfg.AzureApiVersion)
+		assert.Equal(t, map[string]string{
+			"gpt-6.2-sol":  "dep-sol",
+			"gpt-5.4-mini": "dep-mini",
+		}, cfg.AzureDeployments)
+		assert.Equal(t, "us-east-1", cfg.BedrockRegion)
+		assert.Equal(t, "aws-access-key", cfg.BedrockAccessKeyID)
+		assert.Equal(t, "aws-secret-key", cfg.BedrockSecretAccessKey)
+		assert.Equal(t, "aws-session-token", cfg.BedrockSessionToken)
+		assert.Equal(t, "hf-key", cfg.HuggingFaceApiKey)
+		assert.Equal(t, "https://router.huggingface.co/v1", cfg.HuggingFaceBaseUrl)
 	})
 }
 
@@ -288,11 +427,27 @@ func TestConfig_AllowedOriginsAndRedacted(t *testing.T) {
 		assert.Empty(t, cfg.AllowedOrigins)
 	})
 
-	t.Run("parses CORS_ALLOWED_ORIGINS and redacts secrets", func(t *testing.T) {
+	t.Run("nil config Redacted returns empty struct safely", func(t *testing.T) {
+		var nilCfg *Config
+		assert.Equal(t, Config{}, nilCfg.Redacted())
+	})
+
+	t.Run("parses CORS_ALLOWED_ORIGINS and redacts ALL secrets", func(t *testing.T) {
 		t.Setenv("CORS_ALLOWED_ORIGINS", "https://app.example.com, https://studio.example.com ")
 		t.Setenv("OPEN_GEMINI_API_KEY", "secret-api")
 		t.Setenv("MASTER_API_KEY", "secret-master")
 		t.Setenv("OPENAI_API_KEY", "secret-openai")
+		t.Setenv("GENAI_STUDIO_API_KEY", "secret-studio")
+		t.Setenv("MISTRAL_API_KEY", "secret-mistral")
+		t.Setenv("XAI_API_KEY", "secret-xai")
+		t.Setenv("GROQ_API_KEY", "secret-groq")
+		t.Setenv("OPENROUTER_API_KEY", "secret-openrouter")
+		t.Setenv("COHERE_API_KEY", "secret-cohere")
+		t.Setenv("AZURE_OPENAI_API_KEY", "secret-azure")
+		t.Setenv("AWS_ACCESS_KEY_ID", "secret-aws-id")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "secret-aws-secret")
+		t.Setenv("AWS_SESSION_TOKEN", "secret-aws-session")
+		t.Setenv("HUGGINGFACE_API_KEY", "secret-hf")
 
 		cfg, err := LoadConfig(configFile, logger)
 		require.NoError(t, err)
@@ -302,8 +457,63 @@ func TestConfig_AllowedOriginsAndRedacted(t *testing.T) {
 		assert.Equal(t, "[REDACTED]", redacted.OgemApiKey)
 		assert.Equal(t, "[REDACTED]", redacted.MasterApiKey)
 		assert.Equal(t, "[REDACTED]", redacted.OpenAiApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.GenaiStudioApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.MistralApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.XAIApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.GroqApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.OpenRouterApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.CohereApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.AzureApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.BedrockAccessKeyID)
+		assert.Equal(t, "[REDACTED]", redacted.BedrockSecretAccessKey)
+		assert.Equal(t, "[REDACTED]", redacted.BedrockSessionToken)
+		assert.Equal(t, "[REDACTED]", redacted.HuggingFaceApiKey)
+		// Unset secret remains empty
 		assert.Equal(t, "", redacted.ClaudeApiKey)
-		// Original remains untouched
+		// Original secrets remain untouched
 		assert.Equal(t, "secret-master", cfg.MasterApiKey)
+		assert.Equal(t, "secret-azure", cfg.AzureApiKey)
+		assert.Equal(t, "secret-aws-secret", cfg.BedrockSecretAccessKey)
+		assert.Equal(t, "secret-aws-session", cfg.BedrockSessionToken)
+		assert.Equal(t, "secret-hf", cfg.HuggingFaceApiKey)
 	})
+}
+
+func TestDefaultConfigYAML_Dec2026FrontierModels(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	rootConfig := filepath.Join("..", "config.yaml")
+
+	cfg, err := LoadConfig(rootConfig, logger)
+	require.NoError(t, err)
+
+	assert.False(t, cfg.AllowUnauthenticated)
+	assert.True(t, cfg.EnableMetrics)
+	assert.Equal(t, "30s", cfg.ShutdownTimeout)
+	assert.Equal(t, "120s", cfg.RequestTimeout)
+	require.NotNil(t, cfg.HedgeConfig)
+	assert.Equal(t, "150ms", cfg.HedgeConfig.Delay)
+	assert.InDelta(t, 0.10, cfg.HedgeConfig.MaxHedgeRate, 1e-9)
+	assert.Contains(t, cfg.FallbackModels, "gpt-6.2-sol")
+
+	expectedProviders := []string{
+		"openai", "vertex", "studio", "claude", "vclaude",
+		"xai", "mistral", "cohere", "groq", "openrouter", "azure", "bedrock",
+	}
+	for _, p := range expectedProviders {
+		assert.Contains(t, cfg.Providers, p, "config.yaml must declare provider %q", p)
+	}
+}
+
+func TestLocalProvidersYAML_Dec2026Models(t *testing.T) {
+	data, err := os.ReadFile("local_providers.yaml")
+	require.NoError(t, err)
+
+	var parsed map[string]any
+	require.NoError(t, yaml.Unmarshal(data, &parsed))
+	assert.Contains(t, parsed, "local_providers")
+
+	content := string(data)
+	assert.Contains(t, content, "qwen3.8:27b")
+	assert.Contains(t, content, "gpt-oss:20b")
+	assert.Contains(t, content, "llama4:scout")
 }
