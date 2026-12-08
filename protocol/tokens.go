@@ -1,0 +1,360 @@
+package protocol
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"unicode"
+
+	"github.com/yanolja/ogem/cost"
+	"github.com/yanolja/ogem/openai"
+)
+
+// Token estimation constants calibrated against modern BPE tokenizers
+// (o200k_base / cl100k_base / Claude / Gemini) using quarter-token units so
+// estimation stays deterministic without external vocabulary downloads.
+const (
+	quarterTokensPerToken = 4
+
+	unitsASCIILetter = 1 // ~4 ASCII letters per token
+	unitsASCIISpace  = 1 // ~4 horizontal spaces per token
+	unitsASCIIDigit  = 2 // ~2 digits per token
+	unitsASCIIPunct  = 2 // ~2 punctuation/code symbols per token
+	unitsNewline     = 3 // newline delimiters frequently start standalone tokens
+	unitsLatinExt    = 2 // accented Latin characters (~0.5 token each)
+	unitsNonASCIIBMP = 4 // Cyrillic, Arabic, Greek, Devanagari (~1 token each)
+	unitsCJK         = 5 // Han, Hiragana, Katakana (~1.25 tokens each)
+	unitsHangul      = 6 // Hangul syllables (~1.5 tokens each)
+	unitsEmoji       = 8 // 4-byte emoji / supplementary symbols (~2 tokens each)
+
+	chatReplyPrimingTokens = 3
+	chatMessageOverhead    = 3
+	chatToolCallOverhead   = 4
+	chatToolSchemaOverhead = 8
+	chatSchemaOverhead     = 6
+
+	imageTokensLow     = 85
+	imageTokensDefault = 255
+	imageTokensHigh    = 765
+)
+
+// ContextWindowEstimate reports token usage relative to a model's context window.
+type ContextWindowEstimate struct {
+	Model           string `json:"model"`
+	InputTokens     int    `json:"input_tokens"`
+	ContextWindow   int    `json:"context_window"`
+	RemainingTokens int    `json:"remaining_tokens"`
+	ExceedsWindow   bool   `json:"exceeds_window"`
+}
+
+// OpenAIErrorEnvelope is the standard OpenAI HTTP JSON error payload.
+type OpenAIErrorEnvelope struct {
+	Error OpenAIErrorDetail `json:"error"`
+}
+
+// OpenAIErrorDetail describes an error inside OpenAIErrorEnvelope.
+type OpenAIErrorDetail struct {
+	Message string  `json:"message"`
+	Type    string  `json:"type"`
+	Param   *string `json:"param"`
+	Code    *string `json:"code"`
+}
+
+// EstimateTextTokens estimates the BPE token count of text deterministically
+// without external dependencies or network fetches.
+func EstimateTextTokens(text string) int {
+	if text == "" {
+		return 0
+	}
+
+	var units int64
+	for _, r := range text {
+		units += runeTokenUnits(r)
+	}
+	if units <= 0 {
+		return 0
+	}
+
+	tokens := (units + quarterTokensPerToken - 1) / quarterTokensPerToken
+	if tokens < 1 {
+		return 1
+	}
+	return int(tokens)
+}
+
+func runeTokenUnits(r rune) int64 {
+	if r < 0x80 {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			return unitsASCIILetter
+		case r >= '0' && r <= '9':
+			return unitsASCIIDigit
+		case r == ' ' || r == '\t' || r == '\r':
+			return unitsASCIISpace
+		case r == '\n':
+			return unitsNewline
+		default:
+			return unitsASCIIPunct
+		}
+	}
+
+	switch {
+	case r <= 0x024F:
+		return unitsLatinExt
+	case isHangul(r):
+		return unitsHangul
+	case isCJK(r):
+		return unitsCJK
+	case isEmojiOrSupplementary(r):
+		return unitsEmoji
+	default:
+		return unitsNonASCIIBMP
+	}
+}
+
+func isHangul(r rune) bool {
+	return (r >= 0xAC00 && r <= 0xD7AF) ||
+		(r >= 0x1100 && r <= 0x11FF) ||
+		(r >= 0x3130 && r <= 0x318F)
+}
+
+func isCJK(r rune) bool {
+	return (r >= 0x4E00 && r <= 0x9FFF) ||
+		(r >= 0x3400 && r <= 0x4DBF) ||
+		(r >= 0x3000 && r <= 0x30FF) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFF00 && r <= 0xFFEF) ||
+		(r >= 0x20000 && r <= 0x2FA1F)
+}
+
+func isEmojiOrSupplementary(r rune) bool {
+	return r >= 0x1F000 ||
+		(r >= 0x2600 && r <= 0x27BF) ||
+		(r > 0xFFFF && !unicode.IsLetter(r))
+}
+
+func estimateImageTokens(img *openai.ImageURL) int {
+	if img == nil {
+		return 0
+	}
+	switch strings.ToLower(strings.TrimSpace(img.Detail)) {
+	case "low":
+		return imageTokensLow
+	case "high":
+		return imageTokensHigh
+	default:
+		return imageTokensDefault
+	}
+}
+
+// EstimateChatTokens estimates total input tokens for an OpenAI chat completion
+// request, including message framing overhead, roles, text/multimodal parts,
+// tool calls, tool schemas, and structured output schemas.
+func EstimateChatTokens(req *openai.ChatCompletionRequest) int {
+	if req == nil {
+		return 0
+	}
+
+	total := 0
+	for _, msg := range req.Messages {
+		total += chatMessageOverhead + EstimateTextTokens(msg.Role)
+		if msg.Name != nil && *msg.Name != "" {
+			total += 1 + EstimateTextTokens(*msg.Name)
+		}
+		if msg.ToolCallId != nil && *msg.ToolCallId != "" {
+			total += 1 + EstimateTextTokens(*msg.ToolCallId)
+		}
+		if msg.Content != nil {
+			if msg.Content.String != nil {
+				total += EstimateTextTokens(*msg.Content.String)
+			}
+			for _, part := range msg.Content.Parts {
+				if part.HasText() {
+					total += EstimateTextTokens(part.GetText())
+				} else if img := part.GetImageURL(); img != nil {
+					total += estimateImageTokens(img)
+				}
+			}
+		}
+		if msg.ReasoningContent != nil && *msg.ReasoningContent != "" {
+			total += EstimateTextTokens(*msg.ReasoningContent)
+		}
+		if msg.Refusal != nil && *msg.Refusal != "" {
+			total += EstimateTextTokens(*msg.Refusal)
+		}
+		for _, tc := range msg.ToolCalls {
+			total += chatToolCallOverhead
+			if tc.Id != "" {
+				total += EstimateTextTokens(tc.Id)
+			}
+			if tc.Function != nil {
+				total += EstimateTextTokens(tc.Function.Name)
+				total += EstimateTextTokens(tc.Function.Arguments)
+			}
+		}
+		if msg.FunctionCall != nil {
+			total += chatToolCallOverhead
+			total += EstimateTextTokens(msg.FunctionCall.Name)
+			total += EstimateTextTokens(msg.FunctionCall.Arguments)
+		}
+	}
+
+	for _, tool := range req.Tools {
+		total += chatToolSchemaOverhead
+		total += EstimateTextTokens(tool.Type)
+		total += EstimateTextTokens(tool.Function.Name)
+		if tool.Function.Description != nil {
+			total += EstimateTextTokens(*tool.Function.Description)
+		}
+		if tool.Function.Parameters != nil {
+			if raw, err := json.Marshal(tool.Function.Parameters); err == nil {
+				total += EstimateTextTokens(string(raw))
+			}
+		}
+	}
+
+	for _, fn := range req.Functions {
+		total += chatToolSchemaOverhead + EstimateTextTokens(fn.Name)
+		if fn.Description != nil {
+			total += EstimateTextTokens(*fn.Description)
+		}
+		if fn.Parameters != nil {
+			if raw, err := json.Marshal(fn.Parameters); err == nil {
+				total += EstimateTextTokens(string(raw))
+			}
+		}
+	}
+
+	if req.ToolChoice != nil {
+		if req.ToolChoice.Value != nil {
+			total += 2 + EstimateTextTokens(string(*req.ToolChoice.Value))
+		}
+		if req.ToolChoice.Struct != nil {
+			total += 4 + EstimateTextTokens(req.ToolChoice.Struct.Type)
+			if req.ToolChoice.Struct.Function != nil {
+				total += EstimateTextTokens(req.ToolChoice.Struct.Function.Name)
+			}
+		}
+	}
+
+	if req.ResponseFormat != nil && req.ResponseFormat.JsonSchema != nil {
+		total += chatSchemaOverhead + EstimateTextTokens(req.ResponseFormat.JsonSchema.Name)
+		if req.ResponseFormat.JsonSchema.Description != nil {
+			total += EstimateTextTokens(*req.ResponseFormat.JsonSchema.Description)
+		}
+		if req.ResponseFormat.JsonSchema.Schema != nil {
+			if raw, err := json.Marshal(req.ResponseFormat.JsonSchema.Schema); err == nil {
+				total += EstimateTextTokens(string(raw))
+			}
+		}
+	}
+
+	if len(req.Messages) > 0 {
+		total += chatReplyPrimingTokens
+	}
+
+	return total
+}
+
+// EstimateContextWindow compares inputTokens against the model's configured
+// context window in the pricing catalog. Unknown models report ContextWindow=0.
+func EstimateContextWindow(provider, model string, inputTokens int) ContextWindowEstimate {
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	window := cost.ContextWindow(provider, model)
+	est := ContextWindowEstimate{
+		Model:         model,
+		InputTokens:   inputTokens,
+		ContextWindow: window,
+	}
+	if window > 0 {
+		if inputTokens > window {
+			est.RemainingTokens = 0
+			est.ExceedsWindow = true
+		} else {
+			est.RemainingTokens = window - inputTokens
+		}
+	}
+	return est
+}
+
+// CountTokens estimates input tokens for POST /v1/tokens/count requests,
+// supporting plain text and/or chat messages and tool definitions.
+func CountTokens(req *openai.TokenCountRequest) (*openai.TokenCountResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("token count request is required")
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		return nil, fmt.Errorf("model is required")
+	}
+	if req.Text == nil && len(req.Messages) == 0 {
+		return nil, fmt.Errorf("either text or messages is required")
+	}
+
+	total := 0
+	if req.Text != nil {
+		total += EstimateTextTokens(*req.Text)
+	}
+	if len(req.Messages) > 0 || len(req.Tools) > 0 {
+		total += EstimateChatTokens(&openai.ChatCompletionRequest{
+			Model:    model,
+			Messages: req.Messages,
+			Tools:    req.Tools,
+		})
+	}
+
+	tokens := clampInt32(total)
+	return &openai.TokenCountResponse{
+		Model:       model,
+		InputTokens: tokens,
+		TotalTokens: tokens,
+		Estimated:   true,
+	}, nil
+}
+
+// WriteOpenAIError writes a standard OpenAI JSON error envelope to w.
+func WriteOpenAIError(w http.ResponseWriter, statusCode int, errType, code, message string) {
+	if errType == "" {
+		errType = defaultOpenAIErrorType(statusCode)
+	}
+	var codePtr *string
+	if code != "" {
+		c := code
+		codePtr = &c
+	}
+	payload, err := json.Marshal(OpenAIErrorEnvelope{
+		Error: OpenAIErrorDetail{
+			Message: message,
+			Type:    errType,
+			Param:   nil,
+			Code:    codePtr,
+		},
+	})
+	if err != nil {
+		payload = []byte(`{"error":{"message":"internal error","type":"server_error","param":null,"code":null}}`)
+		statusCode = http.StatusInternalServerError
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_, _ = w.Write(payload)
+}
+
+func defaultOpenAIErrorType(statusCode int) string {
+	switch {
+	case statusCode == http.StatusUnauthorized:
+		return "authentication_error"
+	case statusCode == http.StatusForbidden:
+		return "permission_error"
+	case statusCode == http.StatusNotFound:
+		return "not_found_error"
+	case statusCode == http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case statusCode >= http.StatusInternalServerError:
+		return "server_error"
+	default:
+		return "invalid_request_error"
+	}
+}
