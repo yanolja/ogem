@@ -7,7 +7,7 @@ on:
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 jobs:
@@ -25,14 +25,12 @@ jobs:
           cache: true
 
       - name: Cache Go Build
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: ~/.cache/go-build
           key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-
-      - name: Install dependencies
-        run: go mod tidy
 
       - name: Verify Modules
         run: go mod verify
@@ -40,25 +38,25 @@ jobs:
       - name: Check Formatting
         run: |
           if [ -n "$(gofmt -l .)" ]; then
-            echo "Code is not formatted. Run 'gofmt -w .'";
-            exit 1;
+            echo "Code is not formatted. Run 'gofmt -w .':"
+            gofmt -l .
+            exit 1
           fi
+
       - name: Run Linter
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v7
         with:
-          version: latest
+          version: v2.15
           args: --config=.golangci.yml
 
       - name: Run Security Scan
-        uses: securego/gosec@v2.22.2
-        with:
-          args: ./...
+        run: go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 ./...
 
       - name: Build
         run: go build -o ogem -trimpath -ldflags="-s -w" ./cmd/
 
       - name: Run Tests in Parallel
-        run: go test -v -p=8 -race -coverprofile=coverage.out -json > test-results.json
+        run: go test -v -p=8 -race -coverprofile=coverage.out -json ./... > test-results.json
 
       - name: Upload Test Results
         uses: actions/upload-artifact@v4
@@ -73,7 +71,7 @@ jobs:
           path: coverage.out
 
       - name: Run Benchmarks
-        run: go test -bench=. -benchmem > benchmark.txt
+        run: go test -bench=. -benchmem -run=^$ ./... > benchmark.txt
 
       - name: Upload Benchmark Results
         uses: actions/upload-artifact@v4
