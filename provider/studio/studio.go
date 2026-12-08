@@ -2,8 +2,11 @@ package studio
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"iter"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,8 +21,10 @@ import (
 
 // A unique identifier for the Gemini Studio provider
 const (
-	REGION    = "studio"
-	pingModel = "gemini-3.8-flash"
+	REGION                = "studio"
+	pingModel             = "gemini-3.8-flash"
+	defaultEmbeddingModel = "gemini-embedding-2"
+	defaultImageModel     = "imagen-4.0-generate-001"
 )
 
 var _ provider.AiEndpoint = (*Endpoint)(nil)
@@ -27,6 +32,8 @@ var _ provider.AiEndpoint = (*Endpoint)(nil)
 type geminiModels interface {
 	GenerateContent(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
 	GenerateContentStream(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error]
+	EmbedContent(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error)
+	GenerateImages(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error)
 }
 
 type Endpoint struct {
@@ -464,11 +471,335 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 }
 
 func (ep *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
-	return nil, fmt.Errorf("embeddings not yet implemented for Studio provider")
+	if embeddingRequest == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	if len(embeddingRequest.Input) == 0 {
+		return nil, fmt.Errorf("embedding input is required")
+	}
+
+	contents := make([]*genai.Content, len(embeddingRequest.Input))
+	for i, text := range embeddingRequest.Input {
+		if strings.TrimSpace(text) == "" {
+			return nil, fmt.Errorf("embedding input at index %d is empty", i)
+		}
+		contents[i] = genai.NewContentFromText(text, genai.RoleUser)
+	}
+
+	model := strings.TrimSpace(embeddingRequest.Model)
+	if model == "" {
+		model = defaultEmbeddingModel
+	}
+
+	var config *genai.EmbedContentConfig
+	if embeddingRequest.Dimensions != nil {
+		if *embeddingRequest.Dimensions <= 0 {
+			return nil, fmt.Errorf("dimensions must be positive, got %d", *embeddingRequest.Dimensions)
+		}
+		dim := *embeddingRequest.Dimensions
+		config = &genai.EmbedContentConfig{
+			OutputDimensionality: &dim,
+		}
+	}
+
+	models, err := ep.getModels()
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := models.EmbedContent(ctx, model, contents, config)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || len(resp.Embeddings) == 0 {
+		return nil, fmt.Errorf("empty embedding response from Studio provider")
+	}
+
+	data := make([]openai.EmbeddingObject, len(resp.Embeddings))
+	for i, emb := range resp.Embeddings {
+		if emb == nil {
+			return nil, fmt.Errorf("embedding at index %d is empty", i)
+		}
+		data[i] = openai.EmbeddingObject{
+			Object:    "embedding",
+			Embedding: emb.Values,
+			Index:     clampIntToInt32(i),
+		}
+	}
+
+	return &openai.EmbeddingResponse{
+		Object: "list",
+		Data:   data,
+		Model:  model,
+		Usage:  toOpenAIEmbeddingUsage(resp, embeddingRequest.Input),
+	}, nil
 }
 
 func (ep *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.ImageGenerationRequest) (*openai.ImageGenerationResponse, error) {
-	return nil, fmt.Errorf("image generation not yet implemented for Studio provider")
+	if imageRequest == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	prompt := strings.TrimSpace(imageRequest.Prompt)
+	if prompt == "" {
+		return nil, fmt.Errorf("prompt is required")
+	}
+
+	model := defaultImageModel
+	if imageRequest.Model != nil && strings.TrimSpace(*imageRequest.Model) != "" {
+		model = strings.TrimSpace(*imageRequest.Model)
+	}
+
+	numImages := int32(1)
+	if imageRequest.N != nil {
+		if *imageRequest.N <= 0 {
+			return nil, fmt.Errorf("n must be positive, got %d", *imageRequest.N)
+		}
+		numImages = *imageRequest.N
+	}
+
+	aspectRatio, err := mapSizeToAspectRatio(imageRequest.Size)
+	if err != nil {
+		return nil, err
+	}
+
+	if imageRequest.ResponseFormat != nil {
+		rf := strings.ToLower(strings.TrimSpace(*imageRequest.ResponseFormat))
+		if rf != "" && rf != "b64_json" && rf != "url" {
+			return nil, fmt.Errorf("unsupported response_format: %s", *imageRequest.ResponseFormat)
+		}
+	}
+
+	models, err := ep.getModels()
+	if err != nil {
+		return nil, err
+	}
+
+	if isGeminiMultimodalImageModel(model) {
+		return generateMultimodalImages(ctx, models, model, prompt, numImages, aspectRatio)
+	}
+
+	imgConfig := &genai.GenerateImagesConfig{
+		NumberOfImages: numImages,
+		AspectRatio:    aspectRatio,
+		OutputMIMEType: "image/png",
+	}
+	resp, err := models.GenerateImages(ctx, model, prompt, imgConfig)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || len(resp.GeneratedImages) == 0 {
+		return nil, fmt.Errorf("no images generated")
+	}
+
+	data := make([]openai.ImageData, 0, len(resp.GeneratedImages))
+	for _, generated := range resp.GeneratedImages {
+		if generated == nil || generated.Image == nil {
+			continue
+		}
+		var item openai.ImageData
+		switch {
+		case len(generated.Image.ImageBytes) > 0:
+			b64 := base64.StdEncoding.EncodeToString(generated.Image.ImageBytes)
+			item.B64JSON = &b64
+		case generated.Image.GCSURI != "":
+			uri := generated.Image.GCSURI
+			item.URL = &uri
+		default:
+			continue
+		}
+		if generated.EnhancedPrompt != "" {
+			revised := generated.EnhancedPrompt
+			item.RevisedPrompt = &revised
+		}
+		data = append(data, item)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("no images generated")
+	}
+
+	return &openai.ImageGenerationResponse{
+		Created: time.Now().Unix(),
+		Data:    data,
+	}, nil
+}
+
+func generateMultimodalImages(
+	ctx context.Context,
+	models geminiModels,
+	model string,
+	prompt string,
+	numImages int32,
+	aspectRatio string,
+) (*openai.ImageGenerationResponse, error) {
+	cfg := &genai.GenerateContentConfig{
+		ResponseModalities: []string{string(genai.ModalityImage)},
+	}
+	if aspectRatio != "" {
+		cfg.ImageConfig = &genai.ImageConfig{AspectRatio: aspectRatio}
+	}
+	if numImages > 1 {
+		cfg.CandidateCount = numImages
+	}
+
+	resp, err := models.GenerateContent(ctx, model, genai.Text(prompt), cfg)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, fmt.Errorf("empty image generation response")
+	}
+
+	var data []openai.ImageData
+	for _, candidate := range resp.Candidates {
+		if candidate == nil || candidate.Content == nil {
+			continue
+		}
+		for _, part := range candidate.Content.Parts {
+			if part == nil || part.InlineData == nil || len(part.InlineData.Data) == 0 {
+				continue
+			}
+			b64 := base64.StdEncoding.EncodeToString(part.InlineData.Data)
+			data = append(data, openai.ImageData{
+				B64JSON: &b64,
+			})
+		}
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("no images generated")
+	}
+
+	return &openai.ImageGenerationResponse{
+		Created: time.Now().Unix(),
+		Data:    data,
+	}, nil
+}
+
+func isGeminiMultimodalImageModel(model string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	normalized = strings.TrimPrefix(normalized, "models/")
+	return strings.HasPrefix(normalized, "gemini-")
+}
+
+func mapSizeToAspectRatio(size *string) (string, error) {
+	if size == nil {
+		return "", nil
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(*size))
+	if trimmed == "" {
+		return "", nil
+	}
+	switch trimmed {
+	case "1:1", "3:4", "4:3", "9:16", "16:9":
+		return trimmed, nil
+	}
+
+	parts := strings.Split(trimmed, "x")
+	if len(parts) != 2 {
+		return "", fmt.Errorf("unsupported image size: %q", *size)
+	}
+	width, errW := strconv.Atoi(strings.TrimSpace(parts[0]))
+	height, errH := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if errW != nil || errH != nil || width <= 0 || height <= 0 {
+		return "", fmt.Errorf("unsupported image size: %q", *size)
+	}
+
+	ratio := float64(width) / float64(height)
+	type candidate struct {
+		label string
+		ratio float64
+	}
+	supported := []candidate{
+		{label: "1:1", ratio: 1.0},
+		{label: "4:3", ratio: 4.0 / 3.0},
+		{label: "3:4", ratio: 3.0 / 4.0},
+		{label: "16:9", ratio: 16.0 / 9.0},
+		{label: "9:16", ratio: 9.0 / 16.0},
+	}
+	best := supported[0]
+	bestDiff := math.Abs(ratio - best.ratio)
+	for _, c := range supported[1:] {
+		if diff := math.Abs(ratio - c.ratio); diff < bestDiff {
+			best = c
+			bestDiff = diff
+		}
+	}
+	return best.label, nil
+}
+
+func toOpenAIEmbeddingUsage(resp *genai.EmbedContentResponse, inputs []string) openai.EmbeddingUsage {
+	if resp != nil && resp.UsageMetadata != nil {
+		prompt := resp.UsageMetadata.PromptTokenCount
+		total := resp.UsageMetadata.TotalTokenCount
+		if prompt > 0 || total > 0 {
+			if total == 0 {
+				total = prompt
+			}
+			if prompt == 0 {
+				prompt = total
+			}
+			return openai.EmbeddingUsage{
+				PromptTokens: prompt,
+				TotalTokens:  total,
+			}
+		}
+	}
+
+	if resp != nil {
+		var tokenSum float64
+		for _, emb := range resp.Embeddings {
+			if emb != nil && emb.Statistics != nil && emb.Statistics.TokenCount > 0 {
+				tokenSum += float64(emb.Statistics.TokenCount)
+			}
+		}
+		if tokenSum > 0 {
+			tokens := clampInt64ToInt32(int64(math.Round(tokenSum)))
+			return openai.EmbeddingUsage{
+				PromptTokens: tokens,
+				TotalTokens:  tokens,
+			}
+		}
+		if resp.Metadata != nil && resp.Metadata.BillableCharacterCount > 0 {
+			est := (int64(resp.Metadata.BillableCharacterCount) + 3) / 4
+			tokens := clampInt64ToInt32(est)
+			return openai.EmbeddingUsage{
+				PromptTokens: tokens,
+				TotalTokens:  tokens,
+			}
+		}
+	}
+
+	var est int64
+	for _, text := range inputs {
+		chars := int64(len(text))
+		if chars > 0 {
+			est += (chars + 3) / 4
+		}
+	}
+	tokens := clampInt64ToInt32(est)
+	return openai.EmbeddingUsage{
+		PromptTokens: tokens,
+		TotalTokens:  tokens,
+	}
+}
+
+func clampIntToInt32(v int) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(v)
+}
+
+func clampInt64ToInt32(v int64) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(v)
 }
 
 func (ep *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {

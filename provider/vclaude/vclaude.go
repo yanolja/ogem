@@ -247,7 +247,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				}
 				outputTokens = variant.Usage.OutputTokens
 
-				finishReason := toOpenAiFinishReason(anthropic.MessageStopReason(variant.Delta.StopReason))
+				finishReason := toOpenAiFinishReason(variant.Delta.StopReason)
 				usage := buildOpenAIUsage(inputTokens, outputTokens, cacheReadTokens)
 				if !emit(&openai.ChatCompletionStreamResponse{
 					Choices: []openai.ChoiceDelta{
@@ -323,7 +323,7 @@ func (ep *Endpoint) Region() string {
 func (ep *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 	_, err := ep.client.New(ctx, anthropic.MessageNewParams{
-		Model:     anthropic.Model(pingModel),
+		Model:     pingModel,
 		MaxTokens: int64(1),
 		Messages: []anthropic.MessageParam{
 			anthropic.NewUserMessage(anthropic.NewTextBlock("Ping")),
@@ -351,7 +351,7 @@ func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.Ch
 
 	stdModel := standardizeModelName(openaiRequest.Model)
 	params := &anthropic.MessageNewParams{
-		Model:    anthropic.Model(stdModel),
+		Model:    stdModel,
 		Messages: messages,
 	}
 
@@ -733,7 +733,7 @@ func toOpenAiResponse(claudeResponse *anthropic.Message) (*openai.ChatCompletion
 		{
 			Index:        0,
 			Message:      *message,
-			FinishReason: toOpenAiFinishReason(anthropic.MessageStopReason(claudeResponse.StopReason)),
+			FinishReason: toOpenAiFinishReason(claudeResponse.StopReason),
 		},
 	}
 
@@ -799,13 +799,15 @@ func toOpenAiMessage(claudeMessage *anthropic.Message) (*openai.Message, error) 
 	return message, nil
 }
 
-func toOpenAiFinishReason(claudeStopReason anthropic.MessageStopReason) string {
+func toOpenAiFinishReason(claudeStopReason anthropic.StopReason) string {
 	switch claudeStopReason {
-	case anthropic.MessageStopReasonMaxTokens:
+	case anthropic.StopReasonMaxTokens, anthropic.StopReasonModelContextWindowExceeded:
 		return "length"
-	case anthropic.MessageStopReasonToolUse:
+	case anthropic.StopReasonToolUse:
 		return "tool_calls"
-	case anthropic.MessageStopReasonEndTurn, anthropic.MessageStopReasonStopSequence:
+	case anthropic.StopReasonRefusal:
+		return "content_filter"
+	case anthropic.StopReasonEndTurn, anthropic.StopReasonStopSequence:
 		return "stop"
 	default:
 		return "stop"

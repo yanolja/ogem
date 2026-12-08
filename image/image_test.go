@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -258,4 +262,164 @@ func TestDownloader_DataURLValidationAndBounds(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrImageTooLarge)
 	})
+}
+
+type ttlCacheEntry struct {
+	data      []byte
+	expiresAt time.Time
+}
+
+type ttlMemoryCache struct {
+	mu      sync.Mutex
+	entries map[string]ttlCacheEntry
+	lastTTL time.Duration
+	nowFunc func() time.Time
+}
+
+func newTTLMemoryCache(nowFunc func() time.Time) *ttlMemoryCache {
+	if nowFunc == nil {
+		nowFunc = time.Now
+	}
+	return &ttlMemoryCache{
+		entries: make(map[string]ttlCacheEntry),
+		nowFunc: nowFunc,
+	}
+}
+
+func (c *ttlMemoryCache) Get(_ context.Context, key string) ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return nil, errors.New("cache miss")
+	}
+	if !c.nowFunc().Before(entry.expiresAt) {
+		delete(c.entries, key)
+		return nil, errors.New("cache expired")
+	}
+	return append([]byte(nil), entry.data...), nil
+}
+
+func (c *ttlMemoryCache) Set(_ context.Context, key string, value []byte, ttl time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastTTL = ttl
+	c.entries[key] = ttlCacheEntry{
+		data:      append([]byte(nil), value...),
+		expiresAt: c.nowFunc().Add(ttl),
+	}
+	return nil
+}
+
+func TestPolicyDefaultsAndZeroValue(t *testing.T) {
+	zero := (Policy{}).normalized()
+	def := DefaultPolicy()
+
+	assert.Equal(t, SchemeHTTPSOnly, zero.Scheme)
+	assert.Equal(t, NetworkPublicOnly, zero.Network)
+	assert.Equal(t, DefaultMaxImageBytes, zero.MaxBytes)
+	assert.Equal(t, DefaultMaxRedirects, zero.MaxRedirects)
+	assert.Equal(t, DefaultFetchTimeout, zero.Timeout)
+	assert.Equal(t, DefaultCacheTTL, zero.CacheTTL)
+	assert.Equal(t, def, zero)
+
+	neg := (Policy{Timeout: -5 * time.Second, CacheTTL: -1 * time.Minute}).normalized()
+	assert.Equal(t, DefaultFetchTimeout, neg.Timeout)
+	assert.Equal(t, DefaultCacheTTL, neg.CacheTTL)
+}
+
+func TestDownloader_CustomShortTimeoutAbortsSlowServer(t *testing.T) {
+	unblock := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	}))
+	defer func() {
+		close(unblock)
+		srv.Close()
+	}()
+
+	d := NewDownloaderWithPolicy(nil, Policy{
+		Scheme:  SchemeHTTPAndHTTPS,
+		Network: NetworkAllowPrivate,
+		Timeout: 50 * time.Millisecond,
+	})
+
+	start := time.Now()
+	_, err := d.ProcessImageURL(context.Background(), srv.URL)
+	elapsed := time.Since(start)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to download image")
+	assert.Less(t, elapsed, 2*time.Second)
+}
+
+func TestDownloader_CustomCacheTTLAndDefaultCacheTTL(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	}))
+	defer srv.Close()
+
+	t.Run("custom short CacheTTL expires cached entries cleanly", func(t *testing.T) {
+		hits.Store(0)
+		now := time.Unix(1_700_000_000, 0)
+		cache := newTTLMemoryCache(func() time.Time { return now })
+
+		d := NewDownloaderWithPolicy(cache, Policy{
+			Scheme:   SchemeHTTPAndHTTPS,
+			Network:  NetworkAllowPrivate,
+			CacheTTL: 5 * time.Second,
+		})
+
+		// First fetch populates cache.
+		img1, err := d.ProcessImageURL(context.Background(), srv.URL)
+		require.NoError(t, err)
+		assert.Equal(t, validPNG, img1.Data)
+		assert.Equal(t, int32(1), hits.Load())
+		assert.Equal(t, 5*time.Second, cache.lastTTL)
+
+		// Second fetch within TTL serves from cache without hitting upstream.
+		now = now.Add(3 * time.Second)
+		img2, err := d.ProcessImageURL(context.Background(), srv.URL)
+		require.NoError(t, err)
+		assert.Equal(t, validPNG, img2.Data)
+		assert.Equal(t, int32(1), hits.Load())
+
+		// Third fetch after TTL expires re-fetches from upstream.
+		now = now.Add(3 * time.Second)
+		img3, err := d.ProcessImageURL(context.Background(), srv.URL)
+		require.NoError(t, err)
+		assert.Equal(t, validPNG, img3.Data)
+		assert.Equal(t, int32(2), hits.Load())
+	})
+
+	t.Run("zero CacheTTL falls back to DefaultCacheTTL", func(t *testing.T) {
+		hits.Store(0)
+		cache := newTTLMemoryCache(nil)
+
+		d := NewDownloaderWithPolicy(cache, Policy{
+			Scheme:  SchemeHTTPAndHTTPS,
+			Network: NetworkAllowPrivate,
+		})
+
+		_, err := d.ProcessImageURL(context.Background(), srv.URL)
+		require.NoError(t, err)
+		assert.Equal(t, DefaultCacheTTL, cache.lastTTL)
+	})
+}
+
+func TestConvertToBase64DataURL(t *testing.T) {
+	got := ConvertToBase64DataURL(&ImageData{
+		Data:     validPNG,
+		MimeType: "image/png",
+		Size:     int64(len(validPNG)),
+	})
+	assert.Equal(t, "data:image/png;base64,"+base64.StdEncoding.EncodeToString(validPNG), got)
 }

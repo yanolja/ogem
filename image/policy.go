@@ -21,6 +21,9 @@ const (
 
 	// DefaultFetchTimeout bounds total image download duration.
 	DefaultFetchTimeout = 30 * time.Second
+
+	// DefaultCacheTTL bounds how long downloaded images are retained in cache.
+	DefaultCacheTTL = 1 * time.Hour
 )
 
 // SchemePolicy is the closed set of permitted URL schemes (2 states).
@@ -42,13 +45,14 @@ const (
 )
 
 // Policy configures SSRF and resource bounds for Downloader.
-// The zero value is safe by default (HTTPS-only, public IPs only, 20 MiB cap, 3 redirects).
+// The zero value is safe by default (HTTPS-only, public IPs only, 20 MiB cap, 3 redirects, 30s timeout, 1h cache TTL).
 type Policy struct {
 	Scheme       SchemePolicy
 	Network      NetworkPolicy
 	MaxBytes     int64
 	MaxRedirects int
 	Timeout      time.Duration
+	CacheTTL     time.Duration
 }
 
 // DefaultPolicy returns the fail-safe production Policy.
@@ -59,7 +63,22 @@ func DefaultPolicy() Policy {
 		MaxBytes:     DefaultMaxImageBytes,
 		MaxRedirects: DefaultMaxRedirects,
 		Timeout:      DefaultFetchTimeout,
+		CacheTTL:     DefaultCacheTTL,
 	}
+}
+
+func (p Policy) effectiveTimeout() time.Duration {
+	if p.Timeout <= 0 {
+		return DefaultFetchTimeout
+	}
+	return p.Timeout
+}
+
+func (p Policy) effectiveCacheTTL() time.Duration {
+	if p.CacheTTL <= 0 {
+		return DefaultCacheTTL
+	}
+	return p.CacheTTL
 }
 
 func (p Policy) normalized() Policy {
@@ -69,9 +88,8 @@ func (p Policy) normalized() Policy {
 	if p.MaxRedirects == 0 {
 		p.MaxRedirects = DefaultMaxRedirects
 	}
-	if p.Timeout <= 0 {
-		p.Timeout = DefaultFetchTimeout
-	}
+	p.Timeout = p.effectiveTimeout()
+	p.CacheTTL = p.effectiveCacheTTL()
 	return p
 }
 
@@ -204,8 +222,9 @@ func safeDialControl(_ string, address string, _ syscall.RawConn) error {
 
 func newHTTPClient(policy Policy) *http.Client {
 	p := policy.normalized()
+	timeout := p.effectiveTimeout()
 	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
+		Timeout:   min(10*time.Second, timeout),
 		KeepAlive: 30 * time.Second,
 	}
 	if p.Network == NetworkPublicOnly {
@@ -216,15 +235,15 @@ func newHTTPClient(policy Policy) *http.Client {
 		DialContext:           dialer.DialContext,
 		Proxy:                 nil, // Do not let ambient proxies bypass dial-time IP checks
 		ForceAttemptHTTP2:     true,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
+		TLSHandshakeTimeout:   min(10*time.Second, timeout),
+		ResponseHeaderTimeout: min(15*time.Second, timeout),
 		MaxIdleConns:          32,
 		IdleConnTimeout:       60 * time.Second,
 	}
 
 	maxRedirects := p.MaxRedirects
 	return &http.Client{
-		Timeout:   p.Timeout,
+		Timeout:   timeout,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if maxRedirects < 0 || len(via) > maxRedirects {

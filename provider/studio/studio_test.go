@@ -2,8 +2,12 @@ package studio
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -279,6 +283,8 @@ func TestToGeminiSchema_WithRef(t *testing.T) {
 type mockStudioModels struct {
 	genFunc    func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
 	streamFunc func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error]
+	embedFunc  func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error)
+	imageFunc  func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error)
 }
 
 func (m *mockStudioModels) GenerateContent(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
@@ -287,6 +293,14 @@ func (m *mockStudioModels) GenerateContent(ctx context.Context, model string, co
 
 func (m *mockStudioModels) GenerateContentStream(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 	return m.streamFunc(ctx, model, contents, config)
+}
+
+func (m *mockStudioModels) EmbedContent(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+	return m.embedFunc(ctx, model, contents, config)
+}
+
+func (m *mockStudioModels) GenerateImages(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
+	return m.imageFunc(ctx, model, prompt, config)
 }
 
 func TestStudioPanicGuardsAndNilSafety(t *testing.T) {
@@ -452,4 +466,271 @@ func TestStudioStreamThinkingUsageAndPing(t *testing.T) {
 	_, err := ep.Ping(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, "gemini-3.8-flash", pingedModel)
+}
+
+func TestStudioGenerateEmbedding(t *testing.T) {
+	t.Run("single input with default model and dimensions", func(t *testing.T) {
+		var gotModel string
+		var gotContents []*genai.Content
+		var gotConfig *genai.EmbedContentConfig
+		ep := &Endpoint{
+			models: &mockStudioModels{
+				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+					gotModel = model
+					gotContents = contents
+					gotConfig = config
+					return &genai.EmbedContentResponse{
+						Embeddings: []*genai.ContentEmbedding{
+							{Values: []float32{0.1, 0.2, 0.3}},
+						},
+						UsageMetadata: &genai.UsageMetadata{
+							PromptTokenCount: 7,
+							TotalTokenCount:  7,
+						},
+					}, nil
+				},
+			},
+		}
+
+		dims := int32(256)
+		resp, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
+			Input:      []string{"hello world"},
+			Dimensions: &dims,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, defaultEmbeddingModel, gotModel)
+		require.Len(t, gotContents, 1)
+		assert.Equal(t, "hello world", gotContents[0].Parts[0].Text)
+		require.NotNil(t, gotConfig)
+		require.NotNil(t, gotConfig.OutputDimensionality)
+		assert.Equal(t, int32(256), *gotConfig.OutputDimensionality)
+
+		assert.Equal(t, "list", resp.Object)
+		assert.Equal(t, defaultEmbeddingModel, resp.Model)
+		require.Len(t, resp.Data, 1)
+		assert.Equal(t, "embedding", resp.Data[0].Object)
+		assert.Equal(t, int32(0), resp.Data[0].Index)
+		assert.Equal(t, []float32{0.1, 0.2, 0.3}, resp.Data[0].Embedding)
+		assert.Equal(t, int32(7), resp.Usage.PromptTokens)
+		assert.Equal(t, int32(7), resp.Usage.TotalTokens)
+	})
+
+	t.Run("batch input with statistics usage", func(t *testing.T) {
+		ep := &Endpoint{
+			models: &mockStudioModels{
+				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+					require.Equal(t, "gemini-embedding-001", model)
+					require.Len(t, contents, 2)
+					assert.Nil(t, config)
+					return &genai.EmbedContentResponse{
+						Embeddings: []*genai.ContentEmbedding{
+							{Values: []float32{1.0, 0.0}, Statistics: &genai.ContentEmbeddingStatistics{TokenCount: 4}},
+							{Values: []float32{0.0, 1.0}, Statistics: &genai.ContentEmbeddingStatistics{TokenCount: 6}},
+						},
+					}, nil
+				},
+			},
+		}
+
+		resp, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
+			Model: "gemini-embedding-001",
+			Input: []string{"first sentence", "second sentence"},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Data, 2)
+		assert.Equal(t, int32(0), resp.Data[0].Index)
+		assert.Equal(t, int32(1), resp.Data[1].Index)
+		assert.Equal(t, []float32{0.0, 1.0}, resp.Data[1].Embedding)
+		assert.Equal(t, int32(10), resp.Usage.PromptTokens)
+		assert.Equal(t, int32(10), resp.Usage.TotalTokens)
+	})
+
+	t.Run("validation and error handling", func(t *testing.T) {
+		ep := &Endpoint{
+			models: &mockStudioModels{
+				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+					return nil, errors.New("upstream embed error")
+				},
+			},
+		}
+
+		_, err := ep.GenerateEmbedding(context.Background(), nil)
+		require.Error(t, err)
+
+		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "gemini-embedding-2"})
+		require.ErrorContains(t, err, "embedding input is required")
+
+		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "gemini-embedding-2", Input: []string{"   "}})
+		require.ErrorContains(t, err, "empty")
+
+		badDims := int32(0)
+		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "gemini-embedding-2", Input: []string{"ok"}, Dimensions: &badDims})
+		require.ErrorContains(t, err, "dimensions must be positive")
+
+		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "gemini-embedding-2", Input: []string{"ok"}})
+		require.ErrorContains(t, err, "upstream embed error")
+	})
+
+	t.Run("httptest round-trip via genai SDK", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Contains(t, r.URL.Path, "gemini-embedding-2")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"embeddings":[{"values":[0.25,0.75]}]}`))
+		}))
+		defer srv.Close()
+
+		client, err := genai.NewClient(context.Background(), &genai.ClientConfig{
+			APIKey:      "test-key",
+			Backend:     genai.BackendGeminiAPI,
+			HTTPClient:  srv.Client(),
+			HTTPOptions: genai.HTTPOptions{BaseURL: srv.URL},
+		})
+		require.NoError(t, err)
+
+		ep := &Endpoint{client: client, models: client.Models}
+		resp, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
+			Model: "gemini-embedding-2",
+			Input: []string{"embed over http"},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Data, 1)
+		assert.Equal(t, []float32{0.25, 0.75}, resp.Data[0].Embedding)
+		assert.Greater(t, resp.Usage.PromptTokens, int32(0))
+	})
+}
+
+func TestStudioGenerateImage(t *testing.T) {
+	t.Run("imagen model maps count, aspect ratio, base64 and revised prompt", func(t *testing.T) {
+		rawPNG := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a}
+		var gotModel, gotPrompt string
+		var gotConfig *genai.GenerateImagesConfig
+
+		ep := &Endpoint{
+			models: &mockStudioModels{
+				imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
+					gotModel = model
+					gotPrompt = prompt
+					gotConfig = config
+					return &genai.GenerateImagesResponse{
+						GeneratedImages: []*genai.GeneratedImage{
+							{
+								Image:          &genai.Image{ImageBytes: rawPNG},
+								EnhancedPrompt: "A photorealistic sunset over mountains",
+							},
+						},
+					}, nil
+				},
+			},
+		}
+
+		model := "imagen-4.0-generate-001"
+		n := int32(2)
+		size := "1792x1024"
+		respFmt := "b64_json"
+		resp, err := ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{
+			Model:          &model,
+			Prompt:         "sunset over mountains",
+			N:              &n,
+			Size:           &size,
+			ResponseFormat: &respFmt,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "imagen-4.0-generate-001", gotModel)
+		assert.Equal(t, "sunset over mountains", gotPrompt)
+		require.NotNil(t, gotConfig)
+		assert.Equal(t, int32(2), gotConfig.NumberOfImages)
+		assert.Equal(t, "16:9", gotConfig.AspectRatio)
+
+		require.Len(t, resp.Data, 1)
+		require.NotNil(t, resp.Data[0].B64JSON)
+		assert.Equal(t, base64.StdEncoding.EncodeToString(rawPNG), *resp.Data[0].B64JSON)
+		require.NotNil(t, resp.Data[0].RevisedPrompt)
+		assert.Equal(t, "A photorealistic sunset over mountains", *resp.Data[0].RevisedPrompt)
+		assert.Greater(t, resp.Created, int64(0))
+	})
+
+	t.Run("gemini multimodal image model routes to GenerateContent with IMAGE modality", func(t *testing.T) {
+		rawImg := []byte{0x89, 0x50, 0x4e, 0x47}
+		var gotModel string
+		var gotConfig *genai.GenerateContentConfig
+		ep := &Endpoint{
+			models: &mockStudioModels{
+				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+					gotModel = model
+					gotConfig = config
+					return &genai.GenerateContentResponse{
+						Candidates: []*genai.Candidate{
+							{
+								Content: &genai.Content{
+									Parts: []*genai.Part{
+										{InlineData: &genai.Blob{MIMEType: "image/png", Data: rawImg}},
+									},
+								},
+							},
+						},
+					}, nil
+				},
+			},
+		}
+
+		model := "gemini-nano-banana-2.1"
+		size := "1024x1792"
+		resp, err := ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{
+			Model:  &model,
+			Prompt: "a friendly robot",
+			Size:   &size,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "gemini-nano-banana-2.1", gotModel)
+		require.NotNil(t, gotConfig)
+		assert.Equal(t, []string{string(genai.ModalityImage)}, gotConfig.ResponseModalities)
+		require.NotNil(t, gotConfig.ImageConfig)
+		assert.Equal(t, "9:16", gotConfig.ImageConfig.AspectRatio)
+		require.Len(t, resp.Data, 1)
+		require.NotNil(t, resp.Data[0].B64JSON)
+		assert.Equal(t, base64.StdEncoding.EncodeToString(rawImg), *resp.Data[0].B64JSON)
+	})
+
+	t.Run("validation errors", func(t *testing.T) {
+		ep := &Endpoint{models: &mockStudioModels{}}
+
+		_, err := ep.GenerateImage(context.Background(), nil)
+		require.Error(t, err)
+
+		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: "   "})
+		require.ErrorContains(t, err, "prompt is required")
+
+		badN := int32(0)
+		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: "cat", N: &badN})
+		require.ErrorContains(t, err, "n must be positive")
+
+		badSize := "not-a-size"
+		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: "cat", Size: &badSize})
+		require.ErrorContains(t, err, "unsupported image size")
+
+		badFmt := "svg"
+		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: "cat", ResponseFormat: &badFmt})
+		require.ErrorContains(t, err, "unsupported response_format")
+	})
+}
+
+func TestStudioMapSizeToAspectRatio(t *testing.T) {
+	cases := []struct {
+		size string
+		want string
+	}{
+		{"1024x1024", "1:1"},
+		{"1792x1024", "16:9"},
+		{"1024x1792", "9:16"},
+		{"1536x1024", "4:3"},
+		{"1024x1536", "3:4"},
+		{"4:3", "4:3"},
+		{"16:9", "16:9"},
+	}
+	for _, tc := range cases {
+		s := tc.size
+		got, err := mapSizeToAspectRatio(&s)
+		require.NoError(t, err, tc.size)
+		assert.Equal(t, tc.want, got, tc.size)
+	}
 }

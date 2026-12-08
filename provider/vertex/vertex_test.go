@@ -2,7 +2,11 @@ package vertex
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -336,6 +340,8 @@ func TestEndpoint_Ping(t *testing.T) {
 type mockVertexModels struct {
 	genFunc    func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
 	streamFunc func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error]
+	embedFunc  func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error)
+	imageFunc  func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error)
 }
 
 func (m *mockVertexModels) GenerateContent(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
@@ -344,6 +350,14 @@ func (m *mockVertexModels) GenerateContent(ctx context.Context, model string, co
 
 func (m *mockVertexModels) GenerateContentStream(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 	return m.streamFunc(ctx, model, contents, config)
+}
+
+func (m *mockVertexModels) EmbedContent(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+	return m.embedFunc(ctx, model, contents, config)
+}
+
+func (m *mockVertexModels) GenerateImages(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
+	return m.imageFunc(ctx, model, prompt, config)
 }
 
 func TestVertexStreamingAndUsageDetails(t *testing.T) {
@@ -413,6 +427,267 @@ func TestEndpoint_Shutdown(t *testing.T) {
 
 	err := endpoint.Shutdown()
 	assert.NoError(t, err)
+}
+
+func TestVertexGenerateEmbedding(t *testing.T) {
+	t.Run("single input with default model and dimensions", func(t *testing.T) {
+		var gotModel string
+		var gotContents []*genai.Content
+		var gotConfig *genai.EmbedContentConfig
+
+		ep := &Endpoint{
+			region: "us-central1",
+			models: &mockVertexModels{
+				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+					gotModel = model
+					gotContents = contents
+					gotConfig = config
+					return &genai.EmbedContentResponse{
+						Embeddings: []*genai.ContentEmbedding{
+							{Values: []float32{0.5, -0.5, 0.25}},
+						},
+						Metadata: &genai.EmbedContentMetadata{
+							BillableCharacterCount: 20,
+						},
+					}, nil
+				},
+			},
+		}
+
+		dims := int32(768)
+		resp, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
+			Input:      []string{"vertex embedding test"},
+			Dimensions: &dims,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, defaultEmbeddingModel, gotModel)
+		require.Len(t, gotContents, 1)
+		assert.Equal(t, "vertex embedding test", gotContents[0].Parts[0].Text)
+		require.NotNil(t, gotConfig)
+		require.NotNil(t, gotConfig.OutputDimensionality)
+		assert.Equal(t, int32(768), *gotConfig.OutputDimensionality)
+
+		assert.Equal(t, "list", resp.Object)
+		assert.Equal(t, defaultEmbeddingModel, resp.Model)
+		require.Len(t, resp.Data, 1)
+		assert.Equal(t, []float32{0.5, -0.5, 0.25}, resp.Data[0].Embedding)
+		assert.Equal(t, int32(5), resp.Usage.PromptTokens)
+		assert.Equal(t, int32(5), resp.Usage.TotalTokens)
+	})
+
+	t.Run("batch input with statistics token count", func(t *testing.T) {
+		ep := &Endpoint{
+			region: "us-central1",
+			models: &mockVertexModels{
+				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+					require.Equal(t, "text-embedding-005", model)
+					require.Len(t, contents, 2)
+					return &genai.EmbedContentResponse{
+						Embeddings: []*genai.ContentEmbedding{
+							{Values: []float32{0.1, 0.9}, Statistics: &genai.ContentEmbeddingStatistics{TokenCount: 3}},
+							{Values: []float32{0.9, 0.1}, Statistics: &genai.ContentEmbeddingStatistics{TokenCount: 5}},
+						},
+					}, nil
+				},
+			},
+		}
+
+		resp, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
+			Model: "text-embedding-005",
+			Input: []string{"doc one", "doc two"},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Data, 2)
+		assert.Equal(t, int32(0), resp.Data[0].Index)
+		assert.Equal(t, int32(1), resp.Data[1].Index)
+		assert.Equal(t, int32(8), resp.Usage.PromptTokens)
+	})
+
+	t.Run("validation and error cases", func(t *testing.T) {
+		ep := &Endpoint{
+			region: "us-central1",
+			models: &mockVertexModels{
+				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+					return nil, errors.New("vertex embed failed")
+				},
+			},
+		}
+
+		_, err := ep.GenerateEmbedding(context.Background(), nil)
+		require.Error(t, err)
+
+		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "gemini-embedding-2"})
+		require.ErrorContains(t, err, "embedding input is required")
+
+		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "gemini-embedding-2", Input: []string{""}})
+		require.ErrorContains(t, err, "empty")
+
+		badDim := int32(-1)
+		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "gemini-embedding-2", Input: []string{"hello"}, Dimensions: &badDim})
+		require.ErrorContains(t, err, "dimensions must be positive")
+
+		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "gemini-embedding-2", Input: []string{"hello"}})
+		require.ErrorContains(t, err, "vertex embed failed")
+	})
+
+	t.Run("httptest round-trip via Vertex genai SDK", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Contains(t, r.URL.Path, "text-embedding-005")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"predictions":[{"embeddings":{"values":[0.4,0.6],"statistics":{"token_count":4}}}]}`))
+		}))
+		defer srv.Close()
+
+		client, err := genai.NewClient(context.Background(), &genai.ClientConfig{
+			Project:     "demo-project",
+			Location:    "us-central1",
+			Backend:     genai.BackendVertexAI,
+			HTTPClient:  srv.Client(),
+			HTTPOptions: genai.HTTPOptions{BaseURL: srv.URL},
+		})
+		require.NoError(t, err)
+
+		ep := &Endpoint{client: client, models: client.Models, region: "us-central1"}
+		resp, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
+			Model: "text-embedding-005",
+			Input: []string{"hello vertex"},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Data, 1)
+		assert.Equal(t, []float32{0.4, 0.6}, resp.Data[0].Embedding)
+		assert.Equal(t, int32(4), resp.Usage.PromptTokens)
+	})
+}
+
+func TestVertexGenerateImage(t *testing.T) {
+	t.Run("imagen model generates b64_json and maps aspect ratio", func(t *testing.T) {
+		rawPNG := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a}
+		var gotModel, gotPrompt string
+		var gotConfig *genai.GenerateImagesConfig
+		ep := &Endpoint{
+			region: "us-central1",
+			models: &mockVertexModels{
+				imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
+					gotModel = model
+					gotPrompt = prompt
+					gotConfig = config
+					return &genai.GenerateImagesResponse{
+						GeneratedImages: []*genai.GeneratedImage{
+							{
+								Image:          &genai.Image{ImageBytes: rawPNG},
+								EnhancedPrompt: "vivid sunrise landscape",
+							},
+						},
+					}, nil
+				},
+			},
+		}
+
+		model := "imagen-4.0-generate-001"
+		n := int32(1)
+		size := "1024x1024"
+		resp, err := ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{
+			Model:  &model,
+			Prompt: "sunrise landscape",
+			N:      &n,
+			Size:   &size,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "imagen-4.0-generate-001", gotModel)
+		assert.Equal(t, "sunrise landscape", gotPrompt)
+		require.NotNil(t, gotConfig)
+		assert.Equal(t, int32(1), gotConfig.NumberOfImages)
+		assert.Equal(t, "1:1", gotConfig.AspectRatio)
+
+		require.Len(t, resp.Data, 1)
+		require.NotNil(t, resp.Data[0].B64JSON)
+		assert.Equal(t, base64.StdEncoding.EncodeToString(rawPNG), *resp.Data[0].B64JSON)
+		require.NotNil(t, resp.Data[0].RevisedPrompt)
+		assert.Equal(t, "vivid sunrise landscape", *resp.Data[0].RevisedPrompt)
+	})
+
+	t.Run("imagen model supports GCS URI fallback", func(t *testing.T) {
+		ep := &Endpoint{
+			region: "us-central1",
+			models: &mockVertexModels{
+				imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
+					return &genai.GenerateImagesResponse{
+						GeneratedImages: []*genai.GeneratedImage{
+							{Image: &genai.Image{GCSURI: "gs://bucket/output.png"}},
+						},
+					}, nil
+				},
+			},
+		}
+
+		resp, err := ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{
+			Prompt: "ocean waves",
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Data, 1)
+		require.NotNil(t, resp.Data[0].URL)
+		assert.Equal(t, "gs://bucket/output.png", *resp.Data[0].URL)
+	})
+
+	t.Run("gemini multimodal image model routes to GenerateContent", func(t *testing.T) {
+		rawImg := []byte{0x89, 0x50, 0x4e, 0x47}
+		var gotModel string
+		var gotConfig *genai.GenerateContentConfig
+		ep := &Endpoint{
+			region: "us-central1",
+			models: &mockVertexModels{
+				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+					gotModel = model
+					gotConfig = config
+					return &genai.GenerateContentResponse{
+						Candidates: []*genai.Candidate{
+							{
+								Content: &genai.Content{
+									Parts: []*genai.Part{
+										{InlineData: &genai.Blob{MIMEType: "image/png", Data: rawImg}},
+									},
+								},
+							},
+						},
+					}, nil
+				},
+			},
+		}
+
+		model := "gemini-nano-banana-2.1"
+		size := "16:9"
+		resp, err := ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{
+			Model:  &model,
+			Prompt: "futuristic city skyline",
+			Size:   &size,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "gemini-nano-banana-2.1", gotModel)
+		require.NotNil(t, gotConfig)
+		assert.Equal(t, []string{string(genai.ModalityImage)}, gotConfig.ResponseModalities)
+		require.NotNil(t, gotConfig.ImageConfig)
+		assert.Equal(t, "16:9", gotConfig.ImageConfig.AspectRatio)
+		require.Len(t, resp.Data, 1)
+		assert.Equal(t, base64.StdEncoding.EncodeToString(rawImg), *resp.Data[0].B64JSON)
+	})
+
+	t.Run("validation errors", func(t *testing.T) {
+		ep := &Endpoint{region: "us-central1", models: &mockVertexModels{}}
+
+		_, err := ep.GenerateImage(context.Background(), nil)
+		require.Error(t, err)
+
+		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: ""})
+		require.ErrorContains(t, err, "prompt is required")
+
+		badN := int32(-2)
+		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: "tree", N: &badN})
+		require.ErrorContains(t, err, "n must be positive")
+
+		badSize := "0x1024"
+		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: "tree", Size: &badSize})
+		require.ErrorContains(t, err, "unsupported image size")
+	})
 }
 
 // Helper function to create int pointer
