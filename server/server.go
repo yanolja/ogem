@@ -94,6 +94,9 @@ type ModelProxy struct {
 	// Auth manager for virtual keys
 	authManager auth.Manager
 
+	// Auth gate for constant-time key verification and access control
+	authGate *auth.Gate
+
 	// Image downloader for vision support
 	imageDownloader *image.Downloader
 
@@ -257,10 +260,18 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), config *config.C
 		router = routing.NewRouter(defaultConfig, monitor, logger)
 	}
 
-	// Initialize admin server
+	// Initialize authentication gate
+	authGate := auth.NewGate(auth.GateConfig{
+		APIKey:            auth.NewSecret(config.OgemApiKey),
+		MasterKey:         auth.NewSecret(config.MasterApiKey),
+		VirtualKeys:       authManager,
+		EnableVirtualKeys: config.EnableVirtualKeys,
+	})
+
+	// Initialize admin server with fail-closed master-key guard
 	var adminServer *admin.AdminServer
 	if authManager != nil {
-		adminServer = admin.NewAdminServer(authManager)
+		adminServer = admin.NewAdminServer(authManager, authGate.MasterGuard())
 	}
 
 	// Initialize file manager for fine-tuning support
@@ -279,6 +290,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), config *config.C
 		config:          config,
 		logger:          logger,
 		authManager:     authManager,
+		authGate:        authGate,
 		imageDownloader: imageDownloader,
 		adminServer:     adminServer,
 		router:          router,

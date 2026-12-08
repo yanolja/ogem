@@ -10,40 +10,58 @@ import (
 	"github.com/yanolja/ogem/auth"
 )
 
+const maxAdminRequestBodyBytes = 64 << 10 // 64 KiB
+
+var parsedDashboardTemplate = template.Must(template.New("dashboard").Parse(dashboardTemplate))
+
 type AdminServer struct {
 	virtualKeyManager auth.Manager
+	guard             auth.Guard
 }
 
 type DashboardData struct {
-	TotalRequests    int64
-	TotalCost       float64
-	ActiveKeys      int
-	SystemStatus    SystemStatus
+	TotalRequests int64
+	TotalCost     float64
+	ActiveKeys    int
+	SystemStatus  SystemStatus
 }
 
 type SystemStatus struct {
-	Uptime      time.Duration
-	Memory      string
-	Goroutines  int
-	Version     string
+	Uptime     time.Duration
+	Memory     string
+	Goroutines int
+	Version    string
 }
 
-func NewAdminServer(vkm auth.Manager) *AdminServer {
+// NewAdminServer constructs an AdminServer protected by guard.
+// A nil guard fails closed (denying all requests with 403 Forbidden).
+func NewAdminServer(vkm auth.Manager, guard auth.Guard) *AdminServer {
+	if guard == nil {
+		guard = auth.DenyAllGuard()
+	}
 	return &AdminServer{
 		virtualKeyManager: vkm,
+		guard:             guard,
 	}
 }
 
 func (a *AdminServer) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/admin", a.handleDashboard)
-	mux.HandleFunc("/admin/", a.handleDashboard)
-	mux.HandleFunc("/admin/api/stats", a.handleAPIStats)
-	mux.HandleFunc("/admin/api/keys", a.handleAPIKeys)
-	mux.HandleFunc("/admin/api/keys/create", a.handleCreateKey)
-	mux.HandleFunc("/admin/api/keys/delete", a.handleDeleteKey)
+	mux.HandleFunc("/admin", auth.Protect(a.guard, a.handleDashboard))
+	mux.HandleFunc("/admin/", auth.Protect(a.guard, a.handleDashboard))
+	mux.HandleFunc("/admin/api/stats", auth.Protect(a.guard, a.handleAPIStats))
+	mux.HandleFunc("/admin/api/keys", auth.Protect(a.guard, a.handleAPIKeys))
+	mux.HandleFunc("/admin/api/keys/create", auth.Protect(a.guard, a.handleCreateKey))
+	mux.HandleFunc("/admin/api/keys/delete", auth.Protect(a.guard, a.handleDeleteKey))
 }
 
 func (a *AdminServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(a.guard, w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if r.URL.Path != "/admin" && r.URL.Path != "/admin/" {
 		http.NotFound(w, r)
 		return
@@ -51,21 +69,28 @@ func (a *AdminServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
 
 	data, err := a.getDashboardData()
 	if err != nil {
-		http.Error(w, "Failed to load dashboard data: "+err.Error(), http.StatusInternalServerError)
+		http.Error(w, "Failed to load dashboard data", http.StatusInternalServerError)
 		return
 	}
 
-	tmpl := template.Must(template.New("dashboard").Parse(dashboardTemplate))
-	w.Header().Set("Content-Type", "text/html")
-	if err := tmpl.Execute(w, data); err != nil {
-		http.Error(w, "Template execution failed: "+err.Error(), http.StatusInternalServerError)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := parsedDashboardTemplate.Execute(w, data); err != nil {
+		http.Error(w, "Template execution failed", http.StatusInternalServerError)
 	}
 }
 
 func (a *AdminServer) handleAPIStats(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(a.guard, w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
 	data, err := a.getDashboardData()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "Failed to load stats", http.StatusInternalServerError)
 		return
 	}
 
@@ -74,36 +99,47 @@ func (a *AdminServer) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *AdminServer) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
-	keys, err := a.virtualKeyManager.ListKeys(context.Background())
-	if err != nil {
-		http.Error(w, "Failed to list keys: "+err.Error(), http.StatusInternalServerError)
+	if !auth.Enforce(a.guard, w, r) {
 		return
 	}
-	
-	type KeyInfo struct {
-		VirtualKey   string    `json:"virtual_key"`
-		Budget       *float64  `json:"budget"`
-		Used         float64   `json:"used"`
-		Permissions  []string  `json:"permissions"`
-		CreatedAt    time.Time `json:"created_at"`
-		LastUsed     *time.Time `json:"last_used"`
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
 
-	var keyInfos []KeyInfo
+	keys, err := a.virtualKeyManager.ListKeys(r.Context())
+	if err != nil {
+		http.Error(w, "Failed to list keys", http.StatusInternalServerError)
+		return
+	}
+
+	type KeyInfo struct {
+		ID          string     `json:"id"`
+		VirtualKey  string     `json:"virtual_key"`
+		Budget      *float64   `json:"budget"`
+		Used        float64    `json:"used"`
+		Permissions []string   `json:"permissions"`
+		CreatedAt   time.Time  `json:"created_at"`
+		LastUsed    *time.Time `json:"last_used"`
+	}
+
+	keyInfos := make([]KeyInfo, 0, len(keys))
 	for _, key := range keys {
 		var used float64
+		var lastUsed *time.Time
 		if key.UsageStats != nil {
 			used = key.UsageStats.TotalCost
+			lastUsed = key.UsageStats.LastUsed
 		}
-		info := KeyInfo{
-			VirtualKey:  key.Key,
+		keyInfos = append(keyInfos, KeyInfo{
+			ID:          key.ID,
+			VirtualKey:  auth.MaskKey(key.Key),
 			Budget:      key.Budget,
 			Used:        used,
-			Permissions: key.Models, // Using Models as permissions
+			Permissions: key.Models,
 			CreatedAt:   key.CreatedAt,
-			LastUsed:    nil, // VirtualKey doesn't have LastUsed field
-		}
-		keyInfos = append(keyInfos, info)
+			LastUsed:    lastUsed,
+		})
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -111,18 +147,27 @@ func (a *AdminServer) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(a.guard, w, r) {
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdminRequestBodyBytes)
 	var req struct {
 		Budget      *float64 `json:"budget"`
 		Permissions []string `json:"permissions"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid JSON: "+err.Error(), http.StatusBadRequest)
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	if req.Budget != nil && *req.Budget < 0 {
+		http.Error(w, "Budget must be non-negative", http.StatusBadRequest)
 		return
 	}
 
@@ -137,14 +182,15 @@ func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		Budget:      req.Budget,
 	}
 
-	virtualKey, err := a.virtualKeyManager.CreateKey(context.Background(), keyReq)
+	virtualKey, err := a.virtualKeyManager.CreateKey(r.Context(), keyReq)
 	if err != nil {
-		http.Error(w, "Failed to create key: "+err.Error(), http.StatusInternalServerError)
+		http.Error(w, "Failed to create key", http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
+		"id":          virtualKey.ID,
 		"virtual_key": virtualKey.Key,
 		"budget":      virtualKey.Budget,
 		"permissions": virtualKey.Models,
@@ -153,19 +199,22 @@ func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(a.guard, w, r) {
+		return
+	}
 	if r.Method != http.MethodDelete {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	virtualKey := r.URL.Query().Get("key")
-	if virtualKey == "" {
+	keyID := r.URL.Query().Get("key")
+	if keyID == "" {
 		http.Error(w, "Missing 'key' parameter", http.StatusBadRequest)
 		return
 	}
 
-	if err := a.virtualKeyManager.DeleteKey(context.Background(), virtualKey); err != nil {
-		http.Error(w, "Failed to delete key: "+err.Error(), http.StatusInternalServerError)
+	if err := a.virtualKeyManager.DeleteKey(r.Context(), keyID); err != nil {
+		http.Error(w, "Failed to delete key", http.StatusInternalServerError)
 		return
 	}
 
@@ -178,10 +227,10 @@ func (a *AdminServer) getDashboardData() (*DashboardData, error) {
 	if err != nil {
 		return nil, err
 	}
-	
+
 	totalCost := 0.0
 	activeKeys := 0
-	
+
 	for _, key := range keys {
 		if key.UsageStats != nil {
 			totalCost += key.UsageStats.TotalCost
