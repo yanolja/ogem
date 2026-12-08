@@ -35,6 +35,21 @@ type JWTConfig struct {
 	
 	// JWT audience
 	Audience string
+
+	// CredentialVerifier verifies username/password logins in HandleLogin.
+	// When nil, HandleLogin fails closed (501 Not Implemented).
+	CredentialVerifier func(ctx context.Context, username, password string) (*AuthenticatedUser, error)
+}
+
+// AuthenticatedUser is the verified user identity returned by CredentialVerifier.
+type AuthenticatedUser struct {
+	UserID       string
+	Email        string
+	Username     string
+	Roles        []string
+	Permissions  []string
+	TeamID       string
+	Organization string
 }
 
 // JWTManager handles JWT token operations
@@ -285,19 +300,26 @@ func (j *JWTManager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	
-	// TODO: Integrate with actual user authentication
-	// For now, this is a placeholder that accepts any credentials
-	userID := "user_" + loginReq.Username
-	email := loginReq.Email
-	if email == "" {
-		email = loginReq.Username + "@example.com"
+	if j.config == nil || j.config.CredentialVerifier == nil {
+		http.Error(w, "Password authentication is not configured", http.StatusNotImplemented)
+		return
 	}
-	
-	// Default permissions for demo
-	roles := []string{"user"}
-	permissions := []string{"chat:create", "embedding:create"}
-	
-	accessToken, refreshToken, err := j.GenerateToken(userID, email, loginReq.Username, roles, permissions, "", "")
+
+	user, err := j.config.CredentialVerifier(r.Context(), loginReq.Username, loginReq.Password)
+	if err != nil || user == nil || user.UserID == "" {
+		http.Error(w, "Invalid credentials", http.StatusUnauthorized)
+		return
+	}
+
+	accessToken, refreshToken, err := j.GenerateToken(
+		user.UserID,
+		user.Email,
+		user.Username,
+		user.Roles,
+		user.Permissions,
+		user.TeamID,
+		user.Organization,
+	)
 	if err != nil {
 		j.logger.Errorw("Failed to generate tokens", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
