@@ -243,3 +243,35 @@ func Test_fetchRemoteConfig(t *testing.T) {
 		assert.Error(t, err)
 	})
 }
+
+func TestConfig_AllowedOriginsAndRedacted(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "config.yaml")
+	require.NoError(t, os.WriteFile(configFile, []byte("port: 8080\n"), 0644))
+
+	t.Run("defaults AllowedOrigins to empty", func(t *testing.T) {
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+		assert.Empty(t, cfg.AllowedOrigins)
+	})
+
+	t.Run("parses CORS_ALLOWED_ORIGINS and redacts secrets", func(t *testing.T) {
+		t.Setenv("CORS_ALLOWED_ORIGINS", "https://app.example.com, https://studio.example.com ")
+		t.Setenv("OPEN_GEMINI_API_KEY", "secret-api")
+		t.Setenv("MASTER_API_KEY", "secret-master")
+		t.Setenv("OPENAI_API_KEY", "secret-openai")
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"https://app.example.com", "https://studio.example.com"}, cfg.AllowedOrigins)
+
+		redacted := cfg.Redacted()
+		assert.Equal(t, "[REDACTED]", redacted.OgemApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.MasterApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.OpenAiApiKey)
+		assert.Equal(t, "", redacted.ClaudeApiKey)
+		// Original remains untouched
+		assert.Equal(t, "secret-master", cfg.MasterApiKey)
+	})
+}
