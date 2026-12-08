@@ -27,7 +27,7 @@ ping_interval: "30m"
 valkey_endpoint: "localhost:6379"
 file_storage_dir: "/tmp/files"
 `
-		err := os.WriteFile(configFile, []byte(configContent), 0644)
+		err := os.WriteFile(configFile, []byte(configContent), 0600)
 		require.NoError(t, err)
 
 		config, err := LoadConfig(configFile, logger)
@@ -43,7 +43,7 @@ file_storage_dir: "/tmp/files"
 		tmpDir := t.TempDir()
 		configFile := filepath.Join(tmpDir, "config.yaml")
 		configContent := `# empty config`
-		err := os.WriteFile(configFile, []byte(configContent), 0644)
+		err := os.WriteFile(configFile, []byte(configContent), 0600)
 		require.NoError(t, err)
 
 		config, err := LoadConfig(configFile, logger)
@@ -61,20 +61,14 @@ file_storage_dir: "/tmp/files"
 port: 8080
 valkey_endpoint: "file-value"
 `
-		err := os.WriteFile(configFile, []byte(configContent), 0644)
+		err := os.WriteFile(configFile, []byte(configContent), 0600)
 		require.NoError(t, err)
 
 		// Set environment variables
-		os.Setenv("PORT", "9999")
-		os.Setenv("VALKEY_ENDPOINT", "env-value")
-		os.Setenv("COHERE_API_KEY", "test-key")
-		os.Setenv("FILE_STORAGE_DIR", "/env/files")
-		defer func() {
-			os.Unsetenv("PORT")
-			os.Unsetenv("VALKEY_ENDPOINT")
-			os.Unsetenv("COHERE_API_KEY")
-			os.Unsetenv("FILE_STORAGE_DIR")
-		}()
+		t.Setenv("PORT", "9999")
+		t.Setenv("VALKEY_ENDPOINT", "env-value")
+		t.Setenv("COHERE_API_KEY", "test-key")
+		t.Setenv("FILE_STORAGE_DIR", "/env/files")
 
 		config, err := LoadConfig(configFile, logger)
 		require.NoError(t, err)
@@ -92,13 +86,13 @@ retry_interval: "5m"
 `
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(configContent))
+			_, err := w.Write([]byte(configContent))
+			assert.NoError(t, err)
 		}))
 		defer server.Close()
 
 		// Set environment variable to use remote URL
-		os.Setenv("CONFIG_SOURCE", server.URL)
-		defer os.Unsetenv("CONFIG_SOURCE")
+		t.Setenv("CONFIG_SOURCE", server.URL)
 
 		config, err := LoadConfig("local.yaml", logger)
 		require.NoError(t, err)
@@ -115,16 +109,13 @@ retry_interval: "5m"
 				return
 			}
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`port: 8888`))
+			_, err := w.Write([]byte(`port: 8888`))
+			assert.NoError(t, err)
 		}))
 		defer server.Close()
 
-		os.Setenv("CONFIG_SOURCE", server.URL)
-		os.Setenv("CONFIG_TOKEN", "test-token")
-		defer func() {
-			os.Unsetenv("CONFIG_SOURCE")
-			os.Unsetenv("CONFIG_TOKEN")
-		}()
+		t.Setenv("CONFIG_SOURCE", server.URL)
+		t.Setenv("CONFIG_TOKEN", "test-token")
 
 		config, err := LoadConfig("local.yaml", logger)
 		require.NoError(t, err)
@@ -138,7 +129,7 @@ retry_interval: "5m"
 port: not-a-number
 invalid yaml [[[
 `
-		err := os.WriteFile(configFile, []byte(invalidYAML), 0644)
+		err := os.WriteFile(configFile, []byte(invalidYAML), 0600)
 		require.NoError(t, err)
 
 		_, err = LoadConfig(configFile, logger)
@@ -155,32 +146,19 @@ invalid yaml [[[
 	t.Run("handles all API keys from environment", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		configFile := filepath.Join(tmpDir, "config.yaml")
-		err := os.WriteFile(configFile, []byte(`# minimal config`), 0644)
+		err := os.WriteFile(configFile, []byte(`# minimal config`), 0600)
 		require.NoError(t, err)
 
-		os.Setenv("OPENAI_API_KEY", "openai-key")
-		os.Setenv("CLAUDE_API_KEY", "claude-key")
-		os.Setenv("MISTRAL_API_KEY", "mistral-key")
-		os.Setenv("XAI_API_KEY", "xai-key")
-		os.Setenv("GROQ_API_KEY", "groq-key")
-		os.Setenv("OPENROUTER_API_KEY", "openrouter-key")
-		os.Setenv("GENAI_STUDIO_API_KEY", "studio-key")
-		os.Setenv("GOOGLE_CLOUD_PROJECT", "project-123")
-		os.Setenv("MASTER_API_KEY", "master-key")
-		os.Setenv("ENABLE_VIRTUAL_KEYS", "true")
-
-		defer func() {
-			os.Unsetenv("OPENAI_API_KEY")
-			os.Unsetenv("CLAUDE_API_KEY")
-			os.Unsetenv("MISTRAL_API_KEY")
-			os.Unsetenv("XAI_API_KEY")
-			os.Unsetenv("GROQ_API_KEY")
-			os.Unsetenv("OPENROUTER_API_KEY")
-			os.Unsetenv("GENAI_STUDIO_API_KEY")
-			os.Unsetenv("GOOGLE_CLOUD_PROJECT")
-			os.Unsetenv("MASTER_API_KEY")
-			os.Unsetenv("ENABLE_VIRTUAL_KEYS")
-		}()
+		t.Setenv("OPENAI_API_KEY", "openai-key")
+		t.Setenv("CLAUDE_API_KEY", "claude-key")
+		t.Setenv("MISTRAL_API_KEY", "mistral-key")
+		t.Setenv("XAI_API_KEY", "xai-key")
+		t.Setenv("GROQ_API_KEY", "groq-key")
+		t.Setenv("OPENROUTER_API_KEY", "openrouter-key")
+		t.Setenv("GENAI_STUDIO_API_KEY", "studio-key")
+		t.Setenv("GOOGLE_CLOUD_PROJECT", "project-123")
+		t.Setenv("MASTER_API_KEY", "master-key")
+		t.Setenv("ENABLE_VIRTUAL_KEYS", "true")
 
 		config, err := LoadConfig(configFile, logger)
 		require.NoError(t, err)
@@ -201,7 +179,8 @@ func Test_fetchRemoteConfig(t *testing.T) {
 	t.Run("fetches config successfully", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte("test config content"))
+			_, err := w.Write([]byte("test config content"))
+			assert.NoError(t, err)
 		}))
 		defer server.Close()
 
@@ -215,7 +194,8 @@ func Test_fetchRemoteConfig(t *testing.T) {
 			auth := r.Header.Get("Authorization")
 			assert.Equal(t, "Bearer my-token", auth)
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte("authenticated content"))
+			_, err := w.Write([]byte("authenticated content"))
+			assert.NoError(t, err)
 		}))
 		defer server.Close()
 
@@ -300,7 +280,7 @@ func TestConfig_AllowedOriginsAndRedacted(t *testing.T) {
 	logger := zap.NewNop().Sugar()
 	tmpDir := t.TempDir()
 	configFile := filepath.Join(tmpDir, "config.yaml")
-	require.NoError(t, os.WriteFile(configFile, []byte("port: 8080\n"), 0644))
+	require.NoError(t, os.WriteFile(configFile, []byte("port: 8080\n"), 0600))
 
 	t.Run("defaults AllowedOrigins to empty", func(t *testing.T) {
 		cfg, err := LoadConfig(configFile, logger)

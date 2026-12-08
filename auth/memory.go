@@ -27,12 +27,12 @@ func (m *MemoryManager) CreateKey(ctx context.Context, req *KeyRequest) (*Virtua
 
 	keyID, err := GenerateKeyID()
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate key ID: %v", err)
+		return nil, fmt.Errorf("failed to generate key ID: %w", err)
 	}
 
 	keyValue, err := GenerateAPIKey()
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate API key: %v", err)
+		return nil, fmt.Errorf("failed to generate API key: %w", err)
 	}
 
 	key := &VirtualKey{
@@ -174,7 +174,7 @@ func (m *MemoryManager) ValidateKey(ctx context.Context, keyValue string, modelN
 	if len(key.Models) > 0 {
 		allowed := false
 		for _, allowedModel := range key.Models {
-			if allowedModel == modelName || strings.Contains(modelName, allowedModel) {
+			if matchesAllowedModel(allowedModel, modelName) {
 				allowed = true
 				break
 			}
@@ -220,4 +220,40 @@ func (m *MemoryManager) UpdateUsage(ctx context.Context, keyValue string, tokens
 	key.UsageStats.LastUsed = &now
 
 	return nil
+}
+
+// matchesAllowedModel checks whether a requested model name matches an allowlist entry.
+// Supported rules:
+//   - exact match (allowed == requested)
+//   - explicit wildcard ("*")
+//   - explicit prefix wildcard (strings.HasSuffix(allowed, "*"))
+//   - provider/region-prefixed exact or prefix-wildcard match against the final "/" segment
+func matchesAllowedModel(allowed, requested string) bool {
+	if allowed == "" {
+		return false
+	}
+	if allowed == "*" {
+		return true
+	}
+	if allowed == requested {
+		return true
+	}
+	isPrefixWildcard := strings.HasSuffix(allowed, "*")
+	prefix := ""
+	if isPrefixWildcard {
+		prefix = strings.TrimSuffix(allowed, "*")
+		if strings.HasPrefix(requested, prefix) {
+			return true
+		}
+	}
+	if idx := strings.LastIndex(requested, "/"); idx >= 0 && idx < len(requested)-1 {
+		modelSegment := requested[idx+1:]
+		if allowed == modelSegment {
+			return true
+		}
+		if isPrefixWildcard && strings.HasPrefix(modelSegment, prefix) {
+			return true
+		}
+	}
+	return false
 }

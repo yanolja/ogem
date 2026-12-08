@@ -20,30 +20,30 @@ import (
 type OAuth2Config struct {
 	// Provider type (google, microsoft, github, generic)
 	Provider string `yaml:"provider"`
-	
+
 	// OAuth2 client credentials
 	ClientID     string `yaml:"client_id"`
 	ClientSecret string `yaml:"client_secret"`
-	
+
 	// OAuth2 endpoints (for generic providers)
 	AuthURL     string `yaml:"auth_url,omitempty"`
 	TokenURL    string `yaml:"token_url,omitempty"`
 	UserInfoURL string `yaml:"user_info_url,omitempty"`
-	
+
 	// OAuth2 scopes
 	Scopes []string `yaml:"scopes"`
-	
+
 	// Redirect URL
 	RedirectURL string `yaml:"redirect_url"`
-	
+
 	// Additional parameters
 	Params map[string]string `yaml:"params,omitempty"`
 }
 
 // OAuth2Manager handles OAuth2 authentication flows
 type OAuth2Manager struct {
-	configs map[string]*oauth2.Config
-	logger  *zap.SugaredLogger
+	configs    map[string]*oauth2.Config
+	logger     *zap.SugaredLogger
 	jwtManager *JWTManager
 }
 
@@ -60,18 +60,18 @@ type OAuth2UserInfo struct {
 // NewOAuth2Manager creates a new OAuth2 manager
 func NewOAuth2Manager(configs map[string]*OAuth2Config, jwtManager *JWTManager, logger *zap.SugaredLogger) (*OAuth2Manager, error) {
 	oauth2Configs := make(map[string]*oauth2.Config)
-	
+
 	for name, config := range configs {
 		oauth2Config, err := createOAuth2Config(config)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create OAuth2 config for %s: %v", name, err)
+			return nil, fmt.Errorf("failed to create OAuth2 config for %s: %w", name, err)
 		}
 		oauth2Configs[name] = oauth2Config
 	}
-	
+
 	return &OAuth2Manager{
-		configs: oauth2Configs,
-		logger:  logger,
+		configs:    oauth2Configs,
+		logger:     logger,
 		jwtManager: jwtManager,
 	}, nil
 }
@@ -84,7 +84,7 @@ func createOAuth2Config(config *OAuth2Config) (*oauth2.Config, error) {
 		RedirectURL:  config.RedirectURL,
 		Scopes:       config.Scopes,
 	}
-	
+
 	switch strings.ToLower(config.Provider) {
 	case "google":
 		oauth2Config.Endpoint = google.Endpoint
@@ -97,6 +97,7 @@ func createOAuth2Config(config *OAuth2Config) (*oauth2.Config, error) {
 			oauth2Config.Scopes = []string{"openid", "email", "profile"}
 		}
 	case "github":
+		// #nosec G101 -- OAuth provider endpoint URL, not a credential
 		oauth2Config.Endpoint = oauth2.Endpoint{
 			AuthURL:  "https://github.com/login/oauth/authorize",
 			TokenURL: "https://github.com/login/oauth/access_token",
@@ -115,7 +116,7 @@ func createOAuth2Config(config *OAuth2Config) (*oauth2.Config, error) {
 	default:
 		return nil, fmt.Errorf("unsupported OAuth2 provider: %s", config.Provider)
 	}
-	
+
 	return oauth2Config, nil
 }
 
@@ -132,7 +133,7 @@ func (o *OAuth2Manager) GetAuthURL(provider, state string) (string, error) {
 	if !exists {
 		return "", fmt.Errorf("OAuth2 provider %s not configured", provider)
 	}
-	
+
 	return config.AuthCodeURL(state, oauth2.AccessTypeOffline), nil
 }
 
@@ -142,15 +143,15 @@ func (o *OAuth2Manager) ExchangeCode(provider, code string) (*oauth2.Token, erro
 	if !exists {
 		return nil, fmt.Errorf("OAuth2 provider %s not configured", provider)
 	}
-	
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	
+
 	token, err := config.Exchange(ctx, code)
 	if err != nil {
-		return nil, fmt.Errorf("failed to exchange code for token: %v", err)
+		return nil, fmt.Errorf("failed to exchange code for token: %w", err)
 	}
-	
+
 	return token, nil
 }
 
@@ -160,12 +161,12 @@ func (o *OAuth2Manager) GetUserInfo(provider string, token *oauth2.Token) (*OAut
 	if !exists {
 		return nil, fmt.Errorf("OAuth2 provider %s not configured", provider)
 	}
-	
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	
+
 	client := config.Client(ctx, token)
-	
+
 	var userInfoURL string
 	switch strings.ToLower(provider) {
 	case "google":
@@ -178,24 +179,24 @@ func (o *OAuth2Manager) GetUserInfo(provider string, token *oauth2.Token) (*OAut
 		// For generic providers, this should be configured
 		return nil, fmt.Errorf("user info URL not configured for provider %s", provider)
 	}
-	
+
 	resp, err := client.Get(userInfoURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch user info: %v", err)
+		return nil, fmt.Errorf("failed to fetch user info: %w", err)
 	}
-	defer resp.Body.Close()
-	
+	defer func() { _ = resp.Body.Close() }()
+
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("failed to fetch user info: HTTP %d", resp.StatusCode)
 	}
-	
+
 	var userInfo OAuth2UserInfo
 	if err := json.NewDecoder(resp.Body).Decode(&userInfo); err != nil {
-		return nil, fmt.Errorf("failed to decode user info: %v", err)
+		return nil, fmt.Errorf("failed to decode user info: %w", err)
 	}
-	
+
 	userInfo.Provider = provider
-	
+
 	// Handle provider-specific field mappings
 	switch strings.ToLower(provider) {
 	case "github":
@@ -207,7 +208,7 @@ func (o *OAuth2Manager) GetUserInfo(provider string, token *oauth2.Token) (*OAut
 			userInfo.Username = userInfo.Email
 		}
 	}
-	
+
 	return &userInfo, nil
 }
 
@@ -218,7 +219,7 @@ func (o *OAuth2Manager) HandleOAuth2Login(w http.ResponseWriter, r *http.Request
 		http.Error(w, "Provider parameter required", http.StatusBadRequest)
 		return
 	}
-	
+
 	state := o.GenerateStateToken()
 	authURL, err := o.GetAuthURL(provider, state)
 	if err != nil {
@@ -226,18 +227,18 @@ func (o *OAuth2Manager) HandleOAuth2Login(w http.ResponseWriter, r *http.Request
 		http.Error(w, "Invalid provider", http.StatusBadRequest)
 		return
 	}
-	
+
 	// Store state in session/cookie for verification
 	http.SetCookie(w, &http.Cookie{
 		Name:     "oauth_state",
 		Value:    state,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   600, // 10 minutes
 	})
-	
+
 	http.Redirect(w, r, authURL, http.StatusTemporaryRedirect)
 }
 
@@ -248,7 +249,7 @@ func (o *OAuth2Manager) HandleOAuth2Callback(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "Provider parameter required", http.StatusBadRequest)
 		return
 	}
-	
+
 	// Verify state parameter
 	state := r.URL.Query().Get("state")
 	stateCookie, err := r.Cookie("oauth_state")
@@ -256,15 +257,18 @@ func (o *OAuth2Manager) HandleOAuth2Callback(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "Invalid state parameter", http.StatusBadRequest)
 		return
 	}
-	
+
 	// Clear state cookie
 	http.SetCookie(w, &http.Cookie{
-		Name:   "oauth_state",
-		Value:  "",
-		Path:   "/",
-		MaxAge: -1,
+		Name:     "oauth_state",
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
 	})
-	
+
 	// Check for error in callback
 	if errorParam := r.URL.Query().Get("error"); errorParam != "" {
 		errorDesc := r.URL.Query().Get("error_description")
@@ -272,21 +276,21 @@ func (o *OAuth2Manager) HandleOAuth2Callback(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "OAuth2 authentication failed: "+errorParam, http.StatusBadRequest)
 		return
 	}
-	
+
 	// Exchange code for token
 	code := r.URL.Query().Get("code")
 	if code == "" {
 		http.Error(w, "Authorization code required", http.StatusBadRequest)
 		return
 	}
-	
+
 	token, err := o.ExchangeCode(provider, code)
 	if err != nil {
 		o.logger.Errorw("Failed to exchange code", "provider", provider, "error", err)
 		http.Error(w, "Failed to exchange authorization code", http.StatusInternalServerError)
 		return
 	}
-	
+
 	// Get user information
 	userInfo, err := o.GetUserInfo(provider, token)
 	if err != nil {
@@ -294,14 +298,14 @@ func (o *OAuth2Manager) HandleOAuth2Callback(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "Failed to get user information", http.StatusInternalServerError)
 		return
 	}
-	
+
 	// Generate JWT tokens
 	userID := fmt.Sprintf("%s:%s", provider, userInfo.ID)
-	roles := []string{"user"} // Default role
+	roles := []string{"user"}                                  // Default role
 	permissions := []string{"chat:create", "embedding:create"} // Default permissions
-	
+
 	// TODO: Integrate with user management system to get proper roles and permissions
-	
+
 	accessToken, refreshToken, err := o.jwtManager.GenerateToken(
 		userID,
 		userInfo.Email,
@@ -316,7 +320,7 @@ func (o *OAuth2Manager) HandleOAuth2Callback(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "Failed to generate tokens", http.StatusInternalServerError)
 		return
 	}
-	
+
 	// Return tokens as JSON
 	response := TokenResponse{
 		AccessToken:  accessToken,
@@ -324,9 +328,12 @@ func (o *OAuth2Manager) HandleOAuth2Callback(w http.ResponseWriter, r *http.Requ
 		TokenType:    "Bearer",
 		ExpiresIn:    int64(o.jwtManager.config.TokenExpiration.Seconds()),
 	}
-	
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	// #nosec G117 -- OAuth2 callback intentionally returns issued access_token
+	if err := json.NewEncoder(w).Encode(response); err != nil && o.logger != nil {
+		o.logger.Errorw("Failed to encode OAuth2 token response", "error", err)
+	}
 }
 
 // RegisterOAuth2Routes registers OAuth2 routes
@@ -342,12 +349,12 @@ func (o *OAuth2Manager) ValidateOAuth2Token(provider string, tokenString string)
 		AccessToken: tokenString,
 		TokenType:   "Bearer",
 	}
-	
+
 	// Get user info to validate token
 	userInfo, err := o.GetUserInfo(provider, token)
 	if err != nil {
-		return nil, fmt.Errorf("invalid OAuth2 token: %v", err)
+		return nil, fmt.Errorf("invalid OAuth2 token: %w", err)
 	}
-	
+
 	return userInfo, nil
 }

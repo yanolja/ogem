@@ -169,7 +169,9 @@ func TestJWTManager_HandleLogin_FailsClosedWithoutVerifier(t *testing.T) {
 	cfg.SigningKey = []byte("test-signing-key")
 	mgr := NewJWTManager(cfg, zap.NewNop().Sugar())
 
-	body, _ := json.Marshal(LoginRequest{Username: "attacker", Password: "any"})
+	// #nosec G117 -- unit test login request fixture
+	body, err := json.Marshal(LoginRequest{Username: "attacker", Password: "any"})
+	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/auth/jwt/login", bytes.NewReader(body))
 	rec := httptest.NewRecorder()
 	mgr.HandleLogin(rec, req)
@@ -189,9 +191,245 @@ func TestJWTManager_HandleLogin_FailsClosedWithoutVerifier(t *testing.T) {
 	mgr.HandleLogin(recBad, reqBad)
 	assert.Equal(t, http.StatusUnauthorized, recBad.Code)
 
-	goodBody, _ := json.Marshal(LoginRequest{Username: "alice", Password: "correct"})
+	// #nosec G117 -- unit test login request fixture
+	goodBody, err := json.Marshal(LoginRequest{Username: "alice", Password: "correct"})
+	require.NoError(t, err)
 	reqGood := httptest.NewRequest(http.MethodPost, "/auth/jwt/login", bytes.NewReader(goodBody))
 	recGood := httptest.NewRecorder()
 	mgr.HandleLogin(recGood, reqGood)
 	assert.Equal(t, http.StatusOK, recGood.Code)
+}
+
+func TestMatchesAllowedModel(t *testing.T) {
+	tests := []struct {
+		name      string
+		allowed   string
+		requested string
+		want      bool
+	}{
+		{"exact match", "gpt-4", "gpt-4", true},
+		{"provider-prefixed exact match", "gpt-4", "openai/openai/gpt-4", true},
+		{"region-prefixed exact match", "gpt-4", "openai/us-east-1/gpt-4", true},
+		{"rejects gpt-4o for gpt-4", "gpt-4", "gpt-4o", false},
+		{"rejects gpt-4.5-preview for gpt-4", "gpt-4", "gpt-4.5-preview", false},
+		{"rejects provider-prefixed gpt-4o for gpt-4", "gpt-4", "openai/openai/gpt-4o", false},
+		{"rejects substring suffix match", "gpt-4", "custom-gpt-4", false},
+		{"rejects prefix before slash", "gpt-4", "gpt-4/other", false},
+		{"prefix wildcard matches exact base", "gpt-4*", "gpt-4", true},
+		{"prefix wildcard matches gpt-4o", "gpt-4*", "gpt-4o", true},
+		{"prefix wildcard matches gpt-4.5-preview", "gpt-4*", "gpt-4.5-preview", true},
+		{"prefix wildcard matches provider-prefixed model", "gpt-4*", "openai/openai/gpt-4o", true},
+		{"prefix wildcard rejects unrelated model", "gpt-4*", "gpt-3.5-turbo", false},
+		{"wildcard matches all plain", "*", "claude-3-5-sonnet", true},
+		{"wildcard matches all prefixed", "*", "anthropic/us-east-1/claude-3-5-sonnet", true},
+		{"provider-qualified exact match", "openai/openai/gpt-4", "openai/openai/gpt-4", true},
+		{"provider-qualified rejects different provider", "openai/openai/gpt-4", "azure/eastus/gpt-4", false},
+		{"provider-qualified wildcard matches", "openai/*", "openai/openai/gpt-4o", true},
+		{"provider-qualified wildcard rejects different provider", "openai/*", "anthropic/us-east-1/claude-3", false},
+		{"empty allow entry rejects", "", "gpt-4", false},
+		{"trailing slash in requested rejected", "gpt-4", "openai/", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, matchesAllowedModel(tt.allowed, tt.requested))
+		})
+	}
+}
+
+func TestMemoryManager_ValidateKey_ModelAllowlist(t *testing.T) {
+	ctx := context.Background()
+	vkm := NewMemoryManager()
+
+	t.Run("exact model allowlist blocks prefix-adjacent models", func(t *testing.T) {
+		vk, err := vkm.CreateKey(ctx, &KeyRequest{
+			Name:   "gpt4-only",
+			Models: []string{"gpt-4"},
+		})
+		require.NoError(t, err)
+
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-4")
+		assert.NoError(t, err)
+
+		_, err = vkm.ValidateKey(ctx, vk.Key, "openai/openai/gpt-4")
+		assert.NoError(t, err)
+
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-4o")
+		assert.Error(t, err)
+
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-4.5-preview")
+		assert.Error(t, err)
+
+		_, err = vkm.ValidateKey(ctx, vk.Key, "openai/openai/gpt-4o")
+		assert.Error(t, err)
+	})
+
+	t.Run("prefix wildcard allowlist matches family", func(t *testing.T) {
+		vk, err := vkm.CreateKey(ctx, &KeyRequest{
+			Name:   "gpt4-family",
+			Models: []string{"gpt-4*"},
+		})
+		require.NoError(t, err)
+
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-4o")
+		assert.NoError(t, err)
+
+		_, err = vkm.ValidateKey(ctx, vk.Key, "openai/openai/gpt-4o")
+		assert.NoError(t, err)
+
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-3.5-turbo")
+		assert.Error(t, err)
+	})
+
+	t.Run("wildcard allows all models", func(t *testing.T) {
+		vk, err := vkm.CreateKey(ctx, &KeyRequest{
+			Name:   "all-models",
+			Models: []string{"*"},
+		})
+		require.NoError(t, err)
+
+		_, err = vkm.ValidateKey(ctx, vk.Key, "gpt-4o")
+		assert.NoError(t, err)
+
+		_, err = vkm.ValidateKey(ctx, vk.Key, "anthropic/us-east-1/claude-3-opus")
+		assert.NoError(t, err)
+	})
+}
+
+func TestGetAuthContextFromRequest(t *testing.T) {
+	t.Run("never trusts raw client headers when unauthenticated", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil)
+		req.Header.Set("X-User-ID", "spoofed-admin")
+		req.Header.Set("X-Tenant-ID", "victim-tenant")
+		req.Header.Set("X-Key-ID", "key_victim")
+
+		assert.Nil(t, GetAuthContextFromRequest(req))
+	})
+
+	t.Run("returns nil for anonymous identity even with spoofed headers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil)
+		req.Header.Set("X-User-ID", "spoofed-user")
+		req.Header.Set("X-Tenant-ID", "spoofed-tenant")
+		req = req.WithContext(WithIdentity(req.Context(), AnonymousIdentity()))
+
+		assert.Nil(t, GetAuthContextFromRequest(req))
+	})
+
+	t.Run("returns nil for nil request", func(t *testing.T) {
+		assert.Nil(t, GetAuthContextFromRequest(nil))
+	})
+
+	t.Run("translates verified virtual key identity and ignores spoofed headers", func(t *testing.T) {
+		vk := &VirtualKey{ID: "key_real123", Name: "tenant-alpha"}
+		req := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil)
+		req.Header.Set("X-User-ID", "spoofed-admin")
+		req.Header.Set("X-Tenant-ID", "spoofed-tenant")
+		req.Header.Set("X-Key-ID", "key_spoofed")
+		req = req.WithContext(WithIdentity(req.Context(), VirtualKeyIdentity(vk)))
+
+		authCtx := GetAuthContextFromRequest(req)
+		require.NotNil(t, authCtx)
+		assert.Equal(t, "virtual:key_real123", authCtx.UserID)
+		assert.Equal(t, "key_real123", authCtx.KeyID)
+		assert.Empty(t, authCtx.TenantID)
+		assert.Equal(t, string(AuthMethodVirtual), authCtx.Claims["method"])
+		assert.Equal(t, "tenant-alpha", authCtx.Claims["username"])
+	})
+
+	t.Run("translates verified master identity", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil)
+		req = req.WithContext(WithIdentity(req.Context(), MasterIdentity()))
+
+		authCtx := GetAuthContextFromRequest(req)
+		require.NotNil(t, authCtx)
+		assert.Equal(t, "master", authCtx.UserID)
+		assert.Equal(t, "master", authCtx.KeyID)
+		assert.Equal(t, string(AuthMethodMaster), authCtx.Claims["method"])
+	})
+
+	t.Run("returns verified AuthContext attached via WithAuthContext", func(t *testing.T) {
+		expected := &AuthContext{
+			UserID:   "jwt-user-1",
+			TenantID: "team-42",
+			Claims:   map[string]interface{}{"method": string(AuthMethodJWT)},
+		}
+		req := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil)
+		req = req.WithContext(WithAuthContext(req.Context(), expected))
+
+		got := GetAuthContextFromRequest(req)
+		assert.Equal(t, expected, got)
+
+		fromCtx, err := GetAuthContextFromContext(req.Context())
+		require.NoError(t, err)
+		assert.Equal(t, expected, fromCtx)
+	})
+}
+
+func TestOAuth2Manager_StateCookieFlags(t *testing.T) {
+	mgr, err := NewOAuth2Manager(map[string]*OAuth2Config{
+		"github": {
+			Provider:     "github",
+			ClientID:     "test-client",
+			ClientSecret: "test-secret",
+			RedirectURL:  "https://example.com/callback",
+		},
+	}, nil, zap.NewNop().Sugar())
+	require.NoError(t, err)
+
+	// Login sets oauth_state with Secure, HttpOnly, SameSite=Lax
+	loginReq := httptest.NewRequest(http.MethodGet, "/auth/oauth2/login?provider=github", nil)
+	loginRec := httptest.NewRecorder()
+	mgr.HandleOAuth2Login(loginRec, loginReq)
+	assert.Equal(t, http.StatusTemporaryRedirect, loginRec.Code)
+
+	cookies := loginRec.Result().Cookies()
+	require.Len(t, cookies, 1)
+	stateCookie := cookies[0]
+	assert.Equal(t, "oauth_state", stateCookie.Name)
+	assert.True(t, stateCookie.Secure)
+	assert.True(t, stateCookie.HttpOnly)
+	assert.Equal(t, http.SameSiteLaxMode, stateCookie.SameSite)
+	assert.NotEmpty(t, stateCookie.Value)
+
+	// Callback clears oauth_state with Secure, HttpOnly, SameSite=Lax, MaxAge=-1
+	cbReq := httptest.NewRequest(http.MethodGet, "/auth/oauth2/callback?provider=github&state="+stateCookie.Value+"&error=access_denied", nil)
+	cbReq.AddCookie(stateCookie)
+	cbRec := httptest.NewRecorder()
+	mgr.HandleOAuth2Callback(cbRec, cbReq)
+	assert.Equal(t, http.StatusBadRequest, cbRec.Code)
+
+	cbCookies := cbRec.Result().Cookies()
+	require.Len(t, cbCookies, 1)
+	clearCookie := cbCookies[0]
+	assert.Equal(t, "oauth_state", clearCookie.Name)
+	assert.True(t, clearCookie.Secure)
+	assert.True(t, clearCookie.HttpOnly)
+	assert.Equal(t, http.SameSiteLaxMode, clearCookie.SameSite)
+	assert.Equal(t, -1, clearCookie.MaxAge)
+}
+
+func TestJWTManager_MiddlewareTypedContextKey(t *testing.T) {
+	cfg := DefaultJWTConfig()
+	cfg.SigningKey = []byte("test-signing-key")
+	mgr := NewJWTManager(cfg, zap.NewNop().Sugar())
+
+	accessToken, _, err := mgr.GenerateToken("u1", "alice@example.com", "alice", []string{"user"}, []string{"chat:create"}, "team-1", "org-1")
+	require.NoError(t, err)
+
+	var gotClaims *JWTClaims
+	handler := mgr.JWTMiddleware(func(w http.ResponseWriter, r *http.Request) {
+		var claimsErr error
+		gotClaims, claimsErr = GetClaimsFromContext(r.Context())
+		require.NoError(t, claimsErr)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	require.NotNil(t, gotClaims)
+	assert.Equal(t, "u1", gotClaims.UserID)
 }
