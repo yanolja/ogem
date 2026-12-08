@@ -24,7 +24,7 @@ import (
 
 func main() {
 	logger := utils.Must(zap.NewProduction())
-	defer logger.Sync()
+	defer func() { _ = logger.Sync() }()
 	sugar := logger.Sugar()
 
 	configPath := flag.String("config", "config.yaml", "path to config file")
@@ -222,7 +222,7 @@ func setupStateManager(valkeyEndpoint string) (state.Manager, func(), error) {
 		InitAddress: []string{valkeyEndpoint},
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create Valkey client: %v", err)
+		return nil, nil, fmt.Errorf("failed to create Valkey client: %w", err)
 	}
 	return state.NewValkeyManager(valkeyClient), nil, nil
 }
@@ -230,7 +230,10 @@ func setupStateManager(valkeyEndpoint string) (state.Manager, func(), error) {
 func setupServer(port int, handler http.Handler) *http.Server {
 	address := fmt.Sprintf(":%d", port)
 	return &http.Server{
-		Addr:    address,
-		Handler: handler,
+		Addr:              address,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 }

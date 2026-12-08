@@ -26,9 +26,9 @@ type VirtualKey struct {
 }
 
 type UsageStats struct {
-	TotalTokens   int64   `json:"total_tokens"`
-	TotalRequests int64   `json:"total_requests"`
-	TotalCost     float64 `json:"total_cost"`
+	TotalTokens   int64      `json:"total_tokens"`
+	TotalRequests int64      `json:"total_requests"`
+	TotalCost     float64    `json:"total_cost"`
 	LastUsed      *time.Time `json:"last_used,omitempty"`
 }
 
@@ -48,26 +48,54 @@ type AuthContext struct {
 	Claims   map[string]interface{} `json:"claims,omitempty"`
 }
 
-// GetAuthContextFromRequest extracts auth context from HTTP request
+type authContextKey struct{}
+
+// WithAuthContext attaches a verified AuthContext to ctx using an unexported typed key.
+func WithAuthContext(ctx context.Context, authCtx *AuthContext) context.Context {
+	return context.WithValue(ctx, authContextKey{}, authCtx)
+}
+
+// GetAuthContextFromRequest extracts verified auth context from HTTP request.
+// Unverified client headers (such as X-User-ID, X-Tenant-ID, X-Key-ID) are never trusted.
 func GetAuthContextFromRequest(r *http.Request) *AuthContext {
-	// Check for auth context in request context
-	if authCtx := r.Context().Value("auth_context"); authCtx != nil {
-		if ctx, ok := authCtx.(*AuthContext); ok {
-			return ctx
-		}
-	}
-	
-	// Fallback: create basic auth context from headers
-	userID := r.Header.Get("X-User-ID")
-	if userID == "" {
+	if r == nil {
 		return nil
 	}
-	
-	return &AuthContext{
-		UserID:   userID,
-		TenantID: r.Header.Get("X-Tenant-ID"),
-		KeyID:    r.Header.Get("X-Key-ID"),
-		Claims:   make(map[string]interface{}),
+	// Check for verified auth context in request context.
+	if authCtx, ok := r.Context().Value(authContextKey{}).(*AuthContext); ok && authCtx != nil {
+		return authCtx
+	}
+
+	// Translate verified Gate Identity when present.
+	id := IdentityFromContext(r.Context())
+	switch id.Role() {
+	case RoleVirtualKey:
+		vk, ok := id.VirtualKey()
+		if !ok || vk == nil {
+			return nil
+		}
+		return &AuthContext{
+			UserID: "virtual:" + vk.ID,
+			KeyID:  vk.ID,
+			Claims: map[string]interface{}{
+				"method":      string(AuthMethodVirtual),
+				"username":    vk.Name,
+				"virtual_key": vk,
+			},
+		}
+	case RoleMaster:
+		return &AuthContext{
+			UserID: "master",
+			KeyID:  "master",
+			Claims: map[string]interface{}{
+				"method":      string(AuthMethodMaster),
+				"username":    "master",
+				"roles":       []string{"admin"},
+				"permissions": []string{"*"},
+			},
+		}
+	default:
+		return nil
 	}
 }
 
@@ -123,7 +151,7 @@ type Manager interface {
 func GenerateAPIKey() (string, error) {
 	bytes := make([]byte, 32)
 	if _, err := rand.Read(bytes); err != nil {
-		return "", fmt.Errorf("failed to generate random bytes: %v", err)
+		return "", fmt.Errorf("failed to generate random bytes: %w", err)
 	}
 	return "ogem-" + hex.EncodeToString(bytes), nil
 }
@@ -131,7 +159,7 @@ func GenerateAPIKey() (string, error) {
 func GenerateKeyID() (string, error) {
 	bytes := make([]byte, 16)
 	if _, err := rand.Read(bytes); err != nil {
-		return "", fmt.Errorf("failed to generate random bytes: %v", err)
+		return "", fmt.Errorf("failed to generate random bytes: %w", err)
 	}
 	return "key_" + hex.EncodeToString(bytes), nil
 }

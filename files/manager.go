@@ -37,7 +37,7 @@ func NewManager(storageDir string, logger *zap.SugaredLogger) (*Manager, error) 
 	}
 
 	if err := os.MkdirAll(storageDir, 0750); err != nil {
-		return nil, fmt.Errorf("failed to create storage directory: %v", err)
+		return nil, fmt.Errorf("failed to create storage directory: %w", err)
 	}
 
 	return &Manager{
@@ -58,21 +58,32 @@ func (m *Manager) Upload(ctx context.Context, scope Scope, filename string, cont
 	}
 
 	fileID := fmt.Sprintf("file-%s", uuid.New().String())
-	storagePath := filepath.Join(m.storageDir, fileID)
 
-	file, err := os.OpenFile(storagePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	root, err := os.OpenRoot(m.storageDir)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create file: %v", err)
+		return nil, fmt.Errorf("failed to open storage root: %w", err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			m.logger.Warnw("Failed to close storage root", "file_id", fileID, "error", closeErr)
+		}
+	}()
+
+	file, err := root.OpenFile(fileID, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create file: %w", err)
 	}
 
 	bytesWritten, copyErr := io.Copy(file, content)
 	closeErr := file.Close()
 	if copyErr != nil || closeErr != nil {
-		os.Remove(storagePath)
-		if copyErr != nil {
-			return nil, fmt.Errorf("failed to write file: %v", copyErr)
+		if removeErr := root.Remove(fileID); removeErr != nil {
+			m.logger.Warnw("Failed to remove partial file", "file_id", fileID, "error", removeErr)
 		}
-		return nil, fmt.Errorf("failed to close file: %v", closeErr)
+		if copyErr != nil {
+			return nil, fmt.Errorf("failed to write file: %w", copyErr)
+		}
+		return nil, fmt.Errorf("failed to close file: %w", closeErr)
 	}
 
 	metadata := &openai.File{
@@ -153,9 +164,18 @@ func (m *Manager) Delete(ctx context.Context, scope Scope, fileID string) (*open
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, fileID)
 	}
 
-	storagePath := filepath.Join(m.storageDir, fileID)
-	if err := os.Remove(storagePath); err != nil {
-		m.logger.Warnw("Failed to delete file from storage", "file_id", fileID, "error", err)
+	root, err := os.OpenRoot(m.storageDir)
+	if err != nil {
+		m.logger.Warnw("Failed to open storage root for deletion", "file_id", fileID, "error", err)
+	} else {
+		defer func() {
+			if closeErr := root.Close(); closeErr != nil {
+				m.logger.Warnw("Failed to close storage root", "file_id", fileID, "error", closeErr)
+			}
+		}()
+		if err := root.Remove(fileID); err != nil {
+			m.logger.Warnw("Failed to delete file from storage", "file_id", fileID, "error", err)
+		}
 	}
 
 	delete(m.entries, fileID)
@@ -182,10 +202,19 @@ func (m *Manager) GetContent(ctx context.Context, scope Scope, fileID string) ([
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, fileID)
 	}
 
-	storagePath := filepath.Join(m.storageDir, fileID)
-	content, err := os.ReadFile(storagePath)
+	root, err := os.OpenRoot(m.storageDir)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read file: %v", err)
+		return nil, fmt.Errorf("failed to open storage root: %w", err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			m.logger.Warnw("Failed to close storage root", "file_id", fileID, "error", closeErr)
+		}
+	}()
+
+	content, err := root.ReadFile(fileID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
 
 	return content, nil

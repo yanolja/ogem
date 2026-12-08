@@ -50,7 +50,7 @@ func TestNewManager(t *testing.T) {
 
 	t.Run("fails on invalid directory", func(t *testing.T) {
 		tmpFile := filepath.Join(t.TempDir(), "file")
-		err := os.WriteFile(tmpFile, []byte("test"), 0644)
+		err := os.WriteFile(tmpFile, []byte("test"), 0600)
 		require.NoError(t, err)
 
 		_, err = NewManager(tmpFile, logger)

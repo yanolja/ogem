@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -132,16 +133,17 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 			return fetchRemoteConfig(configSource, configToken)
 		}
 		logger.Infow("Loading local config", "path", configSource)
-		return os.ReadFile(configSource)
+		// #nosec G304 -- configSource is an operator-configured config file path
+		return os.ReadFile(filepath.Clean(configSource))
 	}(configSource, configToken)
 
 	if err != nil {
-		return nil, fmt.Errorf("failed to get config data: %v", err)
+		return nil, fmt.Errorf("failed to get config data: %w", err)
 	}
 
 	// Overrides config with the YAML data.
 	if err := yaml.Unmarshal(configData, &config); err != nil {
-		return nil, fmt.Errorf("failed to parse config: %v", err)
+		return nil, fmt.Errorf("failed to parse config: %w", err)
 	}
 
 	// Overrides config with environment variables.
@@ -197,7 +199,7 @@ func fetchRemoteConfig(url string, token string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("failed to fetch config: HTTP %d", resp.StatusCode)

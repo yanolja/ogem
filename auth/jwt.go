@@ -17,22 +17,22 @@ import (
 type JWTConfig struct {
 	// JWT signing key (RS256 or HS256)
 	SigningKey interface{}
-	
+
 	// JWT verification key (for RS256, this is the public key)
 	VerificationKey interface{}
-	
+
 	// JWT algorithm (RS256, HS256, etc.)
 	Algorithm string
-	
+
 	// Token expiration duration
 	TokenExpiration time.Duration
-	
+
 	// Refresh token expiration
 	RefreshExpiration time.Duration
-	
+
 	// JWT issuer
 	Issuer string
-	
+
 	// JWT audience
 	Audience string
 
@@ -81,7 +81,7 @@ func NewJWTManager(config *JWTConfig, logger *zap.SugaredLogger) *JWTManager {
 // GenerateToken creates a new JWT token for the user
 func (j *JWTManager) GenerateToken(userID, email, username string, roles, permissions []string, teamID, organization string) (string, string, error) {
 	now := time.Now()
-	
+
 	// Access token claims
 	accessClaims := &JWTClaims{
 		UserID:       userID,
@@ -100,7 +100,7 @@ func (j *JWTManager) GenerateToken(userID, email, username string, roles, permis
 			IssuedAt:  jwt.NewNumericDate(now),
 		},
 	}
-	
+
 	// Refresh token claims (minimal)
 	refreshClaims := &JWTClaims{
 		UserID: userID,
@@ -113,7 +113,7 @@ func (j *JWTManager) GenerateToken(userID, email, username string, roles, permis
 			IssuedAt:  jwt.NewNumericDate(now),
 		},
 	}
-	
+
 	// Create tokens
 	var accessMethod, refreshMethod jwt.SigningMethod
 	switch j.config.Algorithm {
@@ -126,20 +126,20 @@ func (j *JWTManager) GenerateToken(userID, email, username string, roles, permis
 	default:
 		return "", "", fmt.Errorf("unsupported JWT algorithm: %s", j.config.Algorithm)
 	}
-	
+
 	accessToken := jwt.NewWithClaims(accessMethod, accessClaims)
 	refreshToken := jwt.NewWithClaims(refreshMethod, refreshClaims)
-	
+
 	accessTokenString, err := accessToken.SignedString(j.config.SigningKey)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to sign access token: %v", err)
+		return "", "", fmt.Errorf("failed to sign access token: %w", err)
 	}
-	
+
 	refreshTokenString, err := refreshToken.SignedString(j.config.SigningKey)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to sign refresh token: %v", err)
+		return "", "", fmt.Errorf("failed to sign refresh token: %w", err)
 	}
-	
+
 	return accessTokenString, refreshTokenString, nil
 }
 
@@ -162,25 +162,25 @@ func (j *JWTManager) ValidateToken(tokenString string) (*JWTClaims, error) {
 			return nil, fmt.Errorf("unsupported JWT algorithm: %s", j.config.Algorithm)
 		}
 	})
-	
+
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse token: %v", err)
+		return nil, fmt.Errorf("failed to parse token: %w", err)
 	}
-	
+
 	if !token.Valid {
 		return nil, fmt.Errorf("invalid token")
 	}
-	
+
 	claims, ok := token.Claims.(*JWTClaims)
 	if !ok {
 		return nil, fmt.Errorf("invalid token claims")
 	}
-	
+
 	// Validate issuer and audience
 	if claims.Issuer != j.config.Issuer {
 		return nil, fmt.Errorf("invalid issuer")
 	}
-	
+
 	validAudience := false
 	for _, aud := range claims.Audience {
 		if aud == j.config.Audience {
@@ -191,7 +191,7 @@ func (j *JWTManager) ValidateToken(tokenString string) (*JWTClaims, error) {
 	if !validAudience {
 		return nil, fmt.Errorf("invalid audience")
 	}
-	
+
 	return claims, nil
 }
 
@@ -199,15 +199,15 @@ func (j *JWTManager) ValidateToken(tokenString string) (*JWTClaims, error) {
 func (j *JWTManager) RefreshToken(refreshTokenString string, roles, permissions []string, teamID, organization string) (string, error) {
 	claims, err := j.ValidateToken(refreshTokenString)
 	if err != nil {
-		return "", fmt.Errorf("invalid refresh token: %v", err)
+		return "", fmt.Errorf("invalid refresh token: %w", err)
 	}
-	
+
 	// Generate new access token
 	accessToken, _, err := j.GenerateToken(claims.UserID, claims.Email, claims.Username, roles, permissions, teamID, organization)
 	if err != nil {
-		return "", fmt.Errorf("failed to generate new access token: %v", err)
+		return "", fmt.Errorf("failed to generate new access token: %w", err)
 	}
-	
+
 	return accessToken, nil
 }
 
@@ -221,21 +221,23 @@ func (j *JWTManager) ExtractTokenFromRequest(r *http.Request) (string, error) {
 			return parts[1], nil
 		}
 	}
-	
+
 	// Check cookie
 	cookie, err := r.Cookie("access_token")
 	if err == nil && cookie.Value != "" {
 		return cookie.Value, nil
 	}
-	
+
 	// Check query parameter
 	token := r.URL.Query().Get("access_token")
 	if token != "" {
 		return token, nil
 	}
-	
+
 	return "", fmt.Errorf("no token found in request")
 }
+
+type jwtClaimsContextKey struct{}
 
 // JWTMiddleware creates HTTP middleware for JWT authentication
 func (j *JWTManager) JWTMiddleware(next http.HandlerFunc) http.HandlerFunc {
@@ -245,23 +247,26 @@ func (j *JWTManager) JWTMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "Unauthorized: "+err.Error(), http.StatusUnauthorized)
 			return
 		}
-		
+
 		claims, err := j.ValidateToken(token)
 		if err != nil {
 			http.Error(w, "Unauthorized: "+err.Error(), http.StatusUnauthorized)
 			return
 		}
-		
+
 		// Add claims to request context
-		ctx := context.WithValue(r.Context(), "jwt_claims", claims)
+		ctx := context.WithValue(r.Context(), jwtClaimsContextKey{}, claims)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	}
 }
 
 // GetClaimsFromContext extracts JWT claims from request context
 func GetClaimsFromContext(ctx context.Context) (*JWTClaims, error) {
-	claims, ok := ctx.Value("jwt_claims").(*JWTClaims)
-	if !ok {
+	if ctx == nil {
+		return nil, fmt.Errorf("no JWT claims found in context")
+	}
+	claims, ok := ctx.Value(jwtClaimsContextKey{}).(*JWTClaims)
+	if !ok || claims == nil {
 		return nil, fmt.Errorf("no JWT claims found in context")
 	}
 	return claims, nil
@@ -293,13 +298,13 @@ func (j *JWTManager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	
+
 	var loginReq LoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&loginReq); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	
+
 	if j.config == nil || j.config.CredentialVerifier == nil {
 		http.Error(w, "Password authentication is not configured", http.StatusNotImplemented)
 		return
@@ -325,16 +330,19 @@ func (j *JWTManager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
-	
+
 	response := TokenResponse{
 		AccessToken:  accessToken,
 		RefreshToken: refreshToken,
 		TokenType:    "Bearer",
 		ExpiresIn:    int64(j.config.TokenExpiration.Seconds()),
 	}
-	
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	// #nosec G117 -- JWT token endpoint intentionally returns issued access_token
+	if err := json.NewEncoder(w).Encode(response); err != nil && j.logger != nil {
+		j.logger.Errorw("Failed to encode login token response", "error", err)
+	}
 }
 
 // HandleRefresh handles token refresh
@@ -343,32 +351,35 @@ func (j *JWTManager) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	
+
 	var refreshReq RefreshRequest
 	if err := json.NewDecoder(r.Body).Decode(&refreshReq); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	
+
 	// TODO: Fetch current user roles and permissions from database
 	roles := []string{"user"}
 	permissions := []string{"chat:create", "embedding:create"}
-	
+
 	accessToken, err := j.RefreshToken(refreshReq.RefreshToken, roles, permissions, "", "")
 	if err != nil {
 		j.logger.Errorw("Failed to refresh token", "error", err)
 		http.Error(w, "Invalid refresh token", http.StatusUnauthorized)
 		return
 	}
-	
+
 	response := TokenResponse{
 		AccessToken: accessToken,
 		TokenType:   "Bearer",
 		ExpiresIn:   int64(j.config.TokenExpiration.Seconds()),
 	}
-	
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
+	// #nosec G117 -- JWT token endpoint intentionally returns issued access_token
+	if err := json.NewEncoder(w).Encode(response); err != nil && j.logger != nil {
+		j.logger.Errorw("Failed to encode refresh token response", "error", err)
+	}
 }
 
 // LoadRSAKeysFromFiles loads RSA keys from PEM files
@@ -381,7 +392,7 @@ func LoadRSAKeysFromFiles(privateKeyPath, publicKeyPath string) (*rsa.PrivateKey
 func DefaultJWTConfig() *JWTConfig {
 	return &JWTConfig{
 		Algorithm:         "HS256",
-		TokenExpiration:   time.Hour * 1,     // 1 hour
+		TokenExpiration:   time.Hour * 1,      // 1 hour
 		RefreshExpiration: time.Hour * 24 * 7, // 7 days
 		Issuer:            "ogem-proxy",
 		Audience:          "ogem-api",

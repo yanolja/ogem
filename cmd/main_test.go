@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -133,4 +134,15 @@ func TestBuildHandler_CORSPolicy(t *testing.T) {
 			assert.Empty(t, wCtrl.Header().Get("Access-Control-Allow-Origin"), "control path %s must never emit CORS headers", path)
 		}
 	})
+}
+
+func TestSetupServer_SlowlorisProtections(t *testing.T) {
+	handler := http.NewServeMux()
+	srv := setupServer(8080, handler)
+	require.NotNil(t, srv)
+	assert.Equal(t, ":8080", srv.Addr)
+	assert.Equal(t, handler, srv.Handler)
+	assert.Greater(t, srv.ReadHeaderTimeout, time.Duration(0))
+	assert.Greater(t, srv.IdleTimeout, time.Duration(0))
+	assert.Greater(t, srv.MaxHeaderBytes, 0)
 }
