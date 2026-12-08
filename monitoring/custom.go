@@ -22,10 +22,10 @@ type CustomMonitor struct {
 
 // CustomMetricPayload represents the payload structure for custom metrics
 type CustomMetricPayload struct {
-	Timestamp int64                  `json:"timestamp"`
-	Metrics   []CustomMetricEntry    `json:"metrics"`
-	Tags      map[string]string      `json:"tags,omitempty"`
-	Source    string                 `json:"source"`
+	Timestamp int64               `json:"timestamp"`
+	Metrics   []CustomMetricEntry `json:"metrics"`
+	Tags      map[string]string   `json:"tags,omitempty"`
+	Source    string              `json:"source"`
 }
 
 // CustomMetricEntry represents a single metric entry
@@ -59,7 +59,7 @@ func NewCustomMonitor(config *CustomEndpointConfig, logger *zap.SugaredLogger) (
 	if config.URL == "" {
 		return nil, fmt.Errorf("custom endpoint URL is required")
 	}
-	
+
 	return &CustomMonitor{
 		config: config,
 		logger: logger,
@@ -86,7 +86,7 @@ func (c *CustomMonitor) RecordMetric(metric *Metric) error {
 // RecordRequestMetrics records request-specific metrics
 func (c *CustomMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 	now := time.Now()
-	
+
 	baseLabels := map[string]string{
 		"provider":    metrics.Provider,
 		"model":       metrics.Model,
@@ -96,9 +96,9 @@ func (c *CustomMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 		"user_id":     metrics.UserID,
 		"team_id":     metrics.TeamID,
 	}
-	
+
 	var customMetrics []*Metric
-	
+
 	// Request count
 	customMetrics = append(customMetrics, &Metric{
 		Name:      "requests_total",
@@ -107,7 +107,7 @@ func (c *CustomMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 		Labels:    baseLabels,
 		Timestamp: now,
 	})
-	
+
 	// Request duration
 	customMetrics = append(customMetrics, &Metric{
 		Name:      "request_duration_seconds",
@@ -116,7 +116,7 @@ func (c *CustomMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 		Labels:    baseLabels,
 		Timestamp: now,
 	})
-	
+
 	// Token metrics
 	if metrics.InputTokens > 0 {
 		tokenLabels := make(map[string]string)
@@ -124,7 +124,7 @@ func (c *CustomMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 			tokenLabels[k] = v
 		}
 		tokenLabels["token_type"] = "input"
-		
+
 		customMetrics = append(customMetrics, &Metric{
 			Name:      "tokens_total",
 			Type:      MetricTypeCounter,
@@ -133,14 +133,14 @@ func (c *CustomMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 			Timestamp: now,
 		})
 	}
-	
+
 	if metrics.OutputTokens > 0 {
 		tokenLabels := make(map[string]string)
 		for k, v := range baseLabels {
 			tokenLabels[k] = v
 		}
 		tokenLabels["token_type"] = "output"
-		
+
 		customMetrics = append(customMetrics, &Metric{
 			Name:      "tokens_total",
 			Type:      MetricTypeCounter,
@@ -149,7 +149,7 @@ func (c *CustomMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 			Timestamp: now,
 		})
 	}
-	
+
 	// Cost metrics
 	if metrics.Cost > 0 {
 		customMetrics = append(customMetrics, &Metric{
@@ -160,7 +160,7 @@ func (c *CustomMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 			Timestamp: now,
 		})
 	}
-	
+
 	// Cache hit metrics
 	cacheLabels := map[string]string{
 		"cache_type": "response",
@@ -173,14 +173,14 @@ func (c *CustomMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 		Labels:    cacheLabels,
 		Timestamp: now,
 	})
-	
+
 	// Send all metrics
 	for _, metric := range customMetrics {
 		if err := c.RecordMetric(metric); err != nil {
-			return fmt.Errorf("failed to record metric %s: %v", metric.Name, err)
+			return fmt.Errorf("failed to record metric %s: %w", metric.Name, err)
 		}
 	}
-	
+
 	return nil
 }
 
@@ -191,7 +191,7 @@ func (c *CustomMonitor) RecordError(errorMsg string, labels map[string]string) e
 		errorLabels[k] = v
 	}
 	errorLabels["error_type"] = errorMsg
-	
+
 	metric := &Metric{
 		Name:      "errors_total",
 		Type:      MetricTypeCounter,
@@ -199,17 +199,17 @@ func (c *CustomMonitor) RecordError(errorMsg string, labels map[string]string) e
 		Labels:    errorLabels,
 		Timestamp: time.Now(),
 	}
-	
+
 	return c.RecordMetric(metric)
 }
 
 // StartRequest starts request tracing (no-op for custom endpoint)
 func (c *CustomMonitor) StartRequest(ctx context.Context, operation string) (context.Context, func()) {
 	start := time.Now()
-	
+
 	return ctx, func() {
 		duration := time.Since(start)
-		
+
 		metric := &Metric{
 			Name:      "operation_duration_seconds",
 			Type:      MetricTypeHistogram,
@@ -217,7 +217,7 @@ func (c *CustomMonitor) StartRequest(ctx context.Context, operation string) (con
 			Labels:    map[string]string{"operation": operation},
 			Timestamp: time.Now(),
 		}
-		
+
 		// Send asynchronously
 		go func() {
 			if err := c.RecordMetric(metric); err != nil {
@@ -235,18 +235,18 @@ func (c *CustomMonitor) sendJSONMetric(metric *Metric) error {
 		Value:  metric.Value,
 		Labels: metric.Labels,
 	}
-	
+
 	payload := CustomMetricPayload{
 		Timestamp: metric.Timestamp.Unix(),
 		Metrics:   []CustomMetricEntry{entry},
 		Source:    "ogem-proxy",
 	}
-	
+
 	jsonData, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("failed to marshal JSON payload: %v", err)
+		return fmt.Errorf("failed to marshal JSON payload: %w", err)
 	}
-	
+
 	return c.sendHTTPRequest(jsonData, "application/json")
 }
 
@@ -260,9 +260,9 @@ func (c *CustomMonitor) sendInfluxDBMetric(metric *Metric) error {
 		},
 		Timestamp: metric.Timestamp,
 	}
-	
+
 	lineProtocol := c.formatInfluxDBLine(line)
-	
+
 	return c.sendHTTPRequest([]byte(lineProtocol), "text/plain")
 }
 
@@ -275,9 +275,9 @@ func (c *CustomMonitor) sendStatsDMetric(metric *Metric) error {
 		SampleRate: 1.0,
 		Tags:       c.convertLabelsToStatsDTags(metric.Labels),
 	}
-	
+
 	statsdLine := c.formatStatsDLine(statsdMetric)
-	
+
 	return c.sendHTTPRequest([]byte(statsdLine), "text/plain")
 }
 
@@ -285,36 +285,40 @@ func (c *CustomMonitor) sendStatsDMetric(metric *Metric) error {
 func (c *CustomMonitor) sendHTTPRequest(data []byte, contentType string) error {
 	req, err := http.NewRequest("POST", c.config.URL, bytes.NewBuffer(data))
 	if err != nil {
-		return fmt.Errorf("failed to create request: %v", err)
+		return fmt.Errorf("failed to create request: %w", err)
 	}
-	
+
 	req.Header.Set("Content-Type", contentType)
-	
+
 	// Add custom headers
 	for key, value := range c.config.Headers {
 		req.Header.Set(key, value)
 	}
-	
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send request: %v", err)
+		return fmt.Errorf("failed to send request: %w", err)
 	}
-	defer resp.Body.Close()
-	
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil && c.logger != nil {
+			c.logger.Warnw("Failed to close custom endpoint response body", "error", closeErr)
+		}
+	}()
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("custom endpoint returned status %d", resp.StatusCode)
 	}
-	
+
 	return nil
 }
 
 // formatInfluxDBLine formats a metric in InfluxDB line protocol
 func (c *CustomMonitor) formatInfluxDBLine(line InfluxDBLineProtocol) string {
 	var builder strings.Builder
-	
+
 	// Measurement name
 	builder.WriteString(line.Measurement)
-	
+
 	// Tags
 	if len(line.Tags) > 0 {
 		for key, value := range line.Tags {
@@ -324,9 +328,9 @@ func (c *CustomMonitor) formatInfluxDBLine(line InfluxDBLineProtocol) string {
 			builder.WriteString(value)
 		}
 	}
-	
+
 	builder.WriteString(" ")
-	
+
 	// Fields
 	fieldCount := 0
 	for key, value := range line.Fields {
@@ -335,52 +339,53 @@ func (c *CustomMonitor) formatInfluxDBLine(line InfluxDBLineProtocol) string {
 		}
 		builder.WriteString(key)
 		builder.WriteString("=")
-		
+
 		switch v := value.(type) {
 		case string:
 			builder.WriteString("\"")
 			builder.WriteString(v)
 			builder.WriteString("\"")
 		case float64:
-			builder.WriteString(fmt.Sprintf("%g", v))
+			builder.WriteString(strconv.FormatFloat(v, 'g', -1, 64))
 		case int64:
-			builder.WriteString(fmt.Sprintf("%di", v))
+			builder.WriteString(strconv.FormatInt(v, 10))
+			builder.WriteByte('i')
 		case bool:
-			builder.WriteString(fmt.Sprintf("%t", v))
+			builder.WriteString(strconv.FormatBool(v))
 		default:
-			builder.WriteString(fmt.Sprintf("%v", v))
+			_, _ = fmt.Fprintf(&builder, "%v", v)
 		}
 		fieldCount++
 	}
-	
+
 	// Timestamp (nanoseconds)
 	builder.WriteString(" ")
-	builder.WriteString(fmt.Sprintf("%d", line.Timestamp.UnixNano()))
-	
+	builder.WriteString(strconv.FormatInt(line.Timestamp.UnixNano(), 10))
+
 	return builder.String()
 }
 
 // formatStatsDLine formats a metric in StatsD format
 func (c *CustomMonitor) formatStatsDLine(metric StatsDMetric) string {
 	var builder strings.Builder
-	
+
 	// Metric name
 	builder.WriteString(metric.Name)
 	builder.WriteString(":")
-	
+
 	// Value
-	builder.WriteString(fmt.Sprintf("%g", metric.Value))
-	
+	builder.WriteString(strconv.FormatFloat(metric.Value, 'g', -1, 64))
+
 	// Type
 	builder.WriteString("|")
 	builder.WriteString(metric.Type)
-	
+
 	// Sample rate (if not 1.0)
 	if metric.SampleRate != 1.0 {
 		builder.WriteString("|@")
-		builder.WriteString(fmt.Sprintf("%g", metric.SampleRate))
+		builder.WriteString(strconv.FormatFloat(metric.SampleRate, 'g', -1, 64))
 	}
-	
+
 	// Tags
 	if len(metric.Tags) > 0 {
 		builder.WriteString("|#")
@@ -391,7 +396,7 @@ func (c *CustomMonitor) formatStatsDLine(metric StatsDMetric) string {
 			builder.WriteString(tag)
 		}
 	}
-	
+
 	return builder.String()
 }
 
@@ -414,11 +419,11 @@ func (c *CustomMonitor) convertToStatsDType(metricType MetricType) string {
 // convertLabelsToStatsDTags converts labels to StatsD tags
 func (c *CustomMonitor) convertLabelsToStatsDTags(labels map[string]string) []string {
 	tags := make([]string, 0, len(labels))
-	
+
 	for key, value := range labels {
 		tags = append(tags, fmt.Sprintf("%s:%s", key, value))
 	}
-	
+
 	return tags
 }
 
@@ -437,7 +442,7 @@ func (c *CustomMonitor) SendBatchMetrics(metrics []*Metric) error {
 	if len(metrics) == 0 {
 		return nil
 	}
-	
+
 	switch strings.ToLower(c.config.Format) {
 	case "json":
 		return c.sendJSONBatchMetrics(metrics)
@@ -453,7 +458,7 @@ func (c *CustomMonitor) SendBatchMetrics(metrics []*Metric) error {
 // sendJSONBatchMetrics sends multiple metrics in JSON format
 func (c *CustomMonitor) sendJSONBatchMetrics(metrics []*Metric) error {
 	entries := make([]CustomMetricEntry, len(metrics))
-	
+
 	for i, metric := range metrics {
 		entries[i] = CustomMetricEntry{
 			Name:   metric.Name,
@@ -462,30 +467,30 @@ func (c *CustomMonitor) sendJSONBatchMetrics(metrics []*Metric) error {
 			Labels: metric.Labels,
 		}
 	}
-	
+
 	payload := CustomMetricPayload{
 		Timestamp: time.Now().Unix(),
 		Metrics:   entries,
 		Source:    "ogem-proxy",
 	}
-	
+
 	jsonData, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("failed to marshal JSON batch payload: %v", err)
+		return fmt.Errorf("failed to marshal JSON batch payload: %w", err)
 	}
-	
+
 	return c.sendHTTPRequest(jsonData, "application/json")
 }
 
 // sendInfluxDBBatchMetrics sends multiple metrics in InfluxDB line protocol
 func (c *CustomMonitor) sendInfluxDBBatchMetrics(metrics []*Metric) error {
 	var builder strings.Builder
-	
+
 	for i, metric := range metrics {
 		if i > 0 {
 			builder.WriteString("\n")
 		}
-		
+
 		line := InfluxDBLineProtocol{
 			Measurement: metric.Name,
 			Tags:        metric.Labels,
@@ -494,22 +499,22 @@ func (c *CustomMonitor) sendInfluxDBBatchMetrics(metrics []*Metric) error {
 			},
 			Timestamp: metric.Timestamp,
 		}
-		
+
 		builder.WriteString(c.formatInfluxDBLine(line))
 	}
-	
+
 	return c.sendHTTPRequest([]byte(builder.String()), "text/plain")
 }
 
 // sendStatsDatchMetrics sends multiple metrics in StatsD format
 func (c *CustomMonitor) sendStatsDatchMetrics(metrics []*Metric) error {
 	var builder strings.Builder
-	
+
 	for i, metric := range metrics {
 		if i > 0 {
 			builder.WriteString("\n")
 		}
-		
+
 		statsdMetric := StatsDMetric{
 			Name:       metric.Name,
 			Value:      metric.Value,
@@ -517,9 +522,9 @@ func (c *CustomMonitor) sendStatsDatchMetrics(metrics []*Metric) error {
 			SampleRate: 1.0,
 			Tags:       c.convertLabelsToStatsDTags(metric.Labels),
 		}
-		
+
 		builder.WriteString(c.formatStatsDLine(statsdMetric))
 	}
-	
+
 	return c.sendHTTPRequest([]byte(builder.String()), "text/plain")
 }

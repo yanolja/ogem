@@ -101,11 +101,11 @@ func TestTenantAPI_CreateTenant(t *testing.T) {
 				Name: "Test Tenant 4",
 				Type: TenantTypeEnterprise,
 				Settings: &TenantSettings{
-					AllowedModels:    []string{"gpt-4o", "claude-3.5-sonnet-20241022"},
-					DefaultModel:     "gpt-4o",
-					EnableMetrics:    true,
-					LogLevel:         "DEBUG",
-					DataRegion:       "eu-west-1",
+					AllowedModels: []string{"gpt-4o", "claude-3.5-sonnet-20241022"},
+					DefaultModel:  "gpt-4o",
+					EnableMetrics: true,
+					LogLevel:      "DEBUG",
+					DataRegion:    "eu-west-1",
 				},
 				Limits: &TenantLimits{
 					RequestsPerHour: 5000,
@@ -735,11 +735,11 @@ func TestTenantAPI_GetAndUpdateTenantSettings(t *testing.T) {
 	// Test updating settings
 	t.Run("update tenant settings", func(t *testing.T) {
 		newSettings := TenantSettings{
-			AllowedModels:    []string{"gpt-4o", "claude-3.5-sonnet-20241022"},
-			DefaultModel:     "gpt-4o",
-			EnableMetrics:    true,
-			LogLevel:         "DEBUG",
-			DataRegion:       "eu-west-1",
+			AllowedModels: []string{"gpt-4o", "claude-3.5-sonnet-20241022"},
+			DefaultModel:  "gpt-4o",
+			EnableMetrics: true,
+			LogLevel:      "DEBUG",
+			DataRegion:    "eu-west-1",
 			Features: map[string]bool{
 				"advanced_analytics": true,
 				"custom_models":      true,
@@ -890,13 +890,13 @@ func TestTenantAPI_GetAndUpdateTenantSubscription(t *testing.T) {
 	// Test updating subscription
 	t.Run("update tenant subscription", func(t *testing.T) {
 		updatedSubscription := Subscription{
-			PlanID:      "enterprise-plus",
-			PlanName:    "Enterprise Plus Plan",
-			Status:      "active",
-			StartDate:   now,
-			RenewalDate: now.Add(30 * 24 * time.Hour),
-			Amount:      499.99,
-			Currency:    "USD",
+			PlanID:       "enterprise-plus",
+			PlanName:     "Enterprise Plus Plan",
+			Status:       "active",
+			StartDate:    now,
+			RenewalDate:  now.Add(30 * 24 * time.Hour),
+			Amount:       499.99,
+			Currency:     "USD",
 			BillingCycle: "monthly",
 		}
 

@@ -15,24 +15,24 @@ import (
 type PIIMaskingConfig struct {
 	// Enable PII masking
 	Enabled bool `yaml:"enabled"`
-	
+
 	// Masking strategy
 	MaskingStrategy PIIMaskingStrategy `yaml:"masking_strategy"`
-	
+
 	// Custom PII patterns to detect
 	CustomPatterns []PIIPattern `yaml:"custom_patterns,omitempty"`
-	
+
 	// Enable built-in PII detection patterns
 	EnableBuiltinPatterns bool `yaml:"enable_builtin_patterns"`
-	
+
 	// Preserve format when masking (e.g., XXX-XX-1234 for SSN)
 	PreserveFormat bool `yaml:"preserve_format"`
-	
-	// Store mapping for reversible masking 
+
+	// Store mapping for reversible masking
 	// WARNING: This creates security risks by retaining original PII in memory.
 	// Only enable in development or when absolutely required by compliance needs.
 	EnableReversibleMasking bool `yaml:"enable_reversible_masking"`
-	
+
 	// Audit PII detection events
 	AuditPIIDetection bool `yaml:"audit_pii_detection"`
 }
@@ -43,16 +43,16 @@ type PIIMaskingStrategy string
 const (
 	// MaskingStrategyRedact completely removes PII
 	MaskingStrategyRedact PIIMaskingStrategy = "redact"
-	
+
 	// MaskingStrategyReplace replaces with placeholder
 	MaskingStrategyReplace PIIMaskingStrategy = "replace"
-	
+
 	// MaskingStrategyHash replaces with hash
 	MaskingStrategyHash PIIMaskingStrategy = "hash"
-	
+
 	// MaskingStrategyPartial shows only part of the data
 	MaskingStrategyPartial PIIMaskingStrategy = "partial"
-	
+
 	// MaskingStrategyTokenize replaces with consistent tokens
 	MaskingStrategyTokenize PIIMaskingStrategy = "tokenize"
 )
@@ -61,18 +61,18 @@ const (
 type PIIType string
 
 const (
-	PIITypeEmail           PIIType = "email"
-	PIITypePhone           PIIType = "phone"
-	PIITypeSSN             PIIType = "ssn"
-	PIITypeCreditCard      PIIType = "credit_card"
-	PIITypeIPAddress       PIIType = "ip_address"
-	PIITypeName            PIIType = "name"
-	PIITypeAddress         PIIType = "address"
-	PIITypeDateOfBirth     PIIType = "date_of_birth"
-	PIITypePassport        PIIType = "passport"
-	PIITypeDriversLicense  PIIType = "drivers_license"
-	PIITypeBankAccount     PIIType = "bank_account"
-	PIITypeCustom          PIIType = "custom"
+	PIITypeEmail          PIIType = "email"
+	PIITypePhone          PIIType = "phone"
+	PIITypeSSN            PIIType = "ssn"
+	PIITypeCreditCard     PIIType = "credit_card"
+	PIITypeIPAddress      PIIType = "ip_address"
+	PIITypeName           PIIType = "name"
+	PIITypeAddress        PIIType = "address"
+	PIITypeDateOfBirth    PIIType = "date_of_birth"
+	PIITypePassport       PIIType = "passport"
+	PIITypeDriversLicense PIIType = "drivers_license"
+	PIITypeBankAccount    PIIType = "bank_account"
+	PIITypeCustom         PIIType = "custom"
 )
 
 // PIIPattern defines a pattern for detecting specific PII types
@@ -96,10 +96,10 @@ type PIIDetection struct {
 
 // PIIMasker handles PII detection and masking
 type PIIMasker struct {
-	config    *PIIMaskingConfig
-	patterns  []compiledPattern
-	tokenMap  map[string]string // For reversible masking
-	logger    *zap.SugaredLogger
+	config   *PIIMaskingConfig
+	patterns []compiledPattern
+	tokenMap map[string]string // For reversible masking
+	logger   *zap.SugaredLogger
 }
 
 type compiledPattern struct {
@@ -148,7 +148,7 @@ func DefaultPIIMaskingConfig() *PIIMaskingConfig {
 		EnableBuiltinPatterns:   true,
 		PreserveFormat:          true,
 		EnableReversibleMasking: false,
-		AuditPIIDetection:      true,
+		AuditPIIDetection:       true,
 	}
 }
 
@@ -194,7 +194,7 @@ func (m *PIIMasker) MaskChatRequest(request *openai.ChatCompletionRequest) (*ope
 
 	// Audit PII detection if enabled
 	if m.config.AuditPIIDetection && len(allDetections) > 0 {
-		m.logger.Infow("PII detected in chat request", 
+		m.logger.Infow("PII detected in chat request",
 			"detections_count", len(allDetections),
 			"types", m.getDetectedTypes(allDetections))
 	}
@@ -273,24 +273,24 @@ func (m *PIIMasker) generateReplacement(detection PIIDetection, pattern compiled
 	switch m.config.MaskingStrategy {
 	case MaskingStrategyRedact:
 		return "[REDACTED]"
-	
+
 	case MaskingStrategyReplace:
 		if pattern.Replacement != "" {
 			return pattern.Replacement
 		}
 		return "[" + strings.ToUpper(string(detection.Type)) + "]"
-	
+
 	case MaskingStrategyHash:
 		hash := sha256.Sum256([]byte(detection.Value))
 		hashStr := hex.EncodeToString(hash[:])[:8]
 		return "[" + strings.ToUpper(string(detection.Type)) + "_" + hashStr + "]"
-	
+
 	case MaskingStrategyPartial:
 		return m.generatePartialMask(detection.Value, detection.Type)
-	
+
 	case MaskingStrategyTokenize:
 		return m.generateToken(detection.Value, detection.Type)
-	
+
 	default:
 		return "[MASKED]"
 	}
@@ -309,25 +309,25 @@ func (m *PIIMasker) generatePartialMask(value string, piiType PIIType) string {
 			}
 		}
 		return "***@***"
-	
+
 	case PIITypePhone:
 		if len(value) >= 4 {
 			return "***-***-" + value[len(value)-4:]
 		}
 		return "***-***-****"
-	
+
 	case PIITypeSSN:
 		if len(value) >= 4 {
 			return "***-**-" + value[len(value)-4:]
 		}
 		return "***-**-****"
-	
+
 	case PIITypeCreditCard:
 		if len(value) >= 4 {
 			return "**** **** **** " + value[len(value)-4:]
 		}
 		return "**** **** **** ****"
-	
+
 	default:
 		if len(value) > 4 {
 			return value[:2] + "***" + value[len(value)-2:]
@@ -342,13 +342,13 @@ func (m *PIIMasker) generateToken(value string, piiType PIIType) string {
 		// Generate consistent token based on hash
 		hash := sha256.Sum256([]byte(value))
 		token := strings.ToUpper(string(piiType)) + "_" + hex.EncodeToString(hash[:])[:8]
-		
+
 		// Store mapping for potential reversal (security risk!)
 		m.tokenMap[token] = value
-		
+
 		return "[" + token + "]"
 	}
-	
+
 	// Generate non-reversible token
 	hash := sha256.Sum256([]byte(value + string(piiType)))
 	token := strings.ToUpper(string(piiType)) + "_" + hex.EncodeToString(hash[:])[:8]
@@ -361,12 +361,12 @@ func (m *PIIMasker) getDetectedTypes(detections []PIIDetection) []string {
 	for _, detection := range detections {
 		typeSet[detection.Type] = true
 	}
-	
+
 	types := make([]string, 0, len(typeSet))
 	for piiType := range typeSet {
 		types = append(types, string(piiType))
 	}
-	
+
 	return types
 }
 
@@ -451,24 +451,24 @@ func (m *PIIMasker) Unmask(text string) string {
 	if !m.config.EnableReversibleMasking {
 		return text
 	}
-	
+
 	result := text
 	for token, originalValue := range m.tokenMap {
 		result = strings.ReplaceAll(result, "["+token+"]", originalValue)
 	}
-	
+
 	return result
 }
 
 // GetPIIStats returns statistics about PII detection
 func (m *PIIMasker) GetPIIStats() map[string]interface{} {
 	return map[string]interface{}{
-		"enabled":                m.config.Enabled,
-		"masking_strategy":       m.config.MaskingStrategy,
-		"patterns_count":         len(m.patterns),
-		"reversible_enabled":     m.config.EnableReversibleMasking,
-		"stored_tokens":          len(m.tokenMap),
-		"builtin_patterns":       m.config.EnableBuiltinPatterns,
-		"audit_enabled":          m.config.AuditPIIDetection,
+		"enabled":            m.config.Enabled,
+		"masking_strategy":   m.config.MaskingStrategy,
+		"patterns_count":     len(m.patterns),
+		"reversible_enabled": m.config.EnableReversibleMasking,
+		"stored_tokens":      len(m.tokenMap),
+		"builtin_patterns":   m.config.EnableBuiltinPatterns,
+		"audit_enabled":      m.config.AuditPIIDetection,
 	}
 }

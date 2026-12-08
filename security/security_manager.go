@@ -12,29 +12,38 @@ import (
 	"github.com/yanolja/ogem/openai"
 )
 
+type contextKey string
+
+const (
+	contextKeyRequestID contextKey = "request_id"
+	contextKeyClientIP  contextKey = "client_ip"
+	contextKeyUserAgent contextKey = "user_agent"
+	contextKeySessionID contextKey = "session_id"
+)
+
 // SecurityConfig represents comprehensive security configuration
 type SecurityConfig struct {
 	// Enable security features
 	Enabled bool `yaml:"enabled"`
-	
+
 	// PII masking configuration
 	PIIMasking *PIIMaskingConfig `yaml:"pii_masking,omitempty"`
-	
+
 	// Audit logging configuration
 	AuditLogging *AuditConfig `yaml:"audit_logging,omitempty"`
-	
+
 	// Rate limiting configuration
 	RateLimiting *RateLimitConfig `yaml:"rate_limiting,omitempty"`
-	
+
 	// Request validation configuration
 	RequestValidation *RequestValidationConfig `yaml:"request_validation,omitempty"`
-	
+
 	// Content filtering configuration
 	ContentFiltering *ContentFilteringConfig `yaml:"content_filtering,omitempty"`
-	
+
 	// Encryption configuration
 	Encryption *EncryptionConfig `yaml:"encryption,omitempty"`
-	
+
 	// Session management configuration
 	SessionManagement *SessionConfig `yaml:"session_management,omitempty"`
 }
@@ -43,25 +52,25 @@ type SecurityConfig struct {
 type RequestValidationConfig struct {
 	// Enable request validation
 	Enabled bool `yaml:"enabled"`
-	
+
 	// Maximum request size in bytes
 	MaxRequestSize int64 `yaml:"max_request_size"`
-	
+
 	// Maximum message length
 	MaxMessageLength int `yaml:"max_message_length"`
-	
+
 	// Maximum number of messages per request
 	MaxMessages int `yaml:"max_messages"`
-	
+
 	// Allowed content types
 	AllowedContentTypes []string `yaml:"allowed_content_types"`
-	
+
 	// Required headers
 	RequiredHeaders []string `yaml:"required_headers,omitempty"`
-	
+
 	// Forbidden patterns in requests
 	ForbiddenPatterns []string `yaml:"forbidden_patterns,omitempty"`
-	
+
 	// Validate JSON schema
 	ValidateSchema bool `yaml:"validate_schema"`
 }
@@ -70,19 +79,19 @@ type RequestValidationConfig struct {
 type ContentFilteringConfig struct {
 	// Enable content filtering
 	Enabled bool `yaml:"enabled"`
-	
+
 	// Block inappropriate content
 	BlockInappropriate bool `yaml:"block_inappropriate"`
-	
+
 	// Block potentially harmful content
 	BlockHarmful bool `yaml:"block_harmful"`
-	
+
 	// Block spam/promotional content
 	BlockSpam bool `yaml:"block_spam"`
-	
+
 	// Custom filtering rules
 	CustomRules []ContentFilterRule `yaml:"custom_rules,omitempty"`
-	
+
 	// Content moderation API configuration
 	ModerationAPI *ModerationAPIConfig `yaml:"moderation_api,omitempty"`
 }
@@ -101,16 +110,16 @@ type ContentFilterRule struct {
 type ModerationAPIConfig struct {
 	// Enable external moderation
 	Enabled bool `yaml:"enabled"`
-	
+
 	// API endpoint
 	Endpoint string `yaml:"endpoint"`
-	
+
 	// API key
 	APIKey string `yaml:"api_key"`
-	
+
 	// Confidence threshold
 	ConfidenceThreshold float64 `yaml:"confidence_threshold"`
-	
+
 	// Categories to check
 	Categories []string `yaml:"categories"`
 }
@@ -119,19 +128,19 @@ type ModerationAPIConfig struct {
 type EncryptionConfig struct {
 	// Enable encryption for sensitive data
 	Enabled bool `yaml:"enabled"`
-	
+
 	// Encryption algorithm
 	Algorithm string `yaml:"algorithm"` // "AES-256-GCM", "ChaCha20-Poly1305"
-	
+
 	// Key rotation interval
 	KeyRotationInterval time.Duration `yaml:"key_rotation_interval"`
-	
+
 	// Encrypt request/response bodies
 	EncryptBodies bool `yaml:"encrypt_bodies"`
-	
+
 	// Encrypt logs
 	EncryptLogs bool `yaml:"encrypt_logs"`
-	
+
 	// Key management service configuration
 	KMS *KMSConfig `yaml:"kms,omitempty"`
 }
@@ -140,13 +149,13 @@ type EncryptionConfig struct {
 type KMSConfig struct {
 	// KMS provider
 	Provider string `yaml:"provider"` // "aws", "gcp", "azure", "vault"
-	
+
 	// KMS endpoint
 	Endpoint string `yaml:"endpoint"`
-	
+
 	// Key ID
 	KeyID string `yaml:"key_id"`
-	
+
 	// Region
 	Region string `yaml:"region,omitempty"`
 }
@@ -155,19 +164,19 @@ type KMSConfig struct {
 type SessionConfig struct {
 	// Enable session management
 	Enabled bool `yaml:"enabled"`
-	
+
 	// Session timeout
 	Timeout time.Duration `yaml:"timeout"`
-	
+
 	// Session inactivity timeout
 	InactivityTimeout time.Duration `yaml:"inactivity_timeout"`
-	
+
 	// Maximum concurrent sessions per user
 	MaxConcurrentSessions int `yaml:"max_concurrent_sessions"`
-	
+
 	// Session storage type
 	StorageType string `yaml:"storage_type"` // "memory", "redis", "database"
-	
+
 	// Session token configuration
 	TokenConfig *SessionTokenConfig `yaml:"token_config,omitempty"`
 }
@@ -176,24 +185,24 @@ type SessionConfig struct {
 type SessionTokenConfig struct {
 	// Token length
 	Length int `yaml:"length"`
-	
+
 	// Include IP address in token validation
 	ValidateIP bool `yaml:"validate_ip"`
-	
+
 	// Include user agent in token validation
 	ValidateUserAgent bool `yaml:"validate_user_agent"`
-	
+
 	// Token refresh interval
 	RefreshInterval time.Duration `yaml:"refresh_interval"`
 }
 
 // SecurityManager provides comprehensive security management
 type SecurityManager struct {
-	config         *SecurityConfig
-	piiMasker      *PIIMasker
-	auditLogger    *AuditLogger
-	rateLimiter    *AdvancedRateLimiter
-	logger         *zap.SugaredLogger
+	config      *SecurityConfig
+	piiMasker   *PIIMasker
+	auditLogger *AuditLogger
+	rateLimiter *AdvancedRateLimiter
+	logger      *zap.SugaredLogger
 }
 
 // NewSecurityManager creates a new security manager
@@ -211,7 +220,7 @@ func NewSecurityManager(config *SecurityConfig, logger *zap.SugaredLogger) (*Sec
 	if config.PIIMasking != nil && config.PIIMasking.Enabled {
 		piiMasker, err := NewPIIMasker(config.PIIMasking, logger)
 		if err != nil {
-			return nil, fmt.Errorf("failed to initialize PII masker: %v", err)
+			return nil, fmt.Errorf("failed to initialize PII masker: %w", err)
 		}
 		manager.piiMasker = piiMasker
 	}
@@ -232,8 +241,8 @@ func NewSecurityManager(config *SecurityConfig, logger *zap.SugaredLogger) (*Sec
 // DefaultSecurityConfig returns default security configuration
 func DefaultSecurityConfig() *SecurityConfig {
 	return &SecurityConfig{
-		Enabled:    true,
-		PIIMasking: DefaultPIIMaskingConfig(),
+		Enabled:      true,
+		PIIMasking:   DefaultPIIMaskingConfig(),
 		AuditLogging: DefaultAuditConfig(),
 		RateLimiting: DefaultRateLimitConfig(),
 		RequestValidation: &RequestValidationConfig{
@@ -315,7 +324,7 @@ func (s *SecurityManager) ValidateAndSecureRequest(ctx context.Context, request 
 	if s.rateLimiter != nil {
 		tokenCount := s.estimateTokens(request)
 		cost := s.estimateCost(request, model)
-		
+
 		rateLimitResult, err := s.rateLimiter.CheckRateLimit(ctx, userID, endpoint, model, tokenCount, cost)
 		if err != nil {
 			result.ValidationErrors = append(result.ValidationErrors, err.Error())
@@ -330,7 +339,7 @@ func (s *SecurityManager) ValidateAndSecureRequest(ctx context.Context, request 
 	}
 
 	// PII masking
-	var maskedRequest *openai.ChatCompletionRequest = request
+	maskedRequest := request
 	if s.piiMasker != nil {
 		var piiDetections []PIIDetection
 		var err error
@@ -353,18 +362,18 @@ func (s *SecurityManager) ValidateAndSecureRequest(ctx context.Context, request 
 
 // RequestSecurityResult represents the result of security validation
 type RequestSecurityResult struct {
-	Allowed           bool                  `json:"allowed"`
-	Validations       map[string]bool       `json:"validations"`
-	ValidationErrors  []string              `json:"validation_errors,omitempty"`
-	Detections        map[string]interface{} `json:"detections,omitempty"`
-	RateLimitResult   *RateLimitResult      `json:"rate_limit_result,omitempty"`
+	Allowed          bool                   `json:"allowed"`
+	Validations      map[string]bool        `json:"validations"`
+	ValidationErrors []string               `json:"validation_errors,omitempty"`
+	Detections       map[string]interface{} `json:"detections,omitempty"`
+	RateLimitResult  *RateLimitResult       `json:"rate_limit_result,omitempty"`
 }
 
 // ContentFilterResult represents content filtering result
 type ContentFilterResult struct {
-	Allowed    bool   `json:"allowed"`
-	Reason     string `json:"reason,omitempty"`
-	Category   string `json:"category,omitempty"`
+	Allowed    bool    `json:"allowed"`
+	Reason     string  `json:"reason,omitempty"`
+	Category   string  `json:"category,omitempty"`
 	Confidence float64 `json:"confidence,omitempty"`
 }
 
@@ -391,7 +400,7 @@ func (s *SecurityManager) validateRequest(request *openai.ChatCompletionRequest)
 					}
 				}
 			}
-			
+
 			if totalLength > config.MaxMessageLength {
 				return fmt.Errorf("message %d too long: %d > %d characters", i, totalLength, config.MaxMessageLength)
 			}
@@ -529,15 +538,15 @@ func (s *SecurityManager) CreateSecurityMiddleware() func(http.Handler) http.Han
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Add request ID for tracking
 			requestID := fmt.Sprintf("req_%d", time.Now().UnixNano())
-			ctx := context.WithValue(r.Context(), "request_id", requestID)
-			
+			ctx := context.WithValue(r.Context(), contextKeyRequestID, requestID)
+
 			// Add client IP
 			clientIP := s.extractClientIP(r)
-			ctx = context.WithValue(ctx, "client_ip", clientIP)
-			
+			ctx = context.WithValue(ctx, contextKeyClientIP, clientIP)
+
 			// Add user agent
-			ctx = context.WithValue(ctx, "user_agent", r.UserAgent())
-			
+			ctx = context.WithValue(ctx, contextKeyUserAgent, r.UserAgent())
+
 			r = r.WithContext(ctx)
 			next.ServeHTTP(w, r)
 		})
@@ -551,12 +560,12 @@ func (s *SecurityManager) extractClientIP(r *http.Request) string {
 		ips := strings.Split(forwarded, ",")
 		return strings.TrimSpace(ips[0])
 	}
-	
+
 	// Check for real IP
 	if realIP := r.Header.Get("X-Real-IP"); realIP != "" {
 		return realIP
 	}
-	
+
 	// Fall back to remote address
 	return strings.Split(r.RemoteAddr, ":")[0]
 }

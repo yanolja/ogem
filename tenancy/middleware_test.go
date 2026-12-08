@@ -815,10 +815,10 @@ func TestTenantEnforcementMiddleware_ClientIP(t *testing.T) {
 	enforcement := NewTenantEnforcementMiddleware(manager, logger)
 
 	tests := []struct {
-		name     string
-		headers  map[string]string
+		name       string
+		headers    map[string]string
 		remoteAddr string
-		expected string
+		expected   string
 	}{
 		{
 			name: "X-Forwarded-For header",
@@ -918,7 +918,7 @@ func TestMiddlewareConfig_Structure(t *testing.T) {
 		AutoProvisionTenants: true,
 		RequireTenant:        false,
 		EnableCaching:        true,
-		CacheTTL:            600,
+		CacheTTL:             600,
 	}
 
 	assert.Equal(t, IdentificationMethodCombined, config.IdentificationMethod)

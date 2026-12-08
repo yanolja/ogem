@@ -56,14 +56,14 @@ type DatadogLog struct {
 // NewDatadogMonitor creates a new Datadog monitor
 func NewDatadogMonitor(config *DatadogConfig, logger *zap.SugaredLogger) (*DatadogMonitor, error) {
 	if config.APIKey == "" {
-		return nil, fmt.Errorf("Datadog API key is required")
+		return nil, fmt.Errorf("datadog API key is required")
 	}
-	
+
 	baseURL := fmt.Sprintf("https://api.%s", config.Site)
 	if config.Site == "" {
 		baseURL = "https://api.datadoghq.com"
 	}
-	
+
 	return &DatadogMonitor{
 		config: config,
 		logger: logger,
@@ -82,18 +82,18 @@ func (d *DatadogMonitor) RecordMetric(metric *Metric) error {
 		Type:   d.convertMetricType(metric.Type),
 		Tags:   d.convertLabelsToTags(metric.Labels),
 	}
-	
+
 	payload := DatadogMetricsPayload{
 		Series: []DatadogMetric{ddMetric},
 	}
-	
+
 	return d.sendMetrics(payload)
 }
 
 // RecordRequestMetrics records request-specific metrics to Datadog
 func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 	now := float64(time.Now().Unix())
-	
+
 	baseTags := []string{
 		fmt.Sprintf("provider:%s", metrics.Provider),
 		fmt.Sprintf("model:%s", metrics.Model),
@@ -104,7 +104,7 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 		fmt.Sprintf("env:%s", d.config.Env),
 		fmt.Sprintf("version:%s", d.config.Version),
 	}
-	
+
 	// Add user and team tags if available
 	if metrics.UserID != "" {
 		baseTags = append(baseTags, fmt.Sprintf("user_id:%s", metrics.UserID))
@@ -112,12 +112,12 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 	if metrics.TeamID != "" {
 		baseTags = append(baseTags, fmt.Sprintf("team_id:%s", metrics.TeamID))
 	}
-	
+
 	// Add custom tags from config
 	baseTags = append(baseTags, d.config.Tags...)
-	
+
 	var ddMetrics []DatadogMetric
-	
+
 	// Request count
 	ddMetrics = append(ddMetrics, DatadogMetric{
 		Metric: "ogem.requests.total",
@@ -125,7 +125,7 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 		Type:   "count",
 		Tags:   baseTags,
 	})
-	
+
 	// Request duration
 	ddMetrics = append(ddMetrics, DatadogMetric{
 		Metric: "ogem.request.duration",
@@ -133,7 +133,7 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 		Type:   "gauge",
 		Tags:   baseTags,
 	})
-	
+
 	// Token metrics
 	if metrics.InputTokens > 0 {
 		tokenTags := append(baseTags, "token_type:input")
@@ -144,7 +144,7 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 			Tags:   tokenTags,
 		})
 	}
-	
+
 	if metrics.OutputTokens > 0 {
 		tokenTags := append(baseTags, "token_type:output")
 		ddMetrics = append(ddMetrics, DatadogMetric{
@@ -154,7 +154,7 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 			Tags:   tokenTags,
 		})
 	}
-	
+
 	if metrics.TotalTokens > 0 {
 		tokenTags := append(baseTags, "token_type:total")
 		ddMetrics = append(ddMetrics, DatadogMetric{
@@ -164,7 +164,7 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 			Tags:   tokenTags,
 		})
 	}
-	
+
 	// Cost metrics
 	if metrics.Cost > 0 {
 		ddMetrics = append(ddMetrics, DatadogMetric{
@@ -174,7 +174,7 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 			Tags:   baseTags,
 		})
 	}
-	
+
 	// Cache hit metrics
 	cacheHitValue := float64(0)
 	if metrics.CacheHit {
@@ -187,11 +187,11 @@ func (d *DatadogMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 		Type:   "count",
 		Tags:   cacheTags,
 	})
-	
+
 	payload := DatadogMetricsPayload{
 		Series: ddMetrics,
 	}
-	
+
 	return d.sendMetrics(payload)
 }
 
@@ -202,39 +202,39 @@ func (d *DatadogMonitor) RecordError(errorMsg string, labels map[string]string) 
 		fmt.Sprintf("service:%s", d.config.Service),
 		fmt.Sprintf("env:%s", d.config.Env),
 	}
-	
+
 	// Add labels as tags
 	for key, value := range labels {
 		tags = append(tags, fmt.Sprintf("%s:%s", key, value))
 	}
-	
+
 	// Add custom tags from config
 	tags = append(tags, d.config.Tags...)
-	
+
 	ddMetric := DatadogMetric{
 		Metric: "ogem.errors.total",
 		Points: [][]float64{{float64(time.Now().Unix()), 1}},
 		Type:   "count",
 		Tags:   tags,
 	}
-	
+
 	payload := DatadogMetricsPayload{
 		Series: []DatadogMetric{ddMetric},
 	}
-	
+
 	// Also send as an event
 	go d.sendErrorEvent(errorMsg, labels)
-	
+
 	return d.sendMetrics(payload)
 }
 
 // StartRequest starts request tracing for Datadog APM (simplified implementation)
 func (d *DatadogMonitor) StartRequest(ctx context.Context, operation string) (context.Context, func()) {
 	start := time.Now()
-	
+
 	return ctx, func() {
 		duration := time.Since(start)
-		
+
 		// Record operation duration
 		ddMetric := DatadogMetric{
 			Metric: "ogem.operation.duration",
@@ -246,11 +246,11 @@ func (d *DatadogMonitor) StartRequest(ctx context.Context, operation string) (co
 				fmt.Sprintf("env:%s", d.config.Env),
 			},
 		}
-		
+
 		payload := DatadogMetricsPayload{
 			Series: []DatadogMetric{ddMetric},
 		}
-		
+
 		// Send asynchronously to avoid blocking
 		go func() {
 			if err := d.sendMetrics(payload); err != nil {
@@ -264,31 +264,35 @@ func (d *DatadogMonitor) StartRequest(ctx context.Context, operation string) (co
 func (d *DatadogMonitor) sendMetrics(payload DatadogMetricsPayload) error {
 	jsonData, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("failed to marshal metrics: %v", err)
+		return fmt.Errorf("failed to marshal metrics: %w", err)
 	}
-	
+
 	url := fmt.Sprintf("%s/api/v1/series", d.baseURL)
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
 	if err != nil {
-		return fmt.Errorf("failed to create request: %v", err)
+		return fmt.Errorf("failed to create request: %w", err)
 	}
-	
+
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("DD-API-KEY", d.config.APIKey)
 	if d.config.AppKey != "" {
 		req.Header.Set("DD-APPLICATION-KEY", d.config.AppKey)
 	}
-	
+
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send metrics: %v", err)
+		return fmt.Errorf("failed to send metrics: %w", err)
 	}
-	defer resp.Body.Close()
-	
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil && d.logger != nil {
+			d.logger.Warnw("Failed to close Datadog response body", "error", closeErr)
+		}
+	}()
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("Datadog API returned status %d", resp.StatusCode)
+		return fmt.Errorf("datadog API returned status %d", resp.StatusCode)
 	}
-	
+
 	return nil
 }
 
@@ -298,12 +302,12 @@ func (d *DatadogMonitor) sendErrorEvent(errorMsg string, labels map[string]strin
 		fmt.Sprintf("service:%s", d.config.Service),
 		fmt.Sprintf("env:%s", d.config.Env),
 	}
-	
+
 	for key, value := range labels {
 		tags = append(tags, fmt.Sprintf("%s:%s", key, value))
 	}
 	tags = append(tags, d.config.Tags...)
-	
+
 	event := DatadogEvent{
 		Title:     "Ogem Proxy Error",
 		Text:      fmt.Sprintf("Error occurred: %s", errorMsg),
@@ -312,30 +316,34 @@ func (d *DatadogMonitor) sendErrorEvent(errorMsg string, labels map[string]strin
 		Tags:      tags,
 		AlertType: "error",
 	}
-	
+
 	jsonData, err := json.Marshal(event)
 	if err != nil {
 		d.logger.Errorw("Failed to marshal error event", "error", err)
 		return
 	}
-	
+
 	url := fmt.Sprintf("%s/api/v1/events", d.baseURL)
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
 	if err != nil {
 		d.logger.Errorw("Failed to create error event request", "error", err)
 		return
 	}
-	
+
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("DD-API-KEY", d.config.APIKey)
-	
+
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		d.logger.Errorw("Failed to send error event", "error", err)
 		return
 	}
-	defer resp.Body.Close()
-	
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil && d.logger != nil {
+			d.logger.Warnw("Failed to close Datadog events response body", "error", closeErr)
+		}
+	}()
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		d.logger.Errorw("Datadog events API returned error", "status", resp.StatusCode)
 	}
@@ -360,20 +368,20 @@ func (d *DatadogMonitor) convertMetricType(metricType MetricType) string {
 // convertLabelsToTags converts labels map to Datadog tags format
 func (d *DatadogMonitor) convertLabelsToTags(labels map[string]string) []string {
 	tags := make([]string, 0, len(labels)+len(d.config.Tags)+3)
-	
+
 	// Add labels as tags
 	for key, value := range labels {
 		tags = append(tags, fmt.Sprintf("%s:%s", key, value))
 	}
-	
+
 	// Add service tags
 	tags = append(tags, fmt.Sprintf("service:%s", d.config.Service))
 	tags = append(tags, fmt.Sprintf("env:%s", d.config.Env))
 	tags = append(tags, fmt.Sprintf("version:%s", d.config.Version))
-	
+
 	// Add custom tags from config
 	tags = append(tags, d.config.Tags...)
-	
+
 	return tags
 }
 
@@ -393,7 +401,7 @@ func (d *DatadogMonitor) Close() error {
 // SendCustomEvent sends a custom event to Datadog
 func (d *DatadogMonitor) SendCustomEvent(title, text string, tags map[string]string) error {
 	ddTags := d.convertLabelsToTags(tags)
-	
+
 	event := DatadogEvent{
 		Title:     title,
 		Text:      text,
@@ -402,30 +410,34 @@ func (d *DatadogMonitor) SendCustomEvent(title, text string, tags map[string]str
 		Tags:      ddTags,
 		AlertType: "info",
 	}
-	
+
 	jsonData, err := json.Marshal(event)
 	if err != nil {
-		return fmt.Errorf("failed to marshal event: %v", err)
+		return fmt.Errorf("failed to marshal event: %w", err)
 	}
-	
+
 	url := fmt.Sprintf("%s/api/v1/events", d.baseURL)
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
 	if err != nil {
-		return fmt.Errorf("failed to create request: %v", err)
+		return fmt.Errorf("failed to create request: %w", err)
 	}
-	
+
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("DD-API-KEY", d.config.APIKey)
-	
+
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send event: %v", err)
+		return fmt.Errorf("failed to send event: %w", err)
 	}
-	defer resp.Body.Close()
-	
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil && d.logger != nil {
+			d.logger.Warnw("Failed to close Datadog custom event response body", "error", closeErr)
+		}
+	}()
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("Datadog API returned status %d", resp.StatusCode)
+		return fmt.Errorf("datadog API returned status %d", resp.StatusCode)
 	}
-	
+
 	return nil
 }

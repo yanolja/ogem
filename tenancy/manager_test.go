@@ -12,7 +12,7 @@ import (
 
 func TestNewTenantManager(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
-	
+
 	tests := []struct {
 		name    string
 		config  *TenantConfig
@@ -45,14 +45,14 @@ func TestNewTenantManager(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			manager, err := NewTenantManager(tt.config, nil, nil, logger)
-			
+
 			if tt.wantErr {
 				assert.Error(t, err)
 				assert.Nil(t, manager)
 			} else {
 				assert.NoError(t, err)
 				assert.NotNil(t, manager)
-				
+
 				if tt.config == nil {
 					assert.NotNil(t, manager.config)
 					assert.True(t, manager.config.Enabled)
@@ -60,7 +60,7 @@ func TestNewTenantManager(t *testing.T) {
 					assert.Equal(t, tt.config.Enabled, manager.config.Enabled)
 				}
 			}
-			
+
 			if manager != nil {
 				manager.Stop()
 			}
@@ -70,7 +70,7 @@ func TestNewTenantManager(t *testing.T) {
 
 func TestDefaultTenantConfig(t *testing.T) {
 	config := DefaultTenantConfig()
-	
+
 	assert.NotNil(t, config)
 	assert.True(t, config.Enabled)
 	assert.Equal(t, TenantTypePersonal, config.DefaultTenantType)
@@ -93,9 +93,9 @@ func TestDefaultTenantConfig(t *testing.T) {
 func TestTenantManager_CreateTenant(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	ctx := context.Background()
-	
+
 	tests := []struct {
 		name    string
 		tenant  *Tenant
@@ -146,7 +146,7 @@ func TestTenantManager_CreateTenant(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := manager.CreateTenant(ctx, tt.tenant)
-			
+
 			if tt.wantErr {
 				assert.Error(t, err)
 				if tt.errMsg != "" {
@@ -154,14 +154,14 @@ func TestTenantManager_CreateTenant(t *testing.T) {
 				}
 			} else {
 				assert.NoError(t, err)
-				
+
 				// Verify tenant was created with defaults
 				assert.NotZero(t, tt.tenant.CreatedAt)
 				assert.NotZero(t, tt.tenant.UpdatedAt)
 				assert.NotNil(t, tt.tenant.Settings)
 				assert.NotNil(t, tt.tenant.Limits)
 				assert.NotNil(t, tt.tenant.Security)
-				
+
 				// Verify tenant can be retrieved
 				retrieved, err := manager.GetTenant(ctx, tt.tenant.ID)
 				assert.NoError(t, err)
@@ -178,14 +178,14 @@ func TestTenantManager_CreateTenantDisabled(t *testing.T) {
 	manager, err := NewTenantManager(config, nil, nil, logger)
 	require.NoError(t, err)
 	defer manager.Stop()
-	
+
 	ctx := context.Background()
 	tenant := &Tenant{
 		ID:   "tenant-1",
 		Name: "Test Tenant",
 		Type: TenantTypePersonal,
 	}
-	
+
 	err = manager.CreateTenant(ctx, tenant)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "multi-tenancy is disabled")
@@ -194,9 +194,9 @@ func TestTenantManager_CreateTenantDisabled(t *testing.T) {
 func TestTenantManager_GetTenant(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	ctx := context.Background()
-	
+
 	// Create a test tenant
 	tenant := &Tenant{
 		ID:          "tenant-1",
@@ -205,22 +205,22 @@ func TestTenantManager_GetTenant(t *testing.T) {
 		Type:        TenantTypeTeam,
 		Status:      TenantStatusActive,
 	}
-	
+
 	err := manager.CreateTenant(ctx, tenant)
 	require.NoError(t, err)
-	
+
 	// Test getting existing tenant
 	retrieved, err := manager.GetTenant(ctx, "tenant-1")
 	assert.NoError(t, err)
 	assert.NotNil(t, retrieved)
 	assert.Equal(t, "tenant-1", retrieved.ID)
 	assert.Equal(t, "Test Tenant", retrieved.Name)
-	
+
 	// Test getting non-existent tenant
 	_, err = manager.GetTenant(ctx, "non-existent")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
-	
+
 	// Verify returned tenant is a copy (modifications don't affect original)
 	retrieved.Name = "Modified Name"
 	original, err := manager.GetTenant(ctx, "tenant-1")
@@ -231,9 +231,9 @@ func TestTenantManager_GetTenant(t *testing.T) {
 func TestTenantManager_UpdateTenant(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	ctx := context.Background()
-	
+
 	// Create a test tenant
 	tenant := &Tenant{
 		ID:          "tenant-1",
@@ -242,37 +242,37 @@ func TestTenantManager_UpdateTenant(t *testing.T) {
 		Type:        TenantTypeTeam,
 		Status:      TenantStatusActive,
 	}
-	
+
 	err := manager.CreateTenant(ctx, tenant)
 	require.NoError(t, err)
-	
+
 	originalCreatedAt := tenant.CreatedAt
-	
+
 	// Update the tenant
 	tenant.Name = "Updated Name"
 	tenant.DisplayName = "Updated Display"
 	tenant.Description = "Updated Description"
-	
+
 	time.Sleep(10 * time.Millisecond) // Ensure different timestamp
 	err = manager.UpdateTenant(ctx, tenant)
 	assert.NoError(t, err)
-	
+
 	// Verify update
 	updated, err := manager.GetTenant(ctx, "tenant-1")
 	assert.NoError(t, err)
 	assert.Equal(t, "Updated Name", updated.Name)
 	assert.Equal(t, "Updated Display", updated.DisplayName)
 	assert.Equal(t, "Updated Description", updated.Description)
-	assert.Equal(t, originalCreatedAt, updated.CreatedAt) // Should preserve creation time
+	assert.Equal(t, originalCreatedAt, updated.CreatedAt)      // Should preserve creation time
 	assert.True(t, updated.UpdatedAt.After(originalCreatedAt)) // Should update timestamp
-	
+
 	// Test updating non-existent tenant
 	nonExistent := &Tenant{
 		ID:   "non-existent",
 		Name: "Non Existent",
 		Type: TenantTypePersonal,
 	}
-	
+
 	err = manager.UpdateTenant(ctx, nonExistent)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
@@ -281,9 +281,9 @@ func TestTenantManager_UpdateTenant(t *testing.T) {
 func TestTenantManager_DeleteTenant(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	ctx := context.Background()
-	
+
 	// Create a test tenant
 	tenant := &Tenant{
 		ID:     "tenant-1",
@@ -291,20 +291,20 @@ func TestTenantManager_DeleteTenant(t *testing.T) {
 		Type:   TenantTypeTeam,
 		Status: TenantStatusActive,
 	}
-	
+
 	err := manager.CreateTenant(ctx, tenant)
 	require.NoError(t, err)
-	
+
 	// Delete the tenant
 	err = manager.DeleteTenant(ctx, "tenant-1")
 	assert.NoError(t, err)
-	
+
 	// Verify tenant is soft deleted
 	deleted, err := manager.GetTenant(ctx, "tenant-1")
 	assert.NoError(t, err)
 	assert.Equal(t, TenantStatusDeleted, deleted.Status)
 	assert.NotNil(t, deleted.DeletedAt)
-	
+
 	// Test deleting non-existent tenant
 	err = manager.DeleteTenant(ctx, "non-existent")
 	assert.Error(t, err)
@@ -314,9 +314,9 @@ func TestTenantManager_DeleteTenant(t *testing.T) {
 func TestTenantManager_ListTenants(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	ctx := context.Background()
-	
+
 	// Create test tenants
 	tenants := []*Tenant{
 		{
@@ -344,31 +344,31 @@ func TestTenantManager_ListTenants(t *testing.T) {
 			Status: TenantStatusSuspended,
 		},
 	}
-	
+
 	for _, tenant := range tenants {
 		err := manager.CreateTenant(ctx, tenant)
 		require.NoError(t, err)
 	}
-	
+
 	// Test listing all tenants
 	allTenants, err := manager.ListTenants(ctx, nil)
 	assert.NoError(t, err)
 	assert.Len(t, allTenants, 4)
-	
+
 	// Test filtering by status
 	activeStatus := TenantStatusActive
 	filter := &TenantFilter{Status: &activeStatus}
 	activeTenants, err := manager.ListTenants(ctx, filter)
 	assert.NoError(t, err)
 	assert.Len(t, activeTenants, 3)
-	
+
 	// Test filtering by type
 	teamType := TenantTypeTeam
 	filter = &TenantFilter{Type: &teamType}
 	teamTenants, err := manager.ListTenants(ctx, filter)
 	assert.NoError(t, err)
 	assert.Len(t, teamTenants, 2)
-	
+
 	// Test filtering by creation time
 	now := time.Now()
 	future := now.Add(time.Hour)
@@ -376,7 +376,7 @@ func TestTenantManager_ListTenants(t *testing.T) {
 	recentTenants, err := manager.ListTenants(ctx, filter)
 	assert.NoError(t, err)
 	assert.Len(t, recentTenants, 4) // All should be before future time
-	
+
 	past := now.Add(-time.Hour)
 	filter = &TenantFilter{CreatedAfter: &past}
 	newTenants, err := manager.ListTenants(ctx, filter)
@@ -387,9 +387,9 @@ func TestTenantManager_ListTenants(t *testing.T) {
 func TestTenantManager_CheckAccess(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	ctx := context.Background()
-	
+
 	// Create test tenants
 	activeTenant := &Tenant{
 		ID:     "active-tenant",
@@ -397,14 +397,14 @@ func TestTenantManager_CheckAccess(t *testing.T) {
 		Type:   TenantTypeTeam,
 		Status: TenantStatusActive,
 	}
-	
+
 	suspendedTenant := &Tenant{
 		ID:     "suspended-tenant",
 		Name:   "Suspended Tenant",
 		Type:   TenantTypeTeam,
 		Status: TenantStatusSuspended,
 	}
-	
+
 	expiredTenant := &Tenant{
 		ID:     "expired-tenant",
 		Name:   "Expired Tenant",
@@ -415,21 +415,21 @@ func TestTenantManager_CheckAccess(t *testing.T) {
 			EndDate: managerTimePtr(time.Now().Add(-24 * time.Hour)),
 		},
 	}
-	
+
 	err := manager.CreateTenant(ctx, activeTenant)
 	require.NoError(t, err)
 	err = manager.CreateTenant(ctx, suspendedTenant)
 	require.NoError(t, err)
 	err = manager.CreateTenant(ctx, expiredTenant)
 	require.NoError(t, err)
-	
+
 	tests := []struct {
-		name      string
-		tenantID  string
-		userID    string
-		resource  string
-		action    string
-		allowed   bool
+		name           string
+		tenantID       string
+		userID         string
+		resource       string
+		action         string
+		allowed        bool
 		reasonContains string
 	}{
 		{
@@ -468,7 +468,7 @@ func TestTenantManager_CheckAccess(t *testing.T) {
 			reasonContains: "not found",
 		},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result, err := manager.CheckAccess(ctx, tt.tenantID, tt.userID, tt.resource, tt.action)
@@ -497,9 +497,9 @@ func TestTenantManager_CheckAccess(t *testing.T) {
 func TestTenantManager_RecordUsage(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	ctx := context.Background()
-	
+
 	// Create a test tenant
 	tenant := &Tenant{
 		ID:     "tenant-1",
@@ -507,10 +507,10 @@ func TestTenantManager_RecordUsage(t *testing.T) {
 		Type:   TenantTypeTeam,
 		Status: TenantStatusActive,
 	}
-	
+
 	err := manager.CreateTenant(ctx, tenant)
 	require.NoError(t, err)
-	
+
 	// Record various types of usage
 	usageRecords := []*UsageRecord{
 		{
@@ -535,12 +535,12 @@ func TestTenantManager_RecordUsage(t *testing.T) {
 			Timestamp: time.Now(),
 		},
 	}
-	
+
 	for _, usage := range usageRecords {
 		err := manager.RecordUsage(ctx, "tenant-1", usage)
 		assert.NoError(t, err)
 	}
-	
+
 	// Verify usage metrics
 	metrics, err := manager.GetUsageMetrics(ctx, "tenant-1")
 	assert.NoError(t, err)
@@ -565,14 +565,14 @@ func TestTenantManager_RecordUsageDisabled(t *testing.T) {
 	manager, err := NewTenantManager(config, nil, nil, logger)
 	require.NoError(t, err)
 	defer manager.Stop()
-	
+
 	ctx := context.Background()
-	
+
 	usage := &UsageRecord{
 		Type:  "request",
 		Count: 5,
 	}
-	
+
 	err = manager.RecordUsage(ctx, "tenant-1", usage)
 	assert.NoError(t, err) // Should not error, just do nothing
 }
@@ -580,15 +580,15 @@ func TestTenantManager_RecordUsageDisabled(t *testing.T) {
 func TestTenantManager_GetUsageMetrics(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	ctx := context.Background()
-	
+
 	// Test getting metrics for non-existent tenant
 	metrics, err := manager.GetUsageMetrics(ctx, "non-existent")
 	assert.NoError(t, err)
 	assert.NotNil(t, metrics)
 	assert.Equal(t, int64(0), metrics.RequestsThisHour)
-	
+
 	// Create a tenant and record usage
 	tenant := &Tenant{
 		ID:     "tenant-1",
@@ -596,27 +596,27 @@ func TestTenantManager_GetUsageMetrics(t *testing.T) {
 		Type:   TenantTypeTeam,
 		Status: TenantStatusActive,
 	}
-	
+
 	err = manager.CreateTenant(ctx, tenant)
 	require.NoError(t, err)
-	
+
 	usage := &UsageRecord{
 		Type:      "request",
 		Count:     10,
 		Timestamp: time.Now(),
 	}
-	
+
 	err = manager.RecordUsage(ctx, "tenant-1", usage)
 	require.NoError(t, err)
-	
+
 	// Get metrics and verify they're a copy
 	metrics, err = manager.GetUsageMetrics(ctx, "tenant-1")
 	assert.NoError(t, err)
 	assert.Equal(t, int64(10), metrics.RequestsThisHour)
-	
+
 	// Modify returned metrics and verify original is unchanged
 	metrics.RequestsThisHour = 999
-	
+
 	metrics2, err := manager.GetUsageMetrics(ctx, "tenant-1")
 	assert.NoError(t, err)
 	assert.Equal(t, int64(10), metrics2.RequestsThisHour)
@@ -625,9 +625,9 @@ func TestTenantManager_GetUsageMetrics(t *testing.T) {
 func TestTenantManager_GetTenantStats(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	ctx := context.Background()
-	
+
 	// Create test tenants
 	tenants := []*Tenant{
 		{
@@ -655,23 +655,23 @@ func TestTenantManager_GetTenantStats(t *testing.T) {
 			Status: TenantStatusActive,
 		},
 	}
-	
+
 	for _, tenant := range tenants {
 		err := manager.CreateTenant(ctx, tenant)
 		require.NoError(t, err)
 	}
-	
+
 	stats := manager.GetTenantStats()
 	assert.NotNil(t, stats)
-	
+
 	assert.Equal(t, 4, stats["total_tenants"])
 	assert.True(t, stats["usage_tracking_enabled"].(bool))
 	assert.Equal(t, 4, stats["tracked_usage_entries"]) // One per tenant
-	
+
 	statusCounts := stats["tenants_by_status"].(map[TenantStatus]int)
 	assert.Equal(t, 3, statusCounts[TenantStatusActive])
 	assert.Equal(t, 1, statusCounts[TenantStatusSuspended])
-	
+
 	typeCounts := stats["tenants_by_type"].(map[TenantType]int)
 	assert.Equal(t, 2, typeCounts[TenantTypeTeam])
 	assert.Equal(t, 1, typeCounts[TenantTypeEnterprise])
@@ -681,7 +681,7 @@ func TestTenantManager_GetTenantStats(t *testing.T) {
 func TestTenantManager_ValidateTenant(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	tests := []struct {
 		name    string
 		tenant  *Tenant
@@ -731,11 +731,11 @@ func TestTenantManager_ValidateTenant(t *testing.T) {
 			wantErr: false,
 		},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := manager.validateTenant(tt.tenant)
-			
+
 			if tt.wantErr {
 				assert.Error(t, err)
 				if tt.errMsg != "" {
@@ -743,7 +743,7 @@ func TestTenantManager_ValidateTenant(t *testing.T) {
 				}
 			} else {
 				assert.NoError(t, err)
-				
+
 				// Check defaults were set
 				if tt.tenant.Type == "" {
 					assert.Equal(t, manager.config.DefaultTenantType, tt.tenant.Type)
@@ -759,7 +759,7 @@ func TestTenantManager_ValidateTenant(t *testing.T) {
 func TestTenantManager_DefaultSettings(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	tests := []struct {
 		tenantType       TenantType
 		expectedFeatures []string
@@ -795,19 +795,19 @@ func TestTenantManager_DefaultSettings(t *testing.T) {
 			},
 		},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(string(tt.tenantType), func(t *testing.T) {
 			settings := manager.getDefaultTenantSettings(tt.tenantType)
 			assert.NotNil(t, settings)
-			
+
 			assert.Equal(t, []string{"*"}, settings.AllowedModels)
 			assert.Equal(t, []string{"*"}, settings.AllowedProviders)
 			assert.True(t, settings.EnableMetrics)
 			assert.True(t, settings.EnableAuditLogging)
 			assert.Equal(t, "info", settings.LogLevel)
 			assert.Equal(t, "us-east-1", settings.DataRegion)
-			
+
 			for _, feature := range tt.expectedFeatures {
 				assert.True(t, settings.Features[feature], "Feature %s should be enabled", feature)
 			}
@@ -818,10 +818,10 @@ func TestTenantManager_DefaultSettings(t *testing.T) {
 func TestTenantManager_DefaultSecurity(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	security := manager.getDefaultTenantSecurity()
 	assert.NotNil(t, security)
-	
+
 	assert.False(t, security.RequireSSO)
 	assert.Equal(t, []string{"password", "oauth2"}, security.AllowedAuthMethods)
 	assert.Equal(t, 24*time.Hour, security.SessionTimeout)
@@ -831,7 +831,7 @@ func TestTenantManager_DefaultSecurity(t *testing.T) {
 	assert.Equal(t, 90, security.DataRetentionDays)
 	assert.Equal(t, 365, security.AuditRetentionDays)
 	assert.False(t, security.RequireMFA)
-	
+
 	assert.NotNil(t, security.PasswordPolicy)
 	assert.Equal(t, 8, security.PasswordPolicy.MinLength)
 	assert.True(t, security.PasswordPolicy.RequireUppercase)
@@ -845,7 +845,7 @@ func TestTenantManager_DefaultSecurity(t *testing.T) {
 func TestTenantManager_TenantFilter_MatchesFilter(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
-	
+
 	now := time.Now()
 	tenant := &Tenant{
 		ID:        "test-tenant",
@@ -855,7 +855,7 @@ func TestTenantManager_TenantFilter_MatchesFilter(t *testing.T) {
 		ParentID:  "parent-tenant",
 		CreatedAt: now,
 	}
-	
+
 	tests := []struct {
 		name    string
 		filter  *TenantFilter
@@ -937,7 +937,7 @@ func TestTenantManager_TenantFilter_MatchesFilter(t *testing.T) {
 			matches: false,
 		},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := manager.matchesFilter(tenant, tt.filter)
@@ -955,7 +955,7 @@ func TestUsageRecord_Structure(t *testing.T) {
 		Provider:  "openai",
 		Timestamp: time.Now(),
 	}
-	
+
 	assert.Equal(t, "request", usage.Type)
 	assert.Equal(t, int64(100), usage.Count)
 	assert.Equal(t, 15.50, usage.Amount)
@@ -983,7 +983,7 @@ func TestAccessResult_Structure(t *testing.T) {
 			Percentage: 50.0,
 		},
 	}
-	
+
 	assert.True(t, result.Allowed)
 	assert.Equal(t, "tenant-123", result.TenantID)
 	assert.Equal(t, "user-456", result.UserID)
@@ -1003,7 +1003,7 @@ func TestLimitResult_Structure(t *testing.T) {
 		Limit:      100,
 		Percentage: 150.0,
 	}
-	
+
 	assert.False(t, limit.Allowed)
 	assert.Equal(t, "hourly request limit exceeded", limit.Reason)
 	assert.Equal(t, "requests_per_hour", limit.LimitType)
@@ -1017,7 +1017,7 @@ func TestTenantFilter_Structure(t *testing.T) {
 	tenantType := TenantTypeTeam
 	parentID := "parent-123"
 	now := time.Now()
-	
+
 	filter := &TenantFilter{
 		Status:        &status,
 		Type:          &tenantType,
@@ -1025,7 +1025,7 @@ func TestTenantFilter_Structure(t *testing.T) {
 		CreatedAfter:  &now,
 		CreatedBefore: &now,
 	}
-	
+
 	assert.Equal(t, TenantStatusActive, *filter.Status)
 	assert.Equal(t, TenantTypeTeam, *filter.Type)
 	assert.Equal(t, "parent-123", *filter.ParentID)
@@ -1046,11 +1046,11 @@ func createTestTenantManager(t *testing.T) *TenantManager {
 		EnforceLimits:      true,
 		SoftLimitThreshold: 0.8,
 	}
-	
+
 	logger := zaptest.NewLogger(t).Sugar()
 	manager, err := NewTenantManager(config, nil, nil, logger)
 	require.NoError(t, err)
-	
+
 	return manager
 }
 

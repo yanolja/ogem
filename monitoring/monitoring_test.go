@@ -400,7 +400,8 @@ func TestMonitoringManager_Middleware(t *testing.T) {
 			// Create test handler
 			testHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusOK)
-				w.Write([]byte("OK"))
+				_, err := w.Write([]byte("OK"))
+				assert.NoError(t, err)
 			})
 
 			// Apply middleware
@@ -485,19 +486,19 @@ func TestMonitoringManager_GetPrometheusHandler(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 
 	tests := []struct {
-		name            string
+		name              string
 		prometheusEnabled bool
-		expectHandler   bool
+		expectHandler     bool
 	}{
 		{
-			name:            "prometheus enabled",
+			name:              "prometheus enabled",
 			prometheusEnabled: true,
-			expectHandler:   true,
+			expectHandler:     true,
 		},
 		{
-			name:            "prometheus disabled",
+			name:              "prometheus disabled",
 			prometheusEnabled: false,
-			expectHandler:   false,
+			expectHandler:     false,
 		},
 	}
 
