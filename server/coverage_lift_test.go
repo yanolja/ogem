@@ -323,7 +323,7 @@ func TestCoverageLift_ServerLifecycleAndAzureWrapper(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"dep-gpt4","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+			_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"dep-gpt6","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
 		case strings.Contains(r.URL.Path, "/embeddings"):
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"object":"list","model":"dep-emb","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":1,"total_tokens":1}}`)
@@ -349,7 +349,7 @@ func TestCoverageLift_ServerLifecycleAndAzureWrapper(t *testing.T) {
 	require.NoError(t, err)
 	wrapper := &azureDeploymentEndpoint{
 		Endpoint:    azEP,
-		deployments: map[string]string{"gpt-4o": "dep-gpt4", "emb": "dep-emb", "img": "dep-img", "whisper": "dep-wh", "tts": "dep-tts", "mod": "dep-mod"},
+		deployments: map[string]string{"gpt-6.2-sol": "dep-gpt6", "emb": "dep-emb", "img": "dep-img", "whisper": "dep-wh", "tts": "dep-tts", "mod": "dep-mod"},
 	}
 
 	ctx := context.Background()
@@ -360,7 +360,7 @@ func TestCoverageLift_ServerLifecycleAndAzureWrapper(t *testing.T) {
 	_, err = wrapper.GenerateChatCompletion(ctx, nil)
 	assert.Error(t, err)
 	_, err = wrapper.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
-		Model:    "gpt-4o",
+		Model:    "gpt-6.2-sol",
 		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &hello}}},
 	})
 	assert.NoError(t, err)
@@ -371,7 +371,7 @@ func TestCoverageLift_ServerLifecycleAndAzureWrapper(t *testing.T) {
 	assert.Error(t, <-errChNil)
 	streamTrue := true
 	chStr, errChStr := wrapper.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
-		Model:    "gpt-4o",
+		Model:    "gpt-6.2-sol",
 		Stream:   &streamTrue,
 		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &hello}}},
 	})
@@ -431,7 +431,7 @@ func TestCoverageLift_ServerLifecycleAndAzureWrapper(t *testing.T) {
 	epAz, err := newEndpoint("azure", "eastus", &config.Config{
 		AzureBaseUrl:     azSrv.URL,
 		AzureApiKey:      "k",
-		AzureDeployments: map[string]string{"gpt-4o": "dep-gpt4"},
+		AzureDeployments: map[string]string{"gpt-6.2-sol": "dep-gpt6"},
 	})
 	require.NoError(t, err)
 	assert.IsType(t, &azureDeploymentEndpoint{}, epAz)
@@ -550,7 +550,7 @@ providers:
     regions:
       openai:
         models:
-          - name: gpt-4o
+          - name: gpt-6.2-sol
 `
 	require.NoError(t, os.WriteFile(cfgPath, []byte(goodYAML), 0o600))
 	t.Setenv("OPENAI_API_KEY", "test-key")
@@ -601,7 +601,7 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 	assert.IsType(t, BadRequestError{}, mapUpstreamClientError(&provider.HTTPStatusError{StatusCode: 400, Message: "bad"}))
 
 	var nilLease *inferenceQuotaLease
-	nilLease.Settle("gpt-4o", 10, 0.01)
+	nilLease.Settle("gpt-6.2-sol", 10, 0.01)
 	nilLease.Release()
 
 	// 2. Non-QuotaReserver auth.Manager fallback + resolveTenantID via user_id and vk.ID.
@@ -636,18 +636,18 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 
 	// Fallback non-QuotaReserver ValidateKey error & success + Settle UpdateUsage error.
 	simpleMgr.validateErr = errors.New("budget exceeded")
-	_, err = pSimple.admitAndReserveInference(auth.WithIdentity(context.Background(), auth.VirtualKeyIdentity(vkByID)), "/v1/chat/completions", "gpt-4o", -5)
+	_, err = pSimple.admitAndReserveInference(auth.WithIdentity(context.Background(), auth.VirtualKeyIdentity(vkByID)), "/v1/chat/completions", "gpt-6.2-sol", -5)
 	assert.IsType(t, RateLimitError{}, err)
 
 	simpleMgr.validateErr = nil
-	lease, err := pSimple.admitAndReserveInference(auth.WithIdentity(context.Background(), auth.VirtualKeyIdentity(vkByID)), "/v1/chat/completions", "gpt-4o", 10)
+	lease, err := pSimple.admitAndReserveInference(auth.WithIdentity(context.Background(), auth.VirtualKeyIdentity(vkByID)), "/v1/chat/completions", "gpt-6.2-sol", 10)
 	require.NoError(t, err)
-	lease.Settle("gpt-4o", 10, 0.001)
+	lease.Settle("gpt-6.2-sol", 10, 0.001)
 	assert.Equal(t, int32(1), simpleMgr.updateCalls.Load())
 
 	// Tenant rejected during admitAndReserveInference releases VK reservation.
 	vkSusp := &auth.VirtualKey{ID: "vk-s", Key: "sk-s", Metadata: map[string]string{"tenant_id": "suspended-tenant"}}
-	_, err = pSimple.admitAndReserveInference(auth.WithIdentity(context.Background(), auth.VirtualKeyIdentity(vkSusp)), "/v1/chat/completions", "gpt-4o", 10)
+	_, err = pSimple.admitAndReserveInference(auth.WithIdentity(context.Background(), auth.VirtualKeyIdentity(vkSusp)), "/v1/chat/completions", "gpt-6.2-sol", 10)
 	assert.IsType(t, ForbiddenError{}, err)
 
 	// 3. Hedged execution failure & loser settlement paths.
@@ -661,13 +661,13 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 				Adaptive: adaptive,
 			},
 			Providers: ogem.ProvidersStatus{
-				"p1": {Regions: map[string]*ogem.RegionStatus{"r1": {Models: []*ogem.SupportedModel{{Name: "gpt-4o", MaxRequestsPerMinute: 6000, MaxTokensPerMinute: 100000}}}}},
-				"p2": {Regions: map[string]*ogem.RegionStatus{"r2": {Models: []*ogem.SupportedModel{{Name: "gpt-4o", MaxRequestsPerMinute: 6000, MaxTokensPerMinute: 100000}}}}},
+				"p1": {Regions: map[string]*ogem.RegionStatus{"r1": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000, MaxTokensPerMinute: 100000}}}}},
+				"p2": {Regions: map[string]*ogem.RegionStatus{"r2": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000, MaxTokensPerMinute: 100000}}}}},
 			},
 		}
 		eps := []provider.AiEndpoint{ep1, ep2}
 		if ep3 != nil {
-			cfg.Providers["p3"] = &ogem.ProviderStatus{Regions: map[string]*ogem.RegionStatus{"r3": {Models: []*ogem.SupportedModel{{Name: "gpt-4o", MaxRequestsPerMinute: 6000}}}}}
+			cfg.Providers["p3"] = &ogem.ProviderStatus{Regions: map[string]*ogem.RegionStatus{"r3": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000}}}}}
 			eps = append(eps, ep3)
 		}
 		px, _ := newGatewayTestProxy(t, cfg, eps)
@@ -684,7 +684,7 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 	pxHedge := mkHedgeProxy(epFail1, epFail2, nil, true)
 	_, _, err = executeModelOperation(context.Background(), pxHedge, modelExecOptions[*openai.ChatCompletionResponse]{
 		EndpointPath:    "/v1/chat/completions",
-		RawModel:        "gpt-4o",
+		RawModel:        "gpt-6.2-sol",
 		EstimatedTokens: 10,
 		AllowHedge:      true,
 		Invoke: func(ctx context.Context, ep *endpointStatus, model string) (endpointCallResult[*openai.ChatCompletionResponse], error) {
@@ -703,7 +703,7 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 	}}
 	pxHedge400 := mkHedgeProxy(epC1, epC2, nil, false)
 	_, _, err = executeModelOperation(context.Background(), pxHedge400, modelExecOptions[*openai.ChatCompletionResponse]{
-		EndpointPath: "/v1/chat/completions", RawModel: "gpt-4o", EstimatedTokens: 10, AllowHedge: true,
+		EndpointPath: "/v1/chat/completions", RawModel: "gpt-6.2-sol", EstimatedTokens: 10, AllowHedge: true,
 		Invoke: func(ctx context.Context, ep *endpointStatus, model string) (endpointCallResult[*openai.ChatCompletionResponse], error) {
 			r, e := ep.endpoint.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{Model: model})
 			return endpointCallResult[*openai.ChatCompletionResponse]{Value: r}, e
@@ -721,7 +721,7 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 	epGood3 := &flexMockEndpoint{providerName: "p3", regionName: "r3"}
 	pxHedge3 := mkHedgeProxy(epFast500, epSlow500, epGood3, false)
 	res3, meta3, err := executeModelOperation(context.Background(), pxHedge3, modelExecOptions[*openai.ChatCompletionResponse]{
-		EndpointPath: "/v1/chat/completions", RawModel: "gpt-4o", EstimatedTokens: 10, AllowHedge: true,
+		EndpointPath: "/v1/chat/completions", RawModel: "gpt-6.2-sol", EstimatedTokens: 10, AllowHedge: true,
 		Invoke: func(ctx context.Context, ep *endpointStatus, model string) (endpointCallResult[*openai.ChatCompletionResponse], error) {
 			r, e := ep.endpoint.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{Model: model})
 			if e != nil {
@@ -749,7 +749,7 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 	}}
 	pxLoser := mkHedgeProxy(epLoser429, epWinner, nil, false)
 	_, metaWin, err := executeModelOperation(context.Background(), pxLoser, modelExecOptions[*openai.ChatCompletionResponse]{
-		EndpointPath: "/v1/chat/completions", RawModel: "gpt-4o", EstimatedTokens: 10, AllowHedge: true,
+		EndpointPath: "/v1/chat/completions", RawModel: "gpt-6.2-sol", EstimatedTokens: 10, AllowHedge: true,
 		Invoke: func(ctx context.Context, ep *endpointStatus, model string) (endpointCallResult[*openai.ChatCompletionResponse], error) {
 			r, e := ep.endpoint.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{Model: model})
 			if e != nil {
@@ -774,7 +774,7 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 	cancelCtx, cancelFn := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancelFn()
 	_, _, err = executeModelOperation(cancelCtx, pxCancel, modelExecOptions[*openai.ChatCompletionResponse]{
-		EndpointPath: "/v1/chat/completions", RawModel: "gpt-4o", EstimatedTokens: 10, AllowHedge: true,
+		EndpointPath: "/v1/chat/completions", RawModel: "gpt-6.2-sol", EstimatedTokens: 10, AllowHedge: true,
 		Invoke: func(ctx context.Context, ep *endpointStatus, model string) (endpointCallResult[*openai.ChatCompletionResponse], error) {
 			r, e := ep.endpoint.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{Model: model})
 			return endpointCallResult[*openai.ChatCompletionResponse]{Value: r}, e
@@ -789,10 +789,10 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 		AllowUnauthenticated: true,
 		EnableRateLimiting:   true,
 		RateLimitTPM:         5,
-		FallbackModels:       map[string][]string{"gpt-4o": {"denied-fallback"}},
+		FallbackModels:       map[string][]string{"gpt-6.2-sol": {"denied-fallback"}},
 		Providers: ogem.ProvidersStatus{
 			"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{
-				{Name: "gpt-4o", MaxRequestsPerMinute: 6000},
+				{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000},
 				{Name: "denied-fallback", MaxRequestsPerMinute: 6000},
 			}}}},
 		},
@@ -803,7 +803,7 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 	assert.IsType(t, BadRequestError{}, err)
 
 	// Inbound TPM exceeded -> RateLimitError.
-	_, _, err = executeModelOperation(context.Background(), pxSeq, modelExecOptions[string]{EndpointPath: "/v1/chat/completions", RawModel: "gpt-4o", EstimatedTokens: 100})
+	_, _, err = executeModelOperation(context.Background(), pxSeq, modelExecOptions[string]{EndpointPath: "/v1/chat/completions", RawModel: "gpt-6.2-sol", EstimatedTokens: 100})
 	assert.IsType(t, RateLimitError{}, err)
 
 	// Disable inbound TPM for remaining checks.
@@ -813,13 +813,13 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 	assert.IsType(t, BadRequestError{}, err)
 
 	// Fallback model skipped when VK restricts allowed models.
-	vkOnly, err := vkmSeq.CreateKey(context.Background(), &auth.KeyRequest{Name: "only-gpt4o", Models: []string{"gpt-4o"}})
+	vkOnly, err := vkmSeq.CreateKey(context.Background(), &auth.KeyRequest{Name: "only-gpt62sol", Models: []string{"gpt-6.2-sol"}})
 	require.NoError(t, err)
 	epSeq.chatFn = func(context.Context, *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 		return nil, errors.New("primary down")
 	}
 	_, _, err = executeModelOperation(auth.WithIdentity(context.Background(), auth.VirtualKeyIdentity(vkOnly)), pxSeq, modelExecOptions[string]{
-		EndpointPath: "/v1/chat/completions", RawModel: "gpt-4o",
+		EndpointPath: "/v1/chat/completions", RawModel: "gpt-6.2-sol",
 		Invoke: func(ctx context.Context, ep *endpointStatus, model string) (endpointCallResult[string], error) {
 			_, e := ep.endpoint.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{Model: model})
 			return endpointCallResult[string]{}, e
@@ -831,8 +831,8 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 	hello := "hi"
 	_, _, err = executeModelOperation(context.Background(), pxSeq, modelExecOptions[string]{
 		EndpointPath:   "/v1/chat/completions",
-		RawModel:       "gpt-4o",
-		ChatRequest:    &openai.ChatCompletionRequest{Model: "gpt-4o", Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &hello}}}},
+		RawModel:       "gpt-6.2-sol",
+		ChatRequest:    &openai.ChatCompletionRequest{Model: "gpt-6.2-sol", Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &hello}}}},
 		FilterEndpoint: func(*endpointStatus) bool { return false },
 		Invoke: func(context.Context, *endpointStatus, string) (endpointCallResult[string], error) {
 			return endpointCallResult[string]{}, nil
@@ -844,7 +844,7 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 	origSM := pxSeq.stateManager
 	pxSeq.stateManager = &errStateManager{Manager: origSM, allowErr: errors.New("valkey down")}
 	_, _, err = executeModelOperation(context.Background(), pxSeq, modelExecOptions[string]{
-		EndpointPath: "/v1/chat/completions", RawModel: "gpt-4o",
+		EndpointPath: "/v1/chat/completions", RawModel: "gpt-6.2-sol",
 		Invoke: func(context.Context, *endpointStatus, string) (endpointCallResult[string], error) {
 			return endpointCallResult[string]{Value: "ok"}, nil
 		},
@@ -857,13 +857,13 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 		AllowUnauthenticated: true,
 		Providers: ogem.ProvidersStatus{
 			"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{
-				{Name: "gpt-4o", MaxRequestsPerMinute: 1}, // 60s spacing > maxLocalRateLimitWait (10s)
+				{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 1}, // 60s spacing > maxLocalRateLimitWait (10s)
 			}}}},
 		},
 	}, []provider.AiEndpoint{&flexMockEndpoint{providerName: "openai", regionName: "openai"}})
 	// First call succeeds and consumes the 60s slot.
 	_, _, err = executeModelOperation(context.Background(), pxWait, modelExecOptions[string]{
-		EndpointPath: "/v1/chat/completions", RawModel: "gpt-4o",
+		EndpointPath: "/v1/chat/completions", RawModel: "gpt-6.2-sol",
 		Invoke: func(context.Context, *endpointStatus, string) (endpointCallResult[string], error) {
 			return endpointCallResult[string]{Value: "ok"}, nil
 		},
@@ -873,7 +873,7 @@ func TestCoverageLift_ExecutionHedgeAndAdmission(t *testing.T) {
 	shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer shortCancel()
 	_, _, err = executeModelOperation(shortCtx, pxWait, modelExecOptions[string]{
-		EndpointPath: "/v1/chat/completions", RawModel: "gpt-4o",
+		EndpointPath: "/v1/chat/completions", RawModel: "gpt-6.2-sol",
 		Invoke: func(context.Context, *endpointStatus, string) (endpointCallResult[string], error) {
 			return endpointCallResult[string]{Value: "ok"}, nil
 		},
@@ -890,7 +890,7 @@ func TestCoverageLift_ChatAndStreamingEdges(t *testing.T) {
 		EnableStreamPIIRedaction: true,
 		EnableMetrics:            true,
 		Providers: ogem.ProvidersStatus{
-			"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-4o", MaxRequestsPerMinute: 6000}}}}},
+			"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000}}}}},
 		},
 	}, []provider.AiEndpoint{ep})
 
@@ -901,12 +901,12 @@ func TestCoverageLift_ChatAndStreamingEdges(t *testing.T) {
 
 	// 2. Non-flusher writer on streaming chat -> 500 streaming_unsupported.
 	nf := newNonFlusherRW()
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 	p.HandleChatCompletions(nf, req)
 	assert.Equal(t, http.StatusInternalServerError, nf.code)
 
 	// 3. prepareChatRequest missing messages & missing model.
-	_, err = p.prepareChatRequest(context.Background(), &openai.ChatCompletionRequest{Model: "gpt-4o"})
+	_, err = p.prepareChatRequest(context.Background(), &openai.ChatCompletionRequest{Model: "gpt-6.2-sol"})
 	assert.IsType(t, BadRequestError{}, err)
 	hello := "contact me at alice@example.com"
 	_, err = p.prepareChatRequest(context.Background(), &openai.ChatCompletionRequest{Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &hello}}}})
@@ -931,7 +931,7 @@ func TestCoverageLift_ChatAndStreamingEdges(t *testing.T) {
 	}
 	zeroTemp := float32(0)
 	chatReq := &openai.ChatCompletionRequest{
-		Model:       "gpt-4o",
+		Model:       "gpt-6.2-sol",
 		Temperature: &zeroTemp,
 		Messages:    []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &hello}}},
 	}
@@ -968,7 +968,7 @@ func TestCoverageLift_ChatAndStreamingEdges(t *testing.T) {
 	}
 	// 0-chunk stream with failing WriteFinish (fails on 1st write).
 	errSink := newErrFlusherRW(0)
-	p.HandleChatCompletions(errSink, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+	p.HandleChatCompletions(errSink, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
 
 	// Stream with chunk + cached/reasoning usage details, failing on WriteChunk (after 0 writes -> WriteChunk fails).
 	ep.streamFn = func(_ context.Context, _ *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
@@ -980,11 +980,11 @@ func TestCoverageLift_ChatAndStreamingEdges(t *testing.T) {
 			c := "hello world"
 			stop := "stop"
 			ch <- &openai.ChatCompletionStreamResponse{
-				Id: "s1", Model: "gpt-4o",
+				Id: "s1", Model: "gpt-6.2-sol",
 				Choices: []openai.ChoiceDelta{{Index: 0, Delta: openai.MessageDelta{Content: &c}}},
 			}
 			ch <- &openai.ChatCompletionStreamResponse{
-				Id: "s1", Model: "gpt-4o",
+				Id: "s1", Model: "gpt-6.2-sol",
 				Choices: []openai.ChoiceDelta{{Index: 0, FinishReason: &stop}},
 				Usage: &openai.Usage{
 					PromptTokens:            8,
@@ -999,15 +999,15 @@ func TestCoverageLift_ChatAndStreamingEdges(t *testing.T) {
 	}
 	// Fail on 2nd write (WriteFinish fails after chunk written).
 	errSinkFinish := newErrFlusherRW(1)
-	p.HandleChatCompletions(errSinkFinish, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+	p.HandleChatCompletions(errSinkFinish, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
 
 	// Stream with ProviderPrefs (matching + non-matching) & invalid model name.
 	rec := httptest.NewRecorder()
-	p.HandleChatCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"provider":{"only":["openai"]},"messages":[{"role":"user","content":"hi"}]}`)))
+	p.HandleChatCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"provider":{"only":["openai"]},"messages":[{"role":"user","content":"hi"}]}`)))
 	assert.Equal(t, http.StatusOK, rec.Code)
 
 	recNoMatch := httptest.NewRecorder()
-	p.HandleChatCompletions(recNoMatch, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"provider":{"only":["nonexistent"]},"messages":[{"role":"user","content":"hi"}]}`)))
+	p.HandleChatCompletions(recNoMatch, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"provider":{"only":["nonexistent"]},"messages":[{"role":"user","content":"hi"}]}`)))
 	assert.NotEqual(t, http.StatusOK, recNoMatch.Code)
 
 	recBadModel := httptest.NewRecorder()
@@ -1024,7 +1024,7 @@ func TestCoverageLift_ChatAndStreamingEdges(t *testing.T) {
 		return ch, errCh
 	}
 	rec429 := httptest.NewRecorder()
-	p.HandleChatCompletions(rec429, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+	p.HandleChatCompletions(rec429, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
 	assert.Equal(t, http.StatusTooManyRequests, rec429.Code)
 
 	// Stream with flush guardrail block on hasFinish chunk.
@@ -1041,19 +1041,19 @@ func TestCoverageLift_ChatAndStreamingEdges(t *testing.T) {
 			defer close(errCh)
 			c := "secret_phrase"
 			stop := "stop"
-			ch <- &openai.ChatCompletionStreamResponse{Id: "s2", Model: "gpt-4o", Choices: []openai.ChoiceDelta{{Index: 0, Delta: openai.MessageDelta{Content: &c}}}}
-			ch <- &openai.ChatCompletionStreamResponse{Id: "s2", Model: "gpt-4o", Choices: []openai.ChoiceDelta{{Index: 0, FinishReason: &stop}}}
+			ch <- &openai.ChatCompletionStreamResponse{Id: "s2", Model: "gpt-6.2-sol", Choices: []openai.ChoiceDelta{{Index: 0, Delta: openai.MessageDelta{Content: &c}}}}
+			ch <- &openai.ChatCompletionStreamResponse{Id: "s2", Model: "gpt-6.2-sol", Choices: []openai.ChoiceDelta{{Index: 0, FinishReason: &stop}}}
 		}()
 		return ch, errCh
 	}}
 	pFlush, _ := newGatewayTestProxy(t, &config.Config{
 		AllowUnauthenticated:     true,
 		EnableStreamPIIRedaction: true,
-		Providers:                ogem.ProvidersStatus{"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-4o", MaxRequestsPerMinute: 6000}}}}}},
+		Providers:                ogem.ProvidersStatus{"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000}}}}}},
 	}, []provider.AiEndpoint{ep2})
 	pFlush.SetGuardrails(guardrails.NewPipeline(guardrails.FailureModeClosed, kwRail))
 	recFlush := httptest.NewRecorder()
-	pFlush.HandleChatCompletions(recFlush, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+	pFlush.HandleChatCompletions(recFlush, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
 	assert.NotContains(t, recFlush.Body.String(), "secret_phrase")
 	assert.NotContains(t, recFlush.Body.String(), "data: [DONE]")
 
@@ -1076,10 +1076,10 @@ func TestCoverageLift_ChatAndStreamingEdges(t *testing.T) {
 	// Inbound TPM 429 on stream.
 	pTPM, _ := newGatewayTestProxy(t, &config.Config{
 		AllowUnauthenticated: true, EnableRateLimiting: true, RateLimitTPM: 1,
-		Providers: ogem.ProvidersStatus{"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-4o", MaxRequestsPerMinute: 6000}}}}}},
+		Providers: ogem.ProvidersStatus{"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000}}}}}},
 	}, []provider.AiEndpoint{&flexMockEndpoint{providerName: "openai", regionName: "openai"}})
 	recTPM := httptest.NewRecorder()
-	pTPM.HandleChatCompletions(recTPM, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"a very long prompt that exceeds one token limit"}]}`)))
+	pTPM.HandleChatCompletions(recTPM, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"messages":[{"role":"user","content":"a very long prompt that exceeds one token limit"}]}`)))
 	assert.Equal(t, http.StatusTooManyRequests, recTPM.Code)
 }
 
@@ -1093,7 +1093,7 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 		EnablePIIMasking:     true,
 		Providers: ogem.ProvidersStatus{
 			"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{
-				{Name: "gpt-4o", OtherNames: []string{"gpt-4o-alias"}, MaxRequestsPerMinute: 6000},
+				{Name: "gpt-6.2-sol", OtherNames: []string{"gpt-6.2-sol-alias"}, MaxRequestsPerMinute: 6000},
 			}}}},
 		},
 	}, []provider.AiEndpoint{ep})
@@ -1105,7 +1105,7 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 		handler http.HandlerFunc
 	}{
 		{http.MethodPost, "/v1/models", p.HandleListModels},
-		{http.MethodPost, "/v1/models/gpt-4o", p.HandleGetModel},
+		{http.MethodPost, "/v1/models/gpt-6.2-sol", p.HandleGetModel},
 		{http.MethodGet, "/v1/messages", p.HandleMessages},
 		{http.MethodGet, "/v1/messages/count_tokens", p.HandleMessagesCountTokens},
 		{http.MethodGet, "/v1/responses", p.HandleResponses},
@@ -1132,7 +1132,7 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	rec = httptest.NewRecorder()
-	p.HandleGetModel(rec, httptest.NewRequest(http.MethodGet, "/v1/models/gpt-4o-alias", nil))
+	p.HandleGetModel(rec, httptest.NewRequest(http.MethodGet, "/v1/models/gpt-6.2-sol-alias", nil))
 	assert.Equal(t, http.StatusOK, rec.Code)
 
 	// 3. HandleMessages & HandleMessagesCountTokens errors.
@@ -1142,8 +1142,8 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 		want int
 	}{
 		{failingReader{err: errors.New("read err")}, httptest.NewRecorder(), http.StatusBadRequest},
-		{strings.NewReader(`{"model":"gpt-4o","messages":[]}`), httptest.NewRecorder(), http.StatusBadRequest},
-		{strings.NewReader(`{"model":"gpt-4o","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`), newNonFlusherRW(), http.StatusInternalServerError},
+		{strings.NewReader(`{"model":"gpt-6.2-sol","messages":[]}`), httptest.NewRecorder(), http.StatusBadRequest},
+		{strings.NewReader(`{"model":"gpt-6.2-sol","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`), newNonFlusherRW(), http.StatusInternalServerError},
 	} {
 		p.HandleMessages(tc.rw, httptest.NewRequest(http.MethodPost, "/v1/messages", tc.body))
 		if r, ok := tc.rw.(*httptest.ResponseRecorder); ok {
@@ -1156,7 +1156,7 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 		return nil, errors.New("upstream boom")
 	}
 	rec = httptest.NewRecorder()
-	p.HandleMessages(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"gpt-4o","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)))
+	p.HandleMessages(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"gpt-6.2-sol","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 
 	rec = httptest.NewRecorder()
@@ -1174,16 +1174,16 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 	p.HandleResponses(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader("{bad")))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	rec = httptest.NewRecorder()
-	p.HandleResponses(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o"}`)))
+	p.HandleResponses(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-sol"}`)))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	rec = httptest.NewRecorder()
-	p.HandleResponses(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"hi","previous_response_id":"resp_nonexistent"}`)))
+	p.HandleResponses(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-sol","input":"hi","previous_response_id":"resp_nonexistent"}`)))
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 	nfResp := newNonFlusherRW()
-	p.HandleResponses(nfResp, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"hi","stream":true}`)))
+	p.HandleResponses(nfResp, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-sol","input":"hi","stream":true}`)))
 	assert.Equal(t, http.StatusInternalServerError, nfResp.code)
 	rec = httptest.NewRecorder()
-	p.HandleResponses(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"hi"}`)))
+	p.HandleResponses(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.2-sol","input":"hi"}`)))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code) // upstream boom
 
 	// 5. HandleCompletions error branches, []string prompt pre-call policy, native nil/err, chat-adapter Parts & nil/err.
@@ -1191,7 +1191,7 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 	p.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", failingReader{err: errors.New("read err")}))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	rec = httptest.NewRecorder()
-	p.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-4o"}`)))
+	p.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-6.2-sol"}`)))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	// Direct []string prompt pre-call masking & block.
@@ -1200,10 +1200,10 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 	pipe := guardrails.NewPipeline(guardrails.FailureModeClosed, kwRail)
 	p.SetGuardrails(pipe)
 	piiMasker, maskPII, _ := p.getPIIMasker()
-	strArrReq := &openai.LegacyCompletionRequest{Model: "gpt-4o", Prompt: []string{"email a@b.com", "ok"}}
+	strArrReq := &openai.LegacyCompletionRequest{Model: "gpt-6.2-sol", Prompt: []string{"email a@b.com", "ok"}}
 	_, err = p.applyLegacyCompletionPreCallPolicy(context.Background(), strArrReq, piiMasker, maskPII, pipe)
 	assert.NoError(t, err)
-	strArrBlock := &openai.LegacyCompletionRequest{Model: "gpt-4o", Prompt: []string{"contains forbidden_topic"}}
+	strArrBlock := &openai.LegacyCompletionRequest{Model: "gpt-6.2-sol", Prompt: []string{"contains forbidden_topic"}}
 	_, err = p.applyLegacyCompletionPreCallPolicy(context.Background(), strArrBlock, piiMasker, maskPII, pipe)
 	assert.Error(t, err)
 	p.SetGuardrails(nil)
@@ -1213,30 +1213,30 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 		return nil, nil
 	}
 	rec = httptest.NewRecorder()
-	p.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-4o","prompt":"hi"}`)))
+	p.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-6.2-sol","prompt":"hi"}`)))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 
 	ep.compFn = func(context.Context, *openai.LegacyCompletionRequest) (*openai.LegacyCompletionResponse, error) {
 		return nil, errors.New("comp err")
 	}
 	rec = httptest.NewRecorder()
-	p.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-4o","prompt":"hi"}`)))
+	p.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-6.2-sol","prompt":"hi"}`)))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 
 	// Chat-adapter branch of HandleCompletions with Parts content, nil response, and error.
 	chatOnlyEP := &flexMockEndpoint{providerName: "openai", regionName: "openai"}
 	pChatComp, _ := newGatewayTestProxy(t, &config.Config{
 		AllowUnauthenticated: true,
-		Providers:            ogem.ProvidersStatus{"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-4o", MaxRequestsPerMinute: 6000}}}}}},
+		Providers:            ogem.ProvidersStatus{"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000}}}}}},
 	}, []provider.AiEndpoint{chatOnlyEP})
 	chatOnlyEP.chatFn = func(context.Context, *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 		return &openai.ChatCompletionResponse{
-			Id: "c1", Model: "gpt-4o",
+			Id: "c1", Model: "gpt-6.2-sol",
 			Choices: []openai.Choice{{Index: 0, FinishReason: "stop", Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{Parts: []openai.Part{{Type: "text", Content: openai.Content{TextContent: &openai.TextContent{Text: "part-text"}}}}}}}},
 		}, nil
 	}
 	rec = httptest.NewRecorder()
-	pChatComp.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-4o","prompt":"hi"}`)))
+	pChatComp.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-6.2-sol","prompt":"hi"}`)))
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), "part-text")
 
@@ -1244,14 +1244,14 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 		return nil, nil
 	}
 	rec = httptest.NewRecorder()
-	pChatComp.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-4o","prompt":"hi"}`)))
+	pChatComp.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-6.2-sol","prompt":"hi"}`)))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 
 	chatOnlyEP.chatFn = func(context.Context, *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 		return nil, errors.New("chat comp err")
 	}
 	rec = httptest.NewRecorder()
-	pChatComp.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-4o","prompt":"hi"}`)))
+	pChatComp.HandleCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(`{"model":"gpt-6.2-sol","prompt":"hi"}`)))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 
 	// 6. HandleRerank errors.
@@ -1262,17 +1262,17 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 	p.HandleRerank(rec, httptest.NewRequest(http.MethodPost, "/v1/rerank", strings.NewReader(`{"query":"q","documents":["a"]}`)))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	rec = httptest.NewRecorder()
-	p.HandleRerank(rec, httptest.NewRequest(http.MethodPost, "/v1/rerank", strings.NewReader(`{"model":"gpt-4o","query":"q"}`)))
+	p.HandleRerank(rec, httptest.NewRequest(http.MethodPost, "/v1/rerank", strings.NewReader(`{"model":"gpt-6.2-sol","query":"q"}`)))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	ep.rerankFn = func(context.Context, *openai.RerankRequest) (*openai.RerankResponse, error) { return nil, nil }
 	rec = httptest.NewRecorder()
-	p.HandleRerank(rec, httptest.NewRequest(http.MethodPost, "/v1/rerank", strings.NewReader(`{"model":"gpt-4o","query":"q","documents":["d"]}`)))
+	p.HandleRerank(rec, httptest.NewRequest(http.MethodPost, "/v1/rerank", strings.NewReader(`{"model":"gpt-6.2-sol","query":"q","documents":["d"]}`)))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	ep.rerankFn = func(context.Context, *openai.RerankRequest) (*openai.RerankResponse, error) {
 		return nil, errors.New("rr err")
 	}
 	rec = httptest.NewRecorder()
-	p.HandleRerank(rec, httptest.NewRequest(http.MethodPost, "/v1/rerank", strings.NewReader(`{"model":"gpt-4o","query":"q","documents":["d"]}`)))
+	p.HandleRerank(rec, httptest.NewRequest(http.MethodPost, "/v1/rerank", strings.NewReader(`{"model":"gpt-6.2-sol","query":"q","documents":["d"]}`)))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 
 	// 7. HandleBatches* error paths (anonymous denied, bad body, missing ID, no batch EP, upstream err, timeout, query params).
@@ -1348,7 +1348,7 @@ func TestCoverageLift_LiteLLMHandlersEdges(t *testing.T) {
 	p.HandleCountTokens(rec, httptest.NewRequest(http.MethodPost, "/v1/tokens/count", failingReader{err: errors.New("read err")}))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	rec = httptest.NewRecorder()
-	p.HandleCountTokens(rec, httptest.NewRequest(http.MethodPost, "/v1/tokens/count", strings.NewReader(`{"model":"gpt-4o"}`)))
+	p.HandleCountTokens(rec, httptest.NewRequest(http.MethodPost, "/v1/tokens/count", strings.NewReader(`{"model":"gpt-6.2-sol"}`)))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	p.monitor = nil
@@ -1603,7 +1603,7 @@ func TestCoverageLift_FilesAndFineTuningEdges(t *testing.T) {
 		AllowUnauthenticated: true,
 		CircuitBreaker:       &config.CircuitBreakerConfig{Enabled: true, FailureThreshold: 100},
 		Providers: ogem.ProvidersStatus{
-			"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-4o", MaxRequestsPerMinute: 6000}}}}},
+			"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000}}}}},
 		},
 	}, []provider.AiEndpoint{ep})
 	masterCtx := auth.WithIdentity(context.Background(), auth.MasterIdentity())
@@ -1666,7 +1666,7 @@ func TestCoverageLift_FilesAndFineTuningEdges(t *testing.T) {
 	ftTrainNoEP, err := pNoFT.fileManager.Upload(context.Background(), files.AdminScope(), "t.jsonl", strings.NewReader(`{"a":1}`), "fine-tune")
 	require.NoError(t, err)
 	rec = httptest.NewRecorder()
-	pNoFT.HandleFineTuningJobCreate(rec, httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs", strings.NewReader(fmt.Sprintf(`{"model":"gpt-4o","training_file":"%s"}`, ftTrainNoEP.ID))).WithContext(masterCtx))
+	pNoFT.HandleFineTuningJobCreate(rec, httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs", strings.NewReader(fmt.Sprintf(`{"model":"gpt-6.2-sol","training_file":"%s"}`, ftTrainNoEP.ID))).WithContext(masterCtx))
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 
 	ftTrainP, err := p.fileManager.Upload(context.Background(), files.AdminScope(), "t.jsonl", strings.NewReader(`{"a":1}`), "fine-tune")
@@ -1675,16 +1675,16 @@ func TestCoverageLift_FilesAndFineTuningEdges(t *testing.T) {
 	// Training file & validation file missing locally -> 400.
 	pStageFT, _ := newGatewayTestProxy(t, &config.Config{
 		AllowUnauthenticated: true,
-		Providers:            ogem.ProvidersStatus{"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-4o", MaxRequestsPerMinute: 6000}}}}}},
+		Providers:            ogem.ProvidersStatus{"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000}}}}}},
 	}, []provider.AiEndpoint{stager})
 	rec = httptest.NewRecorder()
-	pStageFT.HandleFineTuningJobCreate(rec, httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs", strings.NewReader(`{"model":"gpt-4o","training_file":"missing-local-file"}`)).WithContext(masterCtx))
+	pStageFT.HandleFineTuningJobCreate(rec, httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs", strings.NewReader(`{"model":"gpt-6.2-sol","training_file":"missing-local-file"}`)).WithContext(masterCtx))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	validTrain, err := pStageFT.fileManager.Upload(context.Background(), files.AdminScope(), "t.jsonl", strings.NewReader(`{"a":1}`), "fine-tune")
 	require.NoError(t, err)
 	rec = httptest.NewRecorder()
-	pStageFT.HandleFineTuningJobCreate(rec, httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs", strings.NewReader(fmt.Sprintf(`{"model":"gpt-4o","training_file":"%s","validation_file":"missing-val"}`, validTrain.ID))).WithContext(masterCtx))
+	pStageFT.HandleFineTuningJobCreate(rec, httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs", strings.NewReader(fmt.Sprintf(`{"model":"gpt-6.2-sol","training_file":"%s","validation_file":"missing-val"}`, validTrain.ID))).WithContext(masterCtx))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	// Upstream CreateFineTuningJob error.
@@ -1692,7 +1692,7 @@ func TestCoverageLift_FilesAndFineTuningEdges(t *testing.T) {
 		return nil, errors.New("ft create err")
 	}
 	rec = httptest.NewRecorder()
-	p.HandleFineTuningJobCreate(rec, httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs", strings.NewReader(fmt.Sprintf(`{"model":"gpt-4o","training_file":"%s"}`, ftTrainP.ID))).WithContext(masterCtx))
+	p.HandleFineTuningJobCreate(rec, httptest.NewRequest(http.MethodPost, "/v1/fine_tuning/jobs", strings.NewReader(fmt.Sprintf(`{"model":"gpt-6.2-sol","training_file":"%s"}`, ftTrainP.ID))).WithContext(masterCtx))
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 
 	// Get/List/Cancel missing ID, query limit, upstream error, context.Canceled -> RequestTimeoutError (408).
@@ -1730,11 +1730,11 @@ func TestCoverageLift_GatewayRoutingAuthAndHTTP(t *testing.T) {
 	p, _ := newGatewayTestProxy(t, &config.Config{
 		AllowUnauthenticated: true,
 		EnableMetrics:        true,
-		FallbackModels:       map[string][]string{"gpt-4o": {"gpt-4o-mini"}},
+		FallbackModels:       map[string][]string{"gpt-6.2-sol": {"gpt-6-luna"}},
 		Providers: ogem.ProvidersStatus{
 			"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{
-				{Name: "gpt-4o", MaxRequestsPerMinute: 6000},
-				{Name: "gpt-4o-mini", MaxRequestsPerMinute: 6000},
+				{Name: "gpt-6.2-sol", MaxRequestsPerMinute: 6000},
+				{Name: "gpt-6-luna", MaxRequestsPerMinute: 6000},
 			}}}},
 		},
 	}, []provider.AiEndpoint{ep})
@@ -1744,12 +1744,12 @@ func TestCoverageLift_GatewayRoutingAuthAndHTTP(t *testing.T) {
 	ep.embedFn = func(context.Context, *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
 		return nil, errors.New("emb fail")
 	}
-	_, err := emb.Embed(context.Background(), "hi", "gpt-4o")
+	_, err := emb.Embed(context.Background(), "hi", "gpt-6.2-sol")
 	assert.Error(t, err)
 	ep.embedFn = func(context.Context, *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
 		return &openai.EmbeddingResponse{Data: []openai.EmbeddingObject{}}, nil
 	}
-	_, err = emb.Embed(context.Background(), "hi", "gpt-4o")
+	_, err = emb.Embed(context.Background(), "hi", "gpt-6.2-sol")
 	assert.Error(t, err)
 
 	// 2. applyPreCallGuardrails & applyPostCallGuardrails on multipart Parts (block + mask).
@@ -1757,7 +1757,7 @@ func TestCoverageLift_GatewayRoutingAuthAndHTTP(t *testing.T) {
 	maskRail := &customErrorGuardrail{name: "m", res: guardrails.EvaluationResult{Action: guardrails.ActionMask, ModifiedContent: "[MASKED]"}}
 	p.SetGuardrails(guardrails.NewPipeline(guardrails.FailureModeClosed, blockRail))
 	partReq := &openai.ChatCompletionRequest{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{{
 			Role: "user",
 			Content: &openai.MessageContent{
@@ -1769,7 +1769,7 @@ func TestCoverageLift_GatewayRoutingAuthAndHTTP(t *testing.T) {
 	assert.IsType(t, GuardrailBlockedError{}, err)
 
 	partResp := &openai.ChatCompletionResponse{
-		Model: "gpt-4o",
+		Model: "gpt-6.2-sol",
 		Choices: []openai.Choice{{
 			Message: openai.Message{
 				Role: "assistant",
@@ -1779,57 +1779,57 @@ func TestCoverageLift_GatewayRoutingAuthAndHTTP(t *testing.T) {
 			},
 		}},
 	}
-	assert.IsType(t, GuardrailBlockedError{}, p.applyPostCallGuardrails(context.Background(), "gpt-4o", partResp))
+	assert.IsType(t, GuardrailBlockedError{}, p.applyPostCallGuardrails(context.Background(), "gpt-6.2-sol", partResp))
 
 	p.SetGuardrails(guardrails.NewPipeline(guardrails.FailureModeClosed, maskRail))
 	maskedReq, err := p.applyPreCallGuardrails(context.Background(), partReq)
 	require.NoError(t, err)
 	assert.Equal(t, "[MASKED]", maskedReq.Messages[0].Content.Parts[0].GetText())
-	require.NoError(t, p.applyPostCallGuardrails(context.Background(), "gpt-4o", partResp))
+	require.NoError(t, p.applyPostCallGuardrails(context.Background(), "gpt-6.2-sol", partResp))
 	assert.Equal(t, "[MASKED]", partResp.Choices[0].Message.Content.Parts[0].GetText())
 	p.SetGuardrails(nil)
 
 	// 3. settleRealtimeUsage totalTokens <= 0 fallback + Master identity.
-	p.settleRealtimeUsage(auth.WithIdentity(context.Background(), auth.MasterIdentity()), "gpt-4o", protocol.RealtimeUsage{
+	p.settleRealtimeUsage(auth.WithIdentity(context.Background(), auth.MasterIdentity()), "gpt-6.2-sol", protocol.RealtimeUsage{
 		InputTokens:  10,
 		OutputTokens: 5,
 		TotalTokens:  0,
 	})
-	p.settleRealtimeUsage(context.Background(), "gpt-4o", protocol.RealtimeUsage{InputTokens: -5, OutputTokens: -5, TotalTokens: -1})
+	p.settleRealtimeUsage(context.Background(), "gpt-6.2-sol", protocol.RealtimeUsage{InputTokens: -5, OutputTokens: -5, TotalTokens: -1})
 
 	// 4. Gemini handlers: bad body read, countTokens happy/bad JSON/bad input, generateContent bad input, streamGenerateContent bad JSON/bad input/non-Flusher.
 	rec := httptest.NewRecorder()
-	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-4o:countTokens", failingReader{err: errors.New("read fail")}))
+	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-6.2-sol:countTokens", failingReader{err: errors.New("read fail")}))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	rec = httptest.NewRecorder()
-	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-4o:countTokens", strings.NewReader("{bad")))
+	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-6.2-sol:countTokens", strings.NewReader("{bad")))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	rec = httptest.NewRecorder()
-	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-4o:countTokens", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hello gemini"}]}]}`)))
+	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-6.2-sol:countTokens", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hello gemini"}]}]}`)))
 	assert.Equal(t, http.StatusOK, rec.Code)
 
 	rec = httptest.NewRecorder()
-	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-4o:generateContent", strings.NewReader(`{"contents":[]}`)))
+	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-6.2-sol:generateContent", strings.NewReader(`{"contents":[]}`)))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	rec = httptest.NewRecorder()
-	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-4o:streamGenerateContent", strings.NewReader("{bad")))
+	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-6.2-sol:streamGenerateContent", strings.NewReader("{bad")))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	rec = httptest.NewRecorder()
-	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-4o:streamGenerateContent", strings.NewReader(`{"contents":[]}`)))
+	p.HandleGeminiModelAction(rec, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-6.2-sol:streamGenerateContent", strings.NewReader(`{"contents":[]}`)))
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 
 	nfGem := newNonFlusherRW()
-	p.HandleGeminiModelAction(nfGem, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-4o:streamGenerateContent", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)))
+	p.HandleGeminiModelAction(nfGem, httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-6.2-sol:streamGenerateContent", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)))
 	assert.Equal(t, http.StatusInternalServerError, nfGem.code)
 
 	// 5. routing_helpers.go edges: resolveModelChainWithExtra, parseProviderPreferences, router latency metrics, missing endpoint warning, pingAllEndpoints fail.
-	chain := p.resolveModelChainWithExtra("openai/gpt-4o", []string{"", "auto", "gpt-4o-mini"})
-	assert.Contains(t, chain, "openai/gpt-4o")
-	assert.Contains(t, chain, "gpt-4o-mini")
+	chain := p.resolveModelChainWithExtra("openai/gpt-6.2-sol", []string{"", "auto", "gpt-6-luna"})
+	assert.Contains(t, chain, "openai/gpt-6.2-sol")
+	assert.Contains(t, chain, "gpt-6-luna")
 
 	allowFB := false
 	prefs, err := parseProviderPreferences(&openai.ProviderRoutingPrefs{
@@ -1850,7 +1850,7 @@ func TestCoverageLift_GatewayRoutingAuthAndHTTP(t *testing.T) {
 
 	// Record router latency metrics so applyProviderPreferences uses RecentLatency when ep.latency == 0.
 	p.router.RecordRequestResult(&routing.EndpointStatus{Endpoint: ep, Latency: 0}, 25*time.Millisecond, 0.001, true, "")
-	sorted, err := p.sortedEndpoints("openai", "openai", "gpt-4o")
+	sorted, err := p.sortedEndpoints("openai", "openai", "gpt-6.2-sol")
 	require.NoError(t, err)
 	sorted[0].latency = 0
 	sortLatency, err := routing.ParseSortOrder("latency")
@@ -1867,9 +1867,9 @@ func TestCoverageLift_GatewayRoutingAuthAndHTTP(t *testing.T) {
 
 	// Missing endpoint in s.endpoints logs warning cleanly in sortedEndpoints.
 	p.mutex.Lock()
-	p.endpointStatus["ghost"] = &ogem.ProviderStatus{Regions: map[string]*ogem.RegionStatus{"r1": {Models: []*ogem.SupportedModel{{Name: "gpt-4o"}}}}}
+	p.endpointStatus["ghost"] = &ogem.ProviderStatus{Regions: map[string]*ogem.RegionStatus{"r1": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol"}}}}}
 	p.mutex.Unlock()
-	_, err = p.sortedEndpoints("", "", "gpt-4o")
+	_, err = p.sortedEndpoints("", "", "gpt-6.2-sol")
 	assert.NoError(t, err)
 
 	// 6. auth_handlers.go edges: HandleAuthKeyInfo 405/anonymous/nil-VK, Handle*Key disabled/badJSON/missingID/managerErrors.
@@ -1981,5 +1981,5 @@ func TestCoverageLift_GatewayRoutingAuthAndHTTP(t *testing.T) {
 	}, zap.NewNop().Sugar())
 	defer func() { _ = rl.Close() }()
 	p.tokenRateLimiter = rl
-	assert.NoError(t, p.enforceInboundTokenRateLimit(masterCtx, "/v1/chat/completions", "gpt-4o", 5))
+	assert.NoError(t, p.enforceInboundTokenRateLimit(masterCtx, "/v1/chat/completions", "gpt-6.2-sol", 5))
 }
