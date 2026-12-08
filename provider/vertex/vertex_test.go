@@ -3,8 +3,10 @@ package vertex
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"iter"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genai"
 
+	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/utils"
 	"github.com/yanolja/ogem/utils/orderedmap"
 )
 
@@ -701,4 +705,677 @@ func int32Ptr(i int32) *int32 {
 
 func stringPtr(s string) *string {
 	return &s
+}
+
+var sampleVertexPNG = []byte{
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+	0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+	0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+	0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+	0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+	0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+	0x42, 0x60, 0x82,
+}
+
+func TestVertexLifecycleUnsupportedMethodsAndInitGuards(t *testing.T) {
+	ctx := context.Background()
+
+	// Uninitialized endpoint guards
+	uninit := &Endpoint{region: "us-central1"}
+	assert.Equal(t, "vertex", uninit.Provider())
+	assert.Equal(t, "us-central1", uninit.Region())
+	_, err := uninit.Ping(ctx)
+	require.ErrorContains(t, err, "not initialized")
+	_, err = uninit.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+		Model:    "gemini-3.8-flash",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
+	})
+	require.ErrorContains(t, err, "not initialized")
+	_, err = uninit.GenerateEmbedding(ctx, &openai.EmbeddingRequest{Input: []string{"hi"}})
+	require.ErrorContains(t, err, "not initialized")
+	_, err = uninit.GenerateImage(ctx, &openai.ImageGenerationRequest{Prompt: "cat"})
+	require.ErrorContains(t, err, "not initialized")
+
+	// Ping error
+	epPingErr := &Endpoint{
+		region: "us-central1",
+		models: &mockVertexModels{
+			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+				return nil, errors.New("vertex ping failed")
+			},
+		},
+	}
+	_, err = epPingErr.Ping(ctx)
+	require.ErrorContains(t, err, "vertex ping failed")
+
+	// Unsupported methods
+	_, err = uninit.TranscribeAudio(ctx, &openai.AudioTranscriptionRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = uninit.TranslateAudio(ctx, &openai.AudioTranslationRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = uninit.GenerateSpeech(ctx, &openai.TextToSpeechRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = uninit.ModerateContent(ctx, &openai.ModerationRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = uninit.CreateFineTuningJob(ctx, &openai.FineTuningJobRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = uninit.GetFineTuningJob(ctx, "job-1")
+	assert.ErrorContains(t, err, "not supported")
+	_, err = uninit.ListFineTuningJobs(ctx, nil, nil)
+	assert.ErrorContains(t, err, "not supported")
+	_, err = uninit.CancelFineTuningJob(ctx, "job-1")
+	assert.ErrorContains(t, err, "not supported")
+}
+
+func TestVertexChatCompletionMultimodalToolsAndHTTPTest(t *testing.T) {
+	ctx := context.Background()
+
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/img.png" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(sampleVertexPNG)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer imgSrv.Close()
+
+	t.Run("full chat completion with multimodal image, tool calls, tool/function responses, refusal, thinking", func(t *testing.T) {
+		var gotContents []*genai.Content
+		var gotConfig *genai.GenerateContentConfig
+		ep := &Endpoint{
+			region: "us-central1",
+			models: &mockVertexModels{
+				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+					gotContents = contents
+					gotConfig = config
+					return &genai.GenerateContentResponse{
+						Candidates: []*genai.Candidate{
+							{
+								Index:        0,
+								FinishReason: genai.FinishReasonStop,
+								Content: &genai.Content{
+									Parts: []*genai.Part{
+										nil,
+										{Text: "reasoning", Thought: true},
+										{Text: "using tool"},
+										{FunctionCall: &genai.FunctionCall{Name: "get_weather", Args: map[string]any{"city": "Seoul"}}},
+									},
+								},
+							},
+						},
+						UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+							PromptTokenCount:        18,
+							CachedContentTokenCount: 6,
+							CandidatesTokenCount:    9,
+							ThoughtsTokenCount:      4,
+							TotalTokenCount:         27,
+						},
+					}, nil
+				},
+			},
+		}
+		ep.SetImageDownloader(image.NewDownloaderWithPolicy(nil, image.Policy{
+			Scheme:  image.SchemeHTTPAndHTTPS,
+			Network: image.NetworkAllowPrivate,
+		}))
+
+		budget := int32(2048)
+		paramsSchema := orderedmap.New()
+		paramsSchema.Set("type", "object")
+		resp, err := ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+			Model:               "gemini-4-carbon",
+			MaxCompletionTokens: int32Ptr(512),
+			CandidateCount:      int32Ptr(1),
+			Temperature:         float32Ptr(0.3),
+			TopP:                float32Ptr(0.9),
+			StopSequences:       &openai.StopSequences{Sequences: []string{"END"}},
+			Thinking:            &openai.ThinkingConfig{Type: "enabled", BudgetTokens: &budget},
+			ResponseFormat:      &openai.ResponseFormat{Type: "json_object"},
+			Tools: []openai.Tool{
+				{Type: "function", Function: openai.FunctionTool{Name: "get_weather", Description: stringPtr("Weather"), Parameters: paramsSchema}},
+				{Type: "function", Function: openai.FunctionTool{Name: "no_desc"}},
+			},
+			ToolChoice: &openai.ToolChoice{Struct: &openai.ToolChoiceStruct{Type: "function", Function: &openai.Function{Name: "get_weather"}}},
+			Messages: []openai.Message{
+				{Role: "system", Content: nil},
+				{Role: "system", Content: &openai.MessageContent{String: stringPtr("sys str")}},
+				{Role: "system", Content: &openai.MessageContent{Parts: []openai.Part{{Type: "text", Text: stringPtr("sys part")}}}},
+				{
+					Role: "user",
+					Content: &openai.MessageContent{
+						Parts: []openai.Part{
+							{Type: "text", Text: stringPtr("check image")},
+							{Type: "image_url", ImageURL: &openai.ImageURL{URL: imgSrv.URL + "/img.png"}},
+						},
+					},
+				},
+				{
+					Role: "assistant",
+					ToolCalls: []openai.ToolCall{
+						{Id: "tc-1", Type: "function", Function: &openai.FunctionCall{Name: "get_weather", Arguments: `{"city":"Seoul"}`}},
+					},
+				},
+				{Role: "tool", ToolCallId: stringPtr("tc-1"), Content: &openai.MessageContent{String: stringPtr(`{"temp":21}`)}},
+				{Role: "assistant", FunctionCall: &openai.FunctionCall{Name: "legacy_fn", Arguments: `{"a":1}`}},
+				{Role: "function", Name: stringPtr("legacy_fn"), Content: &openai.MessageContent{String: stringPtr(`{"b":2}`)}},
+				{Role: "assistant", Refusal: stringPtr("cannot do that")},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, gotConfig)
+		require.NotNil(t, gotConfig.SystemInstruction)
+		assert.Len(t, gotConfig.SystemInstruction.Parts, 2)
+		assert.Equal(t, int32(512), gotConfig.MaxOutputTokens)
+		assert.Equal(t, int32(1), gotConfig.CandidateCount)
+		assert.Equal(t, "application/json", gotConfig.ResponseMIMEType)
+		require.NotNil(t, gotConfig.ThinkingConfig)
+		assert.True(t, gotConfig.ThinkingConfig.IncludeThoughts)
+		assert.Equal(t, int32(2048), *gotConfig.ThinkingConfig.ThinkingBudget)
+		require.NotNil(t, gotConfig.ToolConfig)
+		assert.Equal(t, []string{"get_weather"}, gotConfig.ToolConfig.FunctionCallingConfig.AllowedFunctionNames)
+		assert.Len(t, gotContents, 6)
+
+		assert.Equal(t, "tool_calls", resp.Choices[0].FinishReason)
+		assert.Equal(t, "using tool", *resp.Choices[0].Message.Content.String)
+		assert.Equal(t, "reasoning", *resp.Choices[0].Message.ReasoningContent)
+		require.Len(t, resp.Choices[0].Message.ToolCalls, 1)
+		assert.Equal(t, "get_weather", resp.Choices[0].Message.ToolCalls[0].Function.Name)
+	})
+
+	t.Run("GenerateChatCompletion errors and Vertex httptest round-trip", func(t *testing.T) {
+		ep := &Endpoint{
+			region: "us-central1",
+			models: &mockVertexModels{
+				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+					return nil, errors.New("vertex upstream error")
+				},
+			},
+		}
+
+		_, err := ep.GenerateChatCompletion(ctx, nil)
+		require.ErrorContains(t, err, "request is required")
+		_, err = ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+			Model:          "gemini-3.8-flash",
+			CandidateCount: int32Ptr(3),
+			Messages:       []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
+		})
+		require.ErrorContains(t, err, "unsupported candidate count")
+		_, err = ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+			Model:    "gemini-3.8-flash",
+			Messages: []openai.Message{},
+		})
+		require.ErrorContains(t, err, "non-system")
+		_, err = ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+			Model:    "gemini-3.8-flash",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
+		})
+		require.ErrorContains(t, err, "vertex upstream error")
+
+		epNilResp := &Endpoint{
+			region: "us-central1",
+			models: &mockVertexModels{
+				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+					return nil, nil
+				},
+			},
+		}
+		_, err = epNilResp.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+			Model:    "gemini-3.8-flash",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
+		})
+		require.ErrorContains(t, err, "nil Gemini response")
+
+		// Real genai Vertex SDK wire round-trip via client.Models fallback (ep.models == nil)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"candidates":[{"index":0,"finishReason":"STOP","content":{"role":"model","parts":[{"text":"vertex wire ok"}]}}],
+				"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,"totalTokenCount":8}
+			}`))
+		}))
+		defer srv.Close()
+
+		client, err := genai.NewClient(ctx, &genai.ClientConfig{
+			Project:     "demo-project",
+			Location:    "us-central1",
+			Backend:     genai.BackendVertexAI,
+			HTTPClient:  srv.Client(),
+			HTTPOptions: genai.HTTPOptions{BaseURL: srv.URL},
+		})
+		require.NoError(t, err)
+
+		epWire := &Endpoint{client: client, region: "us-central1"}
+		wireResp, err := epWire.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+			Model:    "gemini-3.8-flash",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "vertex wire ok", *wireResp.Choices[0].Message.Content.String)
+	})
+}
+
+func TestVertexConfigToolsFunctionsSchemaAndPartsErrors(t *testing.T) {
+	ctx := context.Background()
+	ep := &Endpoint{region: "us-central1"}
+
+	// processImageURL without downloader
+	_, err := ep.processImageURL(ctx, &openai.ImageURL{URL: "https://example.com/a.png"})
+	require.ErrorContains(t, err, "image downloader is not configured")
+
+	ep.SetImageDownloader(image.NewDownloaderWithPolicy(nil, image.Policy{
+		Scheme:  image.SchemeHTTPAndHTTPS,
+		Network: image.NetworkAllowPrivate,
+	}))
+	_, err = ep.processImageURL(ctx, nil)
+	require.ErrorContains(t, err, "image url is required")
+	_, err = ep.processImageURL(ctx, &openai.ImageURL{URL: "  "})
+	require.ErrorContains(t, err, "image url is required")
+	_, err = ep.processImageURL(ctx, &openai.ImageURL{URL: "data:text/plain;base64,aGk="})
+	require.ErrorContains(t, err, "failed to process image")
+
+	// toGeminiParts errors
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "tool"}, nil)
+	require.ErrorContains(t, err, "string content")
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "tool", ToolCallId: stringPtr("t1"), Content: &openai.MessageContent{String: stringPtr("not-json")}}, map[string]string{"t1": "fn"})
+	require.ErrorContains(t, err, "valid JSON object")
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "tool", ToolCallId: stringPtr("missing"), Content: &openai.MessageContent{String: stringPtr(`{"a":1}`)}}, map[string]string{})
+	require.ErrorContains(t, err, "not found")
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "function"}, nil)
+	require.ErrorContains(t, err, "string content")
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "function", Name: stringPtr("fn"), Content: &openai.MessageContent{String: stringPtr("not-json")}}, nil)
+	require.ErrorContains(t, err, "valid JSON object")
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "user", Content: &openai.MessageContent{Parts: []openai.Part{{Type: "audio"}}}}, nil)
+	require.ErrorContains(t, err, "unsupported content part type")
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "user", Content: &openai.MessageContent{Parts: []openai.Part{{Type: "image_url", ImageURL: &openai.ImageURL{URL: "data:text/plain;base64,aGk="}}}}}, nil)
+	require.ErrorContains(t, err, "failed to process image")
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "assistant", FunctionCall: &openai.FunctionCall{Name: "f", Arguments: "{bad"}}, nil)
+	require.Error(t, err)
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "assistant", ToolCalls: []openai.ToolCall{{Id: "1", Type: "bad"}}}, nil)
+	require.ErrorContains(t, err, "unsupported tool call type")
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "assistant", ToolCalls: []openai.ToolCall{{Id: "1", Type: "function", Function: nil}}}, nil)
+	require.ErrorContains(t, err, "missing function definition")
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "assistant", ToolCalls: []openai.ToolCall{{Id: "1", Type: "function", Function: &openai.FunctionCall{Name: "f", Arguments: "{bad"}}}}, nil)
+	require.Error(t, err)
+	_, err = ep.toGeminiParts(ctx, openai.Message{Role: "user"}, nil)
+	require.ErrorContains(t, err, "message must have content")
+
+	// applyGeminiThinkingConfig: disabled + low/medium/high/unknown
+	cfgDis := &genai.GenerateContentConfig{}
+	applyGeminiThinkingConfig(cfgDis, &openai.ChatCompletionRequest{Thinking: &openai.ThinkingConfig{Type: "disabled"}})
+	require.NotNil(t, cfgDis.ThinkingConfig)
+	assert.False(t, cfgDis.ThinkingConfig.IncludeThoughts)
+	assert.Equal(t, int32(0), *cfgDis.ThinkingConfig.ThinkingBudget)
+
+	for eff, want := range map[string]int32{"low": 1024, "medium": 8192, "high": 24576} {
+		e := eff
+		c := &genai.GenerateContentConfig{}
+		applyGeminiThinkingConfig(c, &openai.ChatCompletionRequest{ReasoningEffort: &e})
+		require.NotNil(t, c.ThinkingConfig)
+		assert.Equal(t, want, *c.ThinkingConfig.ThinkingBudget)
+	}
+	unknown := "turbo"
+	cUnk := &genai.GenerateContentConfig{}
+	applyGeminiThinkingConfig(cUnk, &openai.ChatCompletionRequest{ReasoningEffort: &unknown})
+	assert.Nil(t, cUnk.ThinkingConfig)
+
+	// setToolsAndFunctions: mutual exclusion, functions, tools, errors
+	_, err = toGeminiConfig(&openai.ChatCompletionRequest{
+		Functions: []openai.LegacyFunction{{Name: "f"}},
+		Tools:     []openai.Tool{{Type: "function", Function: openai.FunctionTool{Name: "t"}}},
+	})
+	require.ErrorContains(t, err, "mutually exclusive")
+
+	badSchema := orderedmap.New()
+	badSchema.Set("type", "bogus")
+	_, err = toGeminiConfig(&openai.ChatCompletionRequest{
+		Functions: []openai.LegacyFunction{{Name: "f", Parameters: badSchema}},
+	})
+	require.Error(t, err)
+
+	_, err = toGeminiConfig(&openai.ChatCompletionRequest{
+		Tools: []openai.Tool{{Type: "retrieval"}},
+	})
+	require.ErrorContains(t, err, "unsupported tool type")
+
+	_, err = toGeminiConfig(&openai.ChatCompletionRequest{
+		Tools: []openai.Tool{{Type: "function", Function: openai.FunctionTool{Name: "t", Parameters: badSchema}}},
+	})
+	require.Error(t, err)
+
+	for _, mode := range []string{"auto", "any", "none"} {
+		m := mode
+		cfg, err := toGeminiConfig(&openai.ChatCompletionRequest{
+			Functions: []openai.LegacyFunction{
+				{Name: "f1", Description: stringPtr("desc")},
+				{Name: "f2"},
+			},
+			FunctionCall: &openai.LegacyFunctionChoice{Value: &m},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, cfg.ToolConfig)
+	}
+	cfgFnObj, err := toGeminiConfig(&openai.ChatCompletionRequest{
+		Functions:    []openai.LegacyFunction{{Name: "f1"}},
+		FunctionCall: &openai.LegacyFunctionChoice{Function: &openai.Function{Name: "f1"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"f1"}, cfgFnObj.ToolConfig.FunctionCallingConfig.AllowedFunctionNames)
+
+	_, err = toGeminiConfig(&openai.ChatCompletionRequest{
+		Functions:    []openai.LegacyFunction{{Name: "f1"}},
+		FunctionCall: &openai.LegacyFunctionChoice{},
+	})
+	require.ErrorContains(t, err, "function_call field")
+
+	for _, val := range []openai.ToolChoiceValue{openai.ToolChoiceAuto, openai.ToolChoiceRequired, openai.ToolChoiceNone} {
+		v := val
+		cfg, err := toGeminiConfig(&openai.ChatCompletionRequest{
+			Tools:      []openai.Tool{{Type: "function", Function: openai.FunctionTool{Name: "t1"}}},
+			ToolChoice: &openai.ToolChoice{Value: &v},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, cfg.ToolConfig)
+	}
+	_, err = toGeminiToolConfig(&openai.ToolChoice{})
+	require.ErrorContains(t, err, "tool field")
+	_, err = toGeminiToolConfig(&openai.ToolChoice{Struct: &openai.ToolChoiceStruct{Type: "bad", Function: &openai.Function{Name: "t"}}})
+	require.ErrorContains(t, err, "unsupported tool type")
+	_, err = toGeminiConfig(&openai.ChatCompletionRequest{
+		Tools:      []openai.Tool{{Type: "function", Function: openai.FunctionTool{Name: "t1"}}},
+		ToolChoice: &openai.ToolChoice{},
+	})
+	require.Error(t, err)
+
+	_, err = toGeminiConfig(&openai.ChatCompletionRequest{
+		ResponseFormat: &openai.ResponseFormat{Type: "xml"},
+	})
+	require.Error(t, err)
+
+	// Full schema coverage including $defs, $ref, format, description, nullable, enum, items, required, and errors
+	nilSchema, err := toGeminiSchema(nil)
+	require.NoError(t, err)
+	assert.Nil(t, nilSchema)
+	nilObj, err := toGeminiSchemaObject(nil, nil)
+	require.NoError(t, err)
+	assert.Nil(t, nilObj)
+
+	var richMap orderedmap.Map
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"type": "object",
+		"extra": "ignored",
+		"required": ["user", "tags"],
+		"properties": {
+			"user": {"$ref": "#/$defs/User"},
+			"tags": {"type": "array", "items": {"type": "string", "enum": ["a", "b"]}},
+			"score": {"type": "number", "nullable": true},
+			"active": {"type": "boolean"}
+		},
+		"$defs": {
+			"User": {
+				"type": "object",
+				"description": "User record",
+				"properties": {
+					"email": {"type": "string", "format": "email"}
+				}
+			}
+		}
+	}`), &richMap))
+	richSchema, err := toGeminiSchema(&richMap)
+	require.NoError(t, err)
+	assert.Equal(t, genai.TypeObject, richSchema.Type)
+	assert.Equal(t, []string{"user", "tags"}, richSchema.Required)
+	assert.Equal(t, genai.TypeNumber, richSchema.Properties["score"].Type)
+	assert.Equal(t, utils.ToPtr(true), richSchema.Properties["score"].Nullable)
+	assert.Equal(t, genai.TypeBoolean, richSchema.Properties["active"].Type)
+	assert.Equal(t, genai.TypeArray, richSchema.Properties["tags"].Type)
+	assert.Equal(t, []string{"a", "b"}, richSchema.Properties["tags"].Items.Enum)
+	assert.Equal(t, "email", richSchema.Properties["user"].Properties["email"].Format)
+
+	for name, raw := range map[string]string{
+		"bad $ref type":         `{"$ref":123}`,
+		"bad $ref nested slash": `{"$ref":"#/$defs/a/b"}`,
+		"missing $ref target":   `{"$ref":"#/$defs/Nope"}`,
+		"bad type value":        `{"type":123}`,
+		"unsupported type":      `{"type":"bogus"}`,
+		"bad enum value":        `{"type":"string","enum":"not-array"}`,
+		"bad enum element":      `{"type":"string","enum":[123]}`,
+		"bad items value":       `{"type":"array","items":"not-obj"}`,
+		"bad items nested":      `{"type":"array","items":{"type":"unknown"}}`,
+		"bad properties value":  `{"type":"object","properties":"not-obj"}`,
+		"bad property entry":    `{"type":"object","properties":{"a":"not-obj"}}`,
+		"bad property nested":   `{"type":"object","properties":{"a":{"type":"unknown"}}}`,
+		"bad required value":    `{"type":"object","required":"not-array"}`,
+		"bad required element":  `{"type":"object","required":[42]}`,
+	} {
+		var m orderedmap.Map
+		require.NoError(t, json.Unmarshal([]byte(raw), &m), name)
+		_, err := toGeminiSchema(&m)
+		require.Error(t, err, name)
+	}
+
+	var badDefs orderedmap.Map
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"string","$defs":"oops"}`), &badDefs))
+	assert.Empty(t, extractDefinitions(&badDefs))
+}
+
+func TestVertexResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	// toOpenAiUsage nil
+	assert.Equal(t, openai.Usage{}, toOpenAiUsage(nil))
+
+	// toOpenAiResponse & toOpenAiMessage edge cases
+	_, err := toOpenAiResponse(&genai.GenerateContentResponse{Candidates: []*genai.Candidate{nil}})
+	require.ErrorContains(t, err, "does not have content")
+
+	respMulti, err := toOpenAiResponse(&genai.GenerateContentResponse{
+		Candidates: []*genai.Candidate{
+			{
+				Index:        0,
+				FinishReason: genai.FinishReasonMaxTokens,
+				Content:      &genai.Content{Parts: []*genai.Part{{Text: "part1"}, {Text: "part2"}}},
+			},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "length", respMulti.Choices[0].FinishReason)
+	assert.Len(t, respMulti.Choices[0].Message.Content.Parts, 2)
+
+	_, err = toOpenAiMessage(&genai.Content{Parts: []*genai.Part{{InlineData: &genai.Blob{Data: []byte("x")}}}}, 0)
+	require.ErrorContains(t, err, "unsupported part type")
+	_, err = toOpenAiMessage(&genai.Content{Parts: []*genai.Part{nil}}, 0)
+	require.ErrorContains(t, err, "must have content or tool calls")
+	assert.Equal(t, "content_filter", toOpenAiFinishReason(genai.FinishReasonSafety))
+
+	// Streaming edge cases
+	uninit := &Endpoint{region: "us-central1"}
+	respCh, errCh := uninit.GenerateChatCompletionStream(ctx, nil)
+	for range respCh {
+	}
+	require.ErrorContains(t, <-errCh, "request is required")
+
+	respCh, errCh = uninit.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
+		Model:    "gemini-3.8-flash",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
+	})
+	for range respCh {
+	}
+	require.ErrorContains(t, <-errCh, "not initialized")
+
+	epStream := &Endpoint{
+		region: "us-central1",
+		models: &mockVertexModels{
+			streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+				return func(yield func(*genai.GenerateContentResponse, error) bool) {
+					if !yield(nil, nil) {
+						return
+					}
+					if !yield(&genai.GenerateContentResponse{
+						Candidates: []*genai.Candidate{
+							nil,
+							{
+								Index: 0,
+								Content: &genai.Content{
+									Parts: []*genai.Part{
+										nil,
+										{InlineData: &genai.Blob{Data: []byte("ignored")}},
+										{FunctionCall: &genai.FunctionCall{Name: "lookup", Args: map[string]any{"id": 1}}},
+									},
+								},
+							},
+						},
+					}, nil) {
+						return
+					}
+					if !yield(&genai.GenerateContentResponse{
+						UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 5, CandidatesTokenCount: 2, TotalTokenCount: 7},
+					}, nil) {
+						return
+					}
+					yield(nil, errors.New("vertex mid-stream error"))
+				}
+			},
+		},
+	}
+
+	respCh, errCh = epStream.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
+		Model:          "gemini-3.8-flash",
+		CandidateCount: int32Ptr(2),
+		Messages:       []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
+	})
+	for range respCh {
+	}
+	require.ErrorContains(t, <-errCh, "unsupported candidate count")
+
+	respCh, errCh = epStream.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
+		Model: "gemini-3.8-flash",
+	})
+	for range respCh {
+	}
+	require.ErrorContains(t, <-errCh, "non-system")
+
+	respCh, errCh = epStream.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
+		Model:    "gemini-3.8-flash",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("go")}}},
+	})
+	var sawTool, sawUsage bool
+	for chunk := range respCh {
+		for _, ch := range chunk.Choices {
+			if len(ch.Delta.ToolCalls) > 0 {
+				sawTool = true
+			}
+		}
+		if chunk.Usage != nil {
+			sawUsage = true
+		}
+	}
+	require.ErrorContains(t, <-errCh, "vertex mid-stream error")
+	assert.True(t, sawTool)
+	assert.True(t, sawUsage)
+
+	// Embedding edge cases + usage fallbacks + clamps
+	epEmptyEmb := &Endpoint{
+		region: "us-central1",
+		models: &mockVertexModels{
+			embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+				return &genai.EmbedContentResponse{}, nil
+			},
+		},
+	}
+	_, err = epEmptyEmb.GenerateEmbedding(ctx, &openai.EmbeddingRequest{Input: []string{"x"}})
+	require.ErrorContains(t, err, "empty embedding response")
+
+	epNilElem := &Endpoint{
+		region: "us-central1",
+		models: &mockVertexModels{
+			embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
+				return &genai.EmbedContentResponse{Embeddings: []*genai.ContentEmbedding{nil}}, nil
+			},
+		},
+	}
+	_, err = epNilElem.GenerateEmbedding(ctx, &openai.EmbeddingRequest{Input: []string{"x"}})
+	require.ErrorContains(t, err, "embedding at index 0 is empty")
+
+	u1 := toOpenAIEmbeddingUsage(&genai.EmbedContentResponse{UsageMetadata: &genai.UsageMetadata{PromptTokenCount: 9}}, nil)
+	assert.Equal(t, int32(9), u1.TotalTokens)
+	u2 := toOpenAIEmbeddingUsage(&genai.EmbedContentResponse{UsageMetadata: &genai.UsageMetadata{TotalTokenCount: 11}}, nil)
+	assert.Equal(t, int32(11), u2.PromptTokens)
+	u3 := toOpenAIEmbeddingUsage(nil, []string{"12345678"})
+	assert.Equal(t, int32(2), u3.TotalTokens)
+
+	assert.Equal(t, int32(math.MaxInt32), clampInt64ToInt32(int64(math.MaxInt32)+5))
+	assert.Equal(t, int32(math.MinInt32), clampInt64ToInt32(int64(math.MinInt32)-5))
+	assert.Equal(t, int32(math.MaxInt32), clampIntToInt32(math.MaxInt32+1))
+	assert.Equal(t, int32(math.MinInt32), clampIntToInt32(math.MinInt32-1))
+
+	// mapSizeToAspectRatio edge cases
+	for sz, want := range map[string]string{
+		"1792x1024": "16:9",
+		"1024x1792": "9:16",
+		"1536x1024": "4:3",
+		"1024x1536": "3:4",
+		"   ":       "",
+	} {
+		s := sz
+		got, err := mapSizeToAspectRatio(&s)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	badSz := "not-a-size"
+	_, err = mapSizeToAspectRatio(&badSz)
+	require.ErrorContains(t, err, "unsupported image size")
+
+	// GenerateImage edge cases: bad response_format, upstream errors, empty outputs, multimodal n > 1
+	badFmt := "svg"
+	_, err = epEmptyEmb.GenerateImage(ctx, &openai.ImageGenerationRequest{Prompt: "cat", ResponseFormat: &badFmt})
+	require.ErrorContains(t, err, "unsupported response_format")
+
+	epImgErr := &Endpoint{
+		region: "us-central1",
+		models: &mockVertexModels{
+			imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
+				return nil, errors.New("vertex imagen error")
+			},
+			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+				return nil, errors.New("vertex multimodal error")
+			},
+		},
+	}
+	_, err = epImgErr.GenerateImage(ctx, &openai.ImageGenerationRequest{Prompt: "fail"})
+	require.ErrorContains(t, err, "vertex imagen error")
+
+	mmModel := "gemini-nano-banana-2.1"
+	n2 := int32(2)
+	_, err = epImgErr.GenerateImage(ctx, &openai.ImageGenerationRequest{Model: &mmModel, Prompt: "fail", N: &n2})
+	require.ErrorContains(t, err, "vertex multimodal error")
+
+	epImgEmpty := &Endpoint{
+		region: "us-central1",
+		models: &mockVertexModels{
+			imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
+				return &genai.GenerateImagesResponse{GeneratedImages: []*genai.GeneratedImage{nil, {Image: &genai.Image{}}}}, nil
+			},
+			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+				return &genai.GenerateContentResponse{Candidates: []*genai.Candidate{nil, {Content: &genai.Content{Parts: []*genai.Part{nil}}}}}, nil
+			},
+		},
+	}
+	_, err = epImgEmpty.GenerateImage(ctx, &openai.ImageGenerationRequest{Prompt: "empty"})
+	require.ErrorContains(t, err, "no images generated")
+	_, err = epImgEmpty.GenerateImage(ctx, &openai.ImageGenerationRequest{Model: &mmModel, Prompt: "empty"})
+	require.ErrorContains(t, err, "no images generated")
+
+	epMMNil := &Endpoint{
+		region: "us-central1",
+		models: &mockVertexModels{
+			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+				return nil, nil
+			},
+		},
+	}
+	_, err = epMMNil.GenerateImage(ctx, &openai.ImageGenerationRequest{Model: &mmModel, Prompt: "nil"})
+	require.ErrorContains(t, err, "empty image generation response")
 }

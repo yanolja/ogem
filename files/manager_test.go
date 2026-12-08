@@ -2,6 +2,7 @@ package files
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+
+	"github.com/yanolja/ogem/openai"
 )
 
 func TestNewManager(t *testing.T) {
@@ -490,4 +493,245 @@ func TestManager_ConcurrentUploadReadDelete(t *testing.T) {
 	list, err := reloaded.List(ctx, tenant)
 	require.NoError(t, err)
 	assert.Empty(t, list.Data)
+}
+
+type failingReader struct {
+	err error
+}
+
+func (f failingReader) Read(_ []byte) (int, error) {
+	return 0, f.err
+}
+
+func TestManager_IndexLoadingEdgeCases(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+
+	t.Run("empty index file loads cleanly", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, indexFilename), []byte{}, 0o600))
+
+		mgr, err := NewManager(dir, logger)
+		require.NoError(t, err)
+		list, err := mgr.List(context.Background(), AdminScope())
+		require.NoError(t, err)
+		assert.Empty(t, list.Data)
+	})
+
+	t.Run("corrupt JSON index returns error", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, indexFilename), []byte("{corrupt-json"), 0o600))
+
+		_, err := NewManager(dir, logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to decode index file")
+	})
+
+	t.Run("unsupported index schema version returns error", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, indexFilename), []byte(`{"version":99,"entries":{}}`), 0o600))
+
+		_, err := NewManager(dir, logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unsupported file index version")
+	})
+
+	t.Run("index path being a directory fails read", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(dir, indexFilename), 0o750))
+
+		_, err := NewManager(dir, logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to read index file")
+	})
+
+	t.Run("skips empty ID keys and backfills missing file ID", func(t *testing.T) {
+		dir := t.TempDir()
+		raw := `{
+			"version": 0,
+			"entries": {
+				"": {"file": {"filename": "ignored.jsonl"}, "owner_id": "owner-a"},
+				"file-backfill": {"file": {"filename": "recovered.jsonl", "purpose": "fine-tune"}, "owner_id": "owner-a"}
+			}
+		}`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, indexFilename), []byte(raw), 0o600))
+
+		mgr, err := NewManager(dir, logger)
+		require.NoError(t, err)
+
+		rec, err := mgr.Retrieve(context.Background(), OwnerScope("owner-a"), "file-backfill")
+		require.NoError(t, err)
+		assert.Equal(t, "file-backfill", rec.ID)
+		assert.Equal(t, "recovered.jsonl", rec.Filename)
+
+		list, err := mgr.List(context.Background(), AdminScope())
+		require.NoError(t, err)
+		assert.Len(t, list.Data, 1)
+	})
+
+	t.Run("loadIndex fails when storage directory is missing", func(t *testing.T) {
+		mgr := &Manager{
+			storageDir: filepath.Join(t.TempDir(), "missing-dir"),
+			entries:    make(map[string]*fileRecord),
+			logger:     logger,
+		}
+		err := mgr.loadIndex()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to open storage root")
+	})
+}
+
+func TestManager_PathTraversalSanitizationAndCopySafety(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	dir := t.TempDir()
+	mgr, err := NewManager(dir, logger)
+	require.NoError(t, err)
+
+	uploaded, err := mgr.Upload(context.Background(), AdminScope(), "../../etc/passwd", strings.NewReader("safe-bytes"), "assistants")
+	require.NoError(t, err)
+	assert.Equal(t, "passwd", uploaded.Filename)
+	assert.True(t, strings.HasPrefix(uploaded.ID, "file-"))
+
+	// Mutating returned metadata must not alter internal state.
+	uploaded.Filename = "mutated.txt"
+	retrieved, err := mgr.Retrieve(context.Background(), AdminScope(), uploaded.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "passwd", retrieved.Filename)
+}
+
+func TestManager_UploadDeleteAndStorageErrors(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	ctx := context.Background()
+
+	t.Run("reader failure during upload removes partial file", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr, err := NewManager(dir, logger)
+		require.NoError(t, err)
+
+		_, err = mgr.Upload(ctx, AdminScope(), "broken.jsonl", failingReader{err: errors.New("disk read boom")}, "batch")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to write file")
+
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		assert.Empty(t, entries)
+	})
+
+	t.Run("upload rolls back when index replacement fails", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr, err := NewManager(dir, logger)
+		require.NoError(t, err)
+
+		// Put a non-empty directory at indexFilename so os.Rename cannot replace it.
+		idxDir := filepath.Join(dir, indexFilename)
+		require.NoError(t, os.Mkdir(idxDir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(idxDir, "blocker"), []byte("x"), 0o600))
+
+		_, err = mgr.Upload(ctx, AdminScope(), "rollback.jsonl", strings.NewReader("payload"), "fine-tune")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to persist file metadata")
+
+		list, err := mgr.List(ctx, AdminScope())
+		require.NoError(t, err)
+		assert.Empty(t, list.Data)
+	})
+
+	t.Run("delete rolls back when index replacement fails", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr, err := NewManager(dir, logger)
+		require.NoError(t, err)
+
+		uploaded, err := mgr.Upload(ctx, AdminScope(), "keep.jsonl", strings.NewReader("keep"), "batch")
+		require.NoError(t, err)
+
+		// Replace index file with a non-empty directory so atomic rename fails.
+		idxPath := filepath.Join(dir, indexFilename)
+		require.NoError(t, os.Remove(idxPath))
+		require.NoError(t, os.Mkdir(idxPath, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(idxPath, "blocker"), []byte("x"), 0o600))
+
+		_, err = mgr.Delete(ctx, AdminScope(), uploaded.ID)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to persist file deletion")
+
+		// Entry must still be present after rollback.
+		stillThere, err := mgr.Retrieve(ctx, AdminScope(), uploaded.ID)
+		require.NoError(t, err)
+		assert.Equal(t, uploaded.ID, stillThere.ID)
+	})
+
+	t.Run("upload and getContent fail when storage directory is removed", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "removable")
+		mgr, err := NewManager(dir, logger)
+		require.NoError(t, err)
+
+		uploaded, err := mgr.Upload(ctx, AdminScope(), "vanish.jsonl", strings.NewReader("bye"), "batch")
+		require.NoError(t, err)
+
+		require.NoError(t, os.RemoveAll(dir))
+
+		_, err = mgr.Upload(ctx, AdminScope(), "new.jsonl", strings.NewReader("x"), "batch")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to open storage root")
+
+		_, err = mgr.GetContent(ctx, AdminScope(), uploaded.ID)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to open storage root")
+
+		err = mgr.writeIndexAtomic(persistedFileIndex{Version: indexSchemaVersion})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to create temp file index")
+	})
+
+	t.Run("upload fails when storage directory is read-only", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory write permissions")
+		}
+		dir := filepath.Join(t.TempDir(), "readonly")
+		mgr, err := NewManager(dir, logger)
+		require.NoError(t, err)
+
+		require.NoError(t, os.Chmod(dir, 0o500)) //nolint:gosec // G302: directory requires execute bit for traversal in read-only test
+		t.Cleanup(func() {
+			_ = os.Chmod(dir, 0o700) //nolint:gosec // G302: restore owner directory rwx so TempDir cleanup succeeds
+		})
+
+		_, err = mgr.Upload(ctx, AdminScope(), "ro.jsonl", strings.NewReader("denied"), "batch")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to create file")
+	})
+
+	t.Run("snapshotIndexLocked skips nil records and nil files", func(t *testing.T) {
+		mgr := &Manager{
+			entries: map[string]*fileRecord{
+				"nil-rec":  nil,
+				"nil-file": {file: nil, ownerID: "owner"},
+				"valid":    {file: &openai.File{ID: "valid", Filename: "ok.txt"}, ownerID: "owner"},
+			},
+		}
+		snap := mgr.snapshotIndexLocked()
+		assert.Equal(t, indexSchemaVersion, snap.Version)
+		assert.Len(t, snap.Entries, 1)
+		assert.Contains(t, snap.Entries, "valid")
+	})
+}
+
+func TestScopeAccessSemantics(t *testing.T) {
+	var zero Scope
+	assert.False(t, zero.allowed())
+	assert.False(t, zero.canAccess(""))
+	assert.False(t, zero.canAccess("tenant-a"))
+	assert.Equal(t, "", zero.ownerForUpload())
+
+	admin := AdminScope()
+	assert.True(t, admin.allowed())
+	assert.True(t, admin.canAccess(""))
+	assert.True(t, admin.canAccess("tenant-a"))
+	assert.Equal(t, "", admin.ownerForUpload())
+
+	owner := OwnerScope("tenant-a")
+	assert.True(t, owner.allowed())
+	assert.True(t, owner.canAccess("tenant-a"))
+	assert.False(t, owner.canAccess("tenant-b"))
+	assert.False(t, owner.canAccess(""))
+	assert.Equal(t, "tenant-a", owner.ownerForUpload())
 }
