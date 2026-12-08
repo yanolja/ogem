@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -109,6 +110,13 @@ type CircuitBreakerConfig struct {
 	Timeout time.Duration `yaml:"timeout"`
 }
 
+const (
+	latencyRingSize        = 64
+	minAdaptiveHedgeSample = 10
+	minAdaptiveHedgeDelay  = 10 * time.Millisecond
+	maxAdaptiveHedgeDelay  = 5 * time.Second
+)
+
 // EndpointMetrics tracks performance metrics for an endpoint
 type EndpointMetrics struct {
 	// Basic metrics
@@ -133,9 +141,77 @@ type EndpointMetrics struct {
 	ConsecutiveFailures  int          `json:"consecutive_failures"`
 	ConsecutiveSuccesses int          `json:"consecutive_successes"`
 
+	// Rolling TTFT / latency ring buffer (fixed capacity, zero heap growth)
+	latencySamples [latencyRingSize]time.Duration
+	latencyCursor  int
+	latencyCount   int
+
 	// Internal tracking
-	lastUpdated time.Time
-	mutex       sync.RWMutex
+	windowStart    time.Time
+	windowRequests int64
+	lastUpdated    time.Time
+	mutex          sync.RWMutex
+}
+
+// recordLatencySample inserts a latency sample into the fixed-size ring buffer.
+// Caller must hold m.mutex.Lock().
+func (m *EndpointMetrics) recordLatencySample(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	m.latencySamples[m.latencyCursor] = d
+	m.latencyCursor = (m.latencyCursor + 1) % latencyRingSize
+	if m.latencyCount < latencyRingSize {
+		m.latencyCount++
+	}
+}
+
+// P50Latency returns the 50th-percentile (median) latency across the rolling sample window.
+// Returns 0 if no samples have been recorded.
+func (m *EndpointMetrics) P50Latency() time.Duration {
+	return m.percentileLatency(0.50)
+}
+
+// P95Latency returns the 95th-percentile latency across the rolling sample window.
+// Returns 0 if no samples have been recorded.
+func (m *EndpointMetrics) P95Latency() time.Duration {
+	return m.percentileLatency(0.95)
+}
+
+func (m *EndpointMetrics) percentileLatency(p float64) time.Duration {
+	if m == nil {
+		return 0
+	}
+	m.mutex.RLock()
+	count := m.latencyCount
+	if count <= 0 {
+		m.mutex.RUnlock()
+		return 0
+	}
+	if count > latencyRingSize {
+		count = latencyRingSize
+	}
+	var buf [latencyRingSize]time.Duration
+	copy(buf[:count], m.latencySamples[:count])
+	m.mutex.RUnlock()
+
+	return computePercentile(buf[:count], p)
+}
+
+func computePercentile(samples []time.Duration, p float64) time.Duration {
+	n := len(samples)
+	if n == 0 {
+		return 0
+	}
+	slices.Sort(samples)
+	idx := int(math.Ceil(p*float64(n))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= n {
+		idx = n - 1
+	}
+	return samples[idx]
 }
 
 // CircuitState represents circuit breaker state
@@ -253,6 +329,10 @@ func NewRouter(config *RoutingConfig, monitor *monitoring.MonitoringManager, log
 		cfg.LatencyWeight /= totalWeight
 		cfg.SuccessRateWeight /= totalWeight
 		cfg.LoadWeight /= totalWeight
+	}
+
+	if logger == nil {
+		logger = zap.NewNop().Sugar()
 	}
 
 	router := &Router{
@@ -439,6 +519,14 @@ func DefaultRoutingConfig() *RoutingConfig {
 
 // RouteRequest intelligently routes a request to the best endpoint
 func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, request *openai.ChatCompletionRequest) (*EndpointStatus, error) {
+	if r == nil {
+		return nil, fmt.Errorf("router not initialized")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
@@ -500,8 +588,11 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 	if err != nil {
 		return nil, fmt.Errorf("routing failed: %w", err)
 	}
+	if selectedEndpoint == nil {
+		return nil, fmt.Errorf("routing failed: no endpoint selected")
+	}
 
-	// Update metrics
+	// Update metrics only after an endpoint is successfully selected for dispatch.
 	r.incrementActiveConnections(selectedEndpoint)
 
 	// Record routing decision for monitoring
@@ -512,8 +603,74 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 	return selectedEndpoint, nil
 }
 
+// ReleaseConnection decrements the active connection count for provider/region,
+// clamping cleanly at zero so the count can never become negative. Call this when
+// a routed endpoint is canceled or abandoned before RecordRequestResult runs.
+func (r *Router) ReleaseConnection(provider, region string) {
+	if r == nil {
+		return
+	}
+	endpointKey := fmt.Sprintf("%s/%s", provider, region)
+
+	r.mutex.RLock()
+	metrics, exists := r.endpointMetrics[endpointKey]
+	r.mutex.RUnlock()
+	if !exists {
+		return
+	}
+
+	metrics.mutex.Lock()
+	if metrics.ActiveConnections > 0 {
+		metrics.ActiveConnections--
+	}
+	metrics.mutex.Unlock()
+}
+
+// AdaptiveHedgeDelay returns the rolling p95 latency for provider/region when at
+// least 10 latency samples exist, clamped cleanly to [10ms, 5s]. Otherwise it
+// returns fallback.
+func (r *Router) AdaptiveHedgeDelay(provider, region string, fallback time.Duration) time.Duration {
+	if r == nil {
+		return fallback
+	}
+	endpointKey := fmt.Sprintf("%s/%s", provider, region)
+
+	r.mutex.RLock()
+	metrics, exists := r.endpointMetrics[endpointKey]
+	r.mutex.RUnlock()
+	if !exists {
+		return fallback
+	}
+
+	metrics.mutex.RLock()
+	count := metrics.latencyCount
+	if count < minAdaptiveHedgeSample {
+		metrics.mutex.RUnlock()
+		return fallback
+	}
+	if count > latencyRingSize {
+		count = latencyRingSize
+	}
+	var buf [latencyRingSize]time.Duration
+	copy(buf[:count], metrics.latencySamples[:count])
+	metrics.mutex.RUnlock()
+
+	p95 := computePercentile(buf[:count], 0.95)
+	if p95 < minAdaptiveHedgeDelay {
+		return minAdaptiveHedgeDelay
+	}
+	if p95 > maxAdaptiveHedgeDelay {
+		return maxAdaptiveHedgeDelay
+	}
+	return p95
+}
+
 // RecordRequestResult updates endpoint metrics based on request outcome
 func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Duration, cost float64, success bool, errorMsg string) {
+	if r == nil || endpoint == nil || endpoint.Endpoint == nil {
+		return
+	}
+
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
@@ -531,9 +688,8 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 
 	// Update basic metrics
 	metrics.TotalRequests++
-	metrics.ActiveConnections--
-	if metrics.ActiveConnections < 0 {
-		metrics.ActiveConnections = 0
+	if metrics.ActiveConnections > 0 {
+		metrics.ActiveConnections--
 	}
 
 	if success {
@@ -563,6 +719,9 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		}
 	}
 
+	// Record rolling latency sample (bounded ring buffer)
+	metrics.recordLatencySample(latency)
+
 	// Update performance metrics
 	if metrics.TotalRequests == 1 {
 		metrics.AverageLatency = latency
@@ -574,15 +733,19 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		metrics.AverageCost = metrics.AverageCost*(1-alpha) + cost*alpha
 	}
 
-	// Update recent metrics (5-minute window)
+	// Update recent metrics (5-minute window) and throughput before overwriting lastUpdated
 	now := time.Now()
-	if now.Sub(metrics.lastUpdated) > 5*time.Minute {
+	prevUpdated := metrics.lastUpdated
+	if prevUpdated.IsZero() || now.Sub(prevUpdated) > 5*time.Minute {
 		metrics.RecentLatency = latency
 		metrics.RecentSuccessRate = 1.0
 		if !success {
 			metrics.RecentSuccessRate = 0.0
 		}
 		metrics.RecentCost = cost
+		if !prevUpdated.IsZero() {
+			metrics.ThroughputRPM = 0
+		}
 	} else {
 		windowAlpha := 0.2
 		metrics.RecentLatency = time.Duration(float64(metrics.RecentLatency)*(1-windowAlpha) + float64(latency)*windowAlpha)
@@ -595,28 +758,44 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		metrics.RecentSuccessRate = metrics.RecentSuccessRate*(1-windowAlpha) + recentSuccessRate*windowAlpha
 	}
 
-	metrics.lastUpdated = now
+	// Update rolling 5-minute throughput (requests per minute)
+	if metrics.windowStart.IsZero() {
+		if !prevUpdated.IsZero() && now.Sub(prevUpdated) <= 5*time.Minute {
+			metrics.windowStart = prevUpdated
+			metrics.windowRequests = metrics.TotalRequests
+		} else {
+			metrics.windowStart = now
+			metrics.windowRequests = 1
+		}
+	} else if now.Sub(metrics.windowStart) > 5*time.Minute {
+		metrics.windowStart = now
+		metrics.windowRequests = 1
+	} else {
+		metrics.windowRequests++
+	}
 
-	// Update throughput (requests per minute)
-	if metrics.TotalRequests > 1 {
-		minutes := now.Sub(metrics.lastUpdated).Minutes()
-		if minutes > 0 {
-			metrics.ThroughputRPM = float64(metrics.TotalRequests) / minutes
+	if metrics.windowRequests > 1 {
+		if minutes := now.Sub(metrics.windowStart).Minutes(); minutes > 0 {
+			metrics.ThroughputRPM = float64(metrics.windowRequests) / minutes
 		}
 	}
+
+	metrics.lastUpdated = now
 }
 
-// routeByLatency routes to endpoint with lowest latency
+// routeByLatency routes to endpoint with lowest latency without mutating the caller's slice.
 func (r *Router) routeByLatency(endpoints []*EndpointStatus) (*EndpointStatus, error) {
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
 
-	sort.Slice(endpoints, func(i, j int) bool {
-		return endpoints[i].Latency < endpoints[j].Latency
+	sorted := make([]*EndpointStatus, len(endpoints))
+	copy(sorted, endpoints)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Latency < sorted[j].Latency
 	})
 
-	return endpoints[0], nil
+	return sorted[0], nil
 }
 
 // routeByCost routes to endpoint with lowest cost
@@ -1150,6 +1329,9 @@ func (r *Router) recordRoutingMetrics(strategy RoutingStrategy, endpoint *Endpoi
 
 // GetEndpointMetrics returns current metrics for an endpoint
 func (r *Router) GetEndpointMetrics(endpoint *EndpointStatus) *EndpointMetrics {
+	if r == nil || endpoint == nil || endpoint.Endpoint == nil {
+		return nil
+	}
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 
@@ -1174,6 +1356,9 @@ func (r *Router) GetEndpointMetrics(endpoint *EndpointStatus) *EndpointMetrics {
 			LastFailureTime:      metrics.LastFailureTime,
 			ConsecutiveFailures:  metrics.ConsecutiveFailures,
 			ConsecutiveSuccesses: metrics.ConsecutiveSuccesses,
+			latencySamples:       metrics.latencySamples,
+			latencyCursor:        metrics.latencyCursor,
+			latencyCount:         metrics.latencyCount,
 		}
 	}
 

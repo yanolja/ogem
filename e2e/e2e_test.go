@@ -109,7 +109,7 @@ func TestCompleteWorkflow(t *testing.T) {
 	t.Run("complete_request_flow", func(t *testing.T) {
 		// Test the complete flow: routing -> provider -> caching -> monitoring
 		request := &openai.ChatCompletionRequest{
-			Model: "gpt-4.5-turbo",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -177,7 +177,7 @@ func TestCompleteWorkflow(t *testing.T) {
 	t.Run("rate_limiting", func(t *testing.T) {
 		// Test rate limiting functionality
 		request := &openai.ChatCompletionRequest{
-			Model: "gpt-4.5-turbo",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -256,7 +256,7 @@ func TestCompleteWorkflow(t *testing.T) {
 		adaptiveRouter := routing.NewRouter(adaptiveConfig, monitor, logger)
 
 		request := &openai.ChatCompletionRequest{
-			Model: "gpt-4.5-turbo",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -302,7 +302,7 @@ func TestCompleteWorkflow(t *testing.T) {
 				defer strategyManager.Stop()
 
 				request := &openai.ChatCompletionRequest{
-					Model: "gpt-4o",
+					Model: "gpt-6.2-sol",
 					Messages: []openai.Message{
 						{
 							Role: "user",
@@ -354,7 +354,7 @@ func TestCompleteWorkflow(t *testing.T) {
 	t.Run("monitoring_integration", func(t *testing.T) {
 		// Test monitoring integration with all components
 		request := &openai.ChatCompletionRequest{
-			Model: "gpt-4.5-turbo",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -445,7 +445,7 @@ func TestCompleteWorkflow(t *testing.T) {
 		require.NoError(t, err)
 
 		request := &openai.ChatCompletionRequest{
-			Model: "gpt-4.5-turbo",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -539,7 +539,7 @@ func TestSystemResilience(t *testing.T) {
 		require.NoError(t, err)
 
 		request := &openai.ChatCompletionRequest{
-			Model: "gpt-4.5-turbo",
+			Model: "gpt-6.2-sol",
 			Messages: []openai.Message{
 				{
 					Role: "user",
@@ -595,10 +595,11 @@ func TestSystemResilience(t *testing.T) {
 		tenantManager, err := tenancy.NewTenantManager(config, securityMgr, nil, logger)
 		require.NoError(t, err)
 
-		// Operations should still work with minimal tenant functionality
+		// Unknown tenants fail closed even under minimal tenant configuration.
 		accessResult, err := tenantManager.CheckAccess(ctx, "any-tenant", "any-user", "any-resource", "any-action")
-		assert.NoError(t, err)
-		assert.True(t, accessResult.Allowed) // Should allow when tenancy is disabled
+		assert.Error(t, err)
+		assert.NotNil(t, accessResult)
+		assert.False(t, accessResult.Allowed)
 	})
 }
 
@@ -624,7 +625,7 @@ func TestPerformanceBenchmarks(t *testing.T) {
 		// Pre-populate cache
 		for i := 0; i < 100; i++ {
 			request := &openai.ChatCompletionRequest{
-				Model: "gpt-4o",
+				Model: "gpt-6.2-sol",
 				Messages: []openai.Message{
 					{
 						Role: "user",
@@ -661,7 +662,7 @@ func TestPerformanceBenchmarks(t *testing.T) {
 
 		for i := 0; i < 1000; i++ {
 			request := &openai.ChatCompletionRequest{
-				Model: "gpt-4o",
+				Model: "gpt-6.2-sol",
 				Messages: []openai.Message{
 					{
 						Role: "user",

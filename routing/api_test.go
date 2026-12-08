@@ -960,7 +960,7 @@ func TestAPIHandler_ConcurrentConfigUpdateAndRouting(t *testing.T) {
 		{Endpoint: &mockEndpoint{provider: "openai", region: "us-east-1"}, Latency: 50 * time.Millisecond},
 		{Endpoint: &mockEndpoint{provider: "openai", region: "us-west-2"}, Latency: 80 * time.Millisecond},
 	}
-	chatReq := &openai.ChatCompletionRequest{Model: "gpt-4o"}
+	chatReq := &openai.ChatCompletionRequest{Model: "gpt-6.2-sol"}
 
 	done := make(chan struct{})
 	go func() {

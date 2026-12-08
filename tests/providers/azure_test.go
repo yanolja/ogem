@@ -174,21 +174,21 @@ func TestAzureOpenAI_DeploymentMapping(t *testing.T) {
 		expectedDeploy string
 	}{
 		{
-			name:           "gpt-4 to deployment",
-			modelName:      "gpt-4",
-			expectedDeploy: "gpt-4-deployment",
+			name:           "gpt-6.2-sol to deployment",
+			modelName:      "gpt-6.2-sol",
+			expectedDeploy: "gpt-6.2-sol-deployment",
 		},
 		{
-			name:           "gpt-35-turbo to deployment",
-			modelName:      "gpt-3.5-turbo",
-			expectedDeploy: "gpt-35-turbo-deployment",
+			name:           "gpt-5.4-mini to deployment",
+			modelName:      "gpt-5.4-mini",
+			expectedDeploy: "gpt-5.4-mini-deployment",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			deployment := mapModelToDeployment(tt.modelName)
-			assert.NotEmpty(t, deployment)
+			assert.Equal(t, tt.expectedDeploy, deployment)
 		})
 	}
 }
@@ -315,9 +315,9 @@ func mapModelToDeployment(modelName string) string {
 	// Azure uses deployment names instead of model names
 	// Common mappings
 	mappings := map[string]string{
-		"gpt-4":         "gpt-4-deployment",
-		"gpt-3.5-turbo": "gpt-35-turbo-deployment",
-		"gpt-4-turbo":   "gpt-4-turbo-deployment",
+		"gpt-6.2-sol":  "gpt-6.2-sol-deployment",
+		"gpt-5.4-mini": "gpt-5.4-mini-deployment",
+		"gpt-6-luna":   "gpt-6-luna-deployment",
 	}
 
 	if deployment, ok := mappings[modelName]; ok {
