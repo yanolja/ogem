@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -43,9 +45,12 @@ type OAuth2Config struct {
 
 // OAuth2Manager handles OAuth2 authentication flows
 type OAuth2Manager struct {
-	configs    map[string]*oauth2.Config
-	logger     *zap.SugaredLogger
-	jwtManager *JWTManager
+	mu           sync.RWMutex
+	configs      map[string]*oauth2.Config
+	userInfoURLs map[string]string
+	roleResolver UserRoleResolver
+	logger       *zap.SugaredLogger
+	jwtManager   *JWTManager
 }
 
 // OAuth2UserInfo represents user information from OAuth2 provider
@@ -61,20 +66,55 @@ type OAuth2UserInfo struct {
 // NewOAuth2Manager creates a new OAuth2 manager
 func NewOAuth2Manager(configs map[string]*OAuth2Config, jwtManager *JWTManager, logger *zap.SugaredLogger) (*OAuth2Manager, error) {
 	oauth2Configs := make(map[string]*oauth2.Config)
+	userInfoURLs := make(map[string]string)
 
 	for name, config := range configs {
+		if config == nil {
+			return nil, fmt.Errorf("OAuth2 config for %s must not be nil", name)
+		}
 		oauth2Config, err := createOAuth2Config(config)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create OAuth2 config for %s: %w", name, err)
 		}
 		oauth2Configs[name] = oauth2Config
+		if strings.TrimSpace(config.UserInfoURL) != "" {
+			userInfoURLs[name] = strings.TrimSpace(config.UserInfoURL)
+		}
 	}
 
 	return &OAuth2Manager{
-		configs:    oauth2Configs,
-		logger:     logger,
-		jwtManager: jwtManager,
+		configs:      oauth2Configs,
+		userInfoURLs: userInfoURLs,
+		logger:       logger,
+		jwtManager:   jwtManager,
 	}, nil
+}
+
+// SetRoleResolver configures an optional callback to resolve roles and
+// permissions for OAuth2-authenticated subjects. When nil, the manager falls
+// back to jwtManager's RoleResolver (if configured) or least-privilege defaults.
+func (o *OAuth2Manager) SetRoleResolver(resolver UserRoleResolver) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.roleResolver = resolver
+	o.mu.Unlock()
+}
+
+func (o *OAuth2Manager) resolveUserRoles(ctx context.Context, subject string) ([]string, []string, error) {
+	o.mu.RLock()
+	resolver := o.roleResolver
+	o.mu.RUnlock()
+
+	if resolver != nil {
+		return resolver.ResolveRoles(ctx, subject)
+	}
+	if o.jwtManager != nil {
+		return o.jwtManager.resolveUserRoles(ctx, subject)
+	}
+	roles, permissions := defaultLeastPrivilegeRoles()
+	return roles, permissions, nil
 }
 
 // createOAuth2Config creates oauth2.Config from OAuth2Config
@@ -170,17 +210,18 @@ func (o *OAuth2Manager) GetUserInfo(provider string, token *oauth2.Token) (*OAut
 
 	client := config.Client(ctx, token)
 
-	var userInfoURL string
-	switch strings.ToLower(provider) {
-	case "google":
-		userInfoURL = "https://www.googleapis.com/oauth2/v2/userinfo"
-	case "microsoft":
-		userInfoURL = "https://graph.microsoft.com/v1.0/me"
-	case "github":
-		userInfoURL = "https://api.github.com/user"
-	default:
-		// For generic providers, this should be configured
-		return nil, fmt.Errorf("user info URL not configured for provider %s", provider)
+	userInfoURL := o.userInfoURLs[provider]
+	if userInfoURL == "" {
+		switch strings.ToLower(provider) {
+		case "google":
+			userInfoURL = "https://www.googleapis.com/oauth2/v2/userinfo"
+		case "microsoft":
+			userInfoURL = "https://graph.microsoft.com/v1.0/me"
+		case "github":
+			userInfoURL = "https://api.github.com/user"
+		default:
+			return nil, fmt.Errorf("user info URL not configured for provider %s", provider)
+		}
 	}
 
 	resp, err := client.Get(userInfoURL)
@@ -194,7 +235,7 @@ func (o *OAuth2Manager) GetUserInfo(provider string, token *oauth2.Token) (*OAut
 	}
 
 	var userInfo OAuth2UserInfo
-	if err := json.NewDecoder(resp.Body).Decode(&userInfo); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxAuthBodyBytes)).Decode(&userInfo); err != nil {
 		return nil, fmt.Errorf("failed to decode user info: %w", err)
 	}
 
@@ -285,7 +326,9 @@ func (o *OAuth2Manager) HandleOAuth2Callback(w http.ResponseWriter, r *http.Requ
 	// Check for error in callback
 	if errorParam := r.URL.Query().Get("error"); errorParam != "" {
 		errorDesc := r.URL.Query().Get("error_description")
-		o.logger.Errorw("OAuth2 callback error", "error", errorParam, "description", errorDesc)
+		if o.logger != nil {
+			o.logger.Errorw("OAuth2 callback error", "error", errorParam, "description", errorDesc)
+		}
 		http.Error(w, "OAuth2 authentication failed: "+errorParam, http.StatusBadRequest)
 		return
 	}
@@ -299,7 +342,9 @@ func (o *OAuth2Manager) HandleOAuth2Callback(w http.ResponseWriter, r *http.Requ
 
 	token, err := o.ExchangeCode(provider, code)
 	if err != nil {
-		o.logger.Errorw("Failed to exchange code", "provider", provider, "error", err)
+		if o.logger != nil {
+			o.logger.Errorw("Failed to exchange code", "provider", provider, "error", err)
+		}
 		http.Error(w, "Failed to exchange authorization code", http.StatusInternalServerError)
 		return
 	}
@@ -307,17 +352,31 @@ func (o *OAuth2Manager) HandleOAuth2Callback(w http.ResponseWriter, r *http.Requ
 	// Get user information
 	userInfo, err := o.GetUserInfo(provider, token)
 	if err != nil {
-		o.logger.Errorw("Failed to get user info", "provider", provider, "error", err)
+		if o.logger != nil {
+			o.logger.Errorw("Failed to get user info", "provider", provider, "error", err)
+		}
 		http.Error(w, "Failed to get user information", http.StatusInternalServerError)
 		return
 	}
 
-	// Generate JWT tokens
-	userID := fmt.Sprintf("%s:%s", provider, userInfo.ID)
-	roles := []string{"user"}                                  // Default role
-	permissions := []string{"chat:create", "embedding:create"} // Default permissions
+	if o.jwtManager == nil || o.jwtManager.config == nil {
+		if o.logger != nil {
+			o.logger.Error("JWT manager not configured for OAuth2 callback")
+		}
+		http.Error(w, "Authentication service misconfigured", http.StatusInternalServerError)
+		return
+	}
 
-	// TODO: Integrate with user management system to get proper roles and permissions
+	// Resolve roles and permissions via optional callback (least-privilege default when nil).
+	userID := fmt.Sprintf("%s:%s", provider, userInfo.ID)
+	roles, permissions, err := o.resolveUserRoles(r.Context(), userID)
+	if err != nil {
+		if o.logger != nil {
+			o.logger.Warnw("Failed to resolve roles for OAuth2 subject", "provider", provider, "error", err)
+		}
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
 
 	accessToken, refreshToken, err := o.jwtManager.GenerateToken(
 		userID,
@@ -329,7 +388,9 @@ func (o *OAuth2Manager) HandleOAuth2Callback(w http.ResponseWriter, r *http.Requ
 		"", // organization
 	)
 	if err != nil {
-		o.logger.Errorw("Failed to generate JWT tokens", "error", err)
+		if o.logger != nil {
+			o.logger.Errorw("Failed to generate JWT tokens", "error", err)
+		}
 		http.Error(w, "Failed to generate tokens", http.StatusInternalServerError)
 		return
 	}

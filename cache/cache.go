@@ -242,8 +242,15 @@ type CacheEntry struct {
 	Similarity float64   `json:"similarity,omitempty"`
 
 	// Compression
-	Compressed   bool  `json:"compressed"`
-	OriginalSize int64 `json:"original_size"`
+	Compressed     bool   `json:"compressed"`
+	OriginalSize   int64  `json:"original_size"`
+	CompressedSize int64  `json:"compressed_size,omitempty"`
+	CompressedData []byte `json:"-"`
+}
+
+// Embedder computes a dense vector embedding for semantic cache matching.
+type Embedder interface {
+	Embed(ctx context.Context, model string, text string) ([]float32, error)
 }
 
 // CacheRequest represents a cacheable request
@@ -263,6 +270,7 @@ type CacheManager struct {
 	adaptiveState *AdaptiveState
 	backend       CacheBackend
 	strategy      CacheStrategy
+	embedder      Embedder
 	monitor       *monitoring.MonitoringManager
 	logger        *zap.SugaredLogger
 
@@ -278,6 +286,25 @@ func (cm *CacheManager) getConfig() *CacheConfig {
 	cfg := cm.config
 	cm.mutex.RUnlock()
 	return cfg
+}
+
+// SetEmbedder configures the embedding provider used by semantic and hybrid
+// caching strategies. Passing nil disables semantic embedding generation so
+// semantic lookups fail safely back to exact matching.
+func (cm *CacheManager) SetEmbedder(e Embedder) {
+	if cm == nil {
+		return
+	}
+	cm.mutex.Lock()
+	cm.embedder = e
+	cm.mutex.Unlock()
+}
+
+func (cm *CacheManager) getEmbedder() Embedder {
+	cm.mutex.RLock()
+	e := cm.embedder
+	cm.mutex.RUnlock()
+	return e
 }
 
 // CacheStats tracks cache performance metrics
@@ -482,7 +509,9 @@ func (cm *CacheManager) Lookup(ctx context.Context, request *openai.ChatCompleti
 	}
 
 	if err != nil {
-		cm.logger.Warnw("Cache lookup failed", "error", err, "strategy", strategy)
+		if cm.logger != nil {
+			cm.logger.Warnw("Cache lookup failed", "error", err, "strategy", strategy)
+		}
 		return &CacheLookupResult{Found: false, Strategy: strategy}, nil
 	}
 
@@ -499,11 +528,24 @@ func (cm *CacheManager) Lookup(ctx context.Context, request *openai.ChatCompleti
 	return result, nil
 }
 
-// Store caches a response
+// Store caches a response using the configured TTL policy.
 func (cm *CacheManager) Store(ctx context.Context, request *openai.ChatCompletionRequest, response *openai.ChatCompletionResponse, tenantID string) error {
+	return cm.Set(ctx, request, response, tenantID, 0)
+}
+
+// Set caches a response with an optional explicit TTL override.
+// When ttl <= 0, the configured default/tenant TTL policy is used.
+// When MaxTTL > 0, ttl is clamped to MaxTTL.
+func (cm *CacheManager) Set(ctx context.Context, request *openai.ChatCompletionRequest, response *openai.ChatCompletionResponse, tenantID string, ttl time.Duration) error {
 	cfg := cm.getConfig()
 	if cfg == nil || !cfg.Enabled {
 		return nil
+	}
+	if request == nil {
+		return fmt.Errorf("cache request is required")
+	}
+	if response == nil {
+		return fmt.Errorf("cache response is required")
 	}
 
 	// Convert request to cacheable format
@@ -513,7 +555,14 @@ func (cm *CacheManager) Store(ctx context.Context, request *openai.ChatCompletio
 	key := cm.generateCacheKey(cacheReq, tenantID)
 
 	// Calculate TTL
-	ttl := cm.calculateTTL(cacheReq, tenantID)
+	if ttl <= 0 {
+		ttl = cm.calculateTTL(cacheReq, tenantID)
+	}
+	if cfg.MaxTTL > 0 && ttl > cfg.MaxTTL {
+		ttl = cfg.MaxTTL
+	}
+
+	now := time.Now()
 
 	// Create cache entry
 	entry := &CacheEntry{
@@ -521,16 +570,17 @@ func (cm *CacheManager) Store(ctx context.Context, request *openai.ChatCompletio
 		Hash:        cm.generateHash(cacheReq),
 		Request:     cacheReq,
 		Response:    response,
-		CreatedAt:   time.Now(),
-		ExpiresAt:   time.Now().Add(ttl),
+		CreatedAt:   now,
+		ExpiresAt:   now.Add(ttl),
 		AccessCount: 1,
-		LastAccess:  time.Now(),
+		LastAccess:  now,
 		TenantID:    tenantID,
 		Metadata:    make(map[string]interface{}),
 	}
 
-	// Add semantic embedding if using semantic caching
-	if cm.strategy == StrategySemantic || cm.strategy == StrategyHybrid {
+	// Add semantic embedding if using semantic or hybrid caching
+	activeStrategy := cm.getActiveStrategy()
+	if activeStrategy == StrategySemantic || activeStrategy == StrategyHybrid {
 		if embedding, err := cm.generateEmbedding(ctx, cacheReq); err == nil {
 			entry.Embedding = embedding
 		}
@@ -538,14 +588,16 @@ func (cm *CacheManager) Store(ctx context.Context, request *openai.ChatCompletio
 
 	// Compress if enabled
 	if cfg.CompressionEnabled {
-		if err := cm.compressEntry(entry); err != nil {
+		if err := cm.compressEntry(entry); err != nil && cm.logger != nil {
 			cm.logger.Warnw("Failed to compress cache entry", "error", err)
 		}
 	}
 
 	// Store in backend
 	if err := cm.storeEntry(entry); err != nil {
-		cm.logger.Errorw("Failed to store cache entry", "error", err, "key", key)
+		if cm.logger != nil {
+			cm.logger.Errorw("Failed to store cache entry", "error", err, "key", key)
+		}
 		return err
 	}
 
@@ -567,7 +619,9 @@ func (cm *CacheManager) Clear() error {
 	// Clear all tenant statistics
 	cm.stats = &CacheStats{TenantStats: make(map[string]*TenantCacheStats)}
 
-	cm.logger.Info("Full cache cleared")
+	if cm.logger != nil {
+		cm.logger.Info("Full cache cleared")
+	}
 	return nil
 }
 
@@ -587,7 +641,9 @@ func (cm *CacheManager) ClearTenant(tenantID string) error {
 	// Clear tenant statistics
 	delete(cm.stats.TenantStats, tenantID)
 
-	cm.logger.Infow("Tenant cache cleared", "tenant_id", tenantID)
+	if cm.logger != nil {
+		cm.logger.Infow("Tenant cache cleared", "tenant_id", tenantID)
+	}
 	return nil
 }
 
@@ -712,13 +768,17 @@ func (cm *CacheManager) calculateTTL(req *CacheRequest, tenantID string) time.Du
 		}
 	}
 
-	// Use default TTL or strategy-specific TTL
+	// Use default TTL or strategy-specific TTL (falling back safely when unset)
 	switch cm.getActiveStrategy() {
 	case StrategySemantic:
-		return cfg.SemanticTTL
-	default:
+		if cfg.SemanticTTL > 0 {
+			return cfg.SemanticTTL
+		}
+	}
+	if cfg.DefaultTTL > 0 {
 		return cfg.DefaultTTL
 	}
+	return time.Hour
 }
 
 func (cm *CacheManager) getActiveStrategy() CacheStrategy {
@@ -732,12 +792,13 @@ func (cm *CacheManager) getActiveStrategy() CacheStrategy {
 
 func (cm *CacheManager) initializeBackend() error {
 	// Initialize backend-specific components
+	if cm.logger == nil {
+		return nil
+	}
 	switch cm.backend {
 	case BackendRedis:
-		// Redis initialization would go here
 		cm.logger.Info("Redis cache backend initialized")
 	case BackendMultiTier:
-		// Multi-tier initialization would go here
 		cm.logger.Info("Multi-tier cache backend initialized")
 	default:
 		cm.logger.Info("Memory cache backend initialized")

@@ -3,15 +3,47 @@ package auth
 import (
 	"context"
 	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"go.uber.org/zap"
 )
+
+const (
+	maxAuthBodyBytes   int64 = 1 << 20 // 1 MiB
+	maxPEMKeyFileBytes int64 = 64 << 10
+	minRSAKeyBits            = 2048
+)
+
+// UserRoleResolver resolves the current roles and permissions for an
+// authenticated subject (e.g., user ID or provider-scoped subject).
+// When nil, auth managers fall back to least-privilege defaults without
+// elevating privileges.
+type UserRoleResolver interface {
+	ResolveRoles(ctx context.Context, subject string) (roles []string, permissions []string, err error)
+}
+
+// UserRoleResolverFunc adapts a function to UserRoleResolver.
+type UserRoleResolverFunc func(ctx context.Context, subject string) ([]string, []string, error)
+
+// ResolveRoles implements UserRoleResolver.
+func (f UserRoleResolverFunc) ResolveRoles(ctx context.Context, subject string) ([]string, []string, error) {
+	return f(ctx, subject)
+}
+
+func defaultLeastPrivilegeRoles() ([]string, []string) {
+	return []string{"user"}, []string{"chat:create", "embedding:create"}
+}
 
 // JWT Configuration
 type JWTConfig struct {
@@ -39,6 +71,11 @@ type JWTConfig struct {
 	// CredentialVerifier verifies username/password logins in HandleLogin.
 	// When nil, HandleLogin fails closed (501 Not Implemented).
 	CredentialVerifier func(ctx context.Context, username, password string) (*AuthenticatedUser, error)
+
+	// RoleResolver optionally resolves current roles and permissions for a
+	// subject during token refresh and federated login. When nil, safe
+	// least-privilege defaults are used.
+	RoleResolver UserRoleResolver
 }
 
 // AuthenticatedUser is the verified user identity returned by CredentialVerifier.
@@ -80,6 +117,9 @@ func NewJWTManager(config *JWTConfig, logger *zap.SugaredLogger) *JWTManager {
 
 // GenerateToken creates a new JWT token for the user
 func (j *JWTManager) GenerateToken(userID, email, username string, roles, permissions []string, teamID, organization string) (string, string, error) {
+	if j == nil || j.config == nil {
+		return "", "", fmt.Errorf("JWT manager not configured")
+	}
 	now := time.Now()
 
 	// Access token claims
@@ -145,6 +185,9 @@ func (j *JWTManager) GenerateToken(userID, email, username string, roles, permis
 
 // ValidateToken validates and parses a JWT token
 func (j *JWTManager) ValidateToken(tokenString string) (*JWTClaims, error) {
+	if j == nil || j.config == nil {
+		return nil, fmt.Errorf("JWT manager not configured")
+	}
 	token, err := jwt.ParseWithClaims(tokenString, &JWTClaims{}, func(token *jwt.Token) (interface{}, error) {
 		// Validate algorithm
 		switch j.config.Algorithm {
@@ -299,13 +342,24 @@ func (j *JWTManager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Body == nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
+
 	var loginReq LoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&loginReq); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
 
-	if j.config == nil || j.config.CredentialVerifier == nil {
+	if j == nil || j.config == nil || j.config.CredentialVerifier == nil {
 		http.Error(w, "Password authentication is not configured", http.StatusNotImplemented)
 		return
 	}
@@ -326,7 +380,9 @@ func (j *JWTManager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		user.Organization,
 	)
 	if err != nil {
-		j.logger.Errorw("Failed to generate tokens", "error", err)
+		if j.logger != nil {
+			j.logger.Errorw("Failed to generate tokens", "error", err)
+		}
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -345,34 +401,80 @@ func (j *JWTManager) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// HandleRefresh handles token refresh
+// HandleRefresh handles token refresh and rotates the refresh token.
 func (j *JWTManager) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
+	if j == nil || j.config == nil {
+		http.Error(w, "JWT authentication is not configured", http.StatusNotImplemented)
+		return
+	}
+
+	if r.Body == nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
+
 	var refreshReq RefreshRequest
 	if err := json.NewDecoder(r.Body).Decode(&refreshReq); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
 
-	// TODO: Fetch current user roles and permissions from database
-	roles := []string{"user"}
-	permissions := []string{"chat:create", "embedding:create"}
-
-	accessToken, err := j.RefreshToken(refreshReq.RefreshToken, roles, permissions, "", "")
+	claims, err := j.ValidateToken(refreshReq.RefreshToken)
 	if err != nil {
-		j.logger.Errorw("Failed to refresh token", "error", err)
+		if j.logger != nil {
+			j.logger.Errorw("Failed to validate refresh token", "error", err)
+		}
 		http.Error(w, "Invalid refresh token", http.StatusUnauthorized)
 		return
 	}
 
+	subject := claims.UserID
+	if subject == "" {
+		subject = claims.Subject
+	}
+
+	roles, permissions, err := j.resolveUserRoles(r.Context(), subject)
+	if err != nil {
+		if j.logger != nil {
+			j.logger.Warnw("Failed to resolve roles during token refresh", "error", err)
+		}
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+
+	accessToken, rotatedRefreshToken, err := j.GenerateToken(
+		claims.UserID,
+		claims.Email,
+		claims.Username,
+		roles,
+		permissions,
+		claims.TeamID,
+		claims.Organization,
+	)
+	if err != nil {
+		if j.logger != nil {
+			j.logger.Errorw("Failed to refresh token", "error", err)
+		}
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
 	response := TokenResponse{
-		AccessToken: accessToken,
-		TokenType:   "Bearer",
-		ExpiresIn:   int64(j.config.TokenExpiration.Seconds()),
+		AccessToken:  accessToken,
+		RefreshToken: rotatedRefreshToken,
+		TokenType:    "Bearer",
+		ExpiresIn:    int64(j.config.TokenExpiration.Seconds()),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -382,10 +484,145 @@ func (j *JWTManager) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// LoadRSAKeysFromFiles loads RSA keys from PEM files
+func (j *JWTManager) resolveUserRoles(ctx context.Context, subject string) ([]string, []string, error) {
+	if j != nil && j.config != nil && j.config.RoleResolver != nil {
+		return j.config.RoleResolver.ResolveRoles(ctx, subject)
+	}
+	roles, permissions := defaultLeastPrivilegeRoles()
+	return roles, permissions, nil
+}
+
+// LoadRSAKeysFromFiles loads RSA private and public keys from PEM files.
+// Private keys may be encoded in PKCS#1 or PKCS#8 format. Public keys may be
+// encoded in PKIX or PKCS#1 format; when publicKeyPath is empty, the public
+// key is derived directly from the private key.
 func LoadRSAKeysFromFiles(privateKeyPath, publicKeyPath string) (*rsa.PrivateKey, *rsa.PublicKey, error) {
-	// TODO: Implement RSA key loading from files
-	return nil, nil, fmt.Errorf("RSA key loading not implemented")
+	return loadRSAKeys(privateKeyPath, publicKeyPath)
+}
+
+func loadRSAKeys(privateKeyPath, publicKeyPath string) (*rsa.PrivateKey, *rsa.PublicKey, error) {
+	if strings.TrimSpace(privateKeyPath) == "" {
+		return nil, nil, fmt.Errorf("private key path is required")
+	}
+
+	privData, err := readBoundedPEMFile(privateKeyPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read private key file: %w", err)
+	}
+
+	privBlock, _ := pem.Decode(privData)
+	if privBlock == nil {
+		return nil, nil, fmt.Errorf("failed to decode private key PEM block")
+	}
+
+	privKey, err := parseRSAPrivateKey(privBlock.Bytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := privKey.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("invalid RSA private key: %w", err)
+	}
+	if privKey.N.BitLen() < minRSAKeyBits {
+		return nil, nil, fmt.Errorf("RSA key size %d bits is below minimum %d bits", privKey.N.BitLen(), minRSAKeyBits)
+	}
+
+	if strings.TrimSpace(publicKeyPath) == "" {
+		return privKey, &privKey.PublicKey, nil
+	}
+
+	pubData, err := readBoundedPEMFile(publicKeyPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read public key file: %w", err)
+	}
+
+	pubBlock, _ := pem.Decode(pubData)
+	if pubBlock == nil {
+		return nil, nil, fmt.Errorf("failed to decode public key PEM block")
+	}
+
+	pubKey, err := parseRSAPublicKey(pubBlock.Bytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !pubKey.Equal(&privKey.PublicKey) {
+		return nil, nil, fmt.Errorf("public key does not match private key")
+	}
+
+	return privKey, pubKey, nil
+}
+
+func readBoundedPEMFile(path string) ([]byte, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("key path must not be empty")
+	}
+	if strings.ContainsRune(path, '\x00') {
+		return nil, fmt.Errorf("invalid key path")
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(path), "/") {
+		if seg == ".." {
+			return nil, fmt.Errorf("path traversal is not permitted in key path")
+		}
+	}
+
+	cleaned := filepath.Clean(path)
+	dir := filepath.Dir(cleaned)
+	base := filepath.Base(cleaned)
+	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
+		return nil, fmt.Errorf("invalid key file path")
+	}
+
+	f, err := os.OpenInRoot(dir, base)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("key path must be a regular file")
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxPEMKeyFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxPEMKeyFileBytes {
+		return nil, fmt.Errorf("key file exceeds maximum allowed size (%d bytes)", maxPEMKeyFileBytes)
+	}
+	return data, nil
+}
+
+func parseRSAPrivateKey(der []byte) (*rsa.PrivateKey, error) {
+	if privKey, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+		return privKey, nil
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(der)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse RSA private key as PKCS#1 or PKCS#8: %w", err)
+	}
+	rsaKey, ok := parsed.(*rsa.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("PKCS#8 private key is not an RSA key")
+	}
+	return rsaKey, nil
+}
+
+func parseRSAPublicKey(der []byte) (*rsa.PublicKey, error) {
+	if parsed, err := x509.ParsePKIXPublicKey(der); err == nil {
+		rsaKey, ok := parsed.(*rsa.PublicKey)
+		if !ok {
+			return nil, fmt.Errorf("PKIX public key is not an RSA key")
+		}
+		return rsaKey, nil
+	}
+	rsaKey, err := x509.ParsePKCS1PublicKey(der)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse RSA public key as PKIX or PKCS#1: %w", err)
+	}
+	return rsaKey, nil
 }
 
 // DefaultJWTConfig returns a default JWT configuration
