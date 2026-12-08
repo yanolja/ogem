@@ -29,10 +29,23 @@ func TestNewManager(t *testing.T) {
 	})
 
 	t.Run("uses default directory if empty", func(t *testing.T) {
+		origDir, err := os.Getwd()
+		require.NoError(t, err)
+
+		tmpDir := t.TempDir()
+		require.NoError(t, os.Chdir(tmpDir))
+		t.Cleanup(func() {
+			assert.NoError(t, os.Chdir(origDir))
+		})
+
 		manager, err := NewManager("", logger)
 		require.NoError(t, err)
 		require.NotNil(t, manager)
 		assert.Equal(t, "./data/files", manager.storageDir)
+
+		info, err := os.Stat(filepath.Join(tmpDir, "data", "files"))
+		require.NoError(t, err)
+		assert.True(t, info.IsDir())
 	})
 
 	t.Run("fails on invalid directory", func(t *testing.T) {

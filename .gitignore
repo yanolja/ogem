@@ -11,3 +11,24 @@ vendor/
 .cursor/
 .cursorrules
 .vscode/
+
+# Compiled binaries
+/main
+/ogem-audio
+*.test
+/test_*
+
+# Coverage and test outputs
+*.out
+coverage/
+test-results.json
+test_results.txt
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local tool state and runtime data
+.claude/
+data/
+.y4rc
