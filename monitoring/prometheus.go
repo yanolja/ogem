@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,6 +13,93 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 )
+
+const (
+	defaultMaxLabelCardinality = 256
+	maxLabelValueLength        = 128
+	overflowLabelValue         = "_other"
+)
+
+// labelCardinalityCap bounds the number of distinct values admitted for a Prometheus label,
+// mapping any excess values to overflowLabelValue ("_other") to prevent memory blowups.
+type labelCardinalityCap struct {
+	mu   sync.RWMutex
+	max  int
+	seen map[string]struct{}
+}
+
+func newLabelCardinalityCap(maxValues int) *labelCardinalityCap {
+	if maxValues <= 0 {
+		maxValues = defaultMaxLabelCardinality
+	}
+	return &labelCardinalityCap{
+		max:  maxValues,
+		seen: make(map[string]struct{}),
+	}
+}
+
+func (c *labelCardinalityCap) bound(value string) string {
+	if value == "" {
+		return ""
+	}
+	if len(value) > maxLabelValueLength {
+		value = value[:maxLabelValueLength]
+	}
+
+	c.mu.RLock()
+	_, ok := c.seen[value]
+	c.mu.RUnlock()
+	if ok {
+		return value
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.seen[value]; ok {
+		return value
+	}
+	if len(c.seen) >= c.max {
+		return overflowLabelValue
+	}
+	c.seen[value] = struct{}{}
+	return value
+}
+
+// normalizeEndpointPath strips query strings and collapses dynamic resource IDs so
+// per-resource paths (e.g. /v1/files/file-123/content) do not explode Prometheus cardinality.
+func normalizeEndpointPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	parts := strings.Split(path, "/")
+	for i := 0; i < len(parts); i++ {
+		if i > 0 && isDynamicResourceParent(parts[i-1]) && parts[i] != "" && !isKnownSubresource(parts[i]) {
+			parts[i] = ":id"
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+func isDynamicResourceParent(segment string) bool {
+	switch segment {
+	case "files", "batches", "models", "tenants", "jobs", "keys", "entries", "threads", "runs", "assistants":
+		return true
+	default:
+		return false
+	}
+}
+
+func isKnownSubresource(segment string) bool {
+	switch segment {
+	case "content", "cancel", "events", "checkpoints", "stats", "clear", "config", "state", "strategy":
+		return true
+	default:
+		return false
+	}
+}
 
 // PrometheusMonitor implements monitoring using Prometheus
 type PrometheusMonitor struct {
@@ -33,17 +121,34 @@ type PrometheusMonitor struct {
 	// Custom metrics map with mutex protection for concurrent access
 	mu            sync.RWMutex
 	customMetrics map[string]prometheus.Collector
+
+	// Bounded cardinality limiters for high-cardinality labels
+	endpointCap  *labelCardinalityCap
+	modelCap     *labelCardinalityCap
+	userCap      *labelCardinalityCap
+	teamCap      *labelCardinalityCap
+	errorTypeCap *labelCardinalityCap
 }
 
 // NewPrometheusMonitor creates a new Prometheus monitor
 func NewPrometheusMonitor(config *PrometheusConfig, logger *zap.SugaredLogger) (*PrometheusMonitor, error) {
 	registry := prometheus.NewRegistry()
 
+	maxCard := config.MaxLabelCardinality
+	if maxCard <= 0 {
+		maxCard = defaultMaxLabelCardinality
+	}
+
 	pm := &PrometheusMonitor{
 		config:        config,
 		registry:      registry,
 		logger:        logger,
 		customMetrics: make(map[string]prometheus.Collector),
+		endpointCap:   newLabelCardinalityCap(maxCard),
+		modelCap:      newLabelCardinalityCap(maxCard),
+		userCap:       newLabelCardinalityCap(maxCard),
+		teamCap:       newLabelCardinalityCap(maxCard),
+		errorTypeCap:  newLabelCardinalityCap(maxCard),
 	}
 
 	// Initialize standard metrics
@@ -379,16 +484,21 @@ func (p *PrometheusMonitor) recordSummary(metric *Metric) error {
 	return nil
 }
 
-// RecordRequestMetrics records request-specific metrics
+// RecordRequestMetrics records request-specific metrics with bounded label cardinality.
 func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
+	model := p.modelCap.bound(metrics.Model)
+	endpoint := p.endpointCap.bound(normalizeEndpointPath(metrics.Endpoint))
+	userID := p.userCap.bound(metrics.UserID)
+	teamID := p.teamCap.bound(metrics.TeamID)
+
 	labels := prometheus.Labels{
 		"provider":    metrics.Provider,
-		"model":       metrics.Model,
-		"endpoint":    metrics.Endpoint,
+		"model":       model,
+		"endpoint":    endpoint,
 		"method":      metrics.Method,
 		"status_code": strconv.Itoa(metrics.StatusCode),
-		"user_id":     metrics.UserID,
-		"team_id":     metrics.TeamID,
+		"user_id":     userID,
+		"team_id":     teamID,
 	}
 
 	// Record request count
@@ -397,8 +507,8 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 	// Record request duration
 	durationLabels := prometheus.Labels{
 		"provider": metrics.Provider,
-		"model":    metrics.Model,
-		"endpoint": metrics.Endpoint,
+		"model":    model,
+		"endpoint": endpoint,
 		"method":   metrics.Method,
 	}
 	p.requestDuration.With(durationLabels).Observe(metrics.Duration.Seconds())
@@ -406,13 +516,13 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 	// Record token metrics
 	tokenLabels := prometheus.Labels{
 		"provider": metrics.Provider,
-		"model":    metrics.Model,
-		"user_id":  metrics.UserID,
-		"team_id":  metrics.TeamID,
+		"model":    model,
+		"user_id":  userID,
+		"team_id":  teamID,
 	}
 
 	if metrics.InputTokens > 0 {
-		inputLabels := make(prometheus.Labels)
+		inputLabels := make(prometheus.Labels, len(tokenLabels)+1)
 		for k, v := range tokenLabels {
 			inputLabels[k] = v
 		}
@@ -421,7 +531,7 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 	}
 
 	if metrics.OutputTokens > 0 {
-		outputLabels := make(prometheus.Labels)
+		outputLabels := make(prometheus.Labels, len(tokenLabels)+1)
 		for k, v := range tokenLabels {
 			outputLabels[k] = v
 		}
@@ -430,7 +540,7 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 	}
 
 	if metrics.TotalTokens > 0 {
-		totalLabels := make(prometheus.Labels)
+		totalLabels := make(prometheus.Labels, len(tokenLabels)+1)
 		for k, v := range tokenLabels {
 			totalLabels[k] = v
 		}
@@ -454,7 +564,7 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 	if metrics.Provider != "" {
 		providerLabels := prometheus.Labels{
 			"provider": metrics.Provider,
-			"model":    metrics.Model,
+			"model":    model,
 		}
 		p.providerLatency.With(providerLabels).Observe(metrics.Duration.Seconds())
 	}
@@ -462,13 +572,13 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 	return nil
 }
 
-// RecordError records error metrics
+// RecordError records error metrics with bounded label cardinality.
 func (p *PrometheusMonitor) RecordError(errorMsg string, labels map[string]string) error {
 	errorLabels := prometheus.Labels{
 		"provider":   getLabel(labels, "provider"),
-		"model":      getLabel(labels, "model"),
-		"endpoint":   getLabel(labels, "endpoint"),
-		"error_type": errorMsg,
+		"model":      p.modelCap.bound(getLabel(labels, "model")),
+		"endpoint":   p.endpointCap.bound(normalizeEndpointPath(getLabel(labels, "endpoint"))),
+		"error_type": p.errorTypeCap.bound(errorMsg),
 	}
 
 	p.errorsTotal.With(errorLabels).Inc()

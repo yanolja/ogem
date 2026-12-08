@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -120,11 +121,13 @@ func createOAuth2Config(config *OAuth2Config) (*oauth2.Config, error) {
 	return oauth2Config, nil
 }
 
-// GenerateStateToken generates a secure state token for OAuth2 flow
-func (o *OAuth2Manager) GenerateStateToken() string {
+// GenerateStateToken generates a cryptographically secure state token for OAuth2 flow.
+func (o *OAuth2Manager) GenerateStateToken() (string, error) {
 	b := make([]byte, 32)
-	rand.Read(b)
-	return base64.URLEncoding.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("failed to generate random OAuth2 state bytes: %w", err)
+	}
+	return base64.URLEncoding.EncodeToString(b), nil
 }
 
 // GetAuthURL generates OAuth2 authorization URL
@@ -220,10 +223,19 @@ func (o *OAuth2Manager) HandleOAuth2Login(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	state := o.GenerateStateToken()
+	state, err := o.GenerateStateToken()
+	if err != nil {
+		if o.logger != nil {
+			o.logger.Errorw("Failed to generate OAuth2 state token", "provider", provider, "error", err)
+		}
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
 	authURL, err := o.GetAuthURL(provider, state)
 	if err != nil {
-		o.logger.Errorw("Failed to generate auth URL", "provider", provider, "error", err)
+		if o.logger != nil {
+			o.logger.Errorw("Failed to generate auth URL", "provider", provider, "error", err)
+		}
 		http.Error(w, "Invalid provider", http.StatusBadRequest)
 		return
 	}
@@ -250,10 +262,11 @@ func (o *OAuth2Manager) HandleOAuth2Callback(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Verify state parameter
+	// Verify state parameter in constant time
 	state := r.URL.Query().Get("state")
 	stateCookie, err := r.Cookie("oauth_state")
-	if err != nil || stateCookie.Value != state {
+	if err != nil || state == "" || stateCookie.Value == "" ||
+		subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(state)) != 1 {
 		http.Error(w, "Invalid state parameter", http.StatusBadRequest)
 		return
 	}

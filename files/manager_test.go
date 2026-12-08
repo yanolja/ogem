@@ -378,3 +378,116 @@ func Test_isValidPurpose(t *testing.T) {
 		})
 	}
 }
+
+func TestManager_RestartPersistenceAndOwnerIsolation(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	storageDir := t.TempDir()
+	ctx := context.Background()
+
+	tenantA := OwnerScope("key_tenant_a")
+	tenantB := OwnerScope("key_tenant_b")
+	admin := AdminScope()
+
+	mgr1, err := NewManager(storageDir, logger)
+	require.NoError(t, err)
+
+	fileA, err := mgr1.Upload(ctx, tenantA, "alpha.jsonl", strings.NewReader("alpha-payload"), "fine-tune")
+	require.NoError(t, err)
+	fileB, err := mgr1.Upload(ctx, tenantB, "beta.jsonl", strings.NewReader("beta-payload"), "batch")
+	require.NoError(t, err)
+	fileAdmin, err := mgr1.Upload(ctx, admin, "admin.jsonl", strings.NewReader("admin-payload"), "assistants")
+	require.NoError(t, err)
+
+	// Index file must exist on disk with 0600 permissions.
+	indexInfo, err := os.Stat(filepath.Join(storageDir, indexFilename))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), indexInfo.Mode().Perm())
+
+	// Simulate restart with a brand new Manager pointed at the same directory.
+	mgr2, err := NewManager(storageDir, logger)
+	require.NoError(t, err)
+
+	// Tenant A sees only fileA and can read its content.
+	listA, err := mgr2.List(ctx, tenantA)
+	require.NoError(t, err)
+	require.Len(t, listA.Data, 1)
+	assert.Equal(t, fileA.ID, listA.Data[0].ID)
+	assert.Equal(t, "alpha.jsonl", listA.Data[0].Filename)
+
+	contentA, err := mgr2.GetContent(ctx, tenantA, fileA.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "alpha-payload", string(contentA))
+
+	// Tenant isolation strictly survives restart.
+	_, err = mgr2.Retrieve(ctx, tenantA, fileB.ID)
+	assert.ErrorIs(t, err, ErrNotFound)
+	_, err = mgr2.GetContent(ctx, tenantA, fileB.ID)
+	assert.ErrorIs(t, err, ErrNotFound)
+	_, err = mgr2.GetContent(ctx, tenantA, fileAdmin.ID)
+	assert.ErrorIs(t, err, ErrNotFound)
+	_, err = mgr2.Delete(ctx, tenantB, fileA.ID)
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	// Admin sees all 3 files across restart.
+	listAll, err := mgr2.List(ctx, admin)
+	require.NoError(t, err)
+	assert.Len(t, listAll.Data, 3)
+
+	// Deleting fileB persists across another restart.
+	_, err = mgr2.Delete(ctx, tenantB, fileB.ID)
+	require.NoError(t, err)
+
+	mgr3, err := NewManager(storageDir, logger)
+	require.NoError(t, err)
+
+	_, err = mgr3.Retrieve(ctx, admin, fileB.ID)
+	assert.ErrorIs(t, err, ErrNotFound)
+	listAfterDelete, err := mgr3.List(ctx, admin)
+	require.NoError(t, err)
+	assert.Len(t, listAfterDelete.Data, 2)
+}
+
+func TestManager_ConcurrentUploadReadDelete(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	storageDir := t.TempDir()
+	mgr, err := NewManager(storageDir, logger)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	tenant := OwnerScope("key_concurrent")
+
+	errCh := make(chan error, 20)
+	for i := 0; i < 10; i++ {
+		go func() {
+			f, err := mgr.Upload(ctx, tenant, "data.jsonl", strings.NewReader("concurrent-bytes"), "batch")
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := mgr.GetContent(ctx, tenant, f.ID); err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := mgr.List(ctx, tenant); err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := mgr.Delete(ctx, tenant, f.ID); err != nil {
+				errCh <- err
+				return
+			}
+			errCh <- nil
+		}()
+	}
+
+	for i := 0; i < 10; i++ {
+		require.NoError(t, <-errCh)
+	}
+
+	// Reload and confirm all deleted files are gone.
+	reloaded, err := NewManager(storageDir, logger)
+	require.NoError(t, err)
+	list, err := reloaded.List(ctx, tenant)
+	require.NoError(t, err)
+	assert.Empty(t, list.Data)
+}

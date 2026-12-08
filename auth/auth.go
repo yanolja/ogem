@@ -10,19 +10,67 @@ import (
 )
 
 type VirtualKey struct {
-	ID          string            `json:"id"`
-	Key         string            `json:"key"`
-	Name        string            `json:"name"`
-	Description string            `json:"description,omitempty"`
-	Models      []string          `json:"models,omitempty"`
-	MaxTokens   *int64            `json:"max_tokens,omitempty"`
-	MaxRequests *int64            `json:"max_requests,omitempty"`
-	Budget      *float64          `json:"budget,omitempty"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
-	CreatedAt   time.Time         `json:"created_at"`
-	ExpiresAt   *time.Time        `json:"expires_at,omitempty"`
-	IsActive    bool              `json:"is_active"`
-	UsageStats  *UsageStats       `json:"usage_stats,omitempty"`
+	ID             string            `json:"id"`
+	Key            string            `json:"key"`
+	Name           string            `json:"name"`
+	Description    string            `json:"description,omitempty"`
+	Models         []string          `json:"models,omitempty"`
+	MaxTokens      *int64            `json:"max_tokens,omitempty"`
+	MaxRequests    *int64            `json:"max_requests,omitempty"`
+	Budget         *float64          `json:"budget,omitempty"`
+	BudgetDuration time.Duration     `json:"budget_duration,omitempty"`
+	BudgetResetAt  *time.Time        `json:"budget_reset_at,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+	ExpiresAt      *time.Time        `json:"expires_at,omitempty"`
+	IsActive       bool              `json:"is_active"`
+	UsageStats     *UsageStats       `json:"usage_stats,omitempty"`
+}
+
+func cloneVirtualKey(src *VirtualKey) *VirtualKey {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	if src.Models != nil {
+		dst.Models = make([]string, len(src.Models))
+		copy(dst.Models, src.Models)
+	}
+	if src.MaxTokens != nil {
+		v := *src.MaxTokens
+		dst.MaxTokens = &v
+	}
+	if src.MaxRequests != nil {
+		v := *src.MaxRequests
+		dst.MaxRequests = &v
+	}
+	if src.Budget != nil {
+		v := *src.Budget
+		dst.Budget = &v
+	}
+	if src.BudgetResetAt != nil {
+		t := *src.BudgetResetAt
+		dst.BudgetResetAt = &t
+	}
+	if src.Metadata != nil {
+		dst.Metadata = make(map[string]string, len(src.Metadata))
+		for k, v := range src.Metadata {
+			dst.Metadata[k] = v
+		}
+	}
+	if src.ExpiresAt != nil {
+		t := *src.ExpiresAt
+		dst.ExpiresAt = &t
+	}
+	if src.UsageStats != nil {
+		stats := *src.UsageStats
+		if src.UsageStats.LastUsed != nil {
+			t := *src.UsageStats.LastUsed
+			stats.LastUsed = &t
+		}
+		dst.UsageStats = &stats
+	}
+	return &dst
 }
 
 type UsageStats struct {
@@ -111,30 +159,33 @@ type VirtualKeyManager interface {
 }
 
 type KeyRequest struct {
-	Name        string            `json:"name"`
-	Description string            `json:"description,omitempty"`
-	Models      []string          `json:"models,omitempty"`
-	MaxTokens   *int64            `json:"max_tokens,omitempty"`
-	MaxRequests *int64            `json:"max_requests,omitempty"`
-	Budget      *float64          `json:"budget,omitempty"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
-	ExpiresAt   *time.Time        `json:"expires_at,omitempty"`
+	Name           string            `json:"name"`
+	Description    string            `json:"description,omitempty"`
+	Models         []string          `json:"models,omitempty"`
+	MaxTokens      *int64            `json:"max_tokens,omitempty"`
+	MaxRequests    *int64            `json:"max_requests,omitempty"`
+	Budget         *float64          `json:"budget,omitempty"`
+	BudgetDuration time.Duration     `json:"budget_duration,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	ExpiresAt      *time.Time        `json:"expires_at,omitempty"`
 }
 
 type KeyResponse struct {
-	ID          string            `json:"id"`
-	Key         string            `json:"key"`
-	Name        string            `json:"name"`
-	Description string            `json:"description,omitempty"`
-	Models      []string          `json:"models,omitempty"`
-	MaxTokens   *int64            `json:"max_tokens,omitempty"`
-	MaxRequests *int64            `json:"max_requests,omitempty"`
-	Budget      *float64          `json:"budget,omitempty"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
-	CreatedAt   time.Time         `json:"created_at"`
-	ExpiresAt   *time.Time        `json:"expires_at,omitempty"`
-	IsActive    bool              `json:"is_active"`
-	UsageStats  *UsageStats       `json:"usage_stats,omitempty"`
+	ID             string            `json:"id"`
+	Key            string            `json:"key"`
+	Name           string            `json:"name"`
+	Description    string            `json:"description,omitempty"`
+	Models         []string          `json:"models,omitempty"`
+	MaxTokens      *int64            `json:"max_tokens,omitempty"`
+	MaxRequests    *int64            `json:"max_requests,omitempty"`
+	Budget         *float64          `json:"budget,omitempty"`
+	BudgetDuration time.Duration     `json:"budget_duration,omitempty"`
+	BudgetResetAt  *time.Time        `json:"budget_reset_at,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+	ExpiresAt      *time.Time        `json:"expires_at,omitempty"`
+	IsActive       bool              `json:"is_active"`
+	UsageStats     *UsageStats       `json:"usage_stats,omitempty"`
 }
 
 type Manager interface {

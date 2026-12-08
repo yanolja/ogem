@@ -2,10 +2,12 @@ package cache
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	"github.com/yanolja/ogem/auth"
+	"github.com/yanolja/ogem/openai"
 )
 
 func allowCacheGuard() auth.Guard {
@@ -255,4 +258,65 @@ func mustMarshalJSON(t *testing.T, v interface{}) []byte {
 	b, err := json.Marshal(v)
 	require.NoError(t, err)
 	return b
+}
+
+func TestCacheAPI_AnalysisNoNaNOnEmptyCache(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	mgr := createTestAPICacheManager(t, StrategyExact)
+	api := NewCacheAPI(mgr, allowCacheGuard(), logger)
+	router := mux.NewRouter()
+	api.RegisterRoutes(router)
+
+	req := httptest.NewRequest(http.MethodGet, "/cache/analysis", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	var analysis CacheAnalysis
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &analysis))
+	assert.Equal(t, 0.0, analysis.Summary.HitRate)
+	assert.Equal(t, 0.0, analysis.Performance.EvictionRate)
+	assert.Equal(t, 0.0, analysis.Performance.HitRateByStrategy["exact"])
+	assert.Equal(t, 0.0, analysis.Performance.HitRateByStrategy["semantic"])
+	assert.Equal(t, 0.0, analysis.Performance.HitRateByStrategy["token"])
+}
+
+func TestCacheAPI_ConcurrentConfigAccessRaceFree(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	mgr := createTestAPICacheManager(t, StrategyExact)
+	api := NewCacheAPI(mgr, allowCacheGuard(), logger)
+	router := mux.NewRouter()
+	api.RegisterRoutes(router)
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				getReq := httptest.NewRequest(http.MethodGet, "/cache/config", nil)
+				getRec := httptest.NewRecorder()
+				router.ServeHTTP(getRec, getReq)
+				assert.Equal(t, http.StatusOK, getRec.Code)
+
+				body := mustMarshalJSON(t, CacheConfig{
+					Enabled:     true,
+					Strategy:    StrategyExact,
+					Backend:     BackendMemory,
+					DefaultTTL:  time.Hour,
+					MaxEntries:  int64(100 + id + j),
+					MaxMemoryMB: 100,
+				})
+				putReq := httptest.NewRequest(http.MethodPut, "/cache/config", bytes.NewReader(body))
+				putRec := httptest.NewRecorder()
+				router.ServeHTTP(putRec, putReq)
+				assert.Equal(t, http.StatusOK, putRec.Code)
+
+				_, _ = mgr.Lookup(ctx, &openai.ChatCompletionRequest{Model: "gpt-6.2-sol"}, "tenant-1")
+			}
+		}(i)
+	}
+	wg.Wait()
 }

@@ -16,6 +16,14 @@ func NewValkeyManager(client valkey.Client) *ValkeyManager {
 	return &ValkeyManager{client: client}
 }
 
+func durationToPositiveMillis(d time.Duration) int64 {
+	ms := d.Milliseconds()
+	if ms < 1 {
+		return 1
+	}
+	return ms
+}
+
 func (r *ValkeyManager) Allow(ctx context.Context, provider string, region string, model string, interval time.Duration) (bool, time.Duration, error) {
 	key := fmt.Sprintf("ogem:disabled:%s:%s:%s", provider, region, model)
 
@@ -34,19 +42,24 @@ func (r *ValkeyManager) Allow(ctx context.Context, provider string, region strin
 	`
 
 	resp := r.client.Do(ctx, r.client.B().Eval().Script(script).Numkeys(1).Key(key).Arg(
-		fmt.Sprintf("%d", interval.Milliseconds()),
+		fmt.Sprintf("%d", durationToPositiveMillis(interval)),
 	).Build())
 
 	result, err := resp.AsIntSlice()
 	if err != nil {
 		return false, 0, err
 	}
+	if len(result) == 0 {
+		return false, 0, fmt.Errorf("unexpected empty response from valkey allow script")
+	}
 
 	if result[0] == 1 {
 		return true, 0, nil
-	} else {
-		return false, time.Duration(result[1]) * time.Microsecond, nil
 	}
+	if len(result) < 2 {
+		return false, 0, fmt.Errorf("unexpected valkey allow script response length: %d", len(result))
+	}
+	return false, time.Duration(result[1]) * time.Microsecond, nil
 }
 
 func (r *ValkeyManager) Disable(ctx context.Context, provider string, region string, model string, duration time.Duration) error {
@@ -61,7 +74,7 @@ func (r *ValkeyManager) Disable(ctx context.Context, provider string, region str
 	`
 
 	resp := r.client.Do(ctx, r.client.B().Eval().Script(script).Numkeys(1).Key(key).Arg(
-		fmt.Sprintf("%d", duration.Milliseconds()),
+		fmt.Sprintf("%d", durationToPositiveMillis(duration)),
 	).Build())
 
 	return resp.Error()

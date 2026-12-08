@@ -69,7 +69,7 @@ func TestPIIMasker_MaskChatRequest(t *testing.T) {
 		{
 			name: "mask SSN in message",
 			request: &openai.ChatCompletionRequest{
-				Model: "gpt-4",
+				Model: "gpt-6.2-sol",
 				Messages: []openai.Message{
 					{
 						Role:    "user",
@@ -83,7 +83,7 @@ func TestPIIMasker_MaskChatRequest(t *testing.T) {
 		{
 			name: "mask email in message",
 			request: &openai.ChatCompletionRequest{
-				Model: "gpt-4",
+				Model: "gpt-6.2-sol",
 				Messages: []openai.Message{
 					{
 						Role:    "user",
@@ -97,7 +97,7 @@ func TestPIIMasker_MaskChatRequest(t *testing.T) {
 		{
 			name: "no PII in message",
 			request: &openai.ChatCompletionRequest{
-				Model: "gpt-4",
+				Model: "gpt-6.2-sol",
 				Messages: []openai.Message{
 					{
 						Role:    "user",
@@ -139,7 +139,7 @@ func TestPIIMasker_Disabled(t *testing.T) {
 	require.NoError(t, err)
 
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role:    "user",
@@ -172,7 +172,7 @@ func TestPIIMasker_CustomPatterns(t *testing.T) {
 	require.NoError(t, err)
 
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role:    "user",
@@ -199,7 +199,7 @@ func TestPIIMasker_Unmask(t *testing.T) {
 	require.NoError(t, err)
 
 	request := &openai.ChatCompletionRequest{
-		Model: "gpt-4",
+		Model: "gpt-6.2-sol",
 		Messages: []openai.Message{
 			{
 				Role:    "user",
@@ -243,7 +243,7 @@ func TestPIIMasker_EmptyRequest(t *testing.T) {
 	require.NoError(t, err)
 
 	request := &openai.ChatCompletionRequest{
-		Model:    "gpt-4",
+		Model:    "gpt-6.2-sol",
 		Messages: []openai.Message{},
 	}
 

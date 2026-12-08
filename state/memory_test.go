@@ -34,13 +34,13 @@ func TestMemoryManager(t *testing.T) {
 		interval := 100 * time.Millisecond
 
 		// Initial request should be allowed
-		allowed, wait, err := manager.Allow(ctx, "openai", "us-east-1", "gpt-4o", interval)
+		allowed, wait, err := manager.Allow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
 		assert.NoError(t, err)
 		assert.True(t, allowed)
 		assert.Equal(t, time.Duration(0), wait)
 
 		// Request within interval should not be allowed
-		allowed, wait, err = manager.Allow(ctx, "openai", "us-east-1", "gpt-4o", interval)
+		allowed, wait, err = manager.Allow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
 		assert.NoError(t, err)
 		assert.False(t, allowed)
 		assert.True(t, wait > 0)
@@ -49,18 +49,18 @@ func TestMemoryManager(t *testing.T) {
 		mockClock.Add(interval)
 
 		// Request after interval should be allowed
-		allowed, wait, err = manager.Allow(ctx, "openai", "us-east-1", "gpt-4o", interval)
+		allowed, wait, err = manager.Allow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
 		assert.NoError(t, err)
 		assert.True(t, allowed)
 		assert.Equal(t, time.Duration(0), wait)
 
 		// Disable the model
 		disableDuration := 200 * time.Millisecond
-		err = manager.Disable(ctx, "openai", "us-east-1", "gpt-4o", disableDuration)
+		err = manager.Disable(ctx, "openai", "us-east-1", "gpt-6.2-sol", disableDuration)
 		assert.NoError(t, err)
 
 		// Request while disabled should not be allowed
-		allowed, wait, err = manager.Allow(ctx, "openai", "us-east-1", "gpt-4o", interval)
+		allowed, wait, err = manager.Allow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
 		assert.NoError(t, err)
 		assert.False(t, allowed)
 		assert.True(t, wait > 0)
@@ -69,7 +69,7 @@ func TestMemoryManager(t *testing.T) {
 		mockClock.Add(disableDuration)
 
 		// Request after disable period should be allowed
-		allowed, wait, err = manager.Allow(ctx, "openai", "us-east-1", "gpt-4o", interval)
+		allowed, wait, err = manager.Allow(ctx, "openai", "us-east-1", "gpt-6.2-sol", interval)
 		assert.NoError(t, err)
 		assert.True(t, allowed)
 		assert.Equal(t, time.Duration(0), wait)
@@ -97,10 +97,12 @@ func TestMemoryManager(t *testing.T) {
 		// Advance clock past expiration
 		mockClock.Add(duration)
 
-		// Load expired cache
+		// Load expired cache must return nil, nil and cleanly evict once
 		loadedValue, err = manager.LoadCache(ctx, key)
 		assert.NoError(t, err)
-		assert.Equal(t, value, loadedValue) // Should still return value even if expired
+		assert.Nil(t, loadedValue)
+		assert.Empty(t, manager.cache)
+		assert.Equal(t, int64(0), manager.cacheUsage)
 
 		// Load non-existent key
 		loadedValue, err = manager.LoadCache(ctx, "non-existent")
@@ -212,20 +214,20 @@ func TestMemoryManager(t *testing.T) {
 		interval := 100 * time.Millisecond
 
 		// Initial request
-		allowed, _, err := manager.Allow(ctx, "openai", "us-east-1", "gpt-4o", interval)
+		allowed, _, err := manager.Allow(ctx, "google", "us-central1", "gemini-3.8-flash", interval)
 		assert.NoError(t, err)
 		assert.True(t, allowed)
 
 		// Request exactly 50ms after
 		mockClock.Add(50 * time.Millisecond)
-		allowed, wait, err := manager.Allow(ctx, "openai", "us-east-1", "gpt-4o", interval)
+		allowed, wait, err := manager.Allow(ctx, "google", "us-central1", "gemini-3.8-flash", interval)
 		assert.NoError(t, err)
 		assert.False(t, allowed)
 		assert.Equal(t, 50*time.Millisecond, wait)
 
 		// Request exactly at interval boundary
 		mockClock.Add(50 * time.Millisecond)
-		allowed, wait, err = manager.Allow(ctx, "openai", "us-east-1", "gpt-4o", interval)
+		allowed, wait, err = manager.Allow(ctx, "google", "us-central1", "gemini-3.8-flash", interval)
 		assert.NoError(t, err)
 		assert.True(t, allowed)
 		assert.Equal(t, time.Duration(0), wait)
@@ -398,6 +400,15 @@ func TestMemoryManager(t *testing.T) {
 			loaded, err := manager.LoadCache(ctx, "key")
 			assert.NoError(t, err)
 			assert.Equal(t, largeValue, loaded)
+		})
+		t.Run("Idempotent stop and Close", func(t *testing.T) {
+			mgr, stop := NewMemoryManager(1024)
+			assert.NotPanics(t, func() {
+				stop()
+				stop()
+				assert.NoError(t, mgr.Close())
+				assert.NoError(t, mgr.Close())
+			})
 		})
 	})
 }

@@ -26,6 +26,7 @@ type TenantManager struct {
 	usageResetTicker *time.Ticker
 	cleanupTicker    *time.Ticker
 	stopChan         chan struct{}
+	stopOnce         sync.Once
 }
 
 // TenantConfig configures the tenant manager
@@ -559,28 +560,36 @@ func (tm *TenantManager) matchesFilter(tenant *Tenant, filter *TenantFilter) boo
 
 func (tm *TenantManager) checkUsageLimits(tenant *Tenant, resource string) (*LimitResult, error) {
 	limits := tenant.GetEffectiveLimits()
+
+	tm.mutex.RLock()
 	usage, exists := tm.usageTracking[tenant.ID]
+	var requestsThisHour int64
+	if exists && usage != nil {
+		requestsThisHour = usage.RequestsThisHour
+	}
+	tm.mutex.RUnlock()
+
 	if !exists {
 		return nil, nil // No usage yet, allow
 	}
 
 	// Check hourly request limit
 	if limits.RequestsPerHour > 0 {
-		percentage := float64(usage.RequestsThisHour) / float64(limits.RequestsPerHour)
+		percentage := float64(requestsThisHour) / float64(limits.RequestsPerHour)
 		if percentage >= 1.0 {
 			return &LimitResult{
 				Allowed:    false,
 				Reason:     "hourly request limit exceeded",
 				LimitType:  "requests_per_hour",
-				Current:    usage.RequestsThisHour,
+				Current:    requestsThisHour,
 				Limit:      limits.RequestsPerHour,
 				Percentage: percentage * 100,
 			}, nil
 		}
-		if percentage >= tm.config.SoftLimitThreshold {
+		if percentage >= tm.config.SoftLimitThreshold && tm.logger != nil {
 			tm.logger.Warnw("Approaching hourly request limit",
 				"tenant_id", tenant.ID,
-				"current", usage.RequestsThisHour,
+				"current", requestsThisHour,
 				"limit", limits.RequestsPerHour,
 				"percentage", percentage*100)
 		}
@@ -732,18 +741,27 @@ func (tm *TenantManager) recordUsageMetric(tenantID string, usage *UsageRecord) 
 	}
 }
 
-// Stop gracefully stops the tenant manager
+// Stop gracefully stops the tenant manager. Safe to call multiple times.
 func (tm *TenantManager) Stop() {
-	close(tm.stopChan)
-
-	if tm.usageResetTicker != nil {
-		tm.usageResetTicker.Stop()
+	if tm == nil {
+		return
 	}
-	if tm.cleanupTicker != nil {
-		tm.cleanupTicker.Stop()
-	}
+	tm.stopOnce.Do(func() {
+		if tm.stopChan != nil {
+			close(tm.stopChan)
+		}
 
-	tm.logger.Info("Tenant manager stopped")
+		if tm.usageResetTicker != nil {
+			tm.usageResetTicker.Stop()
+		}
+		if tm.cleanupTicker != nil {
+			tm.cleanupTicker.Stop()
+		}
+
+		if tm.logger != nil {
+			tm.logger.Info("Tenant manager stopped")
+		}
+	})
 }
 
 // GetTenantStats returns overall tenant statistics

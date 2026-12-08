@@ -2,8 +2,10 @@ package monitoring
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -225,7 +227,7 @@ func TestMonitoringManager_RecordRequestMetrics(t *testing.T) {
 
 	metrics := &RequestMetrics{
 		Provider:     "openai",
-		Model:        "gpt-3.5-turbo",
+		Model:        "gpt-6.2-sol",
 		Endpoint:     "/v1/chat/completions",
 		Method:       "POST",
 		StatusCode:   200,
@@ -281,7 +283,7 @@ func TestMonitoringManager_RecordError(t *testing.T) {
 			errorMsg: "invalid_api_key",
 			labels: map[string]string{
 				"provider": "openai",
-				"model":    "gpt-3.5-turbo",
+				"model":    "gpt-6.2-sol",
 				"endpoint": "/v1/chat/completions",
 			},
 		},
@@ -290,7 +292,7 @@ func TestMonitoringManager_RecordError(t *testing.T) {
 			errorMsg: "rate_limit_exceeded",
 			labels: map[string]string{
 				"provider": "anthropic",
-				"model":    "claude-3",
+				"model":    "claude-sonnet-5-5",
 				"endpoint": "/v1/messages",
 			},
 		},
@@ -299,7 +301,7 @@ func TestMonitoringManager_RecordError(t *testing.T) {
 			errorMsg: "request_timeout",
 			labels: map[string]string{
 				"provider": "google",
-				"model":    "gemini-2.5-pro",
+				"model":    "gemini-3.8-flash",
 				"endpoint": "/v1/generate",
 			},
 		},
@@ -622,7 +624,7 @@ func TestMetric_Structure(t *testing.T) {
 func TestRequestMetrics_Structure(t *testing.T) {
 	metrics := &RequestMetrics{
 		Provider:     "openai",
-		Model:        "gpt-4",
+		Model:        "gpt-6.2-sol",
 		Endpoint:     "/v1/chat/completions",
 		Method:       "POST",
 		StatusCode:   200,
@@ -638,7 +640,7 @@ func TestRequestMetrics_Structure(t *testing.T) {
 	}
 
 	assert.Equal(t, "openai", metrics.Provider)
-	assert.Equal(t, "gpt-4", metrics.Model)
+	assert.Equal(t, "gpt-6.2-sol", metrics.Model)
 	assert.Equal(t, "/v1/chat/completions", metrics.Endpoint)
 	assert.Equal(t, "POST", metrics.Method)
 	assert.Equal(t, 200, metrics.StatusCode)
@@ -751,4 +753,174 @@ func TestMonitoringConfig_Validation(t *testing.T) {
 	// Test general config
 	assert.Equal(t, 0.25, config.TracingSampleRate)
 	assert.True(t, config.DetailedMetrics)
+}
+
+type nonFlusherWriter struct {
+	header http.Header
+	code   int
+	body   []byte
+}
+
+func (n *nonFlusherWriter) Header() http.Header {
+	if n.header == nil {
+		n.header = make(http.Header)
+	}
+	return n.header
+}
+
+func (n *nonFlusherWriter) Write(b []byte) (int, error) {
+	n.body = append(n.body, b...)
+	return len(b), nil
+}
+
+func (n *nonFlusherWriter) WriteHeader(statusCode int) {
+	n.code = statusCode
+}
+
+func TestResponseWriterWrapper_SSEFlusherAndUnwrap(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	mgr, err := NewMonitoringManager(&MonitoringConfig{
+		Enabled: true,
+		Prometheus: &PrometheusConfig{
+			Enabled:   true,
+			Namespace: "test",
+			Subsystem: "sse",
+		},
+	}, logger)
+	require.NoError(t, err)
+
+	sseHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		require.True(t, ok, "wrapped ResponseWriter must implement http.Flusher")
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, err := w.Write([]byte("data: chunk1\n\n"))
+		require.NoError(t, err)
+		flusher.Flush()
+
+		// http.ResponseController must also flush via Unwrap().
+		rc := http.NewResponseController(w)
+		require.NoError(t, rc.Flush())
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	mgr.Middleware()(sseHandler).ServeHTTP(rec, req)
+
+	assert.True(t, rec.Flushed)
+	assert.Equal(t, "data: chunk1\n\n", rec.Body.String())
+
+	// Wrapping a ResponseWriter without Flusher must not panic on Flush().
+	nf := &nonFlusherWriter{}
+	wrapper := &responseWriterWrapper{ResponseWriter: nf, statusCode: http.StatusOK}
+	assert.Equal(t, nf, wrapper.Unwrap())
+	assert.NotPanics(t, func() { wrapper.Flush() })
+}
+
+func TestDatadogMonitor_RecordRequestMetrics_NoTagSliceAliasing(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+
+	var received DatadogMetricsPayload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&received))
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	dd, err := NewDatadogMonitor(&DatadogConfig{
+		Enabled: true,
+		APIKey:  "test-dd-key",
+		Service: "ogem",
+		Env:     "test",
+		Version: "1.0.0",
+		Tags:    []string{"team:core"},
+	}, logger)
+	require.NoError(t, err)
+	dd.baseURL = srv.URL
+
+	err = dd.RecordRequestMetrics(&RequestMetrics{
+		Provider:     "openai",
+		Model:        "gpt-6.2-sol",
+		Endpoint:     "/v1/chat/completions",
+		Method:       "POST",
+		StatusCode:   200,
+		Duration:     50 * time.Millisecond,
+		InputTokens:  10,
+		OutputTokens: 20,
+		TotalTokens:  30,
+		Cost:         0.01,
+		UserID:       "u1",
+		TeamID:       "t1",
+		CacheHit:     true,
+	})
+	require.NoError(t, err)
+
+	tokenTypes := make(map[string]bool)
+	cacheTagFound := false
+	for _, m := range received.Series {
+		if m.Metric == "ogem.tokens.total" {
+			for _, tag := range m.Tags {
+				if tag == "token_type:input" || tag == "token_type:output" || tag == "token_type:total" {
+					tokenTypes[tag] = true
+				}
+				assert.NotEqual(t, "cache_hit:true", tag, "token metric tags must not be overwritten by cache_hit tag")
+			}
+		}
+		if m.Metric == "ogem.cache.hits" {
+			for _, tag := range m.Tags {
+				if tag == "cache_hit:true" {
+					cacheTagFound = true
+				}
+			}
+		}
+	}
+	assert.True(t, tokenTypes["token_type:input"])
+	assert.True(t, tokenTypes["token_type:output"])
+	assert.True(t, tokenTypes["token_type:total"])
+	assert.True(t, cacheTagFound)
+}
+
+func TestOpenTelemetryMonitor_ConcurrentCustomMetricsAndInsecureFlag(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+
+	for _, insecure := range []bool{false, true} {
+		otelMon, err := NewOpenTelemetryMonitor(&OpenTelemetryConfig{
+			Enabled:        true,
+			Endpoint:       "localhost:4317",
+			ServiceName:    "ogem-test",
+			ServiceVersion: "1.0.0",
+			Environment:    "test",
+			Insecure:       insecure,
+		}, logger)
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 20; j++ {
+					assert.NoError(t, otelMon.RecordMetric(&Metric{
+						Name:   "concurrent_counter",
+						Type:   MetricTypeCounter,
+						Value:  1,
+						Labels: map[string]string{"model": "gpt-6.2-sol"},
+					}))
+					assert.NoError(t, otelMon.RecordMetric(&Metric{
+						Name:   "concurrent_gauge",
+						Type:   MetricTypeGauge,
+						Value:  1.5,
+						Labels: map[string]string{"model": "claude-sonnet-5-5"},
+					}))
+					assert.NoError(t, otelMon.RecordMetric(&Metric{
+						Name:   "concurrent_hist",
+						Type:   MetricTypeHistogram,
+						Value:  0.1,
+						Labels: map[string]string{"model": "gemini-3.8-flash"},
+					}))
+				}
+			}()
+		}
+		wg.Wait()
+	}
 }

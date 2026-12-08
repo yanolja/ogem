@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -14,6 +15,17 @@ import (
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/openai"
 )
+
+func safeRatio(num, den int64) float64 {
+	if den <= 0 {
+		return 0
+	}
+	r := float64(num) / float64(den)
+	if math.IsNaN(r) || math.IsInf(r, 0) {
+		return 0
+	}
+	return r
+}
 
 // min returns the smaller of two integers
 func min(a, b int) int {
@@ -258,6 +270,14 @@ type CacheManager struct {
 	cleanupTicker *time.Ticker
 	metricsTicker *time.Ticker
 	stopChan      chan struct{}
+	stopOnce      sync.Once
+}
+
+func (cm *CacheManager) getConfig() *CacheConfig {
+	cm.mutex.RLock()
+	cfg := cm.config
+	cm.mutex.RUnlock()
+	return cfg
 }
 
 // CacheStats tracks cache performance metrics
@@ -431,7 +451,8 @@ func DefaultCacheConfig() *CacheConfig {
 
 // Lookup searches for a cached response
 func (cm *CacheManager) Lookup(ctx context.Context, request *openai.ChatCompletionRequest, tenantID string) (*CacheLookupResult, error) {
-	if !cm.config.Enabled {
+	cfg := cm.getConfig()
+	if cfg == nil || !cfg.Enabled {
 		return &CacheLookupResult{Found: false, Strategy: StrategyNone}, nil
 	}
 
@@ -480,7 +501,8 @@ func (cm *CacheManager) Lookup(ctx context.Context, request *openai.ChatCompleti
 
 // Store caches a response
 func (cm *CacheManager) Store(ctx context.Context, request *openai.ChatCompletionRequest, response *openai.ChatCompletionResponse, tenantID string) error {
-	if !cm.config.Enabled {
+	cfg := cm.getConfig()
+	if cfg == nil || !cfg.Enabled {
 		return nil
 	}
 
@@ -515,7 +537,7 @@ func (cm *CacheManager) Store(ctx context.Context, request *openai.ChatCompletio
 	}
 
 	// Compress if enabled
-	if cm.config.CompressionEnabled {
+	if cfg.CompressionEnabled {
 		if err := cm.compressEntry(entry); err != nil {
 			cm.logger.Warnw("Failed to compress cache entry", "error", err)
 		}
@@ -582,11 +604,8 @@ func (cm *CacheManager) GetStats() *CacheStats {
 		statsCopy.TenantStats[k] = &tenantStatsCopy
 	}
 
-	// Update hit rate
-	total := statsCopy.Hits + statsCopy.Misses
-	if total > 0 {
-		statsCopy.HitRate = float64(statsCopy.Hits) / float64(total)
-	}
+	// Update hit rate safely (guards against 0/0 NaN)
+	statsCopy.HitRate = safeRatio(statsCopy.Hits, statsCopy.Hits+statsCopy.Misses)
 
 	// Update memory usage (without additional locking since we're already locked)
 	entryCount := len(cm.memoryCache)
@@ -681,9 +700,14 @@ func (cm *CacheManager) generateHash(req *CacheRequest) string {
 }
 
 func (cm *CacheManager) calculateTTL(req *CacheRequest, tenantID string) time.Duration {
+	cfg := cm.getConfig()
+	if cfg == nil {
+		return time.Hour
+	}
+
 	// Check for tenant-specific TTL overrides
-	if cm.config.TenantTTLOverrides != nil {
-		if ttl, exists := cm.config.TenantTTLOverrides[tenantID]; exists {
+	if cfg.TenantTTLOverrides != nil {
+		if ttl, exists := cfg.TenantTTLOverrides[tenantID]; exists {
 			return ttl
 		}
 	}
@@ -691,9 +715,9 @@ func (cm *CacheManager) calculateTTL(req *CacheRequest, tenantID string) time.Du
 	// Use default TTL or strategy-specific TTL
 	switch cm.getActiveStrategy() {
 	case StrategySemantic:
-		return cm.config.SemanticTTL
+		return cfg.SemanticTTL
 	default:
-		return cm.config.DefaultTTL
+		return cfg.DefaultTTL
 	}
 }
 
@@ -728,12 +752,16 @@ func (cm *CacheManager) startBackgroundServices() {
 
 	// Metrics service
 	if cm.config.EnableMetrics {
-		cm.metricsTicker = time.NewTicker(cm.config.MetricsInterval)
+		interval := cm.config.MetricsInterval
+		if interval <= 0 {
+			interval = 5 * time.Minute
+		}
+		cm.metricsTicker = time.NewTicker(interval)
 		go cm.runMetricsService()
 	}
 
 	// Adaptive tuning service
-	if cm.adaptiveState != nil && cm.config.AdaptiveConfig.EnableAutoTuning {
+	if cm.adaptiveState != nil && cm.config.AdaptiveConfig != nil && cm.config.AdaptiveConfig.EnableAutoTuning {
 		go cm.runAdaptiveTuningService()
 	}
 }
@@ -761,7 +789,12 @@ func (cm *CacheManager) runMetricsService() {
 }
 
 func (cm *CacheManager) runAdaptiveTuningService() {
-	ticker := time.NewTicker(cm.config.AdaptiveConfig.TuningInterval)
+	cfg := cm.getConfig()
+	interval := time.Hour
+	if cfg != nil && cfg.AdaptiveConfig != nil && cfg.AdaptiveConfig.TuningInterval > 0 {
+		interval = cfg.AdaptiveConfig.TuningInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -776,7 +809,6 @@ func (cm *CacheManager) runAdaptiveTuningService() {
 
 func (cm *CacheManager) performCleanup() {
 	cm.mutex.Lock()
-	defer cm.mutex.Unlock()
 
 	now := time.Now()
 	expiredKeys := make([]string, 0)
@@ -795,16 +827,19 @@ func (cm *CacheManager) performCleanup() {
 	}
 
 	// Enforce memory limits
-	if int64(len(cm.memoryCache)) > cm.config.MaxEntries {
-		cm.evictOldestEntries(int64(len(cm.memoryCache)) - cm.config.MaxEntries)
+	evictedOverflow := int64(0)
+	if cm.config != nil && cm.config.MaxEntries > 0 && int64(len(cm.memoryCache)) > cm.config.MaxEntries {
+		evictedOverflow = int64(len(cm.memoryCache)) - cm.config.MaxEntries
+		cm.evictOldestEntries(evictedOverflow)
 	}
 
-	cm.mutex.Lock()
-	cm.stats.Evictions += int64(len(expiredKeys))
+	expiredCount := len(expiredKeys)
+	cm.stats.Evictions += int64(expiredCount) + evictedOverflow
+	cm.stats.TotalEntries = int64(len(cm.memoryCache))
 	cm.mutex.Unlock()
 
-	if len(expiredKeys) > 0 {
-		cm.logger.Infow("Cache cleanup completed", "expired_entries", len(expiredKeys))
+	if expiredCount > 0 && cm.logger != nil {
+		cm.logger.Infow("Cache cleanup completed", "expired_entries", expiredCount)
 	}
 }
 
@@ -874,16 +909,25 @@ func (cm *CacheManager) evictOldestEntries(count int64) {
 	}
 }
 
-// Stop gracefully stops the cache manager
+// Stop gracefully stops the cache manager. Safe to call multiple times.
 func (cm *CacheManager) Stop() {
-	close(cm.stopChan)
-
-	if cm.cleanupTicker != nil {
-		cm.cleanupTicker.Stop()
+	if cm == nil {
+		return
 	}
-	if cm.metricsTicker != nil {
-		cm.metricsTicker.Stop()
-	}
+	cm.stopOnce.Do(func() {
+		if cm.stopChan != nil {
+			close(cm.stopChan)
+		}
 
-	cm.logger.Info("Cache manager stopped")
+		if cm.cleanupTicker != nil {
+			cm.cleanupTicker.Stop()
+		}
+		if cm.metricsTicker != nil {
+			cm.metricsTicker.Stop()
+		}
+
+		if cm.logger != nil {
+			cm.logger.Info("Cache manager stopped")
+		}
+	})
 }

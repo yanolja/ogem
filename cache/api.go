@@ -145,8 +145,14 @@ func (api *CacheAPI) GetCacheConfig(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(api.guard, w, r) {
 		return
 	}
-	config := api.cacheManager.config
-	api.writeJSON(w, http.StatusOK, config)
+	api.cacheManager.mutex.RLock()
+	var cfgCopy CacheConfig
+	if api.cacheManager.config != nil {
+		cfgCopy = *api.cacheManager.config
+	}
+	api.cacheManager.mutex.RUnlock()
+
+	api.writeJSON(w, http.StatusOK, &cfgCopy)
 }
 
 // UpdateCacheConfig handles PUT /cache/config
@@ -165,9 +171,11 @@ func (api *CacheAPI) UpdateCacheConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update configuration (this is a simplified implementation)
-	// In production, you might want to restart cache components
-	api.cacheManager.config = &config
+	// Store an immutable copy under mutex so concurrent readers never race.
+	cfgCopy := config
+	api.cacheManager.mutex.Lock()
+	api.cacheManager.config = &cfgCopy
+	api.cacheManager.mutex.Unlock()
 
 	api.logger.Infow("Cache configuration updated")
 	api.writeJSON(w, http.StatusOK, config)
@@ -638,15 +646,16 @@ func (api *CacheAPI) generateCacheAnalysis() *CacheAnalysis {
 		ActiveStrategies: []string{string(api.cacheManager.getActiveStrategy())},
 	}
 
-	// Generate performance analysis
+	// Generate performance analysis safely (guarding against 0/0 NaN)
+	totalLookups := stats.Hits + stats.Misses
 	performance := PerformanceAnalysis{
 		HitRateByStrategy: map[string]float64{
-			"exact":    float64(stats.ExactHits) / float64(stats.Hits+stats.Misses),
-			"semantic": float64(stats.SemanticHits) / float64(stats.Hits+stats.Misses),
-			"token":    float64(stats.TokenHits) / float64(stats.Hits+stats.Misses),
+			"exact":    safeRatio(stats.ExactHits, totalLookups),
+			"semantic": safeRatio(stats.SemanticHits, totalLookups),
+			"token":    safeRatio(stats.TokenHits, totalLookups),
 		},
 		CacheEfficiency:  stats.HitRate,
-		EvictionRate:     float64(stats.Evictions) / float64(stats.Stores),
+		EvictionRate:     safeRatio(stats.Evictions, stats.Stores),
 		CompressionRatio: 0.7, // Placeholder
 	}
 
@@ -738,7 +747,7 @@ func (api *CacheAPI) generateTenantAnalysis(stats *CacheStats) map[string]*Tenan
 			CacheEntries:    tenantStats.Entries,
 			HitRate:         tenantStats.HitRate,
 			MemoryUsageMB:   tenantStats.MemoryMB,
-			TopModels:       []string{"gpt-4", "gpt-3.5-turbo"}, // Placeholder
+			TopModels:       []string{"gpt-6.2-sol", "claude-sonnet-5-5"}, // Placeholder
 			Recommendations: []string{"Enable semantic caching for better hit rates"},
 		}
 		tenantAnalysis[tenantID] = analysis

@@ -17,7 +17,7 @@ const cacheEntryOverhead = 128
 
 // If any fields are changed, update cacheEntryOverhead.
 type cacheEntry struct {
-	// Unique identifier for the cache entry. E.g., "openai:us-east-1:gpt-4o"
+	// Unique identifier for the cache entry. E.g., "openai:us-east-1:gpt-6.2-sol"
 	key string
 
 	// Byte representation of the cached value.
@@ -56,6 +56,9 @@ type MemoryManager struct {
 	// Clock interface for time-related operations. Must use this to avoid
 	// flakiness in tests.
 	clock clock.Clock
+
+	stopOnce sync.Once
+	stopChan chan struct{}
 }
 
 func NewMemoryManager(cacheMaxBytes int64) (*MemoryManager, func()) {
@@ -72,6 +75,7 @@ func newMemoryManagerWithClock(
 		cacheMaxBytes: cacheMaxBytes,
 		cacheUsage:    0,
 		clock:         clk,
+		stopChan:      make(chan struct{}),
 	}
 
 	// Less frequently used entries, and older entries are at the top.
@@ -168,18 +172,14 @@ func (m *MemoryManager) LoadCache(
 	}
 
 	now := m.clock.Now().UnixNano()
+	if entry.expiry <= now {
+		m.deleteCache(entry)
+		return nil, nil
+	}
 
 	entry.lastReadAt = now
 	entry.readCount++
-
-	if entry.expiry <= now {
-		m.deleteCache(entry)
-		m.cacheHeap.Remove(entry)
-		// Still returns the value because there is no point in not returning
-		// the value.
-	} else {
-		m.cacheHeap.Update(entry)
-	}
+	m.cacheHeap.Update(entry)
 
 	return entry.value, nil
 }
@@ -236,23 +236,36 @@ func (m *MemoryManager) cleanup() {
 	m.cacheMu.Unlock()
 }
 
+// Close stops the background cleanup goroutine idempotently.
+func (m *MemoryManager) Close() error {
+	if m == nil {
+		return nil
+	}
+	m.stopOnce.Do(func() {
+		if m.stopChan != nil {
+			close(m.stopChan)
+		}
+	})
+	return nil
+}
+
 func (m *MemoryManager) startCleanup(interval time.Duration) func() {
 	ticker := m.clock.Ticker(interval)
-	done := make(chan bool)
+	done := m.stopChan
 
 	go func() {
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
 				m.cleanup()
 			case <-done:
-				ticker.Stop()
 				return
 			}
 		}
 	}()
 
 	return func() {
-		close(done)
+		_ = m.Close()
 	}
 }
