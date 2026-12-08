@@ -614,7 +614,6 @@ func (cm *CacheManager) convertToCacheRequest(req *openai.ChatCompletionRequest)
 	if req.MaxCompletionTokens != nil {
 		cacheReq.Settings["max_completion_tokens"] = *req.MaxCompletionTokens
 	}
-	//nolint:staticcheck // SA1019: preserve legacy max_tokens in cache key for backward-compatible OpenAI requests
 	if maxTokens := req.MaxTokens; maxTokens != nil {
 		cacheReq.Settings["max_tokens"] = *maxTokens
 	}

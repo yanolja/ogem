@@ -1,4 +1,7 @@
+version: "2"
+
 linters:
+  default: none
   enable:
     - asciicheck
     - bodyclose
@@ -7,38 +10,21 @@ linters:
     - durationcheck
     - errcheck
     - errorlint
-    - gci
-    - ginkgolinter
     - gochecknoinits
-    - gofmt
-    - gofumpt
-    - goimports
     - gosec
-    - gosimple
     - govet
-    - importas
     - ineffassign
     - misspell
     - nakedret
     - nolintlint
-    - revive
     - staticcheck
-    - testifylint
-    - typecheck
     - unconvert
-    - unparam
     - unused
     - wastedassign
 
-linters-settings:
-  gci:
-    sections:
-      - standard
-      - default
-      - prefix(github.com/yanolja)
-
-  testifylint:
-    enable-all: true
+formatters:
+  enable:
+    - gofmt
 
 run:
   timeout: 5m

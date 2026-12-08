@@ -416,7 +416,7 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 			return nil, fmt.Errorf("function message must contain the corresponding function name")
 		}
 		return []anthropic.ContentBlockParamUnion{
-			anthropic.ContentBlockParamUnion{
+			{
 				OfToolUse: &anthropic.ToolUseBlockParam{
 					ID:    toolId,
 					Name:  message.FunctionCall.Name,
