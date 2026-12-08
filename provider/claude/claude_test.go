@@ -2,10 +2,14 @@ package claude
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/utils"
 )
@@ -356,4 +361,493 @@ func TestStandardizeModelName(t *testing.T) {
 			assert.Equal(t, tt.want, standardizeModelName(tt.input))
 		})
 	}
+}
+
+// 1x1 valid PNG pixel
+var samplePNGBytes = []byte{
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+	0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+	0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+	0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+	0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+	0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+	0x42, 0x60, 0x82,
+}
+
+func TestClaudeUnsupportedMethods(t *testing.T) {
+	ep := newMockEndpoint(&mockAnthropicClient{})
+	ctx := context.Background()
+
+	_, err := ep.GenerateEmbedding(ctx, &openai.EmbeddingRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = ep.GenerateImage(ctx, &openai.ImageGenerationRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = ep.TranscribeAudio(ctx, &openai.AudioTranscriptionRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = ep.TranslateAudio(ctx, &openai.AudioTranslationRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = ep.GenerateSpeech(ctx, &openai.TextToSpeechRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = ep.ModerateContent(ctx, &openai.ModerationRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = ep.CreateFineTuningJob(ctx, &openai.FineTuningJobRequest{})
+	assert.ErrorContains(t, err, "not supported")
+	_, err = ep.GetFineTuningJob(ctx, "job-1")
+	assert.ErrorContains(t, err, "not supported")
+	_, err = ep.ListFineTuningJobs(ctx, nil, nil)
+	assert.ErrorContains(t, err, "not supported")
+	_, err = ep.CancelFineTuningJob(ctx, "job-1")
+	assert.ErrorContains(t, err, "not supported")
+}
+
+func TestClaudeImageDownloadAndMultimodal(t *testing.T) {
+	ctx := context.Background()
+
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(samplePNGBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer imgSrv.Close()
+
+	ep := newMockEndpoint(&mockAnthropicClient{})
+
+	// Without imageDownloader
+	_, err := ep.processImageURL(ctx, &openai.ImageURL{URL: imgSrv.URL + "/ok.png"}, nil)
+	require.ErrorContains(t, err, "image downloader is not configured")
+
+	ep.SetImageDownloader(image.NewDownloaderWithPolicy(nil, image.Policy{
+		Scheme:  image.SchemeHTTPAndHTTPS,
+		Network: image.NetworkAllowPrivate,
+	}))
+
+	// Nil / blank URL
+	_, err = ep.processImageURL(ctx, nil, nil)
+	require.ErrorContains(t, err, "image url is required")
+	_, err = ep.processImageURL(ctx, &openai.ImageURL{URL: "   "}, nil)
+	require.ErrorContains(t, err, "image url is required")
+
+	// Failed download
+	_, err = ep.processImageURL(ctx, &openai.ImageURL{URL: imgSrv.URL + "/missing.png"}, nil)
+	require.ErrorContains(t, err, "failed to process image")
+
+	// Valid HTTP image with ephemeral cache control + request-level cache control on image tail
+	params, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+		Model:        "claude-sonnet-5-5",
+		CacheControl: &openai.CacheControl{Type: "ephemeral"},
+		Messages: []openai.Message{
+			{
+				Role: "user",
+				Content: &openai.MessageContent{
+					Parts: []openai.Part{
+						{Type: "text", Text: utils.ToPtr("describe")},
+						{
+							Type:         "image_url",
+							ImageURL:     &openai.ImageURL{URL: imgSrv.URL + "/ok.png"},
+							CacheControl: &openai.CacheControl{Type: "ephemeral"},
+						},
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, params.Messages, 1)
+	require.Len(t, params.Messages[0].Content, 2)
+	require.NotNil(t, params.Messages[0].Content[1].OfImage)
+	assert.NotEmpty(t, params.Messages[0].Content[1].OfImage.CacheControl.Type)
+
+	// Data URI image
+	dataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(samplePNGBytes)
+	blk, err := ep.processImageURL(ctx, &openai.ImageURL{URL: dataURI}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, blk.OfImage)
+}
+
+func TestClaudeMessageConversionToolsThinkingAndErrors(t *testing.T) {
+	ctx := context.Background()
+	ep := newMockEndpoint(&mockAnthropicClient{})
+
+	t.Run("toAnthropicRole covers all roles", func(t *testing.T) {
+		for _, r := range []string{"user", "tool", "function"} {
+			role, err := toAnthropicRole(r)
+			require.NoError(t, err)
+			assert.Equal(t, anthropic.MessageParamRoleUser, role)
+		}
+		role, err := toAnthropicRole("assistant")
+		require.NoError(t, err)
+		assert.Equal(t, anthropic.MessageParamRoleAssistant, role)
+
+		_, err = toAnthropicRole("developer")
+		require.ErrorContains(t, err, "unsupported message role")
+	})
+
+	t.Run("tool calls, tool results, legacy function_call/function, refusal", func(t *testing.T) {
+		params, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model:               "claude-3-opus",
+			MaxTokens:           utils.ToPtr(int32(100)),
+			MaxCompletionTokens: utils.ToPtr(int32(200)),
+			Temperature:         utils.ToPtr(float32(0.5)),
+			TopP:                utils.ToPtr(float32(0.9)),
+			StopSequences:       &openai.StopSequences{Sequences: []string{"STOP"}},
+			Messages: []openai.Message{
+				{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("weather?")}},
+				{
+					Role: "assistant",
+					ToolCalls: []openai.ToolCall{
+						{Id: "tc-1", Type: "function", Function: &openai.FunctionCall{Name: "get_weather", Arguments: `{"city":"Seoul"}`}},
+					},
+				},
+				{Role: "tool", ToolCallId: utils.ToPtr("tc-1"), Content: &openai.MessageContent{String: utils.ToPtr(`{"temp":20}`)}},
+				{
+					Role:         "assistant",
+					FunctionCall: &openai.FunctionCall{Name: "legacy_fn", Arguments: `{"x":1}`},
+				},
+				{Role: "function", Name: utils.ToPtr("legacy_fn"), Content: &openai.MessageContent{String: utils.ToPtr(`{"y":2}`)}},
+				{Role: "assistant", Refusal: utils.ToPtr("cannot comply")},
+			},
+			Tools: []openai.Tool{
+				{Type: "function", Function: openai.FunctionTool{Name: "get_weather", Description: utils.ToPtr("Gets weather")}},
+				{Type: "function", Function: openai.FunctionTool{Name: "no_desc"}},
+			},
+			ToolChoice: &openai.ToolChoice{Struct: &openai.ToolChoiceStruct{Type: "function", Function: &openai.Function{Name: "get_weather"}}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(200), params.MaxTokens)
+		assert.Equal(t, []string{"STOP"}, params.StopSequences)
+		assert.Len(t, params.Messages, 6)
+		assert.Len(t, params.Tools, 2)
+		require.NotNil(t, params.ToolChoice.OfTool)
+		assert.Equal(t, "get_weather", params.ToolChoice.OfTool.Name)
+		assert.Equal(t, int64(4096), defaultMaxTokensForModel("claude-3-opus"))
+		assert.Equal(t, int64(8192), defaultMaxTokensForModel("claude-sonnet-5-5"))
+	})
+
+	t.Run("legacy functions parameter conversion", func(t *testing.T) {
+		params, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model: "claude-sonnet-5-5",
+			Messages: []openai.Message{
+				{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}},
+			},
+			Functions: []openai.LegacyFunction{
+				{Name: "f1", Description: utils.ToPtr("desc1")},
+				{Name: "f2"},
+			},
+		})
+		require.NoError(t, err)
+		assert.Len(t, params.Tools, 2)
+	})
+
+	t.Run("thinking disabled and reasoning effort levels", func(t *testing.T) {
+		p := &anthropic.MessageNewParams{MaxTokens: 1000}
+		applyThinkingConfig(p, &openai.ChatCompletionRequest{Thinking: &openai.ThinkingConfig{Type: "disabled"}})
+		assert.NotNil(t, p.Thinking.OfDisabled)
+
+		pDef := &anthropic.MessageNewParams{MaxTokens: 1000}
+		applyThinkingConfig(pDef, &openai.ChatCompletionRequest{Thinking: &openai.ThinkingConfig{Type: "enabled"}})
+		require.NotNil(t, pDef.Thinking.OfEnabled)
+		assert.Equal(t, int64(4096), pDef.Thinking.OfEnabled.BudgetTokens)
+		assert.Equal(t, int64(8192), pDef.MaxTokens)
+
+		for effort, wantBudget := range map[string]int64{"low": 2048, "medium": 8192, "high": 16384} {
+			e := effort
+			pe := &anthropic.MessageNewParams{MaxTokens: 1000}
+			applyThinkingConfig(pe, &openai.ChatCompletionRequest{ReasoningEffort: &e})
+			require.NotNil(t, pe.Thinking.OfEnabled)
+			assert.Equal(t, wantBudget, pe.Thinking.OfEnabled.BudgetTokens)
+			assert.Equal(t, wantBudget+4096, pe.MaxTokens)
+		}
+
+		unknown := "ultra"
+		pu := &anthropic.MessageNewParams{MaxTokens: 1000}
+		applyThinkingConfig(pu, &openai.ChatCompletionRequest{ReasoningEffort: &unknown})
+		assert.Nil(t, pu.Thinking.OfEnabled)
+	})
+
+	t.Run("tool_choice variants and error cases", func(t *testing.T) {
+		tc, err := toClaudeToolChoice(nil)
+		require.NoError(t, err)
+		assert.Nil(t, tc.OfAuto)
+
+		auto := openai.ToolChoiceAuto
+		tc, err = toClaudeToolChoice(&openai.ToolChoice{Value: &auto})
+		require.NoError(t, err)
+		assert.NotNil(t, tc.OfAuto)
+
+		req := openai.ToolChoiceRequired
+		tc, err = toClaudeToolChoice(&openai.ToolChoice{Value: &req})
+		require.NoError(t, err)
+		assert.NotNil(t, tc.OfAny)
+
+		none := openai.ToolChoiceNone
+		tc, err = toClaudeToolChoice(&openai.ToolChoice{Value: &none})
+		require.NoError(t, err)
+		assert.NotNil(t, tc.OfNone)
+
+		_, err = toClaudeToolChoice(&openai.ToolChoice{})
+		require.ErrorContains(t, err, "tool_choice must be")
+
+		_, err = toClaudeToolChoice(&openai.ToolChoice{Struct: &openai.ToolChoiceStruct{Type: "code_interpreter", Function: &openai.Function{Name: "x"}}})
+		require.ErrorContains(t, err, "unsupported tool type")
+	})
+
+	t.Run("validation errors in params and message blocks", func(t *testing.T) {
+		_, err := ep.toClaudeParams(ctx, nil)
+		require.ErrorContains(t, err, "request is required")
+
+		// Bad role
+		_, err = ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model:    "claude-sonnet-5-5",
+			Messages: []openai.Message{{Role: "unknown", Content: &openai.MessageContent{String: utils.ToPtr("x")}}},
+		})
+		require.ErrorContains(t, err, "unsupported message role")
+
+		// Tool message errors
+		_, err = ep.toClaudeMessageBlocks(ctx, openai.Message{Role: "tool"}, nil)
+		require.ErrorContains(t, err, "string content")
+		_, err = ep.toClaudeMessageBlocks(ctx, openai.Message{Role: "tool", Content: &openai.MessageContent{String: utils.ToPtr("ok")}}, nil)
+		require.ErrorContains(t, err, "tool call ID")
+
+		// Function message errors
+		_, err = ep.toClaudeMessageBlocks(ctx, openai.Message{Role: "function"}, nil)
+		require.ErrorContains(t, err, "string content")
+		_, err = ep.toClaudeMessageBlocks(ctx, openai.Message{Role: "function", Content: &openai.MessageContent{String: utils.ToPtr("ok")}}, nil)
+		require.ErrorContains(t, err, "function name")
+		_, err = ep.toClaudeMessageBlocks(ctx, openai.Message{Role: "function", Name: utils.ToPtr("missing"), Content: &openai.MessageContent{String: utils.ToPtr("ok")}}, map[string]string{})
+		require.ErrorContains(t, err, "function name")
+
+		// Unsupported part type
+		_, err = ep.toClaudeMessageBlocks(ctx, openai.Message{
+			Role:    "user",
+			Content: &openai.MessageContent{Parts: []openai.Part{{Type: "input_audio"}}},
+		}, nil)
+		require.ErrorContains(t, err, "unsupported content part type")
+
+		// Bad tool call
+		_, err = ep.toClaudeMessageBlocks(ctx, openai.Message{
+			Role:      "assistant",
+			ToolCalls: []openai.ToolCall{{Id: "1", Type: "function", Function: nil}},
+		}, nil)
+		require.ErrorContains(t, err, "missing function definition")
+		_, err = ep.toClaudeMessageBlocks(ctx, openai.Message{
+			Role:      "assistant",
+			ToolCalls: []openai.ToolCall{{Id: "1", Type: "function", Function: &openai.FunctionCall{Name: "f", Arguments: "{bad"}}},
+		}, nil)
+		require.ErrorContains(t, err, "failed to parse tool call arguments")
+
+		// Bad function call args
+		_, err = ep.toClaudeMessageBlocks(ctx, openai.Message{
+			Role:         "assistant",
+			FunctionCall: &openai.FunctionCall{Name: "f", Arguments: "{bad"},
+		}, map[string]string{"f": "call-f-0"})
+		require.ErrorContains(t, err, "failed to parse function call arguments")
+
+		// Empty message
+		_, err = ep.toClaudeMessageBlocks(ctx, openai.Message{Role: "user"}, nil)
+		require.ErrorContains(t, err, "must contain content")
+
+		// Bad system message propagates
+		_, err = ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model: "claude-sonnet-5-5",
+			Messages: []openai.Message{
+				{Role: "system"},
+				{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}},
+			},
+		})
+		require.ErrorContains(t, err, "must contain content")
+
+		// Unsupported tool type in tools
+		_, err = ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model:    "claude-sonnet-5-5",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
+			Tools:    []openai.Tool{{Type: "retrieval"}},
+		})
+		require.ErrorContains(t, err, "unsupported tool type")
+
+		// Invalid tool_choice propagates
+		_, err = ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+			Model:      "claude-sonnet-5-5",
+			Messages:   []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
+			ToolChoice: &openai.ToolChoice{},
+		})
+		require.ErrorContains(t, err, "tool_choice")
+	})
+}
+
+func TestClaudeResponseConversionAndStreamingErrors(t *testing.T) {
+	// Nil response error
+	_, err := toOpenAiResponse(nil)
+	require.ErrorContains(t, err, "nil Claude response")
+
+	// Response with thinking + text + tool_use
+	var msg anthropic.Message
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"id": "msg_full",
+		"type": "message",
+		"role": "assistant",
+		"model": "claude-sonnet-5-5",
+		"stop_reason": "tool_use",
+		"content": [
+			{"type": "thinking", "thinking": "hmm"},
+			{"type": "text", "text": "calling tool"},
+			{"type": "tool_use", "id": "tu_1", "name": "lookup", "input": {"k": "v"}}
+		],
+		"usage": {"input_tokens": 10, "output_tokens": 5}
+	}`), &msg))
+
+	resp, err := toOpenAiResponse(&msg)
+	require.NoError(t, err)
+	assert.Equal(t, "tool_calls", resp.Choices[0].FinishReason)
+	assert.Equal(t, "calling tool", *resp.Choices[0].Message.Content.String)
+	assert.Equal(t, "hmm", *resp.Choices[0].Message.ReasoningContent)
+	require.Len(t, resp.Choices[0].Message.ToolCalls, 1)
+	assert.Equal(t, "lookup", resp.Choices[0].Message.ToolCalls[0].Function.Name)
+
+	// Finish reasons
+	assert.Equal(t, "length", toOpenAiFinishReason(anthropic.StopReasonMaxTokens))
+	assert.Equal(t, "length", toOpenAiFinishReason(anthropic.StopReasonModelContextWindowExceeded))
+	assert.Equal(t, "tool_calls", toOpenAiFinishReason(anthropic.StopReasonToolUse))
+	assert.Equal(t, "content_filter", toOpenAiFinishReason(anthropic.StopReasonRefusal))
+	assert.Equal(t, "stop", toOpenAiFinishReason(anthropic.StopReasonEndTurn))
+	assert.Equal(t, "stop", toOpenAiFinishReason(anthropic.StopReasonStopSequence))
+	assert.Equal(t, "stop", toOpenAiFinishReason("other"))
+
+	// Clamping bounds
+	assert.Equal(t, int32(math.MaxInt32), clampInt64ToInt32(int64(math.MaxInt32)+100))
+	assert.Equal(t, int32(math.MinInt32), clampInt64ToInt32(int64(math.MinInt32)-100))
+
+	// splitDateSuffix edge cases
+	b, d := splitDateSuffix("short")
+	assert.Equal(t, "short", b)
+	assert.Empty(t, d)
+	b, d = splitDateSuffix("claude-sonnet_20261015")
+	assert.Equal(t, "claude-sonnet_20261015", b)
+	assert.Empty(t, d)
+	b, d = splitDateSuffix("claude-sonnet-202610ab")
+	assert.Equal(t, "claude-sonnet-202610ab", b)
+	assert.Empty(t, d)
+
+	// Streaming error cases: invalid request, nil stream, stream with orphan input_json_delta, empty deltas, usage updates, and stream.Err
+	ep := newMockEndpoint(&mockAnthropicClient{
+		streamFunc: func(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) *ssestream.Stream[anthropic.MessageStreamEventUnion] {
+			return nil
+		},
+	})
+	respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), nil)
+	for range respCh {
+	}
+	require.ErrorContains(t, <-errCh, "request is required")
+
+	respCh, errCh = ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "claude-sonnet-5-5",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
+	})
+	for range respCh {
+	}
+	require.ErrorContains(t, <-errCh, "failed to initialize Claude stream")
+
+	// Stream with empty deltas, orphan input_json_delta, updated input/cache usage in message_delta, and initial stream error
+	ssePayload := strings.Join([]string{
+		"event: content_block_delta",
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}`,
+		"",
+		"event: content_block_delta",
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":""}}`,
+		"",
+		"event: content_block_delta",
+		`data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":""}}`,
+		"",
+		"event: content_block_delta",
+		`data: {"type":"content_block_delta","index":5,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}`,
+		"",
+		"event: message_delta",
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":""},"usage":{"input_tokens":70,"cache_read_input_tokens":30,"output_tokens":9}}`,
+		"",
+	}, "\n") + "\n"
+
+	epStream := newMockEndpoint(&mockAnthropicClient{
+		streamFunc: func(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) *ssestream.Stream[anthropic.MessageStreamEventUnion] {
+			httpResp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(ssePayload)),
+			}
+			return ssestream.NewStream[anthropic.MessageStreamEventUnion](ssestream.NewDecoder(httpResp), nil)
+		},
+	})
+	respCh, errCh = epStream.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "claude-sonnet-5-5",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
+	})
+	var gotArgs string
+	var gotUsage *openai.Usage
+	for chunk := range respCh {
+		for _, ch := range chunk.Choices {
+			for _, tc := range ch.Delta.ToolCalls {
+				if tc.Function != nil {
+					gotArgs += tc.Function.Arguments
+				}
+			}
+		}
+		if chunk.Usage != nil {
+			gotUsage = chunk.Usage
+		}
+	}
+	assert.NoError(t, <-errCh)
+	assert.Equal(t, `{"a":1}`, gotArgs)
+	require.NotNil(t, gotUsage)
+	assert.Equal(t, int32(70), gotUsage.PromptTokens)
+	require.NotNil(t, gotUsage.PromptTokensDetails)
+	assert.Equal(t, int32(30), gotUsage.PromptTokensDetails.CachedTokens)
+
+	// Stream error propagation from ssestream
+	epStreamErr := newMockEndpoint(&mockAnthropicClient{
+		streamFunc: func(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) *ssestream.Stream[anthropic.MessageStreamEventUnion] {
+			return ssestream.NewStream[anthropic.MessageStreamEventUnion](nil, errors.New("upstream stream failure"))
+		},
+	})
+	respCh, errCh = epStreamErr.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "claude-sonnet-5-5",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
+	})
+	for range respCh {
+	}
+	require.ErrorContains(t, <-errCh, "upstream stream failure")
+}
+
+func TestClaudeHTTPTestWireRoundTrip(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/messages", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": "msg_wire_1",
+			"type": "message",
+			"role": "assistant",
+			"model": "claude-sonnet-5-5",
+			"stop_reason": "end_turn",
+			"content": [{"type": "text", "text": "hello over wire"}],
+			"usage": {"input_tokens": 11, "output_tokens": 4}
+		}`))
+	}))
+	defer srv.Close()
+
+	sdkClient := anthropic.NewClient(
+		option.WithAPIKey("test-key"),
+		option.WithBaseURL(srv.URL),
+		option.WithHTTPClient(srv.Client()),
+	)
+	ep := &Endpoint{client: &sdkClient.Messages}
+
+	resp, err := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "claude-sonnet-5-5",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("wire")}}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "hello over wire", *resp.Choices[0].Message.Content.String)
 }

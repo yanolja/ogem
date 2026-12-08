@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // chunkedReader yields fixed-size slices of its payload on every Read call so tests
@@ -322,5 +323,378 @@ func TestClient_HTTPStreamingAndHelpers(t *testing.T) {
 	}
 	if apiErr.StatusCode != http.StatusUnauthorized || apiErr.Code != "invalid_api_key" {
 		t.Fatalf("APIError = %+v, want status 401 code invalid_api_key", apiErr)
+	}
+}
+
+type failingStreamReader struct {
+	err error
+}
+
+func (f *failingStreamReader) Read(_ []byte) (int, error) { return 0, f.err }
+func (f *failingStreamReader) Close() error               { return nil }
+
+func TestNewClientValidationAndConfig(t *testing.T) {
+	if _, err := NewClient(Config{APIKey: "k"}); err == nil {
+		t.Fatal("expected error when BaseURL is missing")
+	}
+	if _, err := NewClient(Config{BaseURL: "http://localhost:8080"}); err == nil {
+		t.Fatal("expected error when APIKey is missing")
+	}
+
+	c, err := NewClient(Config{
+		BaseURL:   "http://localhost:8080///",
+		APIKey:    "sk-test",
+		TenantID:  "tenant-alpha",
+		Timeout:   5 * time.Second,
+		UserAgent: "custom-agent/2.0",
+		Debug:     true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.baseURL != "http://localhost:8080" {
+		t.Fatalf("baseURL = %q, want trimmed URL", c.baseURL)
+	}
+	if c.httpClient.Timeout != 5*time.Second {
+		t.Fatalf("timeout = %v, want 5s", c.httpClient.Timeout)
+	}
+	if c.userAgent != "custom-agent/2.0" {
+		t.Fatalf("userAgent = %q, want custom-agent/2.0", c.userAgent)
+	}
+
+	c.SetTenantID("tenant-beta")
+	if c.tenantID != "tenant-beta" {
+		t.Fatalf("tenantID = %q, want tenant-beta", c.tenantID)
+	}
+	c.SetDebug(false)
+	if c.debug {
+		t.Fatal("expected debug=false after SetDebug(false)")
+	}
+}
+
+func TestClient_AllEndpointsAndHeaders(t *testing.T) {
+	var seenHeaders http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
+			var req ChatCompletionRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+				ID:     "chatcmpl-1",
+				Object: "chat.completion",
+				Model:  req.Model,
+				Choices: []Choice{
+					{Index: 0, Message: NewAssistantMessage("hello back")},
+				},
+				Usage: Usage{PromptTokens: 12, CompletionTokens: 4, TotalTokens: 16},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/embeddings":
+			_ = json.NewEncoder(w).Encode(EmbeddingsResponse{
+				Object: "list",
+				Model:  ModelGeminiEmbedding2,
+				Data:   []Embedding{{Object: "embedding", Index: 0, Embedding: []float64{0.1, 0.2}}},
+				Usage:  Usage{PromptTokens: 5, TotalTokens: 5},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models/"+ModelClaudeSonnet55:
+			_ = json.NewEncoder(w).Encode(Model{
+				ID:      ModelClaudeSonnet55,
+				Object:  "model",
+				OwnedBy: "anthropic",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_ = json.NewEncoder(w).Encode(HealthResponse{
+				Status:  "healthy",
+				Version: "2.0.0",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/stats":
+			_ = json.NewEncoder(w).Encode(StatsResponse{
+				Requests: RequestStats{Total: 100, Successful: 99, Failed: 1, SuccessRate: 0.99},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/cache/stats":
+			_ = json.NewEncoder(w).Encode(CacheStatsResponse{
+				Hits: 42, Misses: 8, HitRate: 0.84,
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/tenants/"):
+			tenant := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/tenants/"), "/usage")
+			_ = json.NewEncoder(w).Encode(TenantUsageResponse{
+				TenantID:        tenant,
+				RequestsThisDay: 55,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{
+		BaseURL:   srv.URL,
+		APIKey:    "sk-frontier",
+		TenantID:  "acme-corp",
+		UserAgent: "ogem-test/1.0",
+		Debug:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// ChatCompletion with request builders
+	req := NewChatCompletionRequest(ModelClaudeSonnet55, []Message{
+		NewSystemMessage("be brief"),
+		NewUserMessage("hi"),
+		NewAssistantMessage("hello"),
+	}).
+		WithMaxTokens(128).
+		WithTemperature(0.3).
+		WithTopP(0.95).
+		WithStream(false).
+		WithUser("user-1").
+		WithTools([]Tool{{Type: "function", Function: Function{Name: "get_time"}}}).
+		WithResponseFormat(ResponseFormat{Type: ResponseFormatJSON})
+
+	chatResp, err := client.ChatCompletion(ctx, req)
+	if err != nil {
+		t.Fatalf("ChatCompletion failed: %v", err)
+	}
+	if chatResp.ID != "chatcmpl-1" || chatResp.Model != ModelClaudeSonnet55 {
+		t.Fatalf("unexpected chat response: %+v", chatResp)
+	}
+	if seenHeaders.Get("X-Tenant-ID") != "acme-corp" || seenHeaders.Get("User-Agent") != "ogem-test/1.0" || seenHeaders.Get("Content-Type") != "application/json" {
+		t.Fatalf("unexpected headers: %+v", seenHeaders)
+	}
+
+	// Embeddings
+	embResp, err := client.Embeddings(ctx, NewEmbeddingsRequest(ModelGeminiEmbedding2, "embed me"))
+	if err != nil || len(embResp.Data) != 1 {
+		t.Fatalf("Embeddings = (%+v, %v)", embResp, err)
+	}
+
+	// GetModel
+	model, err := client.GetModel(ctx, ModelClaudeSonnet55)
+	if err != nil || model.ID != ModelClaudeSonnet55 {
+		t.Fatalf("GetModel = (%+v, %v)", model, err)
+	}
+
+	// Health
+	health, err := client.Health(ctx)
+	if err != nil || health.Status != "healthy" {
+		t.Fatalf("Health = (%+v, %v)", health, err)
+	}
+
+	// Stats
+	stats, err := client.Stats(ctx)
+	if err != nil || stats.Requests.Total != 100 {
+		t.Fatalf("Stats = (%+v, %v)", stats, err)
+	}
+
+	// CacheStats
+	cacheStats, err := client.CacheStats(ctx)
+	if err != nil || cacheStats.Hits != 42 {
+		t.Fatalf("CacheStats = (%+v, %v)", cacheStats, err)
+	}
+
+	// TenantUsage with default tenantID from client
+	usage, err := client.TenantUsage(ctx, "")
+	if err != nil || usage.TenantID != "acme-corp" {
+		t.Fatalf("TenantUsage default = (%+v, %v)", usage, err)
+	}
+
+	// TenantUsage with explicit tenantID
+	usage2, err := client.TenantUsage(ctx, "explicit-tenant")
+	if err != nil || usage2.TenantID != "explicit-tenant" {
+		t.Fatalf("TenantUsage explicit = (%+v, %v)", usage2, err)
+	}
+
+	// TenantUsage without tenant ID configured fails cleanly
+	client.SetTenantID("")
+	if _, err := client.TenantUsage(ctx, ""); err == nil || !strings.Contains(err.Error(), "tenant ID is required") {
+		t.Fatalf("expected missing tenant ID error, got %v", err)
+	}
+
+	// makeRequest with nil response target succeeds without decoding
+	if err := client.makeRequest(ctx, http.MethodGet, "/health", nil, nil); err != nil {
+		t.Fatalf("makeRequest(nil response) failed: %v", err)
+	}
+}
+
+func TestClient_ErrorPathsAndAPIErrorFormatting(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/plain-error":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, "upstream crashed")
+		case "/empty-error":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/malformed-json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, "{not valid json")
+		case "/v1/chat/completions":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"type":    "rate_limit_error",
+					"message": "slow down",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, "boom")
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(Config{BaseURL: srv.URL, APIKey: "sk-test"})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	ctx := context.Background()
+
+	// Structured error without code
+	_, err = client.ChatCompletion(ctx, NewChatCompletionRequest(ModelGPT62Sol, []Message{NewUserMessage("hi")}))
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected *APIError, got %v", err)
+	}
+	if apiErr.Error() != "ogem API error (429): rate_limit_error - slow down" {
+		t.Fatalf("unexpected Error(): %q", apiErr.Error())
+	}
+
+	// Structured error with code formatting
+	withCode := &APIError{StatusCode: 401, Type: "auth_error", Code: "bad_key", Message: "denied"}
+	if withCode.Error() != "ogem API error (401): auth_error [bad_key] - denied" {
+		t.Fatalf("unexpected Error() with code: %q", withCode.Error())
+	}
+
+	// Plain-text HTTP error body
+	err = client.makeRequest(ctx, http.MethodGet, "/plain-error", nil, nil)
+	if !errors.As(err, &apiErr) || apiErr.Message != "upstream crashed" || apiErr.Type != "api_error" {
+		t.Fatalf("plain-text error = %v", err)
+	}
+
+	// Empty HTTP error body falls back to http.StatusText
+	err = client.makeRequest(ctx, http.MethodGet, "/empty-error", nil, nil)
+	if !errors.As(err, &apiErr) || apiErr.Message != http.StatusText(http.StatusServiceUnavailable) {
+		t.Fatalf("empty error = %v", err)
+	}
+
+	// Malformed JSON on 200 response
+	var out HealthResponse
+	if err := client.makeRequest(ctx, http.MethodGet, "/malformed-json", nil, &out); err == nil {
+		t.Fatal("expected JSON decode error")
+	}
+
+	// handleHTTPError when response body read fails
+	badResp := &http.Response{
+		StatusCode: http.StatusBadRequest,
+		Body:       &failingStreamReader{err: errors.New("read failed")},
+	}
+	if err := client.handleHTTPError(badResp); err == nil || !strings.Contains(err.Error(), "failed to read error response") {
+		t.Fatalf("expected read error, got %v", err)
+	}
+
+	// Streaming non-200 error path
+	if _, err := client.ChatCompletionStream(ctx, NewChatCompletionRequest(ModelGPT62Sol, []Message{NewUserMessage("hi")})); !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 APIError from ChatCompletionStream, got %v", err)
+	}
+
+	// Streaming marshal error (unmarshalable content)
+	badReq := NewChatCompletionRequest(ModelGPT62Sol, []Message{{Role: RoleUser, Content: make(chan int)}})
+	if _, err := client.ChatCompletionStream(ctx, badReq); err == nil {
+		t.Fatal("expected marshal error in ChatCompletionStream")
+	}
+	if _, err := client.ChatCompletion(ctx, badReq); err == nil {
+		t.Fatal("expected marshal error in ChatCompletion")
+	}
+
+	// Invalid HTTP method error in createRequest
+	if _, err := client.createRequest(ctx, "BAD\nMETHOD", "/health", nil); err == nil {
+		t.Fatal("expected createRequest error on invalid method")
+	}
+
+	// Endpoint error propagation across every helper method
+	if _, err := client.CreateResponse(ctx, ResponsesRequest{Model: ModelGPT62Sol, Input: "x"}); err == nil {
+		t.Fatal("expected CreateResponse error")
+	}
+	if _, err := client.Rerank(ctx, RerankRequest{Model: ModelRerankV4Pro, Query: "q", Documents: []string{"d"}}); err == nil {
+		t.Fatal("expected Rerank error")
+	}
+	if _, err := client.CountTokens(ctx, TokenCountRequest{Model: ModelGemini38Flash, Input: "x"}); err == nil {
+		t.Fatal("expected CountTokens error")
+	}
+	if _, err := client.Embeddings(ctx, NewEmbeddingsRequest(ModelGeminiEmbedding2, "x")); err == nil {
+		t.Fatal("expected Embeddings error")
+	}
+	if _, err := client.GetModel(ctx, "missing"); err == nil {
+		t.Fatal("expected GetModel error")
+	}
+	if _, err := client.Health(ctx); err == nil {
+		t.Fatal("expected Health error")
+	}
+	if _, err := client.Stats(ctx); err == nil {
+		t.Fatal("expected Stats error")
+	}
+	if _, err := client.CacheStats(ctx); err == nil {
+		t.Fatal("expected CacheStats error")
+	}
+	if _, err := client.TenantUsage(ctx, "t1"); err == nil {
+		t.Fatal("expected TenantUsage error")
+	}
+
+	// Network failure path (closed server)
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	offlineClient, err := NewClient(Config{BaseURL: closedURL, APIKey: "sk-test", Timeout: time.Second})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	if _, err := offlineClient.Health(ctx); err == nil {
+		t.Fatal("expected network error on closed server")
+	}
+	if _, err := offlineClient.ChatCompletionStream(ctx, NewChatCompletionRequest(ModelGPT62Sol, []Message{NewUserMessage("hi")})); err == nil {
+		t.Fatal("expected network error on streaming to closed server")
+	}
+}
+
+func TestChatCompletionStream_EdgeCases(t *testing.T) {
+	// Lazy scanner initialization + empty data line + malformed JSON + clean EOF without [DONE]
+	payload := "data:\n\ndata: {invalid-json}\n\n" + buildSSEChunk("ok-1", ModelClaudeHaiku55, "hello")
+	s := &ChatCompletionStream{
+		reader: io.NopCloser(strings.NewReader(payload)),
+	}
+
+	chunk, err := s.Recv()
+	if err != nil || chunk.ID != "ok-1" {
+		t.Fatalf("Recv = (%+v, %v), want ok-1", chunk, err)
+	}
+
+	if _, err := s.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF at end of stream without [DONE], got %v", err)
+	}
+
+	// Closing stream twice is idempotent; Recv after Close returns error
+	if err := s.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+	if _, err := s.Recv(); err == nil || !strings.Contains(err.Error(), "stream is closed") {
+		t.Fatalf("expected closed stream error, got %v", err)
+	}
+
+	// Scanner read error propagation
+	errStream := newChatCompletionStream(&failingStreamReader{err: errors.New("connection reset")})
+	defer func() { _ = errStream.Close() }()
+	if _, err := errStream.Recv(); err == nil || !strings.Contains(err.Error(), "connection reset") {
+		t.Fatalf("expected scanner error, got %v", err)
 	}
 }
