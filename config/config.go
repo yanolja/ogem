@@ -177,6 +177,8 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	return &config, nil
 }
 
+const maxRemoteConfigBytes = 10 << 20 // 10 MiB
+
 func fetchRemoteConfig(url string, token string) ([]byte, error) {
 	client := &http.Client{
 		Timeout: 10 * time.Second,
@@ -201,5 +203,17 @@ func fetchRemoteConfig(url string, token string) ([]byte, error) {
 		return nil, fmt.Errorf("failed to fetch config: HTTP %d", resp.StatusCode)
 	}
 
-	return io.ReadAll(resp.Body)
+	if resp.ContentLength > maxRemoteConfigBytes {
+		return nil, fmt.Errorf("remote config response exceeds maximum allowed size of %d bytes (content-length: %d)", maxRemoteConfigBytes, resp.ContentLength)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteConfigBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxRemoteConfigBytes {
+		return nil, fmt.Errorf("remote config response exceeds maximum allowed size of %d bytes", maxRemoteConfigBytes)
+	}
+
+	return data, nil
 }

@@ -2,6 +2,7 @@ package cache
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -9,62 +10,78 @@ import (
 
 	"github.com/gorilla/mux"
 	"go.uber.org/zap"
+
+	"github.com/yanolja/ogem/auth"
 )
+
+const maxCacheAPIBodyBytes = 1 << 20 // 1 MiB
 
 // CacheAPI provides REST API endpoints for cache management
 type CacheAPI struct {
 	cacheManager *CacheManager
+	guard        auth.Guard
 	logger       *zap.SugaredLogger
 }
 
-// NewCacheAPI creates a new cache API instance
-func NewCacheAPI(cacheManager *CacheManager, logger *zap.SugaredLogger) *CacheAPI {
+// NewCacheAPI creates a new cache API instance protected by guard.
+// A nil guard fails closed (denying all requests with 403 Forbidden).
+func NewCacheAPI(cacheManager *CacheManager, guard auth.Guard, logger *zap.SugaredLogger) *CacheAPI {
+	if guard == nil {
+		guard = auth.DenyAllGuard()
+	}
 	return &CacheAPI{
 		cacheManager: cacheManager,
+		guard:        guard,
 		logger:       logger,
 	}
 }
 
-// RegisterRoutes registers all cache API routes
+// RegisterRoutes registers all cache API routes guarded by api.guard.
 func (api *CacheAPI) RegisterRoutes(router *mux.Router) {
 	// Cache statistics and monitoring
-	router.HandleFunc("/cache/stats", api.GetCacheStats).Methods("GET")
-	router.HandleFunc("/cache/stats/tenant/{tenant_id}", api.GetTenantCacheStats).Methods("GET")
-	
+	router.HandleFunc("/cache/stats", auth.Protect(api.guard, api.GetCacheStats)).Methods("GET")
+	router.HandleFunc("/cache/stats/tenant/{tenant_id}", auth.Protect(api.guard, api.GetTenantCacheStats)).Methods("GET")
+
 	// Cache management
-	router.HandleFunc("/cache/clear", api.ClearCache).Methods("POST")
-	router.HandleFunc("/cache/clear/tenant/{tenant_id}", api.ClearTenantCache).Methods("POST")
-	
+	router.HandleFunc("/cache/clear", auth.Protect(api.guard, api.ClearCache)).Methods("POST")
+	router.HandleFunc("/cache/clear/tenant/{tenant_id}", auth.Protect(api.guard, api.ClearTenantCache)).Methods("POST")
+
 	// Cache configuration
-	router.HandleFunc("/cache/config", api.GetCacheConfig).Methods("GET")
-	router.HandleFunc("/cache/config", api.UpdateCacheConfig).Methods("PUT")
-	
+	router.HandleFunc("/cache/config", auth.Protect(api.guard, api.GetCacheConfig)).Methods("GET")
+	router.HandleFunc("/cache/config", auth.Protect(api.guard, api.UpdateCacheConfig)).Methods("PUT")
+
 	// Cache entries management
-	router.HandleFunc("/cache/entries", api.ListCacheEntries).Methods("GET")
-	router.HandleFunc("/cache/entries/{key}", api.GetCacheEntry).Methods("GET")
-	router.HandleFunc("/cache/entries/{key}", api.DeleteCacheEntry).Methods("DELETE")
-	
+	router.HandleFunc("/cache/entries", auth.Protect(api.guard, api.ListCacheEntries)).Methods("GET")
+	router.HandleFunc("/cache/entries/{key}", auth.Protect(api.guard, api.GetCacheEntry)).Methods("GET")
+	router.HandleFunc("/cache/entries/{key}", auth.Protect(api.guard, api.DeleteCacheEntry)).Methods("DELETE")
+
 	// Adaptive caching
-	router.HandleFunc("/cache/adaptive/state", api.GetAdaptiveState).Methods("GET")
-	router.HandleFunc("/cache/adaptive/strategy", api.SetAdaptiveStrategy).Methods("POST")
-	
+	router.HandleFunc("/cache/adaptive/state", auth.Protect(api.guard, api.GetAdaptiveState)).Methods("GET")
+	router.HandleFunc("/cache/adaptive/strategy", auth.Protect(api.guard, api.SetAdaptiveStrategy)).Methods("POST")
+
 	// Cache warming and preloading
-	router.HandleFunc("/cache/warm", api.WarmCache).Methods("POST")
-	router.HandleFunc("/cache/preload", api.PreloadCache).Methods("POST")
-	
+	router.HandleFunc("/cache/warm", auth.Protect(api.guard, api.WarmCache)).Methods("POST")
+	router.HandleFunc("/cache/preload", auth.Protect(api.guard, api.PreloadCache)).Methods("POST")
+
 	// Cache analysis and insights
-	router.HandleFunc("/cache/analysis", api.GetCacheAnalysis).Methods("GET")
-	router.HandleFunc("/cache/insights", api.GetCacheInsights).Methods("GET")
+	router.HandleFunc("/cache/analysis", auth.Protect(api.guard, api.GetCacheAnalysis)).Methods("GET")
+	router.HandleFunc("/cache/insights", auth.Protect(api.guard, api.GetCacheInsights)).Methods("GET")
 }
 
 // GetCacheStats handles GET /cache/stats
 func (api *CacheAPI) GetCacheStats(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	stats := api.cacheManager.GetStats()
 	api.writeJSON(w, http.StatusOK, stats)
 }
 
 // GetTenantCacheStats handles GET /cache/stats/tenant/{tenant_id}
 func (api *CacheAPI) GetTenantCacheStats(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	stats := api.cacheManager.GetStats()
@@ -84,6 +101,9 @@ func (api *CacheAPI) GetTenantCacheStats(w http.ResponseWriter, r *http.Request)
 
 // ClearCache handles POST /cache/clear
 func (api *CacheAPI) ClearCache(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	if err := api.cacheManager.Clear(); err != nil {
 		api.logger.Errorw("Failed to clear cache", "error", err)
 		api.writeError(w, http.StatusInternalServerError, "clear_failed", "Failed to clear cache")
@@ -100,6 +120,9 @@ func (api *CacheAPI) ClearCache(w http.ResponseWriter, r *http.Request) {
 
 // ClearTenantCache handles POST /cache/clear/tenant/{tenant_id}
 func (api *CacheAPI) ClearTenantCache(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	tenantID := mux.Vars(r)["tenant_id"]
 	
 	if err := api.cacheManager.ClearTenant(tenantID); err != nil {
@@ -119,15 +142,20 @@ func (api *CacheAPI) ClearTenantCache(w http.ResponseWriter, r *http.Request) {
 
 // GetCacheConfig handles GET /cache/config
 func (api *CacheAPI) GetCacheConfig(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	config := api.cacheManager.config
 	api.writeJSON(w, http.StatusOK, config)
 }
 
 // UpdateCacheConfig handles PUT /cache/config
 func (api *CacheAPI) UpdateCacheConfig(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	var config CacheConfig
-	if err := json.NewDecoder(r.Body).Decode(&config); err != nil {
-		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+	if !api.decodeJSONBody(w, r, &config) {
 		return
 	}
 	
@@ -147,6 +175,9 @@ func (api *CacheAPI) UpdateCacheConfig(w http.ResponseWriter, r *http.Request) {
 
 // ListCacheEntries handles GET /cache/entries
 func (api *CacheAPI) ListCacheEntries(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	// Parse query parameters
 	tenantID := r.URL.Query().Get("tenant_id")
 	model := r.URL.Query().Get("model")
@@ -183,6 +214,9 @@ func (api *CacheAPI) ListCacheEntries(w http.ResponseWriter, r *http.Request) {
 
 // GetCacheEntry handles GET /cache/entries/{key}
 func (api *CacheAPI) GetCacheEntry(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	key := mux.Vars(r)["key"]
 	
 	api.cacheManager.mutex.RLock()
@@ -199,6 +233,9 @@ func (api *CacheAPI) GetCacheEntry(w http.ResponseWriter, r *http.Request) {
 
 // DeleteCacheEntry handles DELETE /cache/entries/{key}
 func (api *CacheAPI) DeleteCacheEntry(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	key := mux.Vars(r)["key"]
 	
 	api.cacheManager.mutex.Lock()
@@ -225,6 +262,9 @@ func (api *CacheAPI) DeleteCacheEntry(w http.ResponseWriter, r *http.Request) {
 
 // GetAdaptiveState handles GET /cache/adaptive/state
 func (api *CacheAPI) GetAdaptiveState(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	if api.cacheManager.adaptiveState == nil {
 		api.writeError(w, http.StatusNotFound, "adaptive_disabled", "Adaptive caching is not enabled")
 		return
@@ -247,14 +287,16 @@ func (api *CacheAPI) GetAdaptiveState(w http.ResponseWriter, r *http.Request) {
 
 // SetAdaptiveStrategy handles POST /cache/adaptive/strategy
 func (api *CacheAPI) SetAdaptiveStrategy(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	if api.cacheManager.adaptiveState == nil {
 		api.writeError(w, http.StatusBadRequest, "adaptive_disabled", "Adaptive caching is not enabled")
 		return
 	}
 	
 	var req SetStrategyRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+	if !api.decodeJSONBody(w, r, &req) {
 		return
 	}
 	
@@ -297,9 +339,11 @@ func (api *CacheAPI) SetAdaptiveStrategy(w http.ResponseWriter, r *http.Request)
 
 // WarmCache handles POST /cache/warm
 func (api *CacheAPI) WarmCache(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	var req WarmCacheRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+	if !api.decodeJSONBody(w, r, &req) {
 		return
 	}
 	
@@ -318,9 +362,11 @@ func (api *CacheAPI) WarmCache(w http.ResponseWriter, r *http.Request) {
 
 // PreloadCache handles POST /cache/preload
 func (api *CacheAPI) PreloadCache(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	var req PreloadCacheRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+	if !api.decodeJSONBody(w, r, &req) {
 		return
 	}
 	
@@ -338,12 +384,18 @@ func (api *CacheAPI) PreloadCache(w http.ResponseWriter, r *http.Request) {
 
 // GetCacheAnalysis handles GET /cache/analysis
 func (api *CacheAPI) GetCacheAnalysis(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	analysis := api.generateCacheAnalysis()
 	api.writeJSON(w, http.StatusOK, analysis)
 }
 
 // GetCacheInsights handles GET /cache/insights
 func (api *CacheAPI) GetCacheInsights(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(api.guard, w, r) {
+		return
+	}
 	insights := api.generateCacheInsights()
 	api.writeJSON(w, http.StatusOK, insights)
 }
@@ -717,6 +769,24 @@ func (api *CacheAPI) generateCacheInsights() *CacheInsights {
 		},
 		GeneratedAt: time.Now(),
 	}
+}
+
+func (api *CacheAPI) decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) bool {
+	if r.Body == nil {
+		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxCacheAPIBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			api.writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body exceeds maximum allowed size")
+			return false
+		}
+		api.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+		return false
+	}
+	return true
 }
 
 func (api *CacheAPI) writeJSON(w http.ResponseWriter, status int, data interface{}) {

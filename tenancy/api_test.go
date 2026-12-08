@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,17 +14,33 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
+
+	"github.com/yanolja/ogem/auth"
 )
+
+func allowTenantGuard() auth.Guard {
+	return auth.GuardFunc(func(*http.Request) auth.Decision {
+		return auth.DecisionAllow
+	})
+}
+
+func masterTenantGuard(secret string) auth.Guard {
+	return auth.NewGate(auth.GateConfig{MasterKey: auth.NewSecret(secret)}).MasterGuard()
+}
 
 func TestNewTenantAPI(t *testing.T) {
 	logger := zaptest.NewLogger(t).Sugar()
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	assert.NotNil(t, api)
 	assert.Equal(t, manager, api.tenantManager)
 	assert.Equal(t, logger, api.logger)
+
+	nilGuardAPI := NewTenantAPI(manager, nil, logger)
+	assert.NotNil(t, nilGuardAPI)
+	assert.NotNil(t, nilGuardAPI.guard)
 }
 
 func TestTenantAPI_CreateTenant(t *testing.T) {
@@ -31,7 +48,7 @@ func TestTenantAPI_CreateTenant(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -146,7 +163,7 @@ func TestTenantAPI_CreateTenant_InvalidJSON(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -182,7 +199,7 @@ func TestTenantAPI_GetTenant(t *testing.T) {
 	err := manager.CreateTenant(context.Background(), tenant)
 	require.NoError(t, err)
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -240,7 +257,7 @@ func TestTenantAPI_UpdateTenant(t *testing.T) {
 	err := manager.CreateTenant(context.Background(), tenant)
 	require.NoError(t, err)
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -342,7 +359,7 @@ func TestTenantAPI_DeleteTenant(t *testing.T) {
 	err := manager.CreateTenant(context.Background(), tenant)
 	require.NoError(t, err)
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -416,7 +433,7 @@ func TestTenantAPI_ListTenants(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -533,7 +550,7 @@ func TestTenantAPI_ActivateAndSuspendTenant(t *testing.T) {
 	err := manager.CreateTenant(context.Background(), tenant)
 	require.NoError(t, err)
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -602,7 +619,7 @@ func TestTenantAPI_GetTenantUsage(t *testing.T) {
 	err = manager.RecordUsage(context.Background(), "usage-tenant-test", usageRecord)
 	require.NoError(t, err)
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -634,7 +651,7 @@ func TestTenantAPI_GetAndUpdateTenantLimits(t *testing.T) {
 	err := manager.CreateTenant(context.Background(), tenant)
 	require.NoError(t, err)
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -696,7 +713,7 @@ func TestTenantAPI_GetAndUpdateTenantSettings(t *testing.T) {
 	err := manager.CreateTenant(context.Background(), tenant)
 	require.NoError(t, err)
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -765,7 +782,7 @@ func TestTenantAPI_GetAndUpdateTenantSecurity(t *testing.T) {
 	err := manager.CreateTenant(context.Background(), tenant)
 	require.NoError(t, err)
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -849,7 +866,7 @@ func TestTenantAPI_GetAndUpdateTenantSubscription(t *testing.T) {
 	err := manager.CreateTenant(context.Background(), tenant)
 	require.NoError(t, err)
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -918,7 +935,7 @@ func TestTenantAPI_CheckTenantAccess(t *testing.T) {
 	err := manager.CreateTenant(context.Background(), tenant)
 	require.NoError(t, err)
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -981,7 +998,7 @@ func TestTenantAPI_GetTenantStats(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -1023,7 +1040,7 @@ func TestTenantAPI_GetTenantAnalytics(t *testing.T) {
 	err = manager.RecordUsage(context.Background(), "analytics-tenant-test", usageRecord)
 	require.NoError(t, err)
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 	router := mux.NewRouter()
 	api.RegisterRoutes(router)
 
@@ -1052,7 +1069,7 @@ func TestTenantAPI_CalculateUtilization(t *testing.T) {
 	manager := createTestTenantManager(t)
 	defer manager.Stop()
 
-	api := NewTenantAPI(manager, logger)
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
 
 	usage := &UsageMetrics{
 		RequestsThisHour:  50,
@@ -1171,6 +1188,220 @@ func TestTenantAPI_RequestResponseTypes(t *testing.T) {
 	assert.Equal(t, "tenant123", analytics.TenantID)
 	assert.Equal(t, "Test Tenant", analytics.TenantName)
 	assert.Equal(t, 75.5, analytics.Utilization["requests"])
+}
+
+func TestTenantAPI_FailClosedAuthorization(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	manager := createTestTenantManager(t)
+	defer manager.Stop()
+
+	require.NoError(t, manager.CreateTenant(context.Background(), &Tenant{
+		ID:     "auth-tenant",
+		Name:   "Auth Tenant",
+		Type:   TenantTypeTeam,
+		Status: TenantStatusActive,
+	}))
+
+	routes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/tenants/stats", ""},
+		{http.MethodPost, "/tenants", `{"id":"new-t","name":"New"}`},
+		{http.MethodGet, "/tenants", ""},
+		{http.MethodGet, "/tenants/auth-tenant", ""},
+		{http.MethodPut, "/tenants/auth-tenant", `{"name":"Updated"}`},
+		{http.MethodDelete, "/tenants/auth-tenant", ""},
+		{http.MethodPost, "/tenants/auth-tenant/activate", ""},
+		{http.MethodPost, "/tenants/auth-tenant/suspend", ""},
+		{http.MethodGet, "/tenants/auth-tenant/usage", ""},
+		{http.MethodGet, "/tenants/auth-tenant/limits", ""},
+		{http.MethodPut, "/tenants/auth-tenant/limits", `{"requests_per_hour":100}`},
+		{http.MethodGet, "/tenants/auth-tenant/settings", ""},
+		{http.MethodPut, "/tenants/auth-tenant/settings", `{"default_model":"gpt-4o"}`},
+		{http.MethodGet, "/tenants/auth-tenant/security", ""},
+		{http.MethodPut, "/tenants/auth-tenant/security", `{"require_sso":true}`},
+		{http.MethodGet, "/tenants/auth-tenant/subscription", ""},
+		{http.MethodPut, "/tenants/auth-tenant/subscription", `{"plan_id":"pro"}`},
+		{http.MethodPost, "/tenants/auth-tenant/access-check", `{"user_id":"u1","resource":"models","action":"list"}`},
+		{http.MethodGet, "/tenants/auth-tenant/analytics", ""},
+	}
+
+	t.Run("nil guard fails closed across all registered routes", func(t *testing.T) {
+		api := NewTenantAPI(manager, nil, logger)
+		router := mux.NewRouter()
+		api.RegisterRoutes(router)
+
+		for _, tc := range routes {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusForbidden, rec.Code, "%s %s must fail closed with 403", tc.method, tc.path)
+		}
+	})
+
+	t.Run("nil guard fails closed on direct handler invocations", func(t *testing.T) {
+		api := &TenantAPI{tenantManager: manager, logger: logger}
+
+		directCalls := []struct {
+			name    string
+			handler http.HandlerFunc
+			method  string
+			path    string
+		}{
+			{"CreateTenant", api.CreateTenant, http.MethodPost, "/tenants"},
+			{"GetTenant", api.GetTenant, http.MethodGet, "/tenants/auth-tenant"},
+			{"UpdateTenant", api.UpdateTenant, http.MethodPut, "/tenants/auth-tenant"},
+			{"DeleteTenant", api.DeleteTenant, http.MethodDelete, "/tenants/auth-tenant"},
+			{"ListTenants", api.ListTenants, http.MethodGet, "/tenants"},
+			{"ActivateTenant", api.ActivateTenant, http.MethodPost, "/tenants/auth-tenant/activate"},
+			{"SuspendTenant", api.SuspendTenant, http.MethodPost, "/tenants/auth-tenant/suspend"},
+			{"GetTenantUsage", api.GetTenantUsage, http.MethodGet, "/tenants/auth-tenant/usage"},
+			{"GetTenantLimits", api.GetTenantLimits, http.MethodGet, "/tenants/auth-tenant/limits"},
+			{"UpdateTenantLimits", api.UpdateTenantLimits, http.MethodPut, "/tenants/auth-tenant/limits"},
+			{"GetTenantSettings", api.GetTenantSettings, http.MethodGet, "/tenants/auth-tenant/settings"},
+			{"UpdateTenantSettings", api.UpdateTenantSettings, http.MethodPut, "/tenants/auth-tenant/settings"},
+			{"GetTenantSecurity", api.GetTenantSecurity, http.MethodGet, "/tenants/auth-tenant/security"},
+			{"UpdateTenantSecurity", api.UpdateTenantSecurity, http.MethodPut, "/tenants/auth-tenant/security"},
+			{"GetTenantSubscription", api.GetTenantSubscription, http.MethodGet, "/tenants/auth-tenant/subscription"},
+			{"UpdateTenantSubscription", api.UpdateTenantSubscription, http.MethodPut, "/tenants/auth-tenant/subscription"},
+			{"CheckTenantAccess", api.CheckTenantAccess, http.MethodPost, "/tenants/auth-tenant/access-check"},
+			{"GetTenantStats", api.GetTenantStats, http.MethodGet, "/tenants/stats"},
+			{"GetTenantAnalytics", api.GetTenantAnalytics, http.MethodGet, "/tenants/auth-tenant/analytics"},
+		}
+
+		for _, tc := range directCalls {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			tc.handler(rec, req)
+			assert.Equal(t, http.StatusForbidden, rec.Code, "direct call %s must fail closed with 403", tc.name)
+		}
+	})
+
+	t.Run("master key guard enforces 401 missing auth, 403 wrong key, 200 valid master key", func(t *testing.T) {
+		const masterSecret = "tenant-master-secret"
+		api := NewTenantAPI(manager, masterTenantGuard(masterSecret), logger)
+		router := mux.NewRouter()
+		api.RegisterRoutes(router)
+
+		// Missing Authorization -> 401
+		reqNoAuth := httptest.NewRequest(http.MethodGet, "/tenants/stats", nil)
+		recNoAuth := httptest.NewRecorder()
+		router.ServeHTTP(recNoAuth, reqNoAuth)
+		assert.Equal(t, http.StatusUnauthorized, recNoAuth.Code)
+
+		// Wrong key -> 403
+		reqWrong := httptest.NewRequest(http.MethodGet, "/tenants/stats", nil)
+		reqWrong.Header.Set("Authorization", "Bearer wrong-key")
+		recWrong := httptest.NewRecorder()
+		router.ServeHTTP(recWrong, reqWrong)
+		assert.Equal(t, http.StatusForbidden, recWrong.Code)
+
+		// Valid master key -> 200
+		reqOK := httptest.NewRequest(http.MethodGet, "/tenants/stats", nil)
+		reqOK.Header.Set("Authorization", "Bearer "+masterSecret)
+		recOK := httptest.NewRecorder()
+		router.ServeHTTP(recOK, reqOK)
+		assert.Equal(t, http.StatusOK, recOK.Code)
+
+		reqGet := httptest.NewRequest(http.MethodGet, "/tenants/auth-tenant", nil)
+		reqGet.Header.Set("Authorization", "Bearer "+masterSecret)
+		recGet := httptest.NewRecorder()
+		router.ServeHTTP(recGet, reqGet)
+		assert.Equal(t, http.StatusOK, recGet.Code)
+	})
+}
+
+func TestTenantAPI_OversizedBodyRejected(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	manager := createTestTenantManager(t)
+	defer manager.Stop()
+
+	require.NoError(t, manager.CreateTenant(context.Background(), &Tenant{
+		ID:     "size-tenant",
+		Name:   "Size Tenant",
+		Type:   TenantTypeTeam,
+		Status: TenantStatusActive,
+	}))
+
+	api := NewTenantAPI(manager, allowTenantGuard(), logger)
+	router := mux.NewRouter()
+	api.RegisterRoutes(router)
+
+	largeValue := strings.Repeat("x", maxTenantAPIBodyBytes+1024)
+
+	mustMarshal := func(v interface{}) []byte {
+		b, err := json.Marshal(v)
+		require.NoError(t, err)
+		return b
+	}
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		body   []byte
+	}{
+		{
+			name:   "POST /tenants",
+			method: http.MethodPost,
+			path:   "/tenants",
+			body:   mustMarshal(CreateTenantRequest{ID: "big-tenant", Name: "Big", Description: largeValue}),
+		},
+		{
+			name:   "PUT /tenants/{tenant_id}",
+			method: http.MethodPut,
+			path:   "/tenants/size-tenant",
+			body:   mustMarshal(UpdateTenantRequest{Description: stringPtr(largeValue)}),
+		},
+		{
+			name:   "PUT /tenants/{tenant_id}/limits",
+			method: http.MethodPut,
+			path:   "/tenants/size-tenant/limits",
+			body:   mustMarshal(map[string]interface{}{"requests_per_hour": 100, "padding": largeValue}),
+		},
+		{
+			name:   "PUT /tenants/{tenant_id}/settings",
+			method: http.MethodPut,
+			path:   "/tenants/size-tenant/settings",
+			body:   mustMarshal(TenantSettings{DefaultModel: largeValue}),
+		},
+		{
+			name:   "PUT /tenants/{tenant_id}/security",
+			method: http.MethodPut,
+			path:   "/tenants/size-tenant/security",
+			body:   mustMarshal(TenantSecurity{AllowedAuthMethods: []string{largeValue}}),
+		},
+		{
+			name:   "PUT /tenants/{tenant_id}/subscription",
+			method: http.MethodPut,
+			path:   "/tenants/size-tenant/subscription",
+			body:   mustMarshal(Subscription{PlanName: largeValue}),
+		},
+		{
+			name:   "POST /tenants/{tenant_id}/access-check",
+			method: http.MethodPost,
+			path:   "/tenants/size-tenant/access-check",
+			body:   mustMarshal(AccessCheckRequest{UserID: largeValue, Resource: "models", Action: "list"}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, bytes.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+
+			router.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+
+			var errResp map[string]map[string]interface{}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &errResp))
+			assert.Equal(t, "request_too_large", errResp["error"]["type"])
+		})
+	}
 }
 
 // Helper functions
