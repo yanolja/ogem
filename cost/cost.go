@@ -898,8 +898,10 @@ func CalculateCost(model string, inputTokens, outputTokens int) float64 {
 func CalculateChatCostForProvider(provider, model string, usage openai.Usage) float64 {
 	promptTokens := int(usage.PromptTokens)
 	cachedTokens := 0
+	cacheCreationTokens := 0
 	if usage.PromptTokensDetails != nil {
 		cachedTokens = int(usage.PromptTokensDetails.CachedTokens)
+		cacheCreationTokens = int(usage.PromptTokensDetails.CacheCreationTokens)
 	}
 	completionTokens := int(usage.CompletionTokens)
 	reasoningTokens := 0
@@ -920,7 +922,7 @@ func CalculateChatCostForProvider(provider, model string, usage openai.Usage) fl
 		outputTokens = completionTokens - reasoningTokens
 	}
 
-	return CalculateDetailedCost(provider, model, promptTokens, cachedTokens, outputTokens, reasoningTokens)
+	return CalculateDetailedCostWithCache(provider, model, promptTokens, cachedTokens, cacheCreationTokens, outputTokens, reasoningTokens)
 }
 
 // CalculateChatCost calculates the USD cost for a chat completion request.

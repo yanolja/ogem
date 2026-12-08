@@ -1379,3 +1379,346 @@ func TestVertexResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 	_, err = epMMNil.GenerateImage(ctx, &openai.ImageGenerationRequest{Model: &mmModel, Prompt: "nil"})
 	require.ErrorContains(t, err, "empty image generation response")
 }
+
+func TestVertexSchemaCycleDepthAndNodeBounds(t *testing.T) {
+	t.Run("self-referential cyclic $defs returns clean validation error", func(t *testing.T) {
+		var m orderedmap.Map
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"type": "object",
+			"properties": {
+				"root": {"$ref": "#/$defs/Node"}
+			},
+			"$defs": {
+				"Node": {
+					"type": "object",
+					"properties": {
+						"value": {"type": "string"},
+						"children": {
+							"type": "array",
+							"items": {"$ref": "#/$defs/Node"}
+						}
+					}
+				}
+			}
+		}`), &m))
+
+		_, err := toGeminiSchema(&m)
+		require.ErrorContains(t, err, "cyclic $ref")
+	})
+
+	t.Run("valid shared DAG $defs succeeds", func(t *testing.T) {
+		var m orderedmap.Map
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"type": "object",
+			"properties": {
+				"billing": {"$ref": "#/$defs/Address"},
+				"shipping": {"$ref": "#/$defs/Address"}
+			},
+			"$defs": {
+				"Address": {
+					"type": "object",
+					"properties": {
+						"city": {"type": "string"}
+					}
+				}
+			}
+		}`), &m))
+
+		got, err := toGeminiSchema(&m)
+		require.NoError(t, err)
+		require.NotNil(t, got.Properties["billing"])
+		require.NotNil(t, got.Properties["shipping"])
+		assert.Equal(t, genai.TypeString, got.Properties["billing"].Properties["city"].Type)
+		assert.Equal(t, genai.TypeString, got.Properties["shipping"].Properties["city"].Type)
+	})
+
+	t.Run("exponential non-cyclic DAG triggers max node cap", func(t *testing.T) {
+		defs := orderedmap.New()
+		for i := 0; i < 12; i++ {
+			node := orderedmap.New()
+			node.Set("type", "object")
+			props := orderedmap.New()
+			left := orderedmap.New()
+			left.Set("$ref", "#/$defs/L"+string(rune('a'+i+1)))
+			right := orderedmap.New()
+			right.Set("$ref", "#/$defs/L"+string(rune('a'+i+1)))
+			props.Set("left", left)
+			props.Set("right", right)
+			node.Set("properties", props)
+			defs.Set("L"+string(rune('a'+i)), node)
+		}
+		leaf := orderedmap.New()
+		leaf.Set("type", "string")
+		defs.Set("L"+string(rune('a'+12)), leaf)
+
+		root := orderedmap.New()
+		root.Set("type", "object")
+		rootProps := orderedmap.New()
+		ref0 := orderedmap.New()
+		ref0.Set("$ref", "#/$defs/La")
+		rootProps.Set("root", ref0)
+		root.Set("properties", rootProps)
+		root.Set("$defs", defs)
+
+		_, err := toGeminiSchema(root)
+		require.ErrorContains(t, err, "node count exceeds maximum")
+	})
+
+	t.Run("excessive inline nesting depth triggers max depth cap", func(t *testing.T) {
+		cur := orderedmap.New()
+		cur.Set("type", "string")
+		for i := 0; i <= maxSchemaDepth; i++ {
+			arr := orderedmap.New()
+			arr.Set("type", "array")
+			arr.Set("items", cur)
+			cur = arr
+		}
+		_, err := toGeminiSchema(cur)
+		require.ErrorContains(t, err, "nesting depth exceeds maximum")
+	})
+}
+
+func TestVertexSafetySettingsForwarding(t *testing.T) {
+	t.Run("defaults applied only when caller omits safety_settings", func(t *testing.T) {
+		cfg, err := toGeminiConfig(&openai.ChatCompletionRequest{Model: "gemini-4-carbon"})
+		require.NoError(t, err)
+		require.Len(t, cfg.SafetySettings, 4)
+		for _, s := range cfg.SafetySettings {
+			assert.Equal(t, genai.HarmBlockThresholdBlockNone, s.Threshold)
+		}
+	})
+
+	t.Run("custom safety_settings forwarded verbatim without BLOCK_NONE override", func(t *testing.T) {
+		cfg, err := toGeminiConfig(&openai.ChatCompletionRequest{
+			Model: "gemini-4-carbon",
+			SafetySettings: []openai.SafetySetting{
+				{Category: "HARM_CATEGORY_HATE_SPEECH", Threshold: "BLOCK_LOW_AND_ABOVE"},
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, cfg.SafetySettings, 1)
+		assert.Equal(t, genai.HarmCategoryHateSpeech, cfg.SafetySettings[0].Category)
+		assert.Equal(t, genai.HarmBlockThresholdBlockLowAndAbove, cfg.SafetySettings[0].Threshold)
+	})
+
+	t.Run("blank category or threshold rejected cleanly", func(t *testing.T) {
+		_, err := toGeminiConfig(&openai.ChatCompletionRequest{
+			Model:          "gemini-4-carbon",
+			SafetySettings: []openai.SafetySetting{{Category: "", Threshold: "BLOCK_ONLY_HIGH"}},
+		})
+		require.ErrorContains(t, err, "category is required")
+
+		_, err = toGeminiConfig(&openai.ChatCompletionRequest{
+			Model:          "gemini-4-carbon",
+			SafetySettings: []openai.SafetySetting{{Category: "HARM_CATEGORY_HARASSMENT", Threshold: "   "}},
+		})
+		require.ErrorContains(t, err, "threshold is required")
+	})
+}
+
+func TestVertexThoughtSignatureRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	toolSigRaw := []byte("vertex-tool-sig")
+	toolSigB64 := base64.StdEncoding.EncodeToString(toolSigRaw)
+	textSigRaw := []byte("vertex-text-sig")
+	textSigB64 := base64.StdEncoding.EncodeToString(textSigRaw)
+	thoughtSigRaw := []byte("vertex-thought-sig")
+	thoughtSigB64 := base64.StdEncoding.EncodeToString(thoughtSigRaw)
+
+	t.Run("sync inbound and outbound round-trip preserves thought signatures", func(t *testing.T) {
+		resp, err := toOpenAiResponse(&genai.GenerateContentResponse{
+			Candidates: []*genai.Candidate{
+				{
+					Index:        0,
+					FinishReason: genai.FinishReasonStop,
+					Content: &genai.Content{
+						Role: "model",
+						Parts: []*genai.Part{
+							{Text: "final answer", ThoughtSignature: textSigRaw},
+							{
+								FunctionCall:     &genai.FunctionCall{Name: "get_weather", Args: map[string]any{"city": "Seoul"}},
+								ThoughtSignature: toolSigRaw,
+							},
+						},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		msg := resp.Choices[0].Message
+		require.NotNil(t, msg.Content)
+		require.Len(t, msg.Content.Parts, 1)
+		assert.Equal(t, textSigB64, msg.Content.Parts[0].ThoughtSignature)
+		require.Len(t, msg.ToolCalls, 1)
+		assert.Equal(t, toolSigB64, msg.ToolCalls[0].ThoughtSignature)
+
+		var captured []*genai.Content
+		ep := &Endpoint{
+			region: "us-central1",
+			models: &mockVertexModels{
+				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+					captured = contents
+					return &genai.GenerateContentResponse{
+						Candidates: []*genai.Candidate{
+							{Index: 0, FinishReason: genai.FinishReasonStop, Content: &genai.Content{Parts: []*genai.Part{{Text: "ok"}}}},
+						},
+					}, nil
+				},
+			},
+		}
+		_, err = ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+			Model: "gemini-4-carbon",
+			Messages: []openai.Message{
+				{Role: "user", Content: &openai.MessageContent{String: stringPtr("weather?")}},
+				{
+					Role: "assistant",
+					Content: &openai.MessageContent{
+						Parts: []openai.Part{
+							{Type: "thought", Text: stringPtr("reason"), ThoughtSignature: thoughtSigB64},
+							{Type: "text", Text: stringPtr("final answer"), ThoughtSignature: textSigB64},
+						},
+					},
+					ToolCalls: []openai.ToolCall{
+						{
+							Id:               "tc-1",
+							Type:             "function",
+							Function:         &openai.FunctionCall{Name: "get_weather", Arguments: `{"city":"Seoul"}`},
+							ThoughtSignature: toolSigB64,
+						},
+					},
+				},
+				{Role: "tool", ToolCallId: stringPtr("tc-1"), Content: &openai.MessageContent{String: stringPtr(`{"temp":20}`)}},
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, captured, 3)
+		assistantParts := captured[1].Parts
+		require.Len(t, assistantParts, 3)
+		assert.True(t, assistantParts[0].Thought)
+		assert.Equal(t, thoughtSigRaw, assistantParts[0].ThoughtSignature)
+		assert.Equal(t, textSigRaw, assistantParts[1].ThoughtSignature)
+		require.NotNil(t, assistantParts[2].FunctionCall)
+		assert.Equal(t, toolSigRaw, assistantParts[2].ThoughtSignature)
+
+		sigOnlyResp, err := toOpenAiResponse(&genai.GenerateContentResponse{
+			Candidates: []*genai.Candidate{
+				{
+					Index:        0,
+					FinishReason: genai.FinishReasonStop,
+					Content: &genai.Content{
+						Role: "model",
+						Parts: []*genai.Part{
+							{Text: "deep thought", Thought: true, ThoughtSignature: thoughtSigRaw},
+							{ThoughtSignature: textSigRaw},
+						},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, sigOnlyResp.Choices[0].Message.Content)
+		require.Len(t, sigOnlyResp.Choices[0].Message.Content.Parts, 2)
+		assert.Equal(t, thoughtSigB64, sigOnlyResp.Choices[0].Message.Content.Parts[0].ThoughtSignature)
+		assert.Equal(t, textSigB64, sigOnlyResp.Choices[0].Message.Content.Parts[1].ThoughtSignature)
+		roundTripped, err := ep.toGeminiParts(ctx, sigOnlyResp.Choices[0].Message, nil)
+		require.NoError(t, err)
+		require.Len(t, roundTripped, 2)
+		assert.True(t, roundTripped[0].Thought)
+		assert.Equal(t, thoughtSigRaw, roundTripped[0].ThoughtSignature)
+		assert.False(t, roundTripped[1].Thought)
+		assert.Equal(t, textSigRaw, roundTripped[1].ThoughtSignature)
+
+		_, err = ep.toGeminiParts(ctx, openai.Message{
+			Role: "assistant",
+			ToolCalls: []openai.ToolCall{
+				{Id: "tc-bad", Type: "function", Function: &openai.FunctionCall{Name: "f", Arguments: `{}`}, ThoughtSignature: "!!!not-base64!!!"},
+			},
+		}, nil)
+		require.ErrorContains(t, err, "invalid base64 thought_signature")
+	})
+
+	t.Run("streaming inbound preserves thought signatures on thought, text, and tool call deltas", func(t *testing.T) {
+		ep := &Endpoint{
+			region: "us-central1",
+			models: &mockVertexModels{
+				streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+					return func(yield func(*genai.GenerateContentResponse, error) bool) {
+						yield(&genai.GenerateContentResponse{
+							Candidates: []*genai.Candidate{
+								{
+									Index: 0,
+									Content: &genai.Content{
+										Parts: []*genai.Part{
+											{Text: "plan", Thought: true, ThoughtSignature: thoughtSigRaw},
+											{Text: "hello", ThoughtSignature: textSigRaw},
+											{FunctionCall: &genai.FunctionCall{Name: "lookup", Args: map[string]any{"q": "x"}}, ThoughtSignature: toolSigRaw},
+										},
+									},
+									FinishReason: genai.FinishReasonStop,
+								},
+							},
+						}, nil)
+					}
+				},
+			},
+		}
+
+		respCh, errCh := ep.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
+			Model:    "gemini-4-carbon",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("go")}}},
+		})
+		var gotDeltaSigs []string
+		var gotToolSig string
+		for chunk := range respCh {
+			for _, ch := range chunk.Choices {
+				if ch.Delta.ThoughtSignature != nil {
+					gotDeltaSigs = append(gotDeltaSigs, *ch.Delta.ThoughtSignature)
+				}
+				for _, tc := range ch.Delta.ToolCalls {
+					if tc.ThoughtSignature != "" {
+						gotToolSig = tc.ThoughtSignature
+					}
+				}
+			}
+		}
+		require.NoError(t, <-errCh)
+		assert.Equal(t, []string{thoughtSigB64, textSigB64}, gotDeltaSigs)
+		assert.Equal(t, toolSigB64, gotToolSig)
+	})
+}
+
+func TestVertexSharedImageRequestBudgetFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	var fetches int
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches++
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(sampleVertexPNG)
+	}))
+	defer imgSrv.Close()
+
+	ep := &Endpoint{region: "us-central1"}
+	ep.SetImageDownloader(image.NewDownloaderWithPolicy(nil, image.Policy{
+		Scheme:              image.SchemeHTTPAndHTTPS,
+		Network:             image.NetworkAllowPrivate,
+		MaxBytes:            1024,
+		MaxImagesPerRequest: 2,
+		MaxTotalBytes:       int64(len(sampleVertexPNG) * 2),
+	}))
+
+	_, err := ep.buildContents(ctx, []openai.Message{
+		{
+			Role: "user",
+			Content: &openai.MessageContent{
+				Parts: []openai.Part{
+					{Type: "image_url", ImageURL: &openai.ImageURL{URL: imgSrv.URL + "/1.png"}},
+					{Type: "image_url", ImageURL: &openai.ImageURL{URL: imgSrv.URL + "/2.png"}},
+					{Type: "image_url", ImageURL: &openai.ImageURL{URL: imgSrv.URL + "/3.png"}},
+				},
+			},
+		},
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, image.ErrImageBudgetExceeded)
+	assert.LessOrEqual(t, fetches, 2, "must stop fetching before accumulating over-budget copies")
+}

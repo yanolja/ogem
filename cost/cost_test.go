@@ -1222,3 +1222,53 @@ func TestAtomicPricingCatalogReloadAndRevert(t *testing.T) {
 	_, err = GetModelPricing("custom-v2")
 	assert.Error(t, err)
 }
+
+func TestCalculateChatCostWithAnthropicCacheReadAndWrite(t *testing.T) {
+	t.Cleanup(resetDefaultPricing)
+	resetDefaultPricing()
+
+	t.Run("cache-heavy Claude request prices uncached, cache-read, and cache-creation tokens accurately", func(t *testing.T) {
+		// claude-sonnet-5-5: input $2.00/M, cache read $0.10/M, cache write 1.25x = $2.50/M, output $10.00/M
+		// PromptTokens = 100 uncached + 10,000 cache-read + 2,000 cache-creation = 12,100
+		// Uncached:       100 * 2.00 / 1e6 = 0.0002
+		// Cache read:  10,000 * 0.10 / 1e6 = 0.0010
+		// Cache write:  2,000 * 2.50 / 1e6 = 0.0050
+		// Output:         500 * 10.00 / 1e6 = 0.0050
+		// Total = $0.0112
+		usage := openai.Usage{
+			PromptTokens:     12_100,
+			CompletionTokens: 500,
+			TotalTokens:      12_600,
+			PromptTokensDetails: &openai.PromptTokensDetails{
+				CachedTokens:        10_000,
+				CacheCreationTokens: 2_000,
+			},
+		}
+
+		gotClaude := CalculateChatCostForProvider("claude", "claude-sonnet-5-5", usage)
+		assert.InDelta(t, 0.0112, gotClaude, 1e-12)
+
+		gotVClaude := CalculateChatCostForProvider("vclaude", "claude-sonnet-5-5", usage)
+		assert.InDelta(t, 0.0112, gotVClaude, 1e-12)
+	})
+
+	t.Run("explicit CacheCreationTokenCost override is honored by CalculateChatCostForProvider", func(t *testing.T) {
+		UpdateModelPricing("claude", "claude-custom-cache", ModelPricing{
+			InputTokenPrice:        4.00,
+			OutputTokenPrice:       20.00,
+			CachedInputTokenCost:   0.40,
+			CacheCreationTokenCost: 8.00, // 2x write tier (e.g. 1h TTL)
+		})
+		// 100k uncached ($0.40) + 500k cache read ($0.20) + 400k cache write ($3.20) + 100k output ($2.00) = $5.80
+		usage := openai.Usage{
+			PromptTokens:     1_000_000,
+			CompletionTokens: 100_000,
+			PromptTokensDetails: &openai.PromptTokensDetails{
+				CachedTokens:        500_000,
+				CacheCreationTokens: 400_000,
+			},
+		}
+		got := CalculateChatCostForProvider("claude", "claude-custom-cache", usage)
+		assert.InDelta(t, 5.80, got, 1e-12)
+	})
+}

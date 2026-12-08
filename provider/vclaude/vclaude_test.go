@@ -18,9 +18,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/utils"
+	"github.com/yanolja/ogem/utils/orderedmap"
 )
 
 type mockVClaudeClient struct {
@@ -127,6 +129,8 @@ func TestVClaudeStreamingThinkingAndPing(t *testing.T) {
 	assert.Equal(t, "plan", thinking)
 	assert.Equal(t, "done", text)
 	require.NotNil(t, usage)
+	assert.Equal(t, int32(50), usage.PromptTokens)
+	assert.Equal(t, int32(60), usage.TotalTokens)
 	require.NotNil(t, usage.PromptTokensDetails)
 	assert.Equal(t, int32(20), usage.PromptTokensDetails.CachedTokens)
 
@@ -340,7 +344,7 @@ func TestVClaudeParamsMessagesToolsThinkingAndErrors(t *testing.T) {
 		params, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
 			Model:               "claude-3-opus",
 			MaxTokens:           utils.ToPtr(int32(128)),
-			MaxCompletionTokens: utils.ToPtr(int32(256)),
+			MaxCompletionTokens: utils.ToPtr(int32(4096)),
 			Temperature:         utils.ToPtr(float32(0.4)),
 			TopP:                utils.ToPtr(float32(0.85)),
 			StopSequences:       &openai.StopSequences{Sequences: []string{"DONE"}},
@@ -365,7 +369,7 @@ func TestVClaudeParamsMessagesToolsThinkingAndErrors(t *testing.T) {
 			ToolChoice: &openai.ToolChoice{Struct: &openai.ToolChoiceStruct{Type: "function", Function: &openai.Function{Name: "weather"}}},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, int64(2048+4096), params.MaxTokens)
+		assert.Equal(t, int64(4096), params.MaxTokens)
 		assert.Equal(t, []string{"DONE"}, params.StopSequences)
 		assert.Len(t, params.Messages, 6)
 		assert.Len(t, params.Tools, 2)
@@ -375,20 +379,21 @@ func TestVClaudeParamsMessagesToolsThinkingAndErrors(t *testing.T) {
 		assert.Equal(t, int64(8192), defaultMaxTokensForModel("claude-sonnet-5-5"))
 	})
 
-	t.Run("thinking disabled and reasoning effort levels", func(t *testing.T) {
+	t.Run("thinking disabled and reasoning effort levels without explicit cap", func(t *testing.T) {
 		pDis := &anthropic.MessageNewParams{MaxTokens: 1000}
-		applyThinkingConfig(pDis, &openai.ChatCompletionRequest{Thinking: &openai.ThinkingConfig{Type: "disabled"}})
+		require.NoError(t, applyThinkingConfig(pDis, &openai.ChatCompletionRequest{Thinking: &openai.ThinkingConfig{Type: "disabled"}}, "claude-sonnet-5-5", false))
 		assert.NotNil(t, pDis.Thinking.OfDisabled)
 
 		pDef := &anthropic.MessageNewParams{MaxTokens: 1000}
-		applyThinkingConfig(pDef, &openai.ChatCompletionRequest{Thinking: &openai.ThinkingConfig{Type: "enabled"}})
+		require.NoError(t, applyThinkingConfig(pDef, &openai.ChatCompletionRequest{Thinking: &openai.ThinkingConfig{Type: "enabled"}}, "claude-sonnet-5-5", false))
 		require.NotNil(t, pDef.Thinking.OfEnabled)
 		assert.Equal(t, int64(4096), pDef.Thinking.OfEnabled.BudgetTokens)
+		assert.Equal(t, int64(8192), pDef.MaxTokens)
 
 		for eff, want := range map[string]int64{"low": 2048, "medium": 8192, "high": 16384} {
 			e := eff
 			pe := &anthropic.MessageNewParams{MaxTokens: 1000}
-			applyThinkingConfig(pe, &openai.ChatCompletionRequest{ReasoningEffort: &e})
+			require.NoError(t, applyThinkingConfig(pe, &openai.ChatCompletionRequest{ReasoningEffort: &e}, "claude-sonnet-5-5", false))
 			require.NotNil(t, pe.Thinking.OfEnabled)
 			assert.Equal(t, want, pe.Thinking.OfEnabled.BudgetTokens)
 			assert.Equal(t, want+4096, pe.MaxTokens)
@@ -396,7 +401,7 @@ func TestVClaudeParamsMessagesToolsThinkingAndErrors(t *testing.T) {
 
 		unknown := "max"
 		pu := &anthropic.MessageNewParams{MaxTokens: 1000}
-		applyThinkingConfig(pu, &openai.ChatCompletionRequest{ReasoningEffort: &unknown})
+		require.NoError(t, applyThinkingConfig(pu, &openai.ChatCompletionRequest{ReasoningEffort: &unknown}, "claude-sonnet-5-5", false))
 		assert.Nil(t, pu.Thinking.OfEnabled)
 	})
 
@@ -698,4 +703,215 @@ func TestVClaudeHTTPTestWireRoundTrip(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "vertex wire ok", *resp.Choices[0].Message.Content.String)
+}
+
+func TestVClaudeToolInputSchemaNotDoubleNested(t *testing.T) {
+	t.Run("standard JSON schema maps properties, required, and extra fields at root", func(t *testing.T) {
+		var params orderedmap.Map
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"type": "object",
+			"properties": {
+				"city": {"type": "string"}
+			},
+			"required": ["city"],
+			"additionalProperties": false,
+			"$defs": {
+				"City": {"type": "string"}
+			}
+		}`), &params))
+
+		tools, err := toClaudeToolParams([]openai.Tool{
+			{
+				Type: "function",
+				Function: openai.FunctionTool{
+					Name:        "get_weather",
+					Description: utils.ToPtr("Gets weather"),
+					Parameters:  &params,
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, tools, 1)
+
+		raw, err := json.Marshal(tools[0])
+		require.NoError(t, err)
+
+		var wire map[string]any
+		require.NoError(t, json.Unmarshal(raw, &wire))
+		inputSchema := wire["input_schema"].(map[string]any)
+		assert.Equal(t, "object", inputSchema["type"])
+		assert.Equal(t, []any{"city"}, inputSchema["required"])
+		assert.Equal(t, false, inputSchema["additionalProperties"])
+		assert.Contains(t, inputSchema, "$defs")
+
+		props := inputSchema["properties"].(map[string]any)
+		assert.Contains(t, props, "city")
+		assert.NotContains(t, props, "properties")
+		assert.NotContains(t, props, "required")
+	})
+
+	t.Run("bare properties map wraps cleanly under properties", func(t *testing.T) {
+		var bare orderedmap.Map
+		require.NoError(t, json.Unmarshal([]byte(`{"city":{"type":"string"}}`), &bare))
+
+		tools, err := toClaudeToolParams([]openai.Tool{
+			{Type: "function", Function: openai.FunctionTool{Name: "bare", Parameters: &bare}},
+		})
+		require.NoError(t, err)
+
+		raw, err := json.Marshal(tools[0])
+		require.NoError(t, err)
+		var wire map[string]any
+		require.NoError(t, json.Unmarshal(raw, &wire))
+		inputSchema := wire["input_schema"].(map[string]any)
+		assert.Equal(t, "object", inputSchema["type"])
+		assert.Contains(t, inputSchema["properties"].(map[string]any), "city")
+	})
+}
+
+func TestVClaudePromptCacheUsageAccounting(t *testing.T) {
+	t.Run("sync response sums uncached + cache_read + cache_creation", func(t *testing.T) {
+		var msg anthropic.Message
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"id": "vmsg_cache_heavy",
+			"type": "message",
+			"role": "assistant",
+			"model": "claude-sonnet-5-5",
+			"stop_reason": "end_turn",
+			"content": [{"type": "text", "text": "ok"}],
+			"usage": {
+				"input_tokens": 100,
+				"cache_read_input_tokens": 10000,
+				"cache_creation_input_tokens": 2000,
+				"output_tokens": 500
+			}
+		}`), &msg))
+
+		resp, err := toOpenAiResponse(&msg)
+		require.NoError(t, err)
+		assert.Equal(t, int32(12100), resp.Usage.PromptTokens)
+		assert.Equal(t, int32(500), resp.Usage.CompletionTokens)
+		assert.Equal(t, int32(12600), resp.Usage.TotalTokens)
+		require.NotNil(t, resp.Usage.PromptTokensDetails)
+		assert.Equal(t, int32(10000), resp.Usage.PromptTokensDetails.CachedTokens)
+		assert.Equal(t, int32(2000), resp.Usage.PromptTokensDetails.CacheCreationTokens)
+		assert.InDelta(t, 0.0112, cost.CalculateChatCostForProvider("vclaude", "claude-sonnet-5-5", resp.Usage), 1e-12)
+	})
+
+	t.Run("streaming response preserves cache_read and cache_creation", func(t *testing.T) {
+		ssePayload := strings.Join([]string{
+			"event: message_start",
+			`data: {"type":"message_start","message":{"id":"vmsg_cache_stream","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5-5","usage":{"input_tokens":100,"output_tokens":0,"cache_read_input_tokens":10000,"cache_creation_input_tokens":2000}}}`,
+			"",
+			"event: content_block_delta",
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+			"",
+			"event: message_delta",
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":""},"usage":{"output_tokens":500}}`,
+			"",
+			"event: message_stop",
+			`data: {"type":"message_stop"}`,
+			"",
+		}, "\n")
+
+		ep := &Endpoint{
+			region: "us-east5",
+			client: &mockVClaudeClient{
+				streamFunc: func(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) *ssestream.Stream[anthropic.MessageStreamEventUnion] {
+					httpResp := &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body:       io.NopCloser(strings.NewReader(ssePayload)),
+					}
+					return ssestream.NewStream[anthropic.MessageStreamEventUnion](ssestream.NewDecoder(httpResp), nil)
+				},
+			},
+		}
+
+		respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+			Model:    "claude-sonnet-5-5",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
+		})
+		var finalUsage *openai.Usage
+		for chunk := range respCh {
+			if chunk.Usage != nil {
+				finalUsage = chunk.Usage
+			}
+		}
+		require.NoError(t, <-errCh)
+		require.NotNil(t, finalUsage)
+		assert.Equal(t, int32(12100), finalUsage.PromptTokens)
+		assert.Equal(t, int32(500), finalUsage.CompletionTokens)
+		assert.Equal(t, int32(12600), finalUsage.TotalTokens)
+		require.NotNil(t, finalUsage.PromptTokensDetails)
+		assert.Equal(t, int32(10000), finalUsage.PromptTokensDetails.CachedTokens)
+		assert.Equal(t, int32(2000), finalUsage.PromptTokensDetails.CacheCreationTokens)
+	})
+}
+
+func TestVClaudeThinkingRespectsExplicitMaxTokens(t *testing.T) {
+	ctx := context.Background()
+	ep := &Endpoint{region: "us-east5", client: &mockVClaudeClient{}}
+	baseMsg := []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("think")}}}
+
+	effort := "high"
+	params, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+		Model:               "claude-sonnet-5-5",
+		MaxCompletionTokens: utils.ToPtr(int32(2048)),
+		ReasoningEffort:     &effort,
+		Messages:            baseMsg,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2048), params.MaxTokens)
+	require.NotNil(t, params.Thinking.OfEnabled)
+	assert.Equal(t, int64(2047), params.Thinking.OfEnabled.BudgetTokens)
+
+	_, err = ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+		Model:               "claude-sonnet-5-5",
+		MaxCompletionTokens: utils.ToPtr(int32(1000)),
+		ReasoningEffort:     &effort,
+		Messages:            baseMsg,
+	})
+	require.ErrorContains(t, err, "max_tokens must exceed minimum thinking budget (1024)")
+
+	overBudget := int32(2048)
+	_, err = ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+		Model:               "claude-sonnet-5-5",
+		MaxCompletionTokens: utils.ToPtr(int32(2048)),
+		Thinking:            &openai.ThinkingConfig{Type: "enabled", BudgetTokens: &overBudget},
+		Messages:            baseMsg,
+	})
+	require.ErrorContains(t, err, "must be less than max_tokens")
+}
+
+func TestVClaudeSharedImageRequestBudgetFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	dataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(samplePNGBytes)
+
+	ep := &Endpoint{region: "us-east5", client: &mockVClaudeClient{}}
+	ep.SetImageDownloader(image.NewDownloaderWithPolicy(nil, image.Policy{
+		Scheme:              image.SchemeHTTPAndHTTPS,
+		Network:             image.NetworkAllowPrivate,
+		MaxBytes:            1024,
+		MaxImagesPerRequest: 2,
+		MaxTotalBytes:       int64(len(samplePNGBytes) * 2),
+	}))
+
+	_, err := ep.toClaudeParams(ctx, &openai.ChatCompletionRequest{
+		Model: "claude-sonnet-5-5",
+		Messages: []openai.Message{
+			{
+				Role: "user",
+				Content: &openai.MessageContent{
+					Parts: []openai.Part{
+						{Type: "image_url", ImageURL: &openai.ImageURL{URL: dataURI}},
+						{Type: "image_url", ImageURL: &openai.ImageURL{URL: dataURI}},
+						{Type: "image_url", ImageURL: &openai.ImageURL{URL: dataURI}},
+					},
+				},
+			},
+		},
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, image.ErrImageBudgetExceeded)
 }
