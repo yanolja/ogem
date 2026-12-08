@@ -38,15 +38,15 @@ type RegionStatus struct {
 }
 
 type SupportedModel struct {
-	// Model name. E.g., "gpt-4o"
+	// Model name. E.g., "gpt-6.2-sol"
 	Name string `yaml:"name" json:"name"`
 
 	// Model aliases. All names here and in `name` must refer to the same model.
-	// E.g., {"gpt-4o-2024-05-13", "gpt-4o-2024-08-06"}
+	// E.g., {"gpt-6.2-sol-2026-09-01", "gpt-6.2-sol-2026-11-01"}
 	OtherNames []string `yaml:"other_names" json:"other_names,omitempty"`
 
 	// Rate key. Models sharing this key have the same rate limits.
-	// E.g., "gpt-4o"
+	// E.g., "gpt-6.2-sol"
 	RateKey string `yaml:"rate_key" json:"rate_key"`
 
 	// Maximum tokens per minute (TPM).
