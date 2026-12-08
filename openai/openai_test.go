@@ -372,5 +372,229 @@ func TestModernFieldsAndExtensions(t *testing.T) {
 		text, err = req2.PromptText()
 		assert.NoError(t, err)
 		assert.Equal(t, "a\nb", text)
+
+		// []string directly
+		req3 := LegacyCompletionRequest{Model: "gpt-5.4-mini", Prompt: []string{"line1", "line2"}}
+		text, err = req3.PromptText()
+		assert.NoError(t, err)
+		assert.Equal(t, "line1\nline2", text)
+
+		// nil receiver and nil prompt
+		var nilReq *LegacyCompletionRequest
+		_, err = nilReq.PromptText()
+		assert.Error(t, err)
+
+		reqNilPrompt := LegacyCompletionRequest{Model: "gpt-5.4-mini"}
+		_, err = reqNilPrompt.PromptText()
+		assert.Error(t, err)
+
+		// []any with non-string element
+		reqBadElem := LegacyCompletionRequest{Model: "gpt-5.4-mini", Prompt: []any{"ok", 42}}
+		_, err = reqBadElem.PromptText()
+		assert.Error(t, err)
+
+		// unsupported prompt type
+		reqBadType := LegacyCompletionRequest{Model: "gpt-5.4-mini", Prompt: 12345}
+		_, err = reqBadType.PromptText()
+		assert.Error(t, err)
 	})
+
+	t.Run("rerank document invalid json type", func(t *testing.T) {
+		var doc RerankDocument
+		assert.Error(t, json.Unmarshal([]byte(`123`), &doc))
+	})
+}
+
+func TestStopSequencesJSON(t *testing.T) {
+	ss := StopSequences{Sequences: []string{"\n", "END"}}
+	data, err := json.Marshal(&ss)
+	assert.NoError(t, err)
+	assert.JSONEq(t, `["\n","END"]`, string(data))
+
+	var fromArray StopSequences
+	assert.NoError(t, json.Unmarshal([]byte(`["stop1","stop2"]`), &fromArray))
+	assert.Equal(t, []string{"stop1", "stop2"}, fromArray.Sequences)
+
+	var fromSingle StopSequences
+	assert.NoError(t, json.Unmarshal([]byte(`"STOP"`), &fromSingle))
+	assert.Equal(t, []string{"STOP"}, fromSingle.Sequences)
+
+	var invalid StopSequences
+	assert.Error(t, json.Unmarshal([]byte(`123`), &invalid))
+}
+
+func TestToolChoiceJSON(t *testing.T) {
+	val := ToolChoiceAuto
+	tcVal := ToolChoice{Value: &val}
+	raw, err := json.Marshal(&tcVal)
+	assert.NoError(t, err)
+	assert.Equal(t, `"auto"`, string(raw))
+
+	var decodedVal ToolChoice
+	assert.NoError(t, json.Unmarshal(raw, &decodedVal))
+	assert.NotNil(t, decodedVal.Value)
+	assert.Equal(t, ToolChoiceAuto, *decodedVal.Value)
+
+	tcStruct := ToolChoice{
+		Struct: &ToolChoiceStruct{
+			Type:     "function",
+			Function: &Function{Name: "get_weather"},
+		},
+	}
+	rawStruct, err := json.Marshal(&tcStruct)
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{"type":"function","function":{"name":"get_weather"}}`, string(rawStruct))
+
+	var decodedStruct ToolChoice
+	assert.NoError(t, json.Unmarshal(rawStruct, &decodedStruct))
+	assert.NotNil(t, decodedStruct.Struct)
+	assert.Equal(t, "function", decodedStruct.Struct.Type)
+	assert.NotNil(t, decodedStruct.Struct.Function)
+	assert.Equal(t, "get_weather", decodedStruct.Struct.Function.Name)
+
+	// Empty ToolChoice MarshalJSON returns nil, nil.
+	empty := &ToolChoice{}
+	emptyBytes, err := empty.MarshalJSON()
+	assert.NoError(t, err)
+	assert.Nil(t, emptyBytes)
+
+	var invalid ToolChoice
+	assert.Error(t, json.Unmarshal([]byte(`123`), &invalid))
+}
+
+func TestLegacyFunctionChoiceJSON(t *testing.T) {
+	auto := "auto"
+	fcVal := LegacyFunctionChoice{Value: &auto}
+	raw, err := json.Marshal(&fcVal)
+	assert.NoError(t, err)
+	assert.Equal(t, `"auto"`, string(raw))
+
+	var decodedVal LegacyFunctionChoice
+	assert.NoError(t, json.Unmarshal(raw, &decodedVal))
+	assert.NotNil(t, decodedVal.Value)
+	assert.Equal(t, "auto", *decodedVal.Value)
+
+	fcObj := LegacyFunctionChoice{Function: &Function{Name: "lookup"}}
+	rawObj, err := json.Marshal(&fcObj)
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{"name":"lookup"}`, string(rawObj))
+
+	var decodedObj LegacyFunctionChoice
+	assert.NoError(t, json.Unmarshal(rawObj, &decodedObj))
+	assert.NotNil(t, decodedObj.Function)
+	assert.Equal(t, "lookup", decodedObj.Function.Name)
+
+	empty := &LegacyFunctionChoice{}
+	emptyBytes, err := empty.MarshalJSON()
+	assert.NoError(t, err)
+	assert.Nil(t, emptyBytes)
+
+	var invalid LegacyFunctionChoice
+	assert.Error(t, json.Unmarshal([]byte(`123`), &invalid))
+}
+
+func TestMessageContentAndPartEdgeCases(t *testing.T) {
+	// MessageContent string marshal/unmarshal
+	s := "hello"
+	mcStr := MessageContent{String: &s}
+	rawStr, err := json.Marshal(&mcStr)
+	assert.NoError(t, err)
+	assert.Equal(t, `"hello"`, string(rawStr))
+
+	var decStr MessageContent
+	assert.NoError(t, json.Unmarshal(rawStr, &decStr))
+	assert.NotNil(t, decStr.String)
+	assert.Equal(t, "hello", *decStr.String)
+
+	// MessageContent invalid JSON type
+	var badMC MessageContent
+	assert.Error(t, json.Unmarshal([]byte(`42`), &badMC))
+
+	// Part helpers with legacy Content, standard fields, and empty fields
+	legacyTextPart := Part{
+		Type:    "text",
+		Content: Content{TextContent: &TextContent{Text: "legacy text"}},
+	}
+	assert.True(t, legacyTextPart.HasText())
+	assert.Equal(t, "legacy text", legacyTextPart.GetText())
+	assert.Nil(t, legacyTextPart.GetImageURL())
+
+	emptyPart := Part{Type: "custom"}
+	assert.False(t, emptyPart.HasText())
+	assert.Equal(t, "", emptyPart.GetText())
+	assert.Nil(t, emptyPart.GetImageURL())
+
+	// Marshal generic / unknown part type
+	genericBytes, err := json.Marshal(emptyPart)
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{"type":"custom"}`, string(genericBytes))
+
+	// Marshal image part without image_url returns error
+	_, err = json.Marshal(Part{Type: "image_url"})
+	assert.Error(t, err)
+
+	// Unmarshal Part error branches
+	var p Part
+	assert.Error(t, p.UnmarshalJSON([]byte(`123`)))
+	assert.Error(t, json.Unmarshal([]byte(`{"type":"text"}`), &p))
+	assert.Error(t, json.Unmarshal([]byte(`{"type":"text","content":{"text":""}}`), &p))
+	assert.Error(t, json.Unmarshal([]byte(`{"type":"image_url"}`), &p))
+	assert.Error(t, json.Unmarshal([]byte(`{"type":"image","image_url":{"url":"   "}}`), &p))
+	assert.Error(t, json.Unmarshal([]byte(`{"type":"image","content":{"url":""}}`), &p))
+
+	// Unmarshal legacy "image" type with standard image_url field
+	var imgPart Part
+	assert.NoError(t, json.Unmarshal([]byte(`{"type":"image","image_url":{"url":"https://example.com/a.png","detail":"low"}}`), &imgPart))
+	assert.NotNil(t, imgPart.ImageURL)
+	assert.Equal(t, "https://example.com/a.png", imgPart.ImageURL.URL)
+	assert.NotNil(t, imgPart.Content.ImageContent)
+	assert.Equal(t, "low", imgPart.Content.ImageContent.Detail)
+
+	// Content.MarshalJSON both TextContent and ImageContent branches
+	textContent := Content{TextContent: &TextContent{Text: "hi"}}
+	tcBytes, err := json.Marshal(&textContent)
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{"text":"hi"}`, string(tcBytes))
+
+	imgContent := Content{ImageContent: &ImageContent{Url: "https://example.com/i.png", Detail: "high"}}
+	icBytes, err := json.Marshal(&imgContent)
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{"url":"https://example.com/i.png","detail":"high"}`, string(icBytes))
+
+	// TextContent & ImageContent UnmarshalJSON type mismatch errors
+	var tc TextContent
+	assert.Error(t, tc.UnmarshalJSON([]byte(`123`)))
+	var ic ImageContent
+	assert.Error(t, ic.UnmarshalJSON([]byte(`123`)))
+}
+
+func TestFinalizeResponses(t *testing.T) {
+	tier := "default"
+	resp := &ChatCompletionResponse{ServiceTier: &tier}
+	got := FinalizeResponse("openai", "us-east", "gpt-5.4", resp)
+	assert.Same(t, resp, got)
+	assert.Contains(t, got.Id, "chatcmpl-")
+	assert.NotZero(t, got.Created)
+	assert.Equal(t, "gpt-5.4", got.Model)
+	assert.Nil(t, got.ServiceTier)
+	assert.Equal(t, "open-gemini/openai/us-east/gpt-5.4", got.SystemFingerprint)
+	assert.Equal(t, "chat.completion", got.Object)
+
+	// Stream response with empty Id and zero Created
+	stream1 := &ChatCompletionStreamResponse{ServiceTier: &tier}
+	got1 := FinalizeStreamResponse("claude", "global", "claude-sonnet-5-5", stream1)
+	assert.Same(t, stream1, got1)
+	assert.Contains(t, got1.Id, "chatcmpl-")
+	assert.NotZero(t, got1.Created)
+	assert.Equal(t, "claude-sonnet-5-5", got1.Model)
+	assert.Nil(t, got1.ServiceTier)
+	assert.Equal(t, "open-gemini/claude/global/claude-sonnet-5-5", got1.SystemFingerprint)
+	assert.Equal(t, "chat.completion.chunk", got1.Object)
+
+	// Stream response with pre-existing Id and Created preserved
+	stream2 := &ChatCompletionStreamResponse{Id: "chatcmpl-fixed", Created: 1700000000}
+	got2 := FinalizeStreamResponse("vertex", "us-central1", "gemini-4-carbon", stream2)
+	assert.Equal(t, "chatcmpl-fixed", got2.Id)
+	assert.Equal(t, int64(1700000000), got2.Created)
+	assert.Equal(t, "chat.completion.chunk", got2.Object)
 }

@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: ogem
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - ogem:8080
+        labels:
+          service: ogem-proxy
+
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - localhost:9090

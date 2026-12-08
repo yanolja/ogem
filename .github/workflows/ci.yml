@@ -16,16 +16,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go (from go.mod)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Cache Go Build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/go-build
           key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
@@ -44,10 +44,10 @@ jobs:
           fi
 
       - name: Run Linter
-        uses: golangci/golangci-lint-action@v7
+        uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15
-          args: --config=.golangci.yml
+          args: --config=.golangci.yml --timeout=5m
 
       - name: Run Security Scan
         run: go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 ./...
@@ -59,13 +59,13 @@ jobs:
         run: go test -v -p=8 -race -coverprofile=coverage.out -json ./... > test-results.json
 
       - name: Upload Test Results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: go-test-results
           path: test-results.json
 
       - name: Upload Coverage Report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-report
           path: coverage.out
@@ -74,13 +74,13 @@ jobs:
         run: go test -bench=. -benchmem -run=^$ ./... > benchmark.txt
 
       - name: Upload Benchmark Results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmark-results
           path: benchmark.txt
 
       - name: Upload Compiled Binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ogem
           path: ogem

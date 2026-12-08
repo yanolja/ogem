@@ -5,16 +5,15 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-# Explicitly disables CGO and builds for better portability.
-RUN CGO_ENABLED=0 go build -o ogem cmd/main.go
+# Explicitly disable CGO and strip debug info for a smaller, portable binary.
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ogem ./cmd/
 
-# Same version used in the Golang image.
-FROM alpine:3.21
+FROM alpine:3.22
 
 RUN apk --no-cache add ca-certificates && \
     adduser -D -H -u 10001 ogem && \
-    mkdir -p /app/data/files && \
-    chown -R ogem:ogem /app/data/files
+    mkdir -p /app/data/files /app/data/keys && \
+    chown -R ogem:ogem /app/data
 
 WORKDIR /app
 COPY --from=builder /app/ogem .
@@ -24,5 +23,8 @@ USER ogem
 
 ENV PORT=8080
 EXPOSE ${PORT}
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:${PORT:-8080}/healthz || exit 1
 
 CMD ["/app/ogem"]
