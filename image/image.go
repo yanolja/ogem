@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ type CacheManager interface {
 type Downloader struct {
 	cache  CacheManager
 	client *http.Client
+	policy Policy
 }
 
 type ImageData struct {
@@ -28,12 +30,19 @@ type ImageData struct {
 	Size     int64
 }
 
+// NewDownloader creates a Downloader configured with the fail-safe DefaultPolicy
+// (HTTPS-only, public IPs only, 20 MiB limit, bounded redirects, raster image MIME allowlist).
 func NewDownloader(cache CacheManager) *Downloader {
+	return NewDownloaderWithPolicy(cache, DefaultPolicy())
+}
+
+// NewDownloaderWithPolicy creates a Downloader enforcing policy.
+func NewDownloaderWithPolicy(cache CacheManager, policy Policy) *Downloader {
+	p := policy.normalized()
 	return &Downloader{
-		cache: cache,
-		client: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		cache:  cache,
+		client: newHTTPClient(p),
+		policy: p,
 	}
 }
 
@@ -41,7 +50,7 @@ func (d *Downloader) ProcessImageURL(ctx context.Context, imageURL string) (*Ima
 	if strings.HasPrefix(imageURL, "data:") {
 		return d.processDataURL(imageURL)
 	}
-	
+
 	return d.downloadAndCache(ctx, imageURL)
 }
 
@@ -54,24 +63,40 @@ func (d *Downloader) processDataURL(dataURL string) (*ImageData, error) {
 	header := parts[0]
 	data := parts[1]
 
-	var mimeType string
+	var rawMime string
 	if strings.Contains(header, ";") {
 		mimeTypePart := strings.Split(header, ";")[0]
-		mimeType = strings.TrimPrefix(mimeTypePart, "data:")
+		rawMime = strings.TrimPrefix(mimeTypePart, "data:")
 	} else {
-		mimeType = strings.TrimPrefix(header, "data:")
+		rawMime = strings.TrimPrefix(header, "data:")
 	}
 
+	mimeType, ok := normalizeImageMimeType(rawMime)
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedMediaType, rawMime)
+	}
+
+	maxBytes := d.policy.MaxBytes
 	var imageData []byte
 	var err error
 
 	if strings.Contains(header, "base64") {
+		if int64(base64.StdEncoding.DecodedLen(len(data))) > maxBytes+3 {
+			return nil, fmt.Errorf("%w: limit is %d bytes", ErrImageTooLarge, maxBytes)
+		}
 		imageData, err = base64.StdEncoding.DecodeString(data)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode base64 data: %v", err)
 		}
 	} else {
+		if int64(len(data)) > maxBytes {
+			return nil, fmt.Errorf("%w: limit is %d bytes", ErrImageTooLarge, maxBytes)
+		}
 		imageData = []byte(data)
+	}
+
+	if int64(len(imageData)) > maxBytes {
+		return nil, fmt.Errorf("%w: limit is %d bytes", ErrImageTooLarge, maxBytes)
 	}
 
 	return &ImageData{
@@ -82,22 +107,28 @@ func (d *Downloader) processDataURL(dataURL string) (*ImageData, error) {
 }
 
 func (d *Downloader) downloadAndCache(ctx context.Context, imageURL string) (*ImageData, error) {
+	if _, err := validateURL(imageURL, d.policy); err != nil {
+		return nil, err
+	}
+
 	cacheKey := d.generateCacheKey(imageURL)
-	
+
 	if d.cache != nil {
 		if cached, err := d.cache.Get(ctx, cacheKey); err == nil {
-			return d.deserializeImageData(cached)
+			if img, err := d.deserializeImageData(cached); err == nil {
+				return img, nil
+			}
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", imageURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %v", err)
 	}
 
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to download image: %v", err)
+		return nil, fmt.Errorf("failed to download image: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -105,14 +136,27 @@ func (d *Downloader) downloadAndCache(ctx context.Context, imageURL string) (*Im
 		return nil, fmt.Errorf("failed to download image: HTTP %d", resp.StatusCode)
 	}
 
-	imageData, err := io.ReadAll(resp.Body)
+	mimeType, ok := normalizeImageMimeType(resp.Header.Get("Content-Type"))
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedMediaType, resp.Header.Get("Content-Type"))
+	}
+
+	maxBytes := d.policy.MaxBytes
+	if resp.ContentLength > maxBytes {
+		return nil, fmt.Errorf("%w: content length %d exceeds limit %d", ErrImageTooLarge, resp.ContentLength, maxBytes)
+	}
+
+	limited := io.LimitReader(resp.Body, maxBytes+1)
+	imageData, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read image data: %v", err)
 	}
+	if int64(len(imageData)) > maxBytes {
+		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrImageTooLarge, maxBytes)
+	}
 
-	mimeType := resp.Header.Get("Content-Type")
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
+	if err := validateSniffedContent(imageData, mimeType); err != nil {
+		return nil, err
 	}
 
 	result := &ImageData{
@@ -157,20 +201,26 @@ func (d *Downloader) deserializeImageData(data []byte) (*ImageData, error) {
 			}
 		}
 	}
-	
+
 	if headerEnd == -1 {
 		return nil, fmt.Errorf("invalid cached image data format")
 	}
-	
+
 	header := string(data[:headerEnd])
 	parts := strings.Split(header, ":")
 	if len(parts) != 2 {
 		return nil, fmt.Errorf("invalid cached image header format")
 	}
-	
-	mimeType := parts[0]
+
+	mimeType, ok := normalizeImageMimeType(parts[0])
+	if !ok {
+		return nil, fmt.Errorf("invalid cached image mime type")
+	}
 	imageData := data[headerEnd+1:]
-	
+	if int64(len(imageData)) > d.policy.MaxBytes {
+		return nil, ErrImageTooLarge
+	}
+
 	return &ImageData{
 		Data:     imageData,
 		MimeType: mimeType,
@@ -178,8 +228,62 @@ func (d *Downloader) deserializeImageData(data []byte) (*ImageData, error) {
 	}, nil
 }
 
+// allowedImageMimeTypes is the closed set of raster image media types permitted by Ogem.
+var allowedImageMimeTypes = map[string]struct{}{
+	"image/jpeg": {},
+	"image/png":  {},
+	"image/gif":  {},
+	"image/webp": {},
+	"image/bmp":  {},
+	"image/tiff": {},
+	"image/avif": {},
+}
+
+func normalizeImageMimeType(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	mediaType, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return "", false
+	}
+	mediaType = strings.ToLower(mediaType)
+	_, ok := allowedImageMimeTypes[mediaType]
+	return mediaType, ok
+}
+
+// validateSniffedContent verifies that data begins with a real image file signature
+// consistent with the declared raster image media type.
+func validateSniffedContent(data []byte, declaredMime string) error {
+	if len(data) == 0 {
+		return fmt.Errorf("%w: empty image body", ErrUnsupportedMediaType)
+	}
+	switch declaredMime {
+	case "image/tiff":
+		if len(data) >= 4 && ((data[0] == 'I' && data[1] == 'I' && data[2] == 0x2a && data[3] == 0x00) ||
+			(data[0] == 'M' && data[1] == 'M' && data[2] == 0x00 && data[3] == 0x2a)) {
+			return nil
+		}
+		return fmt.Errorf("%w: body does not match image/tiff signature", ErrUnsupportedMediaType)
+	case "image/avif":
+		if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+			return nil
+		}
+		return fmt.Errorf("%w: body does not match image/avif signature", ErrUnsupportedMediaType)
+	default:
+		detected, _, _ := mime.ParseMediaType(http.DetectContentType(data))
+		detected = strings.ToLower(detected)
+		if !IsImageMimeType(detected) {
+			return fmt.Errorf("%w: body detected as %q", ErrUnsupportedMediaType, detected)
+		}
+		return nil
+	}
+}
+
+// IsImageMimeType reports whether mimeType belongs to the closed allowlist of raster image types.
 func IsImageMimeType(mimeType string) bool {
-	return strings.HasPrefix(mimeType, "image/")
+	_, ok := normalizeImageMimeType(mimeType)
+	return ok
 }
 
 func ConvertToBase64DataURL(img *ImageData) string {
