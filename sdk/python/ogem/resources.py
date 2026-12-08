@@ -11,14 +11,155 @@ from typing import Dict, List, Optional, Union, Any, Iterator
 from .types import (
     ChatCompletion,
     ChatCompletionChunk,
+    ChatCompletionMessage,
     ChatCompletionMessageParam,
+    Choice,
+    ChoiceDelta,
+    Embedding,
     EmbeddingResponse,
+    FunctionCall,
     Model,
     ModelList,
+    ToolCall,
+    Usage,
     ChatCompletionRequest,
     EmbeddingRequest
 )
 from .exceptions import StreamError, ValidationError
+
+
+def _parse_message(raw: Any) -> ChatCompletionMessage:
+    if isinstance(raw, ChatCompletionMessage):
+        return raw
+    if not isinstance(raw, dict):
+        return ChatCompletionMessage(role="assistant")
+    fc = raw.get("function_call")
+    parsed_fc = (
+        FunctionCall(name=fc.get("name", ""), arguments=fc.get("arguments", ""))
+        if isinstance(fc, dict)
+        else fc
+    )
+    raw_tcs = raw.get("tool_calls")
+    parsed_tcs = None
+    if isinstance(raw_tcs, list):
+        parsed_tcs = []
+        for tc in raw_tcs:
+            if isinstance(tc, ToolCall):
+                parsed_tcs.append(tc)
+            elif isinstance(tc, dict):
+                fn = tc.get("function") or {}
+                parsed_tcs.append(
+                    ToolCall(
+                        id=tc.get("id", ""),
+                        type=tc.get("type", "function"),
+                        function=FunctionCall(
+                            name=fn.get("name", ""),
+                            arguments=fn.get("arguments", ""),
+                        ),
+                    )
+                )
+    return ChatCompletionMessage(
+        role=raw.get("role", "assistant"),
+        content=raw.get("content"),
+        name=raw.get("name"),
+        function_call=parsed_fc,
+        tool_calls=parsed_tcs,
+        tool_call_id=raw.get("tool_call_id"),
+    )
+
+
+def _parse_usage(raw: Any) -> Usage:
+    if isinstance(raw, Usage):
+        return raw
+    if not isinstance(raw, dict):
+        return Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+    return Usage(
+        prompt_tokens=int(raw.get("prompt_tokens", 0)),
+        completion_tokens=int(raw.get("completion_tokens", 0)),
+        total_tokens=int(raw.get("total_tokens", 0)),
+    )
+
+
+def _parse_chat_completion(data: Dict[str, Any]) -> ChatCompletion:
+    choices = [
+        Choice(
+            index=int(c.get("index", 0)),
+            message=_parse_message(c.get("message")),
+            finish_reason=c.get("finish_reason"),
+            logprobs=c.get("logprobs"),
+        )
+        if isinstance(c, dict)
+        else c
+        for c in data.get("choices", [])
+    ]
+    return ChatCompletion(
+        id=data.get("id", ""),
+        object=data.get("object", "chat.completion"),
+        created=int(data.get("created", 0)),
+        model=data.get("model", ""),
+        choices=choices,
+        usage=_parse_usage(data.get("usage")),
+        system_fingerprint=data.get("system_fingerprint"),
+    )
+
+
+def _parse_chat_completion_chunk(data: Dict[str, Any]) -> ChatCompletionChunk:
+    choices = [
+        ChoiceDelta(
+            index=int(c.get("index", 0)),
+            delta=_parse_message(c.get("delta")),
+            finish_reason=c.get("finish_reason"),
+            logprobs=c.get("logprobs"),
+        )
+        if isinstance(c, dict)
+        else c
+        for c in data.get("choices", [])
+    ]
+    return ChatCompletionChunk(
+        id=data.get("id", ""),
+        object=data.get("object", "chat.completion.chunk"),
+        created=int(data.get("created", 0)),
+        model=data.get("model", ""),
+        choices=choices,
+        system_fingerprint=data.get("system_fingerprint"),
+    )
+
+
+def _parse_embedding_response(data: Dict[str, Any]) -> EmbeddingResponse:
+    items = [
+        Embedding(
+            object=item.get("object", "embedding"),
+            embedding=list(item.get("embedding", [])),
+            index=int(item.get("index", 0)),
+        )
+        if isinstance(item, dict)
+        else item
+        for item in data.get("data", [])
+    ]
+    return EmbeddingResponse(
+        object=data.get("object", "list"),
+        data=items,
+        model=data.get("model", ""),
+        usage=_parse_usage(data.get("usage")),
+    )
+
+
+def _parse_model(data: Dict[str, Any]) -> Model:
+    return Model(
+        id=data.get("id", ""),
+        object=data.get("object", "model"),
+        created=int(data.get("created", 0)),
+        owned_by=data.get("owned_by", ""),
+        permission=data.get("permission"),
+    )
+
+
+def _parse_model_list(data: Dict[str, Any]) -> ModelList:
+    items = [
+        _parse_model(m) if isinstance(m, dict) else m
+        for m in data.get("data", [])
+    ]
+    return ModelList(object=data.get("object", "list"), data=items)
 
 
 class Chat:
@@ -179,11 +320,11 @@ class ChatCompletions:
     
     def _parse_completion_response(self, data: Dict[str, Any]) -> ChatCompletion:
         """Parse a non-streaming completion response."""
-        return ChatCompletion(**data)
+        return _parse_chat_completion(data)
     
     def _parse_chunk_response(self, data: Dict[str, Any]) -> ChatCompletionChunk:
         """Parse a streaming chunk response."""
-        return ChatCompletionChunk(**data)
+        return _parse_chat_completion_chunk(data)
 
 
 class Embeddings:
@@ -249,7 +390,7 @@ class Embeddings:
             json_data=request_data
         )
         
-        return EmbeddingResponse(**response)
+        return _parse_embedding_response(response)
 
 
 class Models:
@@ -270,7 +411,7 @@ class Models:
             ModelList containing all available models
         """
         response = self._client._make_request("GET", "/v1/models")
-        return ModelList(**response)
+        return _parse_model_list(response)
     
     def retrieve(self, model_id: str) -> Model:
         """
@@ -286,7 +427,88 @@ class Models:
             raise ValidationError("model_id is required")
         
         response = self._client._make_request("GET", f"/v1/models/{model_id}")
-        return Model(**response)
+        return _parse_model(response)
+
+
+class AsyncChatCompletions:
+    """Handle async chat completion requests."""
+
+    def __init__(self, client):
+        self._client = client
+
+    async def create(
+        self,
+        *,
+        model: str,
+        messages: List[ChatCompletionMessageParam],
+        **kwargs,
+    ) -> ChatCompletion:
+        if not model:
+            raise ValidationError("model is required")
+        if not messages:
+            raise ValidationError("messages is required")
+
+        request_data: Dict[str, Any] = {"model": model, "messages": messages}
+        request_data.update({k: v for k, v in kwargs.items() if v is not None})
+        response = await self._client._make_request(
+            "POST",
+            "/v1/chat/completions",
+            json_data=request_data,
+        )
+        return _parse_chat_completion(response)
+
+
+class AsyncChat:
+    """Async resource class for chat completion operations."""
+
+    def __init__(self, client):
+        self._client = client
+        self.completions = AsyncChatCompletions(client)
+
+
+class AsyncEmbeddings:
+    """Async resource class for embedding operations."""
+
+    def __init__(self, client):
+        self._client = client
+
+    async def create(
+        self,
+        *,
+        model: str,
+        input: Union[str, List[str], List[int], List[List[int]]],
+        **kwargs,
+    ) -> EmbeddingResponse:
+        if not model:
+            raise ValidationError("model is required")
+        if not input:
+            raise ValidationError("input is required")
+
+        request_data: Dict[str, Any] = {"model": model, "input": input}
+        request_data.update({k: v for k, v in kwargs.items() if v is not None})
+        response = await self._client._make_request(
+            "POST",
+            "/v1/embeddings",
+            json_data=request_data,
+        )
+        return _parse_embedding_response(response)
+
+
+class AsyncModels:
+    """Async resource class for model operations."""
+
+    def __init__(self, client):
+        self._client = client
+
+    async def list(self) -> ModelList:
+        response = await self._client._make_request("GET", "/v1/models")
+        return _parse_model_list(response)
+
+    async def retrieve(self, model_id: str) -> Model:
+        if not model_id:
+            raise ValidationError("model_id is required")
+        response = await self._client._make_request("GET", f"/v1/models/{model_id}")
+        return _parse_model(response)
 
 
 class Tenants:

@@ -233,31 +233,59 @@ class TenantUsage:
     last_updated: str
 
 
-# Constants for model names
+# Constants for model names (December 2026 frontier models)
 class Models:
-    """Common model identifiers."""
-    
+    """Common December 2026 frontier model identifiers."""
+
     # OpenAI models
-    GPT_4_TURBO = "gpt-4-turbo-preview"
-    GPT_4 = "gpt-4"
-    GPT_4_32K = "gpt-4-32k"
-    GPT_3_5_TURBO = "gpt-3.5-turbo"
-    GPT_3_5_TURBO_16K = "gpt-3.5-turbo-16k"
-    
+    GPT_6_2_ASTRA = "gpt-6.2-astra"
+    GPT_6_2_SOL = "gpt-6.2-sol"
+    GPT_6_LUNA = "gpt-6-luna"
+    GPT_5_4 = "gpt-5.4"
+    GPT_5_4_MINI = "gpt-5.4-mini"
+    GPT_IMAGE_1_5 = "gpt-image-1.5"
+    GPT_4O_TRANSCRIBE = "gpt-4o-transcribe"
+    GPT_4O_MINI_TTS = "gpt-4o-mini-tts"
+
     # Anthropic models
-    CLAUDE_3_OPUS = "claude-3-opus-20240229"
-    CLAUDE_3_SONNET = "claude-3-sonnet-20240229"
-    CLAUDE_3_HAIKU = "claude-3-haiku-20240307"
-    CLAUDE_2_1 = "claude-2.1"
-    CLAUDE_2 = "claude-2"
-    CLAUDE_INSTANT = "claude-instant-1.2"
-    
-    # Google models
-    GEMINI_PRO = "gemini-pro"
-    GEMINI_PRO_VISION = "gemini-pro-vision"
-    
+    CLAUDE_FABLE_5_2 = "claude-fable-5-2"
+    CLAUDE_OPUS_5_5 = "claude-opus-5-5"
+    CLAUDE_SONNET_5_5 = "claude-sonnet-5-5"
+    CLAUDE_HAIKU_5_5 = "claude-haiku-5-5"
+    CLAUDE_SONNET_4_6 = "claude-sonnet-4-6"
+    CLAUDE_HAIKU_4_5 = "claude-haiku-4-5"
+
+    # Google Gemini / Vertex models
+    GEMINI_4_CARBON = "gemini-4-carbon"
+    GEMINI_4_NEON = "gemini-4-neon"
+    GEMINI_3_8_FLASH = "gemini-3.8-flash"
+    GEMINI_3_5_FLASH_LITE = "gemini-3.5-flash-lite"
+    GEMINI_EMBEDDING_2 = "gemini-embedding-2"
+
+    # xAI models
+    GROK_4_7 = "grok-4.7"
+    GROK_4_20_REASONING = "grok-4.20-reasoning"
+    GROK_CODE_FAST = "grok-code-fast"
+
+    # Mistral models
+    MISTRAL_LARGE_4_0 = "mistral-large-4-0"
+    MISTRAL_MEDIUM_3_5 = "mistral-medium-3-5"
+    MISTRAL_SMALL_2603 = "mistral-small-2603"
+
+    # Cohere models
+    COMMAND_A_PLUS_05_2026 = "command-a-plus-05-2026"
+    COMMAND_A_03_2025 = "command-a-03-2025"
+    EMBED_V4_0 = "embed-v4.0"
+    RERANK_V4_0_PRO = "rerank-v4.0-pro"
+    RERANK_V4_0_FAST = "rerank-v4.0-fast"
+
+    # Groq models
+    GPT_OSS_120B = "openai/gpt-oss-120b"
+    GPT_OSS_20B = "openai/gpt-oss-20b"
+    QWEN3_8_27B = "qwen/qwen3.8-27b"
+    WHISPER_LARGE_V3_TURBO = "whisper-large-v3-turbo"
+
     # Embedding models
-    TEXT_EMBEDDING_ADA_002 = "text-embedding-ada-002"
     TEXT_EMBEDDING_3_SMALL = "text-embedding-3-small"
     TEXT_EMBEDDING_3_LARGE = "text-embedding-3-large"
 

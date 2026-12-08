@@ -28,7 +28,7 @@ async function main() {
     console.log('2. Basic Chat Completion');
     console.log('-'.repeat(40));
     const response = await client.chat.completions.create({
-      model: Models.GPT_3_5_TURBO,
+      model: Models.GPT_5_4_MINI,
       messages: [
         createSystemMessage('You are a helpful assistant.'),
         createUserMessage('What is the capital of France?')

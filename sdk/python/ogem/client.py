@@ -5,9 +5,8 @@ Main client class for interacting with the Ogem AI proxy server.
 """
 
 import json
-import time
+import os
 from typing import Dict, List, Optional, Union, Any, Iterator
-from urllib.parse import urljoin
 
 import httpx
 
@@ -15,19 +14,53 @@ from .exceptions import (
     OgemError,
     APIError,
     AuthenticationError,
+    ConnectionError,
     RateLimitError,
+    StreamError,
     TenantError,
-    ValidationError
+    TimeoutError,
+    ValidationError,
+    create_exception_from_response,
 )
-from .types import (
-    ChatCompletion,
-    ChatCompletionChunk,
-    ChatCompletionMessageParam,
-    EmbeddingCreateParams,
-    Model,
-    ResponseFormat
+from .resources import (
+    AsyncChat,
+    AsyncEmbeddings,
+    AsyncModels,
+    Chat,
+    Embeddings,
+    Models,
 )
-from .resources import Chat, Embeddings, Models
+
+
+def _join_url(base_url: str, path: str) -> str:
+    """Join base URL and endpoint path without stripping base URL path prefixes."""
+    return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
+
+
+def _parse_retry_after(response: httpx.Response) -> Optional[int]:
+    """Parse numeric Retry-After header seconds when present."""
+    header = response.headers.get("Retry-After")
+    if not header:
+        return None
+    try:
+        return int(float(header.strip()))
+    except ValueError:
+        return None
+
+
+def _parse_error_payload(response: httpx.Response) -> Dict[str, Any]:
+    """Parse an OpenAI-style JSON error envelope or plain response body."""
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            if isinstance(data.get("error"), dict):
+                return data["error"]
+            if isinstance(data.get("error"), str):
+                return {"message": data["error"]}
+            return data
+        return {"message": str(data)}
+    except (ValueError, json.JSONDecodeError):
+        return {"message": response.text or f"HTTP {response.status_code}"}
 
 
 class Client:
@@ -55,22 +88,27 @@ class Client:
     def __init__(
         self,
         *,
-        base_url: str,
-        api_key: str,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
         tenant_id: Optional[str] = None,
         timeout: float = 30.0,
         max_retries: int = 3,
         debug: bool = False,
         **kwargs
     ):
-        if not base_url:
+        resolved_base_url = base_url if base_url is not None else os.environ.get("OGEM_BASE_URL", "")
+        resolved_api_key = api_key if api_key is not None else os.environ.get("OGEM_API_KEY", "")
+        resolved_tenant_id = tenant_id if tenant_id is not None else os.environ.get("OGEM_TENANT_ID")
+
+        if not resolved_base_url:
             raise ValueError("base_url is required")
-        if not api_key:
+        if not resolved_api_key:
             raise ValueError("api_key is required")
         
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
-        self.tenant_id = tenant_id
+        self.base_url = resolved_base_url.rstrip("/")
+        self.api_key = resolved_api_key
+        self.tenant_id = resolved_tenant_id
+        self.max_retries = max_retries
         self.debug = debug
         
         # Create HTTP client
@@ -119,7 +157,7 @@ class Client:
         Returns:
             Response data or stream iterator
         """
-        url = urljoin(self.base_url, endpoint.lstrip("/"))
+        url = _join_url(self.base_url, endpoint)
         headers = self._get_headers()
         
         if stream:
@@ -133,92 +171,80 @@ class Client:
         
         try:
             if stream:
-                response = self._client.stream(
+                response_stream = self._client.stream(
                     method=method,
                     url=url,
                     headers=headers,
                     json=json_data,
                     params=params
                 )
-                return self._handle_stream_response(response)
-            else:
-                response = self._client.request(
-                    method=method,
-                    url=url,
-                    headers=headers,
-                    json=json_data,
-                    params=params
-                )
-                return self._handle_response(response)
-                
-        except httpx.TimeoutException:
-            raise OgemError("Request timed out")
-        except httpx.ConnectError:
-            raise OgemError("Failed to connect to Ogem server")
-        except Exception as e:
-            raise OgemError(f"Request failed: {str(e)}")
+                return self._handle_stream_response(response_stream)
+
+            response = self._client.request(
+                method=method,
+                url=url,
+                headers=headers,
+                json=json_data,
+                params=params
+            )
+        except OgemError:
+            raise
+        except httpx.TimeoutException as e:
+            raise TimeoutError("Request timed out") from e
+        except httpx.ConnectError as e:
+            raise ConnectionError("Failed to connect to Ogem server") from e
+        except httpx.HTTPError as e:
+            raise OgemError(f"Request failed: {e}") from e
+
+        return self._handle_response(response)
     
     def _handle_response(self, response: httpx.Response) -> Dict[str, Any]:
         """Handle non-streaming HTTP response."""
         if self.debug:
             print(f"DEBUG: Response status: {response.status_code}")
         
-        if response.status_code == 200:
+        if 200 <= response.status_code < 300:
+            if not response.content:
+                return {}
             return response.json()
-        elif response.status_code == 401:
-            raise AuthenticationError("Invalid API key")
-        elif response.status_code == 403:
-            error_data = self._parse_error_response(response)
-            if "tenant" in error_data.get("type", "").lower():
-                raise TenantError(error_data.get("message", "Tenant access denied"))
-            raise APIError(
-                message=error_data.get("message", "Access denied"),
-                status_code=response.status_code,
-                error_type=error_data.get("type")
-            )
-        elif response.status_code == 422:
-            error_data = self._parse_error_response(response)
-            raise ValidationError(error_data.get("message", "Validation error"))
-        elif response.status_code == 429:
-            error_data = self._parse_error_response(response)
-            raise RateLimitError(error_data.get("message", "Rate limit exceeded"))
-        else:
-            error_data = self._parse_error_response(response)
-            raise APIError(
-                message=error_data.get("message", f"HTTP {response.status_code}"),
-                status_code=response.status_code,
-                error_type=error_data.get("type")
-            )
+
+        error_data = self._parse_error_response(response)
+        raise create_exception_from_response(
+            response.status_code,
+            error_data,
+            default_message=f"HTTP {response.status_code}",
+            retry_after=_parse_retry_after(response),
+        )
     
     def _handle_stream_response(self, response_stream) -> Iterator[str]:
         """Handle streaming HTTP response."""
         try:
-            response = response_stream.__enter__()
-            
-            if response.status_code != 200:
-                self._handle_response(response)
-            
-            for line in response.iter_lines():
-                if line.startswith("data: "):
-                    data = line[6:]  # Remove "data: " prefix
-                    if data.strip() == "[DONE]":
-                        break
-                    yield data
-                    
-        except Exception as e:
-            raise OgemError(f"Stream error: {str(e)}")
-        finally:
-            response_stream.__exit__(None, None, None)
+            with response_stream as response:
+                if response.status_code < 200 or response.status_code >= 300:
+                    response.read()
+                    self._handle_response(response)
+
+                for line in response.iter_lines():
+                    if not line or line.startswith(":"):
+                        continue
+                    if line.startswith("data:"):
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        if data:
+                            yield data
+        except OgemError:
+            raise
+        except httpx.TimeoutException as e:
+            raise TimeoutError("Stream timed out") from e
+        except httpx.ConnectError as e:
+            raise ConnectionError("Stream connection failed") from e
+        except httpx.HTTPError as e:
+            raise StreamError(str(e)) from e
     
     def _parse_error_response(self, response: httpx.Response) -> Dict[str, Any]:
         """Parse error response from API."""
-        try:
-            error_data = response.json()
-            if "error" in error_data:
-                return error_data["error"]
-            return error_data
-        except:
-            return {"message": response.text or f"HTTP {response.status_code}"}
+        return _parse_error_payload(response)
     
     def health(self) -> Dict[str, Any]:
         """
@@ -329,22 +355,27 @@ class AsyncClient:
     def __init__(
         self,
         *,
-        base_url: str,
-        api_key: str,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
         tenant_id: Optional[str] = None,
         timeout: float = 30.0,
         max_retries: int = 3,
         debug: bool = False,
         **kwargs
     ):
-        if not base_url:
+        resolved_base_url = base_url if base_url is not None else os.environ.get("OGEM_BASE_URL", "")
+        resolved_api_key = api_key if api_key is not None else os.environ.get("OGEM_API_KEY", "")
+        resolved_tenant_id = tenant_id if tenant_id is not None else os.environ.get("OGEM_TENANT_ID")
+
+        if not resolved_base_url:
             raise ValueError("base_url is required")
-        if not api_key:
+        if not resolved_api_key:
             raise ValueError("api_key is required")
         
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
-        self.tenant_id = tenant_id
+        self.base_url = resolved_base_url.rstrip("/")
+        self.api_key = resolved_api_key
+        self.tenant_id = resolved_tenant_id
+        self.max_retries = max_retries
         self.debug = debug
         
         # Create async HTTP client
@@ -352,6 +383,11 @@ class AsyncClient:
             timeout=timeout,
             **kwargs
         )
+
+        # Initialize async resources
+        self.chat = AsyncChat(self)
+        self.embeddings = AsyncEmbeddings(self)
+        self.models = AsyncModels(self)
     
     def _get_headers(self) -> Dict[str, str]:
         """Get default headers for requests."""
@@ -375,7 +411,7 @@ class AsyncClient:
         params: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """Make an async HTTP request to the Ogem API."""
-        url = urljoin(self.base_url, endpoint.lstrip("/"))
+        url = _join_url(self.base_url, endpoint)
         headers = self._get_headers()
         
         if self.debug:
@@ -391,56 +427,38 @@ class AsyncClient:
                 json=json_data,
                 params=params
             )
-            return self._handle_response(response)
-                
-        except httpx.TimeoutException:
-            raise OgemError("Request timed out")
-        except httpx.ConnectError:
-            raise OgemError("Failed to connect to Ogem server")
-        except Exception as e:
-            raise OgemError(f"Request failed: {str(e)}")
+        except OgemError:
+            raise
+        except httpx.TimeoutException as e:
+            raise TimeoutError("Request timed out") from e
+        except httpx.ConnectError as e:
+            raise ConnectionError("Failed to connect to Ogem server") from e
+        except httpx.HTTPError as e:
+            raise OgemError(f"Request failed: {e}") from e
+
+        return self._handle_response(response)
     
     def _handle_response(self, response: httpx.Response) -> Dict[str, Any]:
         """Handle HTTP response (same as sync client)."""
         if self.debug:
             print(f"DEBUG: Response status: {response.status_code}")
         
-        if response.status_code == 200:
+        if 200 <= response.status_code < 300:
+            if not response.content:
+                return {}
             return response.json()
-        elif response.status_code == 401:
-            raise AuthenticationError("Invalid API key")
-        elif response.status_code == 403:
-            error_data = self._parse_error_response(response)
-            if "tenant" in error_data.get("type", "").lower():
-                raise TenantError(error_data.get("message", "Tenant access denied"))
-            raise APIError(
-                message=error_data.get("message", "Access denied"),
-                status_code=response.status_code,
-                error_type=error_data.get("type")
-            )
-        elif response.status_code == 422:
-            error_data = self._parse_error_response(response)
-            raise ValidationError(error_data.get("message", "Validation error"))
-        elif response.status_code == 429:
-            error_data = self._parse_error_response(response)
-            raise RateLimitError(error_data.get("message", "Rate limit exceeded"))
-        else:
-            error_data = self._parse_error_response(response)
-            raise APIError(
-                message=error_data.get("message", f"HTTP {response.status_code}"),
-                status_code=response.status_code,
-                error_type=error_data.get("type")
-            )
+
+        error_data = self._parse_error_response(response)
+        raise create_exception_from_response(
+            response.status_code,
+            error_data,
+            default_message=f"HTTP {response.status_code}",
+            retry_after=_parse_retry_after(response),
+        )
     
     def _parse_error_response(self, response: httpx.Response) -> Dict[str, Any]:
         """Parse error response from API."""
-        try:
-            error_data = response.json()
-            if "error" in error_data:
-                return error_data["error"]
-            return error_data
-        except:
-            return {"message": response.text or f"HTTP {response.status_code}"}
+        return _parse_error_payload(response)
     
     async def health(self) -> Dict[str, Any]:
         """Check the health status of the Ogem server."""

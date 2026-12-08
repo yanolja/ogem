@@ -2,7 +2,6 @@
  * Main Ogem client class
  */
 
-import fetch from 'cross-fetch';
 import type { 
   OgemConfig, 
   RequestOptions,
@@ -13,16 +12,67 @@ import type {
 } from './types';
 import { 
   OgemError, 
-  APIError, 
-  AuthenticationError, 
-  RateLimitError, 
-  TenantError,
   ValidationError,
   createErrorFromResponse
 } from './errors';
 import { Chat } from './resources/chat';
 import { Embeddings } from './resources/embeddings';
 import { Models } from './resources/models';
+
+declare const process: { env?: Record<string, string | undefined> } | undefined;
+
+function readEnv(name: string): string | undefined {
+  if (typeof process !== 'undefined' && process && process.env) {
+    return process.env[name];
+  }
+  return undefined;
+}
+
+type AbortSignalWithAny = typeof AbortSignal & {
+  any?: (signals: AbortSignal[]) => AbortSignal;
+};
+
+function composeAbortSignals(
+  timeoutSignal: AbortSignal,
+  callerSignal?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!callerSignal) {
+    return { signal: timeoutSignal, cleanup: () => {} };
+  }
+
+  const abortSignalCtor = AbortSignal as AbortSignalWithAny;
+  if (typeof abortSignalCtor.any === 'function') {
+    return {
+      signal: abortSignalCtor.any([timeoutSignal, callerSignal]),
+      cleanup: () => {},
+    };
+  }
+
+  // Fallback for Node 18 / runtimes without AbortSignal.any
+  const combined = new AbortController();
+  const onCallerAbort = () => combined.abort(callerSignal.reason);
+  const onTimeoutAbort = () => combined.abort(timeoutSignal.reason);
+
+  if (callerSignal.aborted) {
+    onCallerAbort();
+    return { signal: combined.signal, cleanup: () => {} };
+  }
+  if (timeoutSignal.aborted) {
+    onTimeoutAbort();
+    return { signal: combined.signal, cleanup: () => {} };
+  }
+
+  callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  timeoutSignal.addEventListener('abort', onTimeoutAbort, { once: true });
+
+  return {
+    signal: combined.signal,
+    cleanup: () => {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+      timeoutSignal.removeEventListener('abort', onTimeoutAbort);
+    },
+  };
+}
 
 /**
  * Main Ogem client for making API requests.
@@ -33,6 +83,7 @@ export class Ogem {
   private _tenantId?: string;
   readonly timeout: number;
   private _debug: boolean;
+  private readonly fetchFn: typeof fetch;
 
   // Resources
   readonly chat: Chat;
@@ -41,22 +92,35 @@ export class Ogem {
 
   /**
    * Create a new Ogem client.
-   * 
+   *
+   * Falls back to `OGEM_BASE_URL`, `OGEM_API_KEY`, and `OGEM_TENANT_ID`
+   * environment variables when running in Node.js.
+   *
    * @param config - Configuration options
    */
-  constructor(config: OgemConfig) {
-    if (!config.baseURL) {
-      throw new ValidationError('baseURL is required');
+  constructor(config: OgemConfig = {}) {
+    const baseURL = config.baseURL ?? readEnv('OGEM_BASE_URL');
+    const apiKey = config.apiKey ?? readEnv('OGEM_API_KEY');
+    const tenantId = config.tenantId ?? readEnv('OGEM_TENANT_ID');
+
+    if (!baseURL) {
+      throw new ValidationError('baseURL is required (pass baseURL or set OGEM_BASE_URL)');
     }
-    if (!config.apiKey) {
-      throw new ValidationError('apiKey is required');
+    if (!apiKey) {
+      throw new ValidationError('apiKey is required (pass apiKey or set OGEM_API_KEY)');
     }
 
-    this.baseURL = config.baseURL.replace(/\/$/, '');
-    this.apiKey = config.apiKey;
-    this._tenantId = config.tenantId;
+    const resolvedFetch = config.fetch ?? globalThis.fetch;
+    if (typeof resolvedFetch !== 'function') {
+      throw new OgemError('Global fetch is unavailable; Node.js >= 18.0.0 or a custom fetch implementation is required');
+    }
+
+    this.baseURL = baseURL.replace(/\/+$/, '');
+    this.apiKey = apiKey;
+    this._tenantId = tenantId;
     this.timeout = config.timeout ?? 30000;
     this._debug = config.debug ?? false;
+    this.fetchFn = resolvedFetch;
 
     // Initialize resources
     this.chat = new Chat(this);
@@ -79,7 +143,7 @@ export class Ogem {
     endpoint: string,
     options: RequestOptions = {}
   ): Promise<T> {
-    const url = `${this.baseURL}${endpoint}`;
+    const url = `${this.baseURL}/${endpoint.replace(/^\/+/, '')}`;
     const {
       method = 'GET',
       body,
@@ -115,15 +179,13 @@ export class Ogem {
       }
     }
 
-    // Create AbortController for timeout
+    // Create AbortController for timeout and compose with any caller-supplied AbortSignal
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
-    
-    // Use provided signal or our timeout signal
-    const finalSignal = signal || controller.signal;
+    const timeoutId = setTimeout(() => controller.abort(new Error('Request timed out')), this.timeout);
+    const { signal: finalSignal, cleanup } = composeAbortSignals(controller.signal, signal);
 
     try {
-      const response = await fetch(url, {
+      const response = await this.fetchFn(url, {
         method,
         headers,
         body: body ? JSON.stringify(body) : undefined,
@@ -137,6 +199,7 @@ export class Ogem {
       }
 
       if (!response.ok) {
+        cleanup();
         await this.handleErrorResponse(response);
       }
 
@@ -145,20 +208,25 @@ export class Ogem {
       }
 
       const data = await response.json();
+      cleanup();
       return data;
 
     } catch (error) {
       clearTimeout(timeoutId);
+      cleanup();
       
       if (error instanceof OgemError) {
         throw error;
       }
       
       if (error instanceof Error) {
-        if (error.name === 'AbortError') {
-          throw new OgemError('Request timed out');
+        if (signal?.aborted && !controller.signal.aborted) {
+          throw new OgemError('Request aborted', error);
         }
-        throw new OgemError(`Request failed: ${error.message}`);
+        if (controller.signal.aborted || error.name === 'AbortError') {
+          throw new OgemError('Request timed out', error);
+        }
+        throw new OgemError(`Request failed: ${error.message}`, error);
       }
       
       throw new OgemError('Unknown error occurred');
@@ -177,7 +245,14 @@ export class Ogem {
       errorData = { message: response.statusText || `HTTP ${response.status}` };
     }
 
-    const error = createErrorFromResponse(response.status, errorData);
+    const retryAfterHeader = response.headers.get('retry-after');
+    const parsedRetryAfter = retryAfterHeader ? Number(retryAfterHeader) : undefined;
+    const retryAfter =
+      parsedRetryAfter !== undefined && !Number.isNaN(parsedRetryAfter)
+        ? parsedRetryAfter
+        : undefined;
+
+    const error = createErrorFromResponse(response.status, errorData, retryAfter);
     throw error;
   }
 
