@@ -67,9 +67,9 @@ type Endpoint struct {
 func NewEndpoint(providerName string, region string, baseUrl string, apiKey string) (*Endpoint, error) {
 	parsedBaseUrl, err := url.Parse(baseUrl)
 	if err != nil {
-		return nil, fmt.Errorf("invalid endpoint: %v", err)
+		return nil, fmt.Errorf("invalid endpoint: %w", err)
 	}
-	
+
 	// Validate that we have a proper HTTP/HTTPS URL
 	if parsedBaseUrl.Scheme != "http" && parsedBaseUrl.Scheme != "https" {
 		return nil, fmt.Errorf("invalid endpoint: URL must use http or https scheme, got: %s", baseUrl)
@@ -97,17 +97,17 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	jsonData, err := json.Marshal(openaiRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %v", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "chat/completions")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, strings.NewReader(string(jsonData)))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -117,13 +117,13 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -136,7 +136,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	var openAiResponse openai.ChatCompletionResponse
 	if err := json.Unmarshal(body, &openAiResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &openAiResponse, nil
@@ -157,19 +157,19 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 
 		jsonData, err := json.Marshal(streamRequest)
 		if err != nil {
-			errorCh <- fmt.Errorf("failed to marshal request: %v", err)
+			errorCh <- fmt.Errorf("failed to marshal request: %w", err)
 			return
 		}
 
 		endpointPath, err := url.JoinPath(p.baseUrl.String(), "chat/completions")
 		if err != nil {
-			errorCh <- fmt.Errorf("failed to build endpoint path: %v", err)
+			errorCh <- fmt.Errorf("failed to build endpoint path: %w", err)
 			return
 		}
 
 		httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, strings.NewReader(string(jsonData)))
 		if err != nil {
-			errorCh <- fmt.Errorf("failed to create request: %v", err)
+			errorCh <- fmt.Errorf("failed to create request: %w", err)
 			return
 		}
 
@@ -181,10 +181,10 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 
 		httpResponse, err := p.client.Do(httpRequest)
 		if err != nil {
-			errorCh <- fmt.Errorf("failed to send request: %v", err)
+			errorCh <- fmt.Errorf("failed to send request: %w", err)
 			return
 		}
-		defer httpResponse.Body.Close()
+		defer func() { _ = httpResponse.Body.Close() }()
 
 		if httpResponse.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(httpResponse.Body)
@@ -199,7 +199,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 		scanner := bufio.NewScanner(httpResponse.Body)
 		for scanner.Scan() {
 			line := scanner.Text()
-			
+
 			// Skip empty lines and comments
 			if line == "" || strings.HasPrefix(line, ":") {
 				continue
@@ -208,7 +208,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 			// Parse SSE format: "data: {...}"
 			if strings.HasPrefix(line, "data: ") {
 				data := strings.TrimPrefix(line, "data: ")
-				
+
 				// Handle termination signal
 				if data == "[DONE]" {
 					break
@@ -229,7 +229,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 		}
 
 		if err := scanner.Err(); err != nil {
-			errorCh <- fmt.Errorf("error reading stream: %v", err)
+			errorCh <- fmt.Errorf("error reading stream: %w", err)
 		}
 	}()
 
@@ -239,17 +239,17 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
 	jsonData, err := json.Marshal(embeddingRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %v", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "embeddings")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, strings.NewReader(string(jsonData)))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -259,13 +259,13 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -277,7 +277,7 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 
 	var embeddingResponse openai.EmbeddingResponse
 	if err := json.Unmarshal(body, &embeddingResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &embeddingResponse, nil
@@ -470,7 +470,9 @@ func (p *Endpoint) uploadFileFromBuffer(buffer *bytes.Buffer, fileName string, p
 	writer := multipart.NewWriter(body)
 
 	// Add 'purpose' field
-	_ = writer.WriteField("purpose", purpose)
+	if err := writer.WriteField("purpose", purpose); err != nil {
+		return "", fmt.Errorf("failed to write purpose field: %w", err)
+	}
 
 	// Add 'file' field
 	part, err := writer.CreateFormFile("file", fileName)
@@ -481,7 +483,9 @@ func (p *Endpoint) uploadFileFromBuffer(buffer *bytes.Buffer, fileName string, p
 	if err != nil {
 		return "", err
 	}
-	writer.Close()
+	if err := writer.Close(); err != nil {
+		return "", fmt.Errorf("failed to close multipart writer: %w", err)
+	}
 
 	req, err := http.NewRequest("POST", p.baseUrl.String()+"/v1/files", body)
 	if err != nil {
@@ -494,7 +498,7 @@ func (p *Endpoint) uploadFileFromBuffer(buffer *bytes.Buffer, fileName string, p
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
@@ -530,7 +534,7 @@ func (p *Endpoint) createBatchJob(inputFileId string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
@@ -554,39 +558,38 @@ func (p *Endpoint) monitorBatchJob(batchId string, batch []*BatchJob) {
 	delay := initialDelay
 
 	for {
-		select {
-		case <-time.After(delay):
-			status, outputFileId, err := p.checkBatchStatus(batchId)
-			log.Printf("Batch %s status: %s", batchId, status)
+		time.Sleep(delay)
+		status, outputFileId, err := p.checkBatchStatus(batchId)
+		log.Printf("Batch %s status: %s", batchId, status)
+		if err != nil {
+			p.handleBatchError(batch, err)
+			return
+		}
+
+		switch status {
+		case BatchJobStatusCompleted:
+			log.Printf("Batch %s completed", batchId)
+			// Retrieve results
+			err = p.retrieveBatchResults(batch, outputFileId)
 			if err != nil {
 				p.handleBatchError(batch, err)
-				return
 			}
+			return
+		case BatchJobStatusFailed:
+			p.handleBatchError(batch, fmt.Errorf("batch %s failed", batchId))
+			return
+		}
 
-			if status == BatchJobStatusCompleted {
-				log.Printf("Batch %s completed", batchId)
-				// Retrieve results
-				err = p.retrieveBatchResults(batch, outputFileId)
-				if err != nil {
-					p.handleBatchError(batch, err)
-				}
-				return
-			} else if status == BatchJobStatusFailed {
-				p.handleBatchError(batch, fmt.Errorf("batch %s failed", batchId))
-				return
-			}
-
-			// Exponential backoff
-			delay *= 2
-			if delay > maxDelay {
-				delay = maxDelay
-			}
+		// Exponential backoff
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
 		}
 	}
 }
 
 func (p *Endpoint) checkBatchStatus(batchID string) (status BatchJobStatus, outputFileId string, err error) {
-	req, err := http.NewRequest("GET", p.baseUrl.String()+"/v1/batches/"+batchID, nil)
+	req, err := http.NewRequest("GET", p.baseUrl.String()+"/v1/batches/"+url.PathEscape(batchID), nil)
 	if err != nil {
 		return "", "", err
 	}
@@ -596,7 +599,7 @@ func (p *Endpoint) checkBatchStatus(batchID string) (status BatchJobStatus, outp
 	if err != nil {
 		return "", "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
@@ -648,7 +651,7 @@ func (p *Endpoint) retrieveBatchResults(batch []*BatchJob, outputFileID string) 
 }
 
 func (p *Endpoint) downloadFileContent(fileID string) ([]byte, error) {
-	req, err := http.NewRequest("GET", p.baseUrl.String()+"/v1/files/"+fileID+"/content", nil)
+	req, err := http.NewRequest("GET", p.baseUrl.String()+"/v1/files/"+url.PathEscape(fileID)+"/content", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -658,7 +661,7 @@ func (p *Endpoint) downloadFileContent(fileID string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
@@ -694,17 +697,17 @@ func (p *Endpoint) handleBatchError(batch []*BatchJob, err error) {
 func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.ImageGenerationRequest) (*openai.ImageGenerationResponse, error) {
 	jsonData, err := json.Marshal(imageRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %v", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "images/generations")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, strings.NewReader(string(jsonData)))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -714,13 +717,13 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -732,7 +735,7 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 
 	var imageResponse openai.ImageGenerationResponse
 	if err := json.Unmarshal(body, &imageResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &imageResponse, nil
@@ -746,40 +749,52 @@ func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 	// Add file field
 	part, err := writer.CreateFormFile("file", request.File)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create form file: %v", err)
+		return nil, fmt.Errorf("failed to create form file: %w", err)
 	}
 	// Note: In a real implementation, you'd read the file content
 	// For now, we'll just write the filename as content
 	_, err = part.Write([]byte(request.File))
 	if err != nil {
-		return nil, fmt.Errorf("failed to write file content: %v", err)
+		return nil, fmt.Errorf("failed to write file content: %w", err)
 	}
 
 	// Add other fields
-	writer.WriteField("model", request.Model)
+	if err := writer.WriteField("model", request.Model); err != nil {
+		return nil, fmt.Errorf("failed to write model field: %w", err)
+	}
 	if request.Language != nil {
-		writer.WriteField("language", *request.Language)
+		if err := writer.WriteField("language", *request.Language); err != nil {
+			return nil, fmt.Errorf("failed to write language field: %w", err)
+		}
 	}
 	if request.Prompt != nil {
-		writer.WriteField("prompt", *request.Prompt)
+		if err := writer.WriteField("prompt", *request.Prompt); err != nil {
+			return nil, fmt.Errorf("failed to write prompt field: %w", err)
+		}
 	}
 	if request.ResponseFormat != nil {
-		writer.WriteField("response_format", *request.ResponseFormat)
+		if err := writer.WriteField("response_format", *request.ResponseFormat); err != nil {
+			return nil, fmt.Errorf("failed to write response_format field: %w", err)
+		}
 	}
 	if request.Temperature != nil {
-		writer.WriteField("temperature", fmt.Sprintf("%.2f", *request.Temperature))
+		if err := writer.WriteField("temperature", fmt.Sprintf("%.2f", *request.Temperature)); err != nil {
+			return nil, fmt.Errorf("failed to write temperature field: %w", err)
+		}
 	}
 
-	writer.Close()
+	if err := writer.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close multipart writer: %w", err)
+	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "audio/transcriptions")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", writer.FormDataContentType())
@@ -789,13 +804,13 @@ func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	responseBody, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -807,7 +822,7 @@ func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 
 	var transcriptionResponse openai.AudioTranscriptionResponse
 	if err := json.Unmarshal(responseBody, &transcriptionResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &transcriptionResponse, nil
@@ -821,36 +836,46 @@ func (p *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTran
 	// Add file field
 	part, err := writer.CreateFormFile("file", request.File)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create form file: %v", err)
+		return nil, fmt.Errorf("failed to create form file: %w", err)
 	}
 	// Note: In a real implementation, you'd read the file content
 	_, err = part.Write([]byte(request.File))
 	if err != nil {
-		return nil, fmt.Errorf("failed to write file content: %v", err)
+		return nil, fmt.Errorf("failed to write file content: %w", err)
 	}
 
 	// Add other fields
-	writer.WriteField("model", request.Model)
+	if err := writer.WriteField("model", request.Model); err != nil {
+		return nil, fmt.Errorf("failed to write model field: %w", err)
+	}
 	if request.Prompt != nil {
-		writer.WriteField("prompt", *request.Prompt)
+		if err := writer.WriteField("prompt", *request.Prompt); err != nil {
+			return nil, fmt.Errorf("failed to write prompt field: %w", err)
+		}
 	}
 	if request.ResponseFormat != nil {
-		writer.WriteField("response_format", *request.ResponseFormat)
+		if err := writer.WriteField("response_format", *request.ResponseFormat); err != nil {
+			return nil, fmt.Errorf("failed to write response_format field: %w", err)
+		}
 	}
 	if request.Temperature != nil {
-		writer.WriteField("temperature", fmt.Sprintf("%.2f", *request.Temperature))
+		if err := writer.WriteField("temperature", fmt.Sprintf("%.2f", *request.Temperature)); err != nil {
+			return nil, fmt.Errorf("failed to write temperature field: %w", err)
+		}
 	}
 
-	writer.Close()
+	if err := writer.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close multipart writer: %w", err)
+	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "audio/translations")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", writer.FormDataContentType())
@@ -860,13 +885,13 @@ func (p *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTran
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	responseBody, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -878,7 +903,7 @@ func (p *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTran
 
 	var translationResponse openai.AudioTranslationResponse
 	if err := json.Unmarshal(responseBody, &translationResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &translationResponse, nil
@@ -887,17 +912,17 @@ func (p *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTran
 func (p *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpeechRequest) (*openai.TextToSpeechResponse, error) {
 	jsonData, err := json.Marshal(request)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %v", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "audio/speech")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, strings.NewReader(string(jsonData)))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -907,9 +932,9 @@ func (p *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpe
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	if httpResponse.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(httpResponse.Body)
@@ -922,7 +947,7 @@ func (p *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpe
 	// Read the raw audio data
 	audioData, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read audio data: %v", err)
+		return nil, fmt.Errorf("failed to read audio data: %w", err)
 	}
 
 	return &openai.TextToSpeechResponse{
@@ -933,17 +958,17 @@ func (p *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpe
 func (p *Endpoint) ModerateContent(ctx context.Context, request *openai.ModerationRequest) (*openai.ModerationResponse, error) {
 	jsonData, err := json.Marshal(request)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %v", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "moderations")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, strings.NewReader(string(jsonData)))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -953,13 +978,13 @@ func (p *Endpoint) ModerateContent(ctx context.Context, request *openai.Moderati
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -971,7 +996,7 @@ func (p *Endpoint) ModerateContent(ctx context.Context, request *openai.Moderati
 
 	var moderationResponse openai.ModerationResponse
 	if err := json.Unmarshal(body, &moderationResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &moderationResponse, nil
@@ -980,17 +1005,17 @@ func (p *Endpoint) ModerateContent(ctx context.Context, request *openai.Moderati
 func (p *Endpoint) CreateFineTuningJob(ctx context.Context, request *openai.FineTuningJobRequest) (*openai.FineTuningJob, error) {
 	jsonData, err := json.Marshal(request)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %v", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "fine_tuning/jobs")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, strings.NewReader(string(jsonData)))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -998,13 +1023,13 @@ func (p *Endpoint) CreateFineTuningJob(ctx context.Context, request *openai.Fine
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -1013,34 +1038,37 @@ func (p *Endpoint) CreateFineTuningJob(ctx context.Context, request *openai.Fine
 
 	var job openai.FineTuningJob
 	if err := json.Unmarshal(body, &job); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &job, nil
 }
 
 func (p *Endpoint) GetFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, error) {
-	endpointPath, err := url.JoinPath(p.baseUrl.String(), "fine_tuning/jobs", jobID)
+	if err := validateJobID(jobID); err != nil {
+		return nil, err
+	}
+	endpointPath, err := url.JoinPath(p.baseUrl.String(), "fine_tuning/jobs", url.PathEscape(jobID))
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "GET", endpointPath, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -1049,7 +1077,7 @@ func (p *Endpoint) GetFineTuningJob(ctx context.Context, jobID string) (*openai.
 
 	var job openai.FineTuningJob
 	if err := json.Unmarshal(body, &job); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &job, nil
@@ -1058,12 +1086,12 @@ func (p *Endpoint) GetFineTuningJob(ctx context.Context, jobID string) (*openai.
 func (p *Endpoint) ListFineTuningJobs(ctx context.Context, after *string, limit *int32) (*openai.FineTuningJobList, error) {
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "fine_tuning/jobs")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "GET", endpointPath, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	q := req.URL.Query()
@@ -1079,13 +1107,13 @@ func (p *Endpoint) ListFineTuningJobs(ctx context.Context, after *string, limit 
 
 	httpResponse, err := p.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -1094,34 +1122,37 @@ func (p *Endpoint) ListFineTuningJobs(ctx context.Context, after *string, limit 
 
 	var jobList openai.FineTuningJobList
 	if err := json.Unmarshal(body, &jobList); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &jobList, nil
 }
 
 func (p *Endpoint) CancelFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, error) {
-	endpointPath, err := url.JoinPath(p.baseUrl.String(), "fine_tuning/jobs", jobID, "cancel")
+	if err := validateJobID(jobID); err != nil {
+		return nil, err
+	}
+	endpointPath, err := url.JoinPath(p.baseUrl.String(), "fine_tuning/jobs", url.PathEscape(jobID), "cancel")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -1130,7 +1161,7 @@ func (p *Endpoint) CancelFineTuningJob(ctx context.Context, jobID string) (*open
 
 	var job openai.FineTuningJob
 	if err := json.Unmarshal(body, &job); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &job, nil
@@ -1148,13 +1179,13 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, "GET", p.baseUrl.String(), nil)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create request: %v", err)
+		return 0, fmt.Errorf("failed to create request: %w", err)
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("failed to send request: %v", err)
+		return 0, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	return time.Since(start), nil
 }
 
@@ -1164,8 +1195,20 @@ func (p *Endpoint) Shutdown() error {
 	return nil
 }
 
+func validateJobID(jobID string) error {
+	if strings.TrimSpace(jobID) == "" {
+		return fmt.Errorf("job ID is required")
+	}
+	if jobID == "." || jobID == ".." || strings.ContainsAny(jobID, "/\\") {
+		return fmt.Errorf("invalid job ID")
+	}
+	return nil
+}
+
 func generateJobId(openAiRequest *openai.ChatCompletionRequest) string {
 	h := sha256.New()
-	json.NewEncoder(h).Encode(openAiRequest)
+	if err := json.NewEncoder(h).Encode(openAiRequest); err != nil {
+		log.Printf("Failed to encode request for job ID: %v", err)
+	}
 	return "ogem-" + hex.EncodeToString(h.Sum(nil))
 }

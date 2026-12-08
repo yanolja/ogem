@@ -37,7 +37,7 @@ func TestCompleteWorkflow(t *testing.T) {
 	monitoringConfig := monitoring.DefaultMonitoringConfig()
 	monitor, err := monitoring.NewMonitoringManager(monitoringConfig, logger)
 	require.NoError(t, err)
-	defer monitor.Close()
+	defer func() { _ = monitor.Close() }()
 
 	// 2. Initialize security manager
 	securityConfig := security.DefaultSecurityConfig()
@@ -73,7 +73,7 @@ func TestCompleteWorkflow(t *testing.T) {
 	// 6. Set up provider endpoints
 	endpoint, err := openaiProvider.NewEndpoint("openai", "openai", "https://api.openai.com/v1", os.Getenv("OPENAI_API_KEY"))
 	require.NoError(t, err)
-	defer endpoint.Shutdown()
+	defer func() { _ = endpoint.Shutdown() }()
 
 	endpoints := []*routing.EndpointStatus{
 		{
@@ -230,7 +230,7 @@ func TestCompleteWorkflow(t *testing.T) {
 			Count:     1,
 			Model:     request.Model,
 			Provider:  "openai",
-			Timestamp:   time.Now(),
+			Timestamp: time.Now(),
 		})
 		require.NoError(t, err)
 
@@ -516,9 +516,9 @@ func TestCompleteWorkflow(t *testing.T) {
 
 	// Cleanup
 	t.Cleanup(func() {
-		tenantManager.DeleteTenant(ctx, tenant.ID)
-		cacheManager.Clear()
-		monitor.Flush()
+		_ = tenantManager.DeleteTenant(ctx, tenant.ID)
+		_ = cacheManager.Clear()
+		_ = monitor.Flush()
 	})
 }
 
@@ -582,7 +582,7 @@ func TestSystemResilience(t *testing.T) {
 		})
 		assert.NoError(t, err)
 
-		monitor.Close()
+		assert.NoError(t, monitor.Close())
 	})
 
 	t.Run("tenant_service_minimal", func(t *testing.T) {

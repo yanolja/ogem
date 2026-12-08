@@ -26,7 +26,7 @@ func JsonToMap(jsonString string) (map[string]any, error) {
 	var result map[string]any
 	err := json.Unmarshal([]byte(jsonString), &result)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse JSON: %v", err)
+		return nil, fmt.Errorf("failed to parse JSON: %w", err)
 	}
 	return result, nil
 }
@@ -34,7 +34,7 @@ func JsonToMap(jsonString string) (map[string]any, error) {
 func MapToJson(jsonMap map[string]any) (string, error) {
 	bytes, err := json.Marshal(jsonMap)
 	if err != nil {
-		return "", fmt.Errorf("failed to serialize map to JSON: %v", err)
+		return "", fmt.Errorf("failed to serialize map to JSON: %w", err)
 	}
 	return string(bytes), nil
 }

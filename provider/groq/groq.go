@@ -26,32 +26,32 @@ type Endpoint struct {
 
 // Groq API structures (OpenAI-compatible)
 type GroqChatRequest struct {
-	Model            string                 `json:"model"`
-	Messages         []GroqMessage          `json:"messages"`
-	Temperature      *float32               `json:"temperature,omitempty"`
-	TopP             *float32               `json:"top_p,omitempty"`
-	MaxTokens        *int32                 `json:"max_tokens,omitempty"`
-	Stream           *bool                  `json:"stream,omitempty"`
-	FrequencyPenalty *float32               `json:"frequency_penalty,omitempty"`
-	PresencePenalty  *float32               `json:"presence_penalty,omitempty"`
-	Tools            []GroqTool             `json:"tools,omitempty"`
-	ToolChoice       interface{}            `json:"tool_choice,omitempty"`
-	ResponseFormat   *GroqResponseFormat    `json:"response_format,omitempty"`
-	Seed             *int32                 `json:"seed,omitempty"`
-	Stop             interface{}            `json:"stop,omitempty"`
+	Model            string              `json:"model"`
+	Messages         []GroqMessage       `json:"messages"`
+	Temperature      *float32            `json:"temperature,omitempty"`
+	TopP             *float32            `json:"top_p,omitempty"`
+	MaxTokens        *int32              `json:"max_tokens,omitempty"`
+	Stream           *bool               `json:"stream,omitempty"`
+	FrequencyPenalty *float32            `json:"frequency_penalty,omitempty"`
+	PresencePenalty  *float32            `json:"presence_penalty,omitempty"`
+	Tools            []GroqTool          `json:"tools,omitempty"`
+	ToolChoice       interface{}         `json:"tool_choice,omitempty"`
+	ResponseFormat   *GroqResponseFormat `json:"response_format,omitempty"`
+	Seed             *int32              `json:"seed,omitempty"`
+	Stop             interface{}         `json:"stop,omitempty"`
 }
 
 type GroqMessage struct {
-	Role      string           `json:"role"`
-	Content   interface{}      `json:"content"`
-	Name      *string          `json:"name,omitempty"`
-	ToolCalls []GroqToolCall   `json:"tool_calls,omitempty"`
-	ToolCallID *string         `json:"tool_call_id,omitempty"`
+	Role       string         `json:"role"`
+	Content    interface{}    `json:"content"`
+	Name       *string        `json:"name,omitempty"`
+	ToolCalls  []GroqToolCall `json:"tool_calls,omitempty"`
+	ToolCallID *string        `json:"tool_call_id,omitempty"`
 }
 
 type GroqTool struct {
-	Type     string            `json:"type"`
-	Function GroqFunctionDef   `json:"function"`
+	Type     string          `json:"type"`
+	Function GroqFunctionDef `json:"function"`
 }
 
 type GroqFunctionDef struct {
@@ -61,9 +61,9 @@ type GroqFunctionDef struct {
 }
 
 type GroqToolCall struct {
-	ID       string             `json:"id"`
-	Type     string             `json:"type"`
-	Function GroqFunctionCall   `json:"function"`
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function GroqFunctionCall `json:"function"`
 }
 
 type GroqFunctionCall struct {
@@ -101,11 +101,11 @@ type GroqUsage struct {
 
 // Groq Audio API structures
 type GroqAudioRequest struct {
-	File           string  `json:"file"`
-	Model          string  `json:"model"`
-	Language       *string `json:"language,omitempty"`
-	Prompt         *string `json:"prompt,omitempty"`
-	ResponseFormat *string `json:"response_format,omitempty"`
+	File           string   `json:"file"`
+	Model          string   `json:"model"`
+	Language       *string  `json:"language,omitempty"`
+	Prompt         *string  `json:"prompt,omitempty"`
+	ResponseFormat *string  `json:"response_format,omitempty"`
 	Temperature    *float32 `json:"temperature,omitempty"`
 }
 
@@ -120,7 +120,7 @@ func NewEndpoint(region string, baseUrl string, apiKey string) (*Endpoint, error
 
 	parsedBaseUrl, err := url.Parse(baseUrl)
 	if err != nil {
-		return nil, fmt.Errorf("invalid endpoint: %v", err)
+		return nil, fmt.Errorf("invalid endpoint: %w", err)
 	}
 
 	endpoint := &Endpoint{
@@ -224,17 +224,17 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	jsonData, err := json.Marshal(groqRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %v", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "chat", "completions")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -244,13 +244,13 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -262,7 +262,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	var groqResponse GroqChatResponse
 	if err := json.Unmarshal(body, &groqResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	// Convert Groq response to OpenAI format
@@ -335,7 +335,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 		// Convert to streaming format
 		if len(openaiResponse.Choices) > 0 {
 			choice := openaiResponse.Choices[0]
-			
+
 			// Send role chunk
 			roleChunk := &openai.ChatCompletionStreamResponse{
 				Id:      openaiResponse.Id,
@@ -351,7 +351,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 					},
 				},
 			}
-			
+
 			select {
 			case responseCh <- roleChunk:
 			case <-ctx.Done():
@@ -363,7 +363,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 				content := *choice.Message.Content.String
 				contentChunk := &openai.ChatCompletionStreamResponse{
 					Id:      openaiResponse.Id,
-					Object:  "chat.completion.chunk", 
+					Object:  "chat.completion.chunk",
 					Created: openaiResponse.Created,
 					Model:   openaiResponse.Model,
 					Choices: []openai.ChoiceDelta{
@@ -375,7 +375,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 						},
 					},
 				}
-				
+
 				select {
 				case responseCh <- contentChunk:
 				case <-ctx.Done():
@@ -398,7 +398,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 				},
 				Usage: &openaiResponse.Usage,
 			}
-			
+
 			select {
 			case responseCh <- finalChunk:
 			case <-ctx.Done():
@@ -431,17 +431,17 @@ func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 
 	jsonData, err := json.Marshal(groqRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %v", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "audio", "transcriptions")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -449,13 +449,13 @@ func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -464,7 +464,7 @@ func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 
 	var groqResponse GroqAudioResponse
 	if err := json.Unmarshal(body, &groqResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &openai.AudioTranscriptionResponse{
@@ -484,17 +484,17 @@ func (p *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTran
 
 	jsonData, err := json.Marshal(groqRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %v", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "audio", "translations")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -502,13 +502,13 @@ func (p *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTran
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -517,7 +517,7 @@ func (p *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTran
 
 	var groqResponse GroqAudioResponse
 	if err := json.Unmarshal(body, &groqResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	return &openai.AudioTranslationResponse{
@@ -561,14 +561,14 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, "GET", p.baseUrl.String()+"/models", nil)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create request: %v", err)
+		return 0, fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+p.apiKey)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("failed to send request: %v", err)
+		return 0, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	return time.Since(start), nil
 }
 

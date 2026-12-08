@@ -99,7 +99,7 @@ func TestToGeminiConfig(t *testing.T) {
 			openaiRequest: &openai.ChatCompletionRequest{
 				Model:       "gemini-2.5-pro",
 				Temperature: float32Ptr(0.7),
-				TopP:       float32Ptr(0.9),
+				TopP:        float32Ptr(0.9),
 				MaxTokens:   int32Ptr(100),
 			},
 			wantErr: false,
@@ -215,9 +215,9 @@ func TestToOpenAiResponse(t *testing.T) {
 					FinishReason: genai.FinishReasonStop,
 				}},
 				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
-					PromptTokenCount:       10,
-					CandidatesTokenCount:   5,
-					TotalTokenCount:        15,
+					PromptTokenCount:     10,
+					CandidatesTokenCount: 5,
+					TotalTokenCount:      15,
 				},
 			},
 			wantErr: false,
@@ -250,9 +250,9 @@ func TestToOpenAiResponse(t *testing.T) {
 
 func TestToGeminiSchema(t *testing.T) {
 	tests := []struct {
-		name    string
-		schema  *orderedmap.Map
-		wantErr bool
+		name     string
+		schema   *orderedmap.Map
+		wantErr  bool
 		validate func(*testing.T, *genai.Schema)
 	}{
 		{

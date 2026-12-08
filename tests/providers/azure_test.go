@@ -196,9 +196,9 @@ func TestAzureOpenAI_DeploymentMapping(t *testing.T) {
 // TestAzureOpenAI_ErrorHandling tests Azure-specific error handling
 func TestAzureOpenAI_ErrorHandling(t *testing.T) {
 	tests := []struct {
-		name    string
-		testFn  func(t *testing.T)
-		errMsg  string
+		name   string
+		testFn func(t *testing.T)
+		errMsg string
 	}{
 		{
 			name: "invalid endpoint",

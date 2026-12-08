@@ -18,9 +18,9 @@ import (
 )
 
 type Endpoint struct {
-	client           *genai.Client
-	region           string
-	imageDownloader  *image.Downloader
+	client          *genai.Client
+	region          string
+	imageDownloader *image.Downloader
 }
 
 func NewEndpoint(projectId string, region string) (*Endpoint, error) {
@@ -102,7 +102,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 		// Convert the response to streaming format
 		if len(openaiResponse.Choices) > 0 {
 			choice := openaiResponse.Choices[0]
-			
+
 			// Send role chunk
 			roleChunk := &openai.ChatCompletionStreamResponse{
 				Id:      openaiResponse.Id,
@@ -118,7 +118,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 					},
 				},
 			}
-			
+
 			select {
 			case responseCh <- roleChunk:
 			case <-ctx.Done():
@@ -130,7 +130,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				content := *choice.Message.Content.String
 				contentChunk := &openai.ChatCompletionStreamResponse{
 					Id:      openaiResponse.Id,
-					Object:  "chat.completion.chunk", 
+					Object:  "chat.completion.chunk",
 					Created: openaiResponse.Created,
 					Model:   openaiResponse.Model,
 					Choices: []openai.ChoiceDelta{
@@ -142,7 +142,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 						},
 					},
 				}
-				
+
 				select {
 				case responseCh <- contentChunk:
 				case <-ctx.Done():
@@ -165,7 +165,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				},
 				Usage: &openaiResponse.Usage,
 			}
-			
+
 			select {
 			case responseCh <- finalChunk:
 			case <-ctx.Done():
@@ -377,7 +377,7 @@ func (ep *Endpoint) toGeminiParts(ctx context.Context, message openai.Message, t
 	if message.Role == "tool" {
 		response, err := utils.JsonToMap(*message.Content.String)
 		if err != nil {
-			return nil, fmt.Errorf("tool response must be a valid JSON object: %v", err)
+			return nil, fmt.Errorf("tool response must be a valid JSON object: %w", err)
 		}
 		functionName, exists := toolMap[*message.ToolCallId]
 		if !exists {
@@ -395,7 +395,7 @@ func (ep *Endpoint) toGeminiParts(ctx context.Context, message openai.Message, t
 	if message.Role == "function" {
 		response, err := utils.JsonToMap(*message.Content.String)
 		if err != nil {
-			return nil, fmt.Errorf("function response must be a valid JSON object: %v", err)
+			return nil, fmt.Errorf("function response must be a valid JSON object: %w", err)
 		}
 		return []*genai.Part{
 			{
@@ -418,9 +418,9 @@ func (ep *Endpoint) toGeminiParts(ctx context.Context, message openai.Message, t
 				// Download and process image
 				imageData, err := ep.imageDownloader.ProcessImageURL(ctx, part.Content.ImageContent.Url)
 				if err != nil {
-					return nil, fmt.Errorf("failed to process image: %v", err)
+					return nil, fmt.Errorf("failed to process image: %w", err)
 				}
-				
+
 				// Convert to Gemini image format
 				parts = append(parts, &genai.Part{
 					InlineData: &genai.Blob{
@@ -751,7 +751,7 @@ func toOpenAiMessage(content *genai.Content, index int32) (*openai.Message, erro
 				Type: "text",
 				Content: openai.Content{
 					TextContent: &openai.TextContent{
-						Text: strings.TrimSpace(fmt.Sprintf("%s", part.Text)),
+						Text: strings.TrimSpace(part.Text),
 					},
 				},
 			})
@@ -789,26 +789,6 @@ func toOpenAiMessage(content *genai.Content, index int32) (*openai.Message, erro
 		return message, nil
 	}
 	return nil, fmt.Errorf("message must have content or tool calls")
-}
-
-func toOpenAiPart(part genai.Part) openai.Part {
-	switch {
-	case part.Text != "":
-		return openai.Part{
-			Content: openai.Content{
-				TextContent: &openai.TextContent{
-					Text: strings.TrimSpace(fmt.Sprintf("%s", part.Text)),
-				},
-			},
-		}
-	}
-	return openai.Part{
-		Content: openai.Content{
-			TextContent: &openai.TextContent{
-				Text: "unsupported content type",
-			},
-		},
-	}
 }
 
 func toOpenAiFinishReason(finishReason genai.FinishReason) string {

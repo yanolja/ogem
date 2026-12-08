@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -35,7 +37,7 @@ func NewEndpoint(region string, accessKey string, secretKey string, sessionToken
 		config.WithRegion(region),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load AWS config: %v", err)
+		return nil, fmt.Errorf("failed to load AWS config: %w", err)
 	}
 
 	// Override credentials if provided
@@ -47,8 +49,8 @@ func NewEndpoint(region string, accessKey string, secretKey string, sessionToken
 	bedrockClient := bedrock.NewFromConfig(cfg)
 
 	endpoint := &Endpoint{
-		region: region,
-		client: client,
+		region:        region,
+		client:        client,
 		bedrockClient: bedrockClient,
 	}
 
@@ -60,7 +62,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 	modelId := mapModelName(openaiRequest.Model)
 	payload, err := createBedrockPayload(openaiRequest, modelId)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create bedrock payload: %v", err)
+		return nil, fmt.Errorf("failed to create bedrock payload: %w", err)
 	}
 
 	// Invoke the model
@@ -73,13 +75,13 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	response, err := p.client.InvokeModel(ctx, input)
 	if err != nil {
-		return nil, fmt.Errorf("failed to invoke bedrock model: %v", err)
+		return nil, fmt.Errorf("failed to invoke bedrock model: %w", err)
 	}
 
 	// Parse response based on model type
 	openaiResponse, err := parseBedrockResponse(response.Body, modelId, openaiRequest.Model)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse bedrock response: %v", err)
+		return nil, fmt.Errorf("failed to parse bedrock response: %w", err)
 	}
 
 	return openaiResponse, nil
@@ -97,7 +99,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 		modelId := mapModelName(openaiRequest.Model)
 		payload, err := createBedrockStreamPayload(openaiRequest, modelId)
 		if err != nil {
-			errorCh <- fmt.Errorf("failed to create bedrock payload: %v", err)
+			errorCh <- fmt.Errorf("failed to create bedrock payload: %w", err)
 			return
 		}
 
@@ -111,7 +113,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 
 		response, err := p.client.InvokeModelWithResponseStream(ctx, input)
 		if err != nil {
-			errorCh <- fmt.Errorf("failed to invoke bedrock streaming: %v", err)
+			errorCh <- fmt.Errorf("failed to invoke bedrock streaming: %w", err)
 			return
 		}
 
@@ -147,50 +149,50 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
 	// Use Amazon Titan Text Embeddings
 	modelId := "amazon.titan-embed-text-v1"
-	
+
 	embeddingObjects := make([]openai.EmbeddingObject, len(embeddingRequest.Input))
 	totalTokens := int32(0)
-	
+
 	for i, input := range embeddingRequest.Input {
 		payload := map[string]interface{}{
 			"inputText": input,
 		}
-		
+
 		payloadBytes, err := json.Marshal(payload)
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal embedding payload: %v", err)
+			return nil, fmt.Errorf("failed to marshal embedding payload: %w", err)
 		}
-		
+
 		request := &bedrockruntime.InvokeModelInput{
 			ModelId:     aws.String(modelId),
 			Body:        payloadBytes,
 			ContentType: aws.String("application/json"),
 			Accept:      aws.String("application/json"),
 		}
-		
+
 		response, err := p.client.InvokeModel(ctx, request)
 		if err != nil {
-			return nil, fmt.Errorf("failed to invoke embedding model: %v", err)
+			return nil, fmt.Errorf("failed to invoke embedding model: %w", err)
 		}
-		
+
 		var embeddingResponse struct {
-			Embedding []float32 `json:"embedding"`
-			InputTextTokenCount int32 `json:"inputTextTokenCount"`
+			Embedding           []float32 `json:"embedding"`
+			InputTextTokenCount int32     `json:"inputTextTokenCount"`
 		}
-		
+
 		if err := json.Unmarshal(response.Body, &embeddingResponse); err != nil {
-			return nil, fmt.Errorf("failed to parse embedding response: %v", err)
+			return nil, fmt.Errorf("failed to parse embedding response: %w", err)
 		}
-		
+
 		embeddingObjects[i] = openai.EmbeddingObject{
 			Object:    "embedding",
 			Embedding: embeddingResponse.Embedding,
 			Index:     int32(i),
 		}
-		
+
 		totalTokens += embeddingResponse.InputTextTokenCount
 	}
-	
+
 	return &openai.EmbeddingResponse{
 		Object: "list",
 		Data:   embeddingObjects,
@@ -205,7 +207,7 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.ImageGenerationRequest) (*openai.ImageGenerationResponse, error) {
 	// Use Stability AI SDXL on Bedrock
 	modelId := "stability.stable-diffusion-xl-v1"
-	
+
 	payload := map[string]interface{}{
 		"text_prompts": []map[string]interface{}{
 			{"text": imageRequest.Prompt},
@@ -214,47 +216,47 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 		"seed":      0,
 		"steps":     50,
 	}
-	
+
 	if imageRequest.Size != nil {
 		width, height := parseImageSize(*imageRequest.Size)
 		payload["width"] = width
 		payload["height"] = height
 	}
-	
+
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal image payload: %v", err)
+		return nil, fmt.Errorf("failed to marshal image payload: %w", err)
 	}
-	
+
 	request := &bedrockruntime.InvokeModelInput{
 		ModelId:     aws.String(modelId),
 		Body:        payloadBytes,
 		ContentType: aws.String("application/json"),
 		Accept:      aws.String("application/json"),
 	}
-	
+
 	response, err := p.client.InvokeModel(ctx, request)
 	if err != nil {
-		return nil, fmt.Errorf("failed to invoke image model: %v", err)
+		return nil, fmt.Errorf("failed to invoke image model: %w", err)
 	}
-	
+
 	var imageResponse struct {
 		Artifacts []struct {
 			Base64       string `json:"base64"`
 			FinishReason string `json:"finishReason"`
 		} `json:"artifacts"`
 	}
-	
+
 	if err := json.Unmarshal(response.Body, &imageResponse); err != nil {
-		return nil, fmt.Errorf("failed to parse image response: %v", err)
+		return nil, fmt.Errorf("failed to parse image response: %w", err)
 	}
-	
+
 	if len(imageResponse.Artifacts) == 0 {
 		return nil, fmt.Errorf("no images generated")
 	}
-	
+
 	b64Image := fmt.Sprintf("data:image/png;base64,%s", imageResponse.Artifacts[0].Base64)
-	
+
 	return &openai.ImageGenerationResponse{
 		Created: time.Now().Unix(),
 		Data: []openai.ImageData{
@@ -310,13 +312,13 @@ func (p *Endpoint) Region() string {
 
 func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
-	
+
 	// Simple ping by listing available models
 	_, err := p.bedrockClient.ListFoundationModels(ctx, &bedrock.ListFoundationModelsInput{})
 	if err != nil {
-		return 0, fmt.Errorf("bedrock ping failed: %v", err)
+		return 0, fmt.Errorf("bedrock ping failed: %w", err)
 	}
-	
+
 	return time.Since(start), nil
 }
 
@@ -383,7 +385,7 @@ func createClaudePayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, e
 	// Convert OpenAI messages to Claude format
 	messages := make([]map[string]interface{}, 0)
 	system := ""
-	
+
 	for _, msg := range openaiRequest.Messages {
 		if msg.Role == "system" {
 			if msg.Content != nil && msg.Content.String != nil {
@@ -391,43 +393,43 @@ func createClaudePayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, e
 			}
 			continue
 		}
-		
+
 		role := msg.Role
 		if role == "assistant" {
 			role = "assistant"
 		} else {
 			role = "user"
 		}
-		
+
 		content := ""
 		if msg.Content != nil && msg.Content.String != nil {
 			content = *msg.Content.String
 		}
-		
+
 		messages = append(messages, map[string]interface{}{
 			"role":    role,
 			"content": content,
 		})
 	}
-	
+
 	payload := map[string]interface{}{
 		"anthropic_version": "bedrock-2023-05-31",
 		"max_tokens":        4096,
 		"messages":          messages,
 	}
-	
+
 	if system != "" {
 		payload["system"] = system
 	}
-	
+
 	if openaiRequest.MaxTokens != nil {
 		payload["max_tokens"] = *openaiRequest.MaxTokens
 	}
-	
+
 	if openaiRequest.Temperature != nil {
 		payload["temperature"] = *openaiRequest.Temperature
 	}
-	
+
 	return json.Marshal(payload)
 }
 
@@ -436,26 +438,26 @@ func createLlamaPayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, er
 	prompt := ""
 	for _, msg := range openaiRequest.Messages {
 		if msg.Content != nil && msg.Content.String != nil {
-			role := strings.Title(msg.Role)
+			role := capitalizeRole(msg.Role)
 			prompt += fmt.Sprintf("<%s>%s</%s>", role, *msg.Content.String, role)
 		}
 	}
-	
+
 	payload := map[string]interface{}{
-		"prompt":            prompt,
-		"max_gen_len":       512,
-		"temperature":       0.7,
-		"top_p":            0.9,
+		"prompt":      prompt,
+		"max_gen_len": 512,
+		"temperature": 0.7,
+		"top_p":       0.9,
 	}
-	
+
 	if openaiRequest.MaxTokens != nil {
 		payload["max_gen_len"] = *openaiRequest.MaxTokens
 	}
-	
+
 	if openaiRequest.Temperature != nil {
 		payload["temperature"] = *openaiRequest.Temperature
 	}
-	
+
 	return json.Marshal(payload)
 }
 
@@ -464,29 +466,37 @@ func createTitanPayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, er
 	prompt := ""
 	for _, msg := range openaiRequest.Messages {
 		if msg.Content != nil && msg.Content.String != nil {
-			prompt += fmt.Sprintf("%s: %s\n", strings.Title(msg.Role), *msg.Content.String)
+			prompt += fmt.Sprintf("%s: %s\n", capitalizeRole(msg.Role), *msg.Content.String)
 		}
 	}
-	
+
 	payload := map[string]interface{}{
 		"inputText": prompt,
 		"textGenerationConfig": map[string]interface{}{
-			"maxTokenCount":   512,
-			"temperature":     0.7,
-			"topP":           0.9,
-			"stopSequences":  []string{},
+			"maxTokenCount": 512,
+			"temperature":   0.7,
+			"topP":          0.9,
+			"stopSequences": []string{},
 		},
 	}
-	
+
 	if openaiRequest.MaxTokens != nil {
 		payload["textGenerationConfig"].(map[string]interface{})["maxTokenCount"] = *openaiRequest.MaxTokens
 	}
-	
+
 	if openaiRequest.Temperature != nil {
 		payload["textGenerationConfig"].(map[string]interface{})["temperature"] = *openaiRequest.Temperature
 	}
-	
+
 	return json.Marshal(payload)
+}
+
+func capitalizeRole(role string) string {
+	r, size := utf8.DecodeRuneInString(role)
+	if r == utf8.RuneError && size == 0 {
+		return ""
+	}
+	return string(unicode.ToTitle(r)) + role[size:]
 }
 
 func parseBedrockResponse(responseBody []byte, modelId, originalModel string) (*openai.ChatCompletionResponse, error) {
@@ -512,23 +522,23 @@ func parseClaudeResponse(responseBody []byte, originalModel string) (*openai.Cha
 		} `json:"usage"`
 		StopReason string `json:"stop_reason"`
 	}
-	
+
 	if err := json.Unmarshal(responseBody, &claudeResp); err != nil {
-		return nil, fmt.Errorf("failed to parse Claude response: %v", err)
+		return nil, fmt.Errorf("failed to parse Claude response: %w", err)
 	}
-	
+
 	content := ""
 	for _, c := range claudeResp.Content {
 		if c.Type == "text" {
 			content += c.Text
 		}
 	}
-	
+
 	finishReason := "stop"
 	if claudeResp.StopReason == "max_tokens" {
 		finishReason = "length"
 	}
-	
+
 	return &openai.ChatCompletionResponse{
 		Id:      fmt.Sprintf("chatcmpl-%d", time.Now().Unix()),
 		Object:  "chat.completion",
@@ -554,21 +564,21 @@ func parseClaudeResponse(responseBody []byte, originalModel string) (*openai.Cha
 
 func parseLlamaResponse(responseBody []byte, originalModel string) (*openai.ChatCompletionResponse, error) {
 	var llamaResp struct {
-		Generation       string `json:"generation"`
-		PromptTokenCount int32  `json:"prompt_token_count"`
-		GenerationTokenCount int32 `json:"generation_token_count"`
-		StopReason       string `json:"stop_reason"`
+		Generation           string `json:"generation"`
+		PromptTokenCount     int32  `json:"prompt_token_count"`
+		GenerationTokenCount int32  `json:"generation_token_count"`
+		StopReason           string `json:"stop_reason"`
 	}
-	
+
 	if err := json.Unmarshal(responseBody, &llamaResp); err != nil {
-		return nil, fmt.Errorf("failed to parse Llama response: %v", err)
+		return nil, fmt.Errorf("failed to parse Llama response: %w", err)
 	}
-	
+
 	finishReason := "stop"
 	if llamaResp.StopReason == "length" {
 		finishReason = "length"
 	}
-	
+
 	return &openai.ChatCompletionResponse{
 		Id:      fmt.Sprintf("chatcmpl-%d", time.Now().Unix()),
 		Object:  "chat.completion",
@@ -595,27 +605,27 @@ func parseLlamaResponse(responseBody []byte, originalModel string) (*openai.Chat
 func parseTitanResponse(responseBody []byte, originalModel string) (*openai.ChatCompletionResponse, error) {
 	var titanResp struct {
 		Results []struct {
-			OutputText    string `json:"outputText"`
-			TokenCount    int32  `json:"tokenCount"`
+			OutputText       string `json:"outputText"`
+			TokenCount       int32  `json:"tokenCount"`
 			CompletionReason string `json:"completionReason"`
 		} `json:"results"`
 		InputTextTokenCount int32 `json:"inputTextTokenCount"`
 	}
-	
+
 	if err := json.Unmarshal(responseBody, &titanResp); err != nil {
-		return nil, fmt.Errorf("failed to parse Titan response: %v", err)
+		return nil, fmt.Errorf("failed to parse Titan response: %w", err)
 	}
-	
+
 	if len(titanResp.Results) == 0 {
 		return nil, fmt.Errorf("no results in Titan response")
 	}
-	
+
 	result := titanResp.Results[0]
 	finishReason := "stop"
 	if result.CompletionReason == "LENGTH" {
 		finishReason = "length"
 	}
-	
+
 	return &openai.ChatCompletionResponse{
 		Id:      fmt.Sprintf("chatcmpl-%d", time.Now().Unix()),
 		Object:  "chat.completion",
@@ -656,11 +666,11 @@ func parseClaudeStreamChunk(chunkData []byte, originalModel string) (*openai.Cha
 			Text string `json:"text"`
 		} `json:"delta"`
 	}
-	
+
 	if err := json.Unmarshal(chunkData, &chunk); err != nil {
-		return nil, fmt.Errorf("failed to parse Claude stream chunk: %v", err)
+		return nil, fmt.Errorf("failed to parse Claude stream chunk: %w", err)
 	}
-	
+
 	if chunk.Type == "content_block_delta" && chunk.Delta.Type == "text_delta" {
 		return &openai.ChatCompletionStreamResponse{
 			Id:      fmt.Sprintf("chatcmpl-%d", time.Now().Unix()),
@@ -677,7 +687,7 @@ func parseClaudeStreamChunk(chunkData []byte, originalModel string) (*openai.Cha
 			},
 		}, nil
 	}
-	
+
 	return nil, nil
 }
 

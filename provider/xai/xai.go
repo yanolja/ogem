@@ -26,30 +26,30 @@ type Endpoint struct {
 
 // xAI API structures (similar to OpenAI but with some differences)
 type XAIChatRequest struct {
-	Model            string                 `json:"model"`
-	Messages         []XAIMessage           `json:"messages"`
-	Temperature      *float32               `json:"temperature,omitempty"`
-	TopP             *float32               `json:"top_p,omitempty"`
-	MaxTokens        *int32                 `json:"max_tokens,omitempty"`
-	Stream           *bool                  `json:"stream,omitempty"`
-	FrequencyPenalty *float32               `json:"frequency_penalty,omitempty"`
-	PresencePenalty  *float32               `json:"presence_penalty,omitempty"`
-	Tools            []XAITool              `json:"tools,omitempty"`
-	ToolChoice       interface{}            `json:"tool_choice,omitempty"`
-	ResponseFormat   *XAIResponseFormat     `json:"response_format,omitempty"`
+	Model            string             `json:"model"`
+	Messages         []XAIMessage       `json:"messages"`
+	Temperature      *float32           `json:"temperature,omitempty"`
+	TopP             *float32           `json:"top_p,omitempty"`
+	MaxTokens        *int32             `json:"max_tokens,omitempty"`
+	Stream           *bool              `json:"stream,omitempty"`
+	FrequencyPenalty *float32           `json:"frequency_penalty,omitempty"`
+	PresencePenalty  *float32           `json:"presence_penalty,omitempty"`
+	Tools            []XAITool          `json:"tools,omitempty"`
+	ToolChoice       interface{}        `json:"tool_choice,omitempty"`
+	ResponseFormat   *XAIResponseFormat `json:"response_format,omitempty"`
 }
 
 type XAIMessage struct {
-	Role      string           `json:"role"`
-	Content   interface{}      `json:"content"`
-	Name      *string          `json:"name,omitempty"`
-	ToolCalls []XAIToolCall    `json:"tool_calls,omitempty"`
-	ToolCallID *string         `json:"tool_call_id,omitempty"`
+	Role       string        `json:"role"`
+	Content    interface{}   `json:"content"`
+	Name       *string       `json:"name,omitempty"`
+	ToolCalls  []XAIToolCall `json:"tool_calls,omitempty"`
+	ToolCallID *string       `json:"tool_call_id,omitempty"`
 }
 
 type XAITool struct {
-	Type     string            `json:"type"`
-	Function XAIFunctionDef    `json:"function"`
+	Type     string         `json:"type"`
+	Function XAIFunctionDef `json:"function"`
 }
 
 type XAIFunctionDef struct {
@@ -59,9 +59,9 @@ type XAIFunctionDef struct {
 }
 
 type XAIToolCall struct {
-	ID       string             `json:"id"`
-	Type     string             `json:"type"`
-	Function XAIFunctionCall    `json:"function"`
+	ID       string          `json:"id"`
+	Type     string          `json:"type"`
+	Function XAIFunctionCall `json:"function"`
 }
 
 type XAIFunctionCall struct {
@@ -101,7 +101,7 @@ func NewEndpoint(region string, baseUrl string, apiKey string) (*Endpoint, error
 
 	parsedBaseUrl, err := url.Parse(baseUrl)
 	if err != nil {
-		return nil, fmt.Errorf("invalid endpoint: %v", err)
+		return nil, fmt.Errorf("invalid endpoint: %w", err)
 	}
 
 	endpoint := &Endpoint{
@@ -199,17 +199,17 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	jsonData, err := json.Marshal(xaiRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %v", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	endpointPath, err := url.JoinPath(p.baseUrl.String(), "chat", "completions")
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %v", err)
+		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, "POST", endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -219,13 +219,13 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %v", err)
+		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer httpResponse.Body.Close()
+	defer func() { _ = httpResponse.Body.Close() }()
 
 	body, err := io.ReadAll(httpResponse.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %v", err)
+		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if httpResponse.StatusCode != http.StatusOK {
@@ -237,7 +237,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 
 	var xaiResponse XAIChatResponse
 	if err := json.Unmarshal(body, &xaiResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %v", err)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
 	// Convert xAI response to OpenAI format
@@ -310,7 +310,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 		// Convert to streaming format
 		if len(openaiResponse.Choices) > 0 {
 			choice := openaiResponse.Choices[0]
-			
+
 			// Send role chunk
 			roleChunk := &openai.ChatCompletionStreamResponse{
 				Id:      openaiResponse.Id,
@@ -326,7 +326,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 					},
 				},
 			}
-			
+
 			select {
 			case responseCh <- roleChunk:
 			case <-ctx.Done():
@@ -338,7 +338,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 				content := *choice.Message.Content.String
 				contentChunk := &openai.ChatCompletionStreamResponse{
 					Id:      openaiResponse.Id,
-					Object:  "chat.completion.chunk", 
+					Object:  "chat.completion.chunk",
 					Created: openaiResponse.Created,
 					Model:   openaiResponse.Model,
 					Choices: []openai.ChoiceDelta{
@@ -350,7 +350,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 						},
 					},
 				}
-				
+
 				select {
 				case responseCh <- contentChunk:
 				case <-ctx.Done():
@@ -373,7 +373,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 				},
 				Usage: &openaiResponse.Usage,
 			}
-			
+
 			select {
 			case responseCh <- finalChunk:
 			case <-ctx.Done():
@@ -437,14 +437,14 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, "GET", p.baseUrl.String()+"/models", nil)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create request: %v", err)
+		return 0, fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+p.apiKey)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("failed to send request: %v", err)
+		return 0, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	return time.Since(start), nil
 }
 
