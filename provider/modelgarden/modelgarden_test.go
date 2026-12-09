@@ -82,6 +82,32 @@ func TestDefaultBaseURL(t *testing.T) {
 		_, err = DefaultBaseURL("my-proj", "-us-central1")
 		require.Error(t, err)
 	})
+
+	t.Run("api version overrides for preview MaaS models", func(t *testing.T) {
+		u, err := DefaultBaseURLWithAPIVersion("my-gcp-project", "us-central1", "v1beta1")
+		require.NoError(t, err)
+		assert.Equal(t,
+			"https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-gcp-project/locations/us-central1/endpoints/openapi",
+			u,
+		)
+
+		uGlobal, err := DefaultBaseURLWithAPIVersion("my-gcp-project", "global", "v1beta1")
+		require.NoError(t, err)
+		assert.Equal(t,
+			"https://aiplatform.googleapis.com/v1beta1/projects/my-gcp-project/locations/global/endpoints/openapi",
+			uGlobal,
+		)
+
+		uDefault, err := DefaultBaseURLWithAPIVersion("my-gcp-project", "us-central1", "")
+		require.NoError(t, err)
+		assert.Equal(t,
+			"https://us-central1-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-central1/endpoints/openapi",
+			uDefault,
+		)
+
+		_, err = DefaultBaseURLWithAPIVersion("my-gcp-project", "us-central1", "v2")
+		require.ErrorContains(t, err, "unsupported model garden API version")
+	})
 }
 
 func TestNewEndpointWithConfig_Validation(t *testing.T) {
@@ -134,12 +160,28 @@ func TestNewEndpointWithConfig_Validation(t *testing.T) {
 		require.Error(t, err)
 	})
 
-	t.Run("NewEndpoint rejects empty project or region before ADC lookup", func(t *testing.T) {
+	t.Run("NewEndpoint and NewEndpointWithAPIVersion validate inputs before ADC lookup", func(t *testing.T) {
 		_, err := NewEndpoint("", "us-central1")
 		require.ErrorContains(t, err, "project ID")
 
 		_, err = NewEndpoint("demo-proj", "")
 		require.ErrorContains(t, err, "region")
+
+		_, err = NewEndpointWithAPIVersion("demo-proj", "us-central1", "v99")
+		require.ErrorContains(t, err, "unsupported model garden API version")
+
+		epBeta, err := NewEndpointWithConfig(Config{
+			ProjectID:   "demo-proj",
+			Region:      "us-central1",
+			APIVersion:  "v1beta1",
+			TokenSource: staticTS,
+		})
+		require.NoError(t, err)
+		defer func() { _ = epBeta.Shutdown() }()
+		assert.Equal(t,
+			"https://us-central1-aiplatform.googleapis.com/v1beta1/projects/demo-proj/locations/us-central1/endpoints/openapi",
+			epBeta.baseURL.String(),
+		)
 	})
 }
 
@@ -158,6 +200,9 @@ func TestModelGardenChatStreamEmbeddingAndPing(t *testing.T) {
 			if req.Stream != nil && *req.Stream {
 				assert.Equal(t, "text/event-stream", r.Header.Get("Accept"))
 				assert.Equal(t, "deepseek-ai/deepseek-r1-0528-maas", req.Model)
+				require.NotNil(t, req.StreamOptions)
+				require.NotNil(t, req.StreamOptions.IncludeUsage)
+				assert.True(t, *req.StreamOptions.IncludeUsage)
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = w.Write([]byte(
 					"data: {\"id\":\"mg-stream-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"deepseek-ai/deepseek-r1-0528-maas\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"step 1\"}}]}\n\n" +
@@ -384,4 +429,68 @@ func TestModelGardenErrorsAndUnsupportedMethods(t *testing.T) {
 		_, err = ep.CancelFineTuningJob(context.Background(), "job-1")
 		require.ErrorContains(t, err, "not supported")
 	})
+}
+
+func TestModelGardenStreamOptionsIncludeUsage(t *testing.T) {
+	var seenIncludeUsage []bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req openai.ChatCompletionRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		require.NotNil(t, req.StreamOptions)
+		require.NotNil(t, req.StreamOptions.IncludeUsage)
+		seenIncludeUsage = append(seenIncludeUsage, *req.StreamOptions.IncludeUsage)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			"data: {\"id\":\"mg-s\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n" +
+				"data: [DONE]\n\n",
+		))
+	}))
+	defer srv.Close()
+
+	ep, err := NewEndpointWithConfig(Config{
+		BaseURL:     srv.URL,
+		TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "tok"}),
+		HTTPClient:  srv.Client(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	prompt := "hi"
+	// 1. StreamOptions == nil -> defaults IncludeUsage: true
+	origReq1 := &openai.ChatCompletionRequest{
+		Model:    "meta/llama-4-scout-17b-16e-instruct-maas",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &prompt}}},
+	}
+	ch, errCh := ep.GenerateChatCompletionStream(context.Background(), origReq1)
+	for range ch {
+	}
+	require.NoError(t, <-errCh)
+	assert.Nil(t, origReq1.StreamOptions, "must not mutate caller request")
+
+	// 2. StreamOptions != nil with IncludeUsage == nil -> defaults IncludeUsage: true
+	obf := true
+	origOpts := &openai.StreamOptions{IncludeObfuscation: &obf}
+	ch, errCh = ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+		Model:         "meta/llama-4-scout-17b-16e-instruct-maas",
+		Messages:      []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &prompt}}},
+		StreamOptions: origOpts,
+	})
+	for range ch {
+	}
+	require.NoError(t, <-errCh)
+	assert.Nil(t, origOpts.IncludeUsage, "must not mutate caller StreamOptions")
+
+	// 3. Explicit IncludeUsage: false is preserved
+	incFalse := false
+	ch, errCh = ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+		Model:         "meta/llama-4-scout-17b-16e-instruct-maas",
+		Messages:      []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &prompt}}},
+		StreamOptions: &openai.StreamOptions{IncludeUsage: &incFalse},
+	})
+	for range ch {
+	}
+	require.NoError(t, <-errCh)
+
+	assert.Equal(t, []bool{true, true, false}, seenIncludeUsage)
 }

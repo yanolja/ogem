@@ -25,6 +25,9 @@ const (
 	// GlobalRegion identifies the global Vertex AI Model Garden endpoint.
 	GlobalRegion = "global"
 
+	// DefaultAPIVersion is the default Vertex AI Model Garden API version.
+	DefaultAPIVersion = "v1"
+
 	defaultPingModel = "meta/llama-4-scout-17b-16e-instruct-maas"
 )
 
@@ -34,6 +37,7 @@ var _ provider.AiEndpoint = (*Endpoint)(nil)
 type Config struct {
 	ProjectID    string
 	Region       string
+	APIVersion   string
 	BaseURL      string
 	TokenSource  oauth2.TokenSource
 	HTTPClient   *http.Client
@@ -53,9 +57,17 @@ type Endpoint struct {
 	pingModel    string
 }
 
-// DefaultBaseURL returns the Vertex AI Model Garden OpenAI-compatible base URL for projectID and region.
+// DefaultBaseURL returns the Vertex AI Model Garden OpenAI-compatible base URL for projectID and region
+// using the default "v1" API version.
 // When region is "global", the global aiplatform host is used; otherwise the regional host is used.
 func DefaultBaseURL(projectID, region string) (string, error) {
+	return DefaultBaseURLWithAPIVersion(projectID, region, DefaultAPIVersion)
+}
+
+// DefaultBaseURLWithAPIVersion returns the Vertex AI Model Garden OpenAI-compatible base URL
+// for projectID, region, and apiVersion (defaulting to "v1" when empty; "v1beta1" is supported
+// for preview MaaS models).
+func DefaultBaseURLWithAPIVersion(projectID, region, apiVersion string) (string, error) {
 	project := strings.TrimSpace(projectID)
 	if err := validateProjectID(project); err != nil {
 		return "", err
@@ -64,25 +76,53 @@ func DefaultBaseURL(projectID, region string) (string, error) {
 	if err := validateRegion(loc); err != nil {
 		return "", err
 	}
+	ver, err := normalizeAPIVersion(apiVersion)
+	if err != nil {
+		return "", err
+	}
 	if loc == GlobalRegion {
 		return fmt.Sprintf(
-			"https://aiplatform.googleapis.com/v1/projects/%s/locations/global/endpoints/openapi",
+			"https://aiplatform.googleapis.com/%s/projects/%s/locations/global/endpoints/openapi",
+			ver,
 			url.PathEscape(project),
 		), nil
 	}
 	return fmt.Sprintf(
-		"https://%s-aiplatform.googleapis.com/v1/projects/%s/locations/%s/endpoints/openapi",
+		"https://%s-aiplatform.googleapis.com/%s/projects/%s/locations/%s/endpoints/openapi",
 		loc,
+		ver,
 		url.PathEscape(project),
 		url.PathEscape(loc),
 	), nil
 }
 
-// NewEndpoint creates a Vertex AI Model Garden MaaS endpoint using Application Default Credentials.
+func normalizeAPIVersion(apiVersion string) (string, error) {
+	ver := strings.ToLower(strings.TrimSpace(apiVersion))
+	if ver == "" {
+		return DefaultAPIVersion, nil
+	}
+	switch ver {
+	case "v1", "v1beta1":
+		return ver, nil
+	default:
+		return "", fmt.Errorf("unsupported model garden API version: %q", apiVersion)
+	}
+}
+
+// NewEndpoint creates a Vertex AI Model Garden MaaS endpoint using Application Default Credentials
+// and the default "v1" API version.
 func NewEndpoint(projectID, region string) (*Endpoint, error) {
+	return NewEndpointWithAPIVersion(projectID, region, DefaultAPIVersion)
+}
+
+// NewEndpointWithAPIVersion creates a Vertex AI Model Garden MaaS endpoint using Application Default
+// Credentials and an explicit API version (e.g., "v1" or "v1beta1" for preview MaaS models).
+// An empty apiVersion defaults to "v1".
+func NewEndpointWithAPIVersion(projectID, region, apiVersion string) (*Endpoint, error) {
 	return NewEndpointWithConfig(Config{
-		ProjectID: projectID,
-		Region:    region,
+		ProjectID:  projectID,
+		Region:     region,
+		APIVersion: apiVersion,
 	})
 }
 
@@ -95,7 +135,7 @@ func NewEndpointWithConfig(cfg Config) (*Endpoint, error) {
 
 	if rawBaseURL == "" {
 		var err error
-		rawBaseURL, err = DefaultBaseURL(project, region)
+		rawBaseURL, err = DefaultBaseURLWithAPIVersion(project, region, cfg.APIVersion)
 		if err != nil {
 			return nil, err
 		}
@@ -295,6 +335,17 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 		streamRequest := *openaiRequest
 		streamingEnabled := true
 		streamRequest.Stream = &streamingEnabled
+		if streamRequest.StreamOptions == nil {
+			includeUsage := true
+			streamRequest.StreamOptions = &openai.StreamOptions{
+				IncludeUsage: &includeUsage,
+			}
+		} else if streamRequest.StreamOptions.IncludeUsage == nil {
+			opts := *streamRequest.StreamOptions
+			includeUsage := true
+			opts.IncludeUsage = &includeUsage
+			streamRequest.StreamOptions = &opts
+		}
 
 		jsonData, err := json.Marshal(&streamRequest)
 		if err != nil {
