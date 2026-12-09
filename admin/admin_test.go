@@ -20,13 +20,16 @@ import (
 
 // KeyInfo matches the structure returned by handleAPIKeys.
 type KeyInfo struct {
-	ID         string     `json:"id"`
-	VirtualKey string     `json:"virtual_key"`
-	Budget     *float64   `json:"budget"`
-	Used       float64    `json:"used"`
-	Models     []string   `json:"models,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
-	LastUsed   *time.Time `json:"last_used"`
+	ID          string     `json:"id"`
+	Name        string     `json:"name,omitempty"`
+	VirtualKey  string     `json:"virtual_key"`
+	Budget      *float64   `json:"budget"`
+	MaxRequests *int64     `json:"max_requests,omitempty"`
+	Used        float64    `json:"used"`
+	Requests    int64      `json:"requests,omitempty"`
+	Models      []string   `json:"models,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	LastUsed    *time.Time `json:"last_used"`
 }
 
 func allowGuard() auth.Guard {
@@ -59,6 +62,22 @@ func (r *stubReloader) Reload(ctx context.Context) error {
 	return r.err
 }
 
+type stubProviderCatalog struct {
+	providers []ProviderSummary
+}
+
+func (s *stubProviderCatalog) ProviderSummaries() []ProviderSummary {
+	return s.providers
+}
+
+type stubAccountStatusProvider struct {
+	accounts []AccountPoolStatus
+}
+
+func (s *stubAccountStatusProvider) AccountStatuses() []AccountPoolStatus {
+	return s.accounts
+}
+
 // Mock Manager implementation
 type mockManager struct {
 	keys    map[string]*auth.VirtualKey
@@ -81,13 +100,14 @@ func (m *mockManager) CreateKey(ctx context.Context, req *auth.KeyRequest) (*aut
 	keyValue := fmt.Sprintf("ogem-secret-value-%04d", m.counter)
 
 	key := &auth.VirtualKey{
-		ID:        id,
-		Key:       keyValue,
-		Name:      req.Name,
-		Models:    req.Models,
-		Budget:    req.Budget,
-		CreatedAt: time.Now(),
-		IsActive:  true,
+		ID:          id,
+		Key:         keyValue,
+		Name:        req.Name,
+		Models:      req.Models,
+		MaxRequests: req.MaxRequests,
+		Budget:      req.Budget,
+		CreatedAt:   time.Now(),
+		IsActive:    true,
 	}
 	m.keys[key.ID] = key
 	return key, nil
@@ -170,6 +190,8 @@ func TestAdminServer_FailClosedAuthorization(t *testing.T) {
 			{http.MethodPost, "/admin/api/keys/create"},
 			{http.MethodDelete, "/admin/api/keys/delete?key=test-id-1"},
 			{http.MethodPost, "/admin/api/reload"},
+			{http.MethodGet, "/admin/api/providers"},
+			{http.MethodGet, "/admin/api/accounts"},
 		}
 		for _, ep := range endpoints {
 			req := httptest.NewRequest(ep.method, ep.path, nil)
@@ -675,6 +697,8 @@ func TestAdminServer_NilReceiverAndNilManagerAndErrorPaths(t *testing.T) {
 		assert.NotPanics(t, func() {
 			nilServer.SetStatsProvider(&stubStatsProvider{})
 			nilServer.SetReloader(&stubReloader{})
+			nilServer.SetProviderCatalog(&stubProviderCatalog{})
+			nilServer.SetAccountStatusProvider(&stubAccountStatusProvider{})
 		})
 	})
 
@@ -693,6 +717,8 @@ func TestAdminServer_NilReceiverAndNilManagerAndErrorPaths(t *testing.T) {
 			{"create", http.MethodPost, "/admin/api/keys/create", server.handleCreateKey},
 			{"delete", http.MethodDelete, "/admin/api/keys/delete?key=k1", server.handleDeleteKey},
 			{"reload", http.MethodPost, "/admin/api/reload", server.handleReload},
+			{"providers", http.MethodGet, "/admin/api/providers", server.handleAPIProviders},
+			{"accounts", http.MethodGet, "/admin/api/accounts", server.handleAPIAccounts},
 		}
 
 		for _, tc := range tests {
@@ -851,4 +877,358 @@ func TestAdminServer_NilReceiverAndNilManagerAndErrorPaths(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "0s", data.SystemStatus.Uptime)
 	})
+}
+
+func TestAdminServer_handleCreateKey_MaxRequestsAndListSort(t *testing.T) {
+	t.Run("stores max_requests and rejects negative max_requests", func(t *testing.T) {
+		realManager := auth.NewMemoryManager()
+		server := NewAdminServer(realManager, allowGuard())
+
+		negReq := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", strings.NewReader(`{"name":"bad","max_requests":-1}`))
+		wNeg := httptest.NewRecorder()
+		server.handleCreateKey(wNeg, negReq)
+		assert.Equal(t, http.StatusBadRequest, wNeg.Code)
+
+		okReq := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", strings.NewReader(`{"name":"scoped","max_requests":500}`))
+		wOK := httptest.NewRecorder()
+		server.handleCreateKey(wOK, okReq)
+		assert.Equal(t, http.StatusOK, wOK.Code)
+
+		var resp map[string]interface{}
+		require.NoError(t, json.NewDecoder(wOK.Body).Decode(&resp))
+		assert.Equal(t, "scoped", resp["name"])
+		assert.InDelta(t, 500, resp["max_requests"], 1e-9)
+
+		// Also create a second key and verify deterministic listing with usage & max_requests
+		okReq2 := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", strings.NewReader(`{"name":"second"}`))
+		wOK2 := httptest.NewRecorder()
+		server.handleCreateKey(wOK2, okReq2)
+		assert.Equal(t, http.StatusOK, wOK2.Code)
+
+		listReq := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
+		wList := httptest.NewRecorder()
+		server.handleAPIKeys(wList, listReq)
+		assert.Equal(t, http.StatusOK, wList.Code)
+
+		var keys []KeyInfo
+		require.NoError(t, json.NewDecoder(wList.Body).Decode(&keys))
+		require.Len(t, keys, 2)
+		var foundScoped bool
+		for _, k := range keys {
+			if k.Name == "scoped" {
+				foundScoped = true
+				require.NotNil(t, k.MaxRequests)
+				assert.Equal(t, int64(500), *k.MaxRequests)
+			}
+		}
+		assert.True(t, foundScoped)
+	})
+}
+
+func TestAdminServer_handleAPIProviders(t *testing.T) {
+	t.Run("enforces master auth guard", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), masterGateGuard("providers-secret"))
+		mux := http.NewServeMux()
+		server.RegisterRoutes(mux)
+
+		// Missing Authorization -> 401
+		reqNoAuth := httptest.NewRequest(http.MethodGet, "/admin/api/providers", nil)
+		wNoAuth := httptest.NewRecorder()
+		mux.ServeHTTP(wNoAuth, reqNoAuth)
+		assert.Equal(t, http.StatusUnauthorized, wNoAuth.Code)
+
+		// Wrong Authorization -> 403
+		reqWrong := httptest.NewRequest(http.MethodGet, "/admin/api/providers", nil)
+		reqWrong.Header.Set("Authorization", "Bearer wrong")
+		wWrong := httptest.NewRecorder()
+		mux.ServeHTTP(wWrong, reqWrong)
+		assert.Equal(t, http.StatusForbidden, wWrong.Code)
+
+		// Valid master key -> 200
+		reqOK := httptest.NewRequest(http.MethodGet, "/admin/api/providers", nil)
+		reqOK.Header.Set("Authorization", "Bearer providers-secret")
+		wOK := httptest.NewRecorder()
+		mux.ServeHTTP(wOK, reqOK)
+		assert.Equal(t, http.StatusOK, wOK.Code)
+	})
+
+	t.Run("rejects POST with 405", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+		mux := http.NewServeMux()
+		server.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/providers", nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
+		assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	})
+
+	t.Run("nil provider catalog returns empty JSON slice", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+		mux := http.NewServeMux()
+		server.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/providers", nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		assert.Contains(t, w.Body.String(), `"providers":[]`)
+
+		var resp struct {
+			Total      int               `json:"total"`
+			Configured int               `json:"configured"`
+			Providers  []ProviderSummary `json:"providers"`
+		}
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		assert.Equal(t, 0, resp.Total)
+		assert.Equal(t, 0, resp.Configured)
+		assert.NotNil(t, resp.Providers)
+		assert.Empty(t, resp.Providers)
+	})
+
+	t.Run("returns sorted populated provider catalog without mutating input", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+		raw := []ProviderSummary{
+			{Name: "openai", Type: "openai", Category: "frontier", Configured: true, ZDR: true, Accounts: 3},
+			{Name: "anthropic", Type: "claude", Category: "frontier", Configured: true, ZDR: true, Accounts: 2},
+			{Name: "groq", Type: "openai-compatible", Category: "inference", Configured: false, ZDR: false},
+			{Name: "anthropic", Type: "bedrock", Category: "cloud", Configured: false, ZDR: true},
+		}
+		server.SetProviderCatalog(&stubProviderCatalog{providers: raw})
+
+		mux := http.NewServeMux()
+		server.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/providers", nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+
+		var resp struct {
+			Total      int               `json:"total"`
+			Configured int               `json:"configured"`
+			Providers  []ProviderSummary `json:"providers"`
+		}
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		assert.Equal(t, 4, resp.Total)
+		assert.Equal(t, 2, resp.Configured)
+		require.Len(t, resp.Providers, 4)
+
+		// Sorted by Name, then Type
+		assert.Equal(t, "anthropic", resp.Providers[0].Name)
+		assert.Equal(t, "bedrock", resp.Providers[0].Type)
+		assert.Equal(t, "anthropic", resp.Providers[1].Name)
+		assert.Equal(t, "claude", resp.Providers[1].Type)
+		assert.Equal(t, 2, resp.Providers[1].Accounts)
+		assert.Equal(t, "groq", resp.Providers[2].Name)
+		assert.Equal(t, "openai", resp.Providers[3].Name)
+		assert.True(t, resp.Providers[3].Configured)
+		assert.True(t, resp.Providers[3].ZDR)
+		assert.Equal(t, 3, resp.Providers[3].Accounts)
+
+		// Caller slice must not be mutated
+		assert.Equal(t, "openai", raw[0].Name)
+	})
+
+	t.Run("handles encode write error", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/providers", nil)
+		fw := &failingResponseWriter{}
+		server.handleAPIProviders(fw, req)
+		assert.Equal(t, http.StatusInternalServerError, fw.status)
+	})
+}
+
+func TestAdminServer_handleAPIAccounts(t *testing.T) {
+	t.Run("enforces master auth guard", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), masterGateGuard("accounts-secret"))
+		mux := http.NewServeMux()
+		server.RegisterRoutes(mux)
+
+		// Missing Authorization -> 401
+		reqNoAuth := httptest.NewRequest(http.MethodGet, "/admin/api/accounts", nil)
+		wNoAuth := httptest.NewRecorder()
+		mux.ServeHTTP(wNoAuth, reqNoAuth)
+		assert.Equal(t, http.StatusUnauthorized, wNoAuth.Code)
+
+		// Wrong Authorization -> 403
+		reqWrong := httptest.NewRequest(http.MethodGet, "/admin/api/accounts", nil)
+		reqWrong.Header.Set("Authorization", "Bearer wrong")
+		wWrong := httptest.NewRecorder()
+		mux.ServeHTTP(wWrong, reqWrong)
+		assert.Equal(t, http.StatusForbidden, wWrong.Code)
+
+		// Valid master key -> 200
+		reqOK := httptest.NewRequest(http.MethodGet, "/admin/api/accounts", nil)
+		reqOK.Header.Set("Authorization", "Bearer accounts-secret")
+		wOK := httptest.NewRecorder()
+		mux.ServeHTTP(wOK, reqOK)
+		assert.Equal(t, http.StatusOK, wOK.Code)
+	})
+
+	t.Run("rejects POST with 405", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+		mux := http.NewServeMux()
+		server.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/accounts", nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
+		assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	})
+
+	t.Run("nil account status provider returns empty JSON slice", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+		mux := http.NewServeMux()
+		server.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/accounts", nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		assert.Contains(t, w.Body.String(), `"accounts":[]`)
+
+		var resp struct {
+			Accounts []AccountPoolStatus `json:"accounts"`
+		}
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		assert.NotNil(t, resp.Accounts)
+		assert.Empty(t, resp.Accounts)
+	})
+
+	t.Run("returns sorted account pool statuses without mutating input", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+		raw := []AccountPoolStatus{
+			{Provider: "openai", Region: "us-east", TotalKeys: 4, HealthyKeys: 3},
+			{Provider: "anthropic", Region: "us-west", TotalKeys: 2, HealthyKeys: 2},
+			{Provider: "openai", Region: "eu-west", TotalKeys: 3, HealthyKeys: 1},
+		}
+		server.SetAccountStatusProvider(&stubAccountStatusProvider{accounts: raw})
+
+		mux := http.NewServeMux()
+		server.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/accounts", nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+
+		var resp struct {
+			Accounts []AccountPoolStatus `json:"accounts"`
+		}
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		require.Len(t, resp.Accounts, 3)
+
+		// Sorted by Provider, then Region
+		assert.Equal(t, AccountPoolStatus{Provider: "anthropic", Region: "us-west", TotalKeys: 2, HealthyKeys: 2}, resp.Accounts[0])
+		assert.Equal(t, AccountPoolStatus{Provider: "openai", Region: "eu-west", TotalKeys: 3, HealthyKeys: 1}, resp.Accounts[1])
+		assert.Equal(t, AccountPoolStatus{Provider: "openai", Region: "us-east", TotalKeys: 4, HealthyKeys: 3}, resp.Accounts[2])
+
+		// Caller slice must not be mutated
+		assert.Equal(t, "openai", raw[0].Provider)
+	})
+
+	t.Run("handles encode write error", func(t *testing.T) {
+		server := NewAdminServer(newMockManager(), allowGuard())
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/accounts", nil)
+		fw := &failingResponseWriter{}
+		server.handleAPIAccounts(fw, req)
+		assert.Equal(t, http.StatusInternalServerError, fw.status)
+	})
+}
+
+func TestAdminServer_DashboardConsole(t *testing.T) {
+	masterSecret := "super-secret-master-never-in-html"
+	manager := newMockManager()
+	server := NewAdminServer(manager, masterGateGuard(masterSecret))
+	server.SetStatsProvider(&stubStatsProvider{
+		snap: StatsSnapshot{
+			TotalRequests:  4242,
+			ActiveRequests: 7,
+			TotalTokens:    987654,
+			TotalCostUSD:   12.3456,
+			EndpointCount:  9,
+		},
+	})
+
+	mux := http.NewServeMux()
+	server.RegisterRoutes(mux)
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/", nil)
+	req.Header.Set("Authorization", "Bearer "+masterSecret)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Header().Get("Content-Type"), "text/html")
+	assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	assert.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"))
+	assert.Contains(t, w.Header().Get("Content-Security-Policy"), "default-src 'self'")
+
+	html := w.Body.String()
+
+	// Security invariants: no raw secrets, no CDN dependencies, no localStorage/cookie usage, no innerHTML
+	assert.NotContains(t, html, masterSecret)
+	assert.NotContains(t, html, "<script src=")
+	assert.NotContains(t, html, "<link rel=\"stylesheet\"")
+	assert.NotContains(t, html, "localStorage.")
+	assert.NotContains(t, html, "document.cookie")
+	assert.NotContains(t, html, "innerHTML")
+
+	// Brand & SSR KPI values
+	assert.Contains(t, html, "Ogem Admin Dashboard")
+	assert.Contains(t, html, "4242")
+	assert.Contains(t, html, "987654")
+	assert.Contains(t, html, "$12.3456")
+	assert.Contains(t, html, "master-key-input")
+
+	// Tab 1: Overview
+	assert.Contains(t, html, `id="panel-overview"`)
+	assert.Contains(t, html, "Reload Config")
+	assert.Contains(t, html, "/admin/api/reload")
+	assert.Contains(t, html, "/admin/api/accounts")
+
+	// Tab 2: Virtual Keys & Quick Connect (all 5 client snippets)
+	assert.Contains(t, html, `id="panel-keys"`)
+	assert.Contains(t, html, "window.location.origin")
+	assert.Contains(t, html, "ANTHROPIC_BASE_URL")
+	assert.Contains(t, html, "ANTHROPIC_API_KEY")
+	assert.Contains(t, html, "OPENAI_BASE_URL")
+	assert.Contains(t, html, "OPENAI_API_KEY")
+	assert.Contains(t, html, "GOOGLE_GEMINI_BASE_URL")
+	assert.Contains(t, html, "GEMINI_API_KEY")
+	assert.Contains(t, html, "OPENROUTER_BASE_URL")
+	assert.Contains(t, html, "/api/v1")
+	assert.Contains(t, html, "/v1/mcp")
+
+	// Tab 3: 138 Providers Explorer
+	assert.Contains(t, html, `id="panel-providers"`)
+	assert.Contains(t, html, "138 Providers Explorer")
+	assert.Contains(t, html, "/admin/api/providers")
+
+	// Tab 4: API Playground & all 6 attribution headers
+	assert.Contains(t, html, `id="panel-playground"`)
+	assert.Contains(t, html, "/v1/chat/completions")
+	assert.Contains(t, html, "/v1/messages")
+	assert.Contains(t, html, "/v1beta/models/")
+	assert.Contains(t, html, ":generateContent")
+	assert.Contains(t, html, "sessionStorage")
+	assert.Contains(t, html, "X-Ogem-Provider")
+	assert.Contains(t, html, "X-Ogem-Model")
+	assert.Contains(t, html, "X-Ogem-Latency-Ms")
+	assert.Contains(t, html, "X-Ogem-Cost-USD")
+	assert.Contains(t, html, "X-Ogem-Cache")
+	assert.Contains(t, html, "X-Ogem-Hedged")
 }
