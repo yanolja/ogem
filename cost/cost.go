@@ -192,6 +192,14 @@ func defaultProviderPricingCatalog() map[string]map[string]ModelPricing {
 		"nvidia",
 		"cloudflare",
 		"modelgarden",
+		"scaleway",
+		"ovhcloud",
+		"baseten",
+		"friendli",
+		"lambda",
+		"hyperbolic",
+		"crusoe",
+		"siliconflow",
 	} {
 		catalog[prov] = map[string]ModelPricing{
 			"qwen/qwen3.8-27b": qwenOpenWeight,
@@ -665,6 +673,218 @@ func defaultModelPricingCatalog() map[string]ModelPricing {
 		"jina-reranker-v2": {
 			RerankCostPer1K: 0.05,
 		},
+
+		// Upstage
+		"solar-pro2": {
+			InputTokenPrice:  0.25,
+			OutputTokenPrice: 0.75,
+			ContextWindow:    65536,
+			MaxOutputTokens:  8192,
+		},
+		"solar-mini": {
+			InputTokenPrice:  0.15,
+			OutputTokenPrice: 0.15,
+			ContextWindow:    32768,
+			MaxOutputTokens:  4096,
+		},
+		"embedding-passage": {
+			InputTokenPrice:  0.02,
+			OutputTokenPrice: 0.00,
+			ContextWindow:    4000,
+		},
+
+		// MiniMax
+		"minimax-m1": {
+			InputTokenPrice:  0.40,
+			OutputTokenPrice: 2.20,
+			ContextWindow:    1000000,
+			MaxOutputTokens:  80000,
+		},
+		"minimax-text-01": {
+			InputTokenPrice:  0.20,
+			OutputTokenPrice: 1.10,
+			ContextWindow:    1000000,
+			MaxOutputTokens:  16384,
+		},
+
+		// AI21
+		"jamba-large": {
+			InputTokenPrice:  2.00,
+			OutputTokenPrice: 8.00,
+			ContextWindow:    256000,
+			MaxOutputTokens:  4096,
+		},
+		"jamba-mini": {
+			InputTokenPrice:  0.20,
+			OutputTokenPrice: 0.40,
+			ContextWindow:    256000,
+			MaxOutputTokens:  4096,
+		},
+
+		// Amazon Nova
+		"nova-2-pro-v1": {
+			InputTokenPrice:  1.25,
+			OutputTokenPrice: 5.00,
+			ContextWindow:    300000,
+			MaxOutputTokens:  16384,
+		},
+		"nova-2-lite-v1": {
+			InputTokenPrice:  0.30,
+			OutputTokenPrice: 1.20,
+			ContextWindow:    300000,
+			MaxOutputTokens:  16384,
+		},
+		"nova-micro-v1": {
+			InputTokenPrice:  0.035,
+			OutputTokenPrice: 0.14,
+			ContextWindow:    128000,
+			MaxOutputTokens:  5120,
+		},
+
+		// Inception
+		"mercury-coder-small": {
+			InputTokenPrice:  0.25,
+			OutputTokenPrice: 1.00,
+			ContextWindow:    128000,
+			MaxOutputTokens:  16384,
+		},
+		"mercury": {
+			InputTokenPrice:  0.25,
+			OutputTokenPrice: 1.00,
+			ContextWindow:    128000,
+			MaxOutputTokens:  16384,
+		},
+
+		// Reka
+		"reka-flash-3": {
+			InputTokenPrice:  0.20,
+			OutputTokenPrice: 0.80,
+			ContextWindow:    128000,
+			MaxOutputTokens:  8192,
+		},
+		"reka-core": {
+			InputTokenPrice:  3.00,
+			OutputTokenPrice: 15.00,
+			ContextWindow:    128000,
+			MaxOutputTokens:  8192,
+		},
+
+		// Writer
+		"palmyra-x5": {
+			InputTokenPrice:  0.60,
+			OutputTokenPrice: 6.00,
+			ContextWindow:    1000000,
+			MaxOutputTokens:  32000,
+		},
+		"palmyra-x4": {
+			InputTokenPrice:  2.50,
+			OutputTokenPrice: 10.00,
+			ContextWindow:    128000,
+			MaxOutputTokens:  8192,
+		},
+
+		// StepFun
+		"step-2-mini": {
+			InputTokenPrice:  0.30,
+			OutputTokenPrice: 1.00,
+			ContextWindow:    128000,
+			MaxOutputTokens:  8192,
+		},
+		"step-2-16k": {
+			InputTokenPrice:  1.50,
+			OutputTokenPrice: 5.00,
+			ContextWindow:    16384,
+			MaxOutputTokens:  8192,
+		},
+
+		// ByteDance Volcengine
+		"doubao-1.5-pro-32k": {
+			InputTokenPrice:  0.11,
+			OutputTokenPrice: 0.28,
+			ContextWindow:    32768,
+			MaxOutputTokens:  12288,
+		},
+
+		// Tencent
+		"hunyuan-turbo": {
+			InputTokenPrice:  0.30,
+			OutputTokenPrice: 1.00,
+			ContextWindow:    128000,
+			MaxOutputTokens:  16384,
+		},
+
+		// Sarvam
+		"sarvam-m": {
+			InputTokenPrice:  0.20,
+			OutputTokenPrice: 0.60,
+			ContextWindow:    128000,
+			MaxOutputTokens:  8192,
+		},
+
+		// IBM watsonx
+		"ibm/granite-4-h-small": {
+			InputTokenPrice:  0.10,
+			OutputTokenPrice: 0.30,
+			ContextWindow:    128000,
+			MaxOutputTokens:  8192,
+		},
+		"ibm/granite-3-8b-instruct": {
+			InputTokenPrice:  0.10,
+			OutputTokenPrice: 0.10,
+			ContextWindow:    128000,
+			MaxOutputTokens:  8192,
+		},
+
+		// Black Forest Labs (FLUX image generation)
+		"flux-pro-1.1": {
+			ImagePricing: &ImagePricing{
+				StandardPrice: 0.04,
+			},
+		},
+		"flux-pro-1.1-ultra": {
+			ImagePricing: &ImagePricing{
+				StandardPrice: 0.06,
+			},
+		},
+		"flux-kontext-pro": {
+			ImagePricing: &ImagePricing{
+				StandardPrice: 0.04,
+			},
+		},
+		"flux-dev": {
+			ImagePricing: &ImagePricing{
+				StandardPrice: 0.025,
+			},
+		},
+
+		// ElevenLabs (TTS / STT)
+		"eleven_multilingual_v2": {
+			AudioPricing: &AudioPricing{
+				CostPer1KChars: 0.18,
+			},
+		},
+		"eleven_flash_v2_5": {
+			AudioPricing: &AudioPricing{
+				CostPer1KChars: 0.09,
+			},
+		},
+		"scribe_v1": {
+			AudioPricing: &AudioPricing{
+				CostPerMinute: 0.0067,
+			},
+		},
+
+		// Deepgram (STT / TTS)
+		"nova-3": {
+			AudioPricing: &AudioPricing{
+				CostPerMinute: 0.0043,
+			},
+		},
+		"aura-2-thalia-en": {
+			AudioPricing: &AudioPricing{
+				CostPer1KChars: 0.030,
+			},
+		},
 	}
 }
 
@@ -708,9 +928,21 @@ var providerPrefixMappings = []struct {
 }{
 	{"accounts/fireworks/models/", "fireworks"},
 	{"@cf/meta/", "cloudflare"},
+	// Local / self-hosted zero-cost engines (13)
 	{"ollama/", "ollama"},
 	{"vllm/", "vllm"},
 	{"lmstudio/", "lmstudio"},
+	{"sglang/", "sglang"},
+	{"llamacpp/", "llamacpp"},
+	{"llamafile/", "llamafile"},
+	{"docker/", "docker"},
+	{"xinference/", "xinference"},
+	{"infinity/", "infinity"},
+	{"localai/", "localai"},
+	{"triton/", "triton"},
+	{"oobabooga/", "oobabooga"},
+	{"lemonade/", "lemonade"},
+	// Cloud & inference providers
 	{"groq/", "groq"},
 	{"dashscope/", "dashscope"},
 	{"together/", "together"},
@@ -725,6 +957,14 @@ var providerPrefixMappings = []struct {
 	{"nvidia/", "nvidia"},
 	{"cloudflare/", "cloudflare"},
 	{"modelgarden/", "modelgarden"},
+	{"scaleway/", "scaleway"},
+	{"ovhcloud/", "ovhcloud"},
+	{"baseten/", "baseten"},
+	{"friendli/", "friendli"},
+	{"lambda/", "lambda"},
+	{"hyperbolic/", "hyperbolic"},
+	{"crusoe/", "crusoe"},
+	{"siliconflow/", "siliconflow"},
 	{"vertex_ai/", "vertex"},
 	{"vertex/", "vertex"},
 	{"studio/", "studio"},
@@ -733,17 +973,47 @@ var providerPrefixMappings = []struct {
 	{"perplexity/", "perplexity"},
 	{"moonshot/", "moonshot"},
 	{"zhipu/", "zhipu"},
+	{"zai/", "zai"},
 	{"voyage/", "voyage"},
 	{"jina/", "jina"},
+	{"upstage/", "upstage"},
+	{"minimax/", "minimax"},
+	{"ai21/", "ai21"},
+	{"amazon_nova/", "amazon_nova"},
+	{"inception/", "inception"},
+	{"reka/", "reka"},
+	{"writer/", "writer"},
+	{"stepfun/", "stepfun"},
+	{"volcengine/", "volcengine"},
+	{"tencent/", "tencent"},
+	{"sarvam/", "sarvam"},
+	{"watsonx/", "watsonx"},
+	{"bfl/", "bfl"},
+	{"elevenlabs/", "elevenlabs"},
+	{"deepgram/", "deepgram"},
+}
+
+// localZeroCostProviders enumerates all 13 self-hosted / local inference engines
+// whose default cost is $0.00 unless explicitly overridden via LoadPricingFile or UpdateModelPricing.
+var localZeroCostProviders = map[string]struct{}{
+	"ollama":     {},
+	"vllm":       {},
+	"lmstudio":   {},
+	"sglang":     {},
+	"llamacpp":   {},
+	"llamafile":  {},
+	"docker":     {},
+	"xinference": {},
+	"infinity":   {},
+	"localai":    {},
+	"triton":     {},
+	"oobabooga":  {},
+	"lemonade":   {},
 }
 
 func isLocalZeroCostProvider(provider string) bool {
-	switch provider {
-	case "ollama", "vllm", "lmstudio":
-		return true
-	default:
-		return false
-	}
+	_, ok := localZeroCostProviders[provider]
+	return ok
 }
 
 func inferProviderFromModel(raw string) string {
@@ -1091,11 +1361,45 @@ var outerProviderPrefixes = []string{
 	"dashscope/",
 	"moonshot/",
 	"zhipu/",
+	"zai/",
 	"voyage/",
 	"jina/",
+	"upstage/",
+	"minimax/",
+	"ai21/",
+	"amazon_nova/",
+	"inception/",
+	"reka/",
+	"writer/",
+	"stepfun/",
+	"volcengine/",
+	"tencent/",
+	"sarvam/",
+	"watsonx/",
+	"bfl/",
+	"elevenlabs/",
+	"deepgram/",
+	"scaleway/",
+	"ovhcloud/",
+	"baseten/",
+	"friendli/",
+	"lambda/",
+	"hyperbolic/",
+	"crusoe/",
+	"siliconflow/",
 	"ollama/",
 	"vllm/",
 	"lmstudio/",
+	"sglang/",
+	"llamacpp/",
+	"llamafile/",
+	"docker/",
+	"xinference/",
+	"infinity/",
+	"localai/",
+	"triton/",
+	"oobabooga/",
+	"lemonade/",
 	"models/",
 }
 
@@ -1146,63 +1450,126 @@ func stripInnerVendorPrefix(lower string) string {
 	return lower
 }
 
-func normalizeExtendedProviderModel(clean string) (string, bool) {
-	switch {
+type modelNormalizationRule struct {
+	pattern   string
+	canonical string
+	exact     bool
+}
+
+var extendedProviderModelRules = []modelNormalizationRule{
 	// Google Imagen 4
-	case strings.Contains(clean, "imagen-4.0-fast-generate-001"):
-		return "imagen-4.0-fast-generate-001", true
-	case strings.Contains(clean, "imagen-4.0-generate-001"):
-		return "imagen-4.0-generate-001", true
+	{pattern: "imagen-4.0-fast-generate-001", canonical: "imagen-4.0-fast-generate-001"},
+	{pattern: "imagen-4.0-generate-001", canonical: "imagen-4.0-generate-001"},
 
 	// DeepSeek
-	case strings.Contains(clean, "deepseek-chat"):
-		return "deepseek-chat", true
-	case strings.Contains(clean, "deepseek-reasoner"):
-		return "deepseek-reasoner", true
-	case strings.Contains(clean, "deepseek-v3"):
-		return "deepseek-v3", true
-	case strings.Contains(clean, "deepseek-r1"):
-		return "deepseek-r1", true
+	{pattern: "deepseek-chat", canonical: "deepseek-chat"},
+	{pattern: "deepseek-reasoner", canonical: "deepseek-reasoner"},
+	{pattern: "deepseek-v3", canonical: "deepseek-v3"},
+	{pattern: "deepseek-r1", canonical: "deepseek-r1"},
 
 	// Perplexity
-	case strings.Contains(clean, "sonar-reasoning-pro"):
-		return "sonar-reasoning-pro", true
-	case strings.Contains(clean, "sonar-pro"):
-		return "sonar-pro", true
-	case clean == "sonar":
-		return "sonar", true
+	{pattern: "sonar-reasoning-pro", canonical: "sonar-reasoning-pro"},
+	{pattern: "sonar-pro", canonical: "sonar-pro"},
+	{pattern: "sonar", canonical: "sonar", exact: true},
 
 	// Llama 4 / Open-Weight Cloud Hosts
-	case strings.Contains(clean, "llama-4-scout-17b-16e-instruct"):
-		return "llama-4-scout-17b-16e-instruct", true
-	case strings.Contains(clean, "llama-4-maverick-17b-128e-instruct"):
-		return "llama-4-maverick-17b-128e-instruct", true
+	{pattern: "llama-4-scout-17b-16e-instruct", canonical: "llama-4-scout-17b-16e-instruct"},
+	{pattern: "llama-4-maverick-17b-128e-instruct", canonical: "llama-4-maverick-17b-128e-instruct"},
 
 	// Moonshot / Kimi
-	case strings.Contains(clean, "kimi-k2.5"), strings.Contains(clean, "kimi-k2-5"):
-		return "kimi-k2.5", true
+	{pattern: "kimi-k2.5", canonical: "kimi-k2.5"},
+	{pattern: "kimi-k2-5", canonical: "kimi-k2.5"},
 
-	// Zhipu / GLM
-	case clean == "glm-5":
-		return "glm-5", true
+	// Zhipu / GLM (also served via Z.AI)
+	{pattern: "glm-5", canonical: "glm-5", exact: true},
 
 	// DashScope / Qwen
-	case strings.Contains(clean, "qwen-max"):
-		return "qwen-max", true
+	{pattern: "qwen-max", canonical: "qwen-max"},
 
 	// Voyage AI
-	case strings.Contains(clean, "voyage-4-lite"):
-		return "voyage-4-lite", true
-	case clean == "voyage-4":
-		return "voyage-4", true
-	case strings.Contains(clean, "rerank-2.5"), strings.Contains(clean, "rerank-2-5"):
-		return "rerank-2.5", true
+	{pattern: "voyage-4-lite", canonical: "voyage-4-lite"},
+	{pattern: "voyage-4", canonical: "voyage-4", exact: true},
+	{pattern: "rerank-2.5", canonical: "rerank-2.5"},
+	{pattern: "rerank-2-5", canonical: "rerank-2.5"},
 
 	// Jina AI
-	case strings.Contains(clean, "jina-embeddings-v4"):
-		return "jina-embeddings-v4", true
-	case strings.Contains(clean, "jina-reranker-v2"):
-		return "jina-reranker-v2", true
+	{pattern: "jina-embeddings-v4", canonical: "jina-embeddings-v4"},
+	{pattern: "jina-reranker-v2", canonical: "jina-reranker-v2"},
+
+	// Upstage
+	{pattern: "solar-pro2", canonical: "solar-pro2"},
+	{pattern: "solar-pro-2", canonical: "solar-pro2"},
+	{pattern: "solar-mini", canonical: "solar-mini"},
+	{pattern: "embedding-passage", canonical: "embedding-passage"},
+
+	// MiniMax
+	{pattern: "minimax-m1", canonical: "minimax-m1"},
+	{pattern: "minimax-text-01", canonical: "minimax-text-01"},
+
+	// AI21
+	{pattern: "jamba-large", canonical: "jamba-large"},
+	{pattern: "jamba-mini", canonical: "jamba-mini"},
+
+	// Amazon Nova
+	{pattern: "nova-2-pro", canonical: "nova-2-pro-v1"},
+	{pattern: "nova-2-lite", canonical: "nova-2-lite-v1"},
+	{pattern: "nova-micro", canonical: "nova-micro-v1"},
+
+	// Inception (most specific first)
+	{pattern: "mercury-coder-small", canonical: "mercury-coder-small"},
+	{pattern: "mercury", canonical: "mercury", exact: true},
+
+	// Reka
+	{pattern: "reka-flash-3", canonical: "reka-flash-3"},
+	{pattern: "reka-core", canonical: "reka-core"},
+
+	// Writer
+	{pattern: "palmyra-x5", canonical: "palmyra-x5"},
+	{pattern: "palmyra-x4", canonical: "palmyra-x4"},
+
+	// StepFun
+	{pattern: "step-2-mini", canonical: "step-2-mini"},
+	{pattern: "step-2-16k", canonical: "step-2-16k"},
+
+	// ByteDance Volcengine
+	{pattern: "doubao-1.5-pro-32k", canonical: "doubao-1.5-pro-32k"},
+	{pattern: "doubao-1-5-pro-32k", canonical: "doubao-1.5-pro-32k"},
+
+	// Tencent
+	{pattern: "hunyuan-turbo", canonical: "hunyuan-turbo"},
+
+	// Sarvam
+	{pattern: "sarvam-m", canonical: "sarvam-m"},
+
+	// IBM watsonx
+	{pattern: "granite-4-h-small", canonical: "ibm/granite-4-h-small"},
+	{pattern: "granite-3-8b-instruct", canonical: "ibm/granite-3-8b-instruct"},
+
+	// Black Forest Labs (most specific first)
+	{pattern: "flux-pro-1.1-ultra", canonical: "flux-pro-1.1-ultra"},
+	{pattern: "flux-pro-1.1", canonical: "flux-pro-1.1"},
+	{pattern: "flux-kontext-pro", canonical: "flux-kontext-pro"},
+	{pattern: "flux-dev", canonical: "flux-dev"},
+
+	// ElevenLabs
+	{pattern: "eleven_multilingual_v2", canonical: "eleven_multilingual_v2"},
+	{pattern: "eleven_flash_v2_5", canonical: "eleven_flash_v2_5"},
+	{pattern: "scribe_v1", canonical: "scribe_v1"},
+
+	// Deepgram
+	{pattern: "nova-3", canonical: "nova-3", exact: true},
+	{pattern: "aura-2-thalia-en", canonical: "aura-2-thalia-en"},
+}
+
+func normalizeExtendedProviderModel(clean string) (string, bool) {
+	for _, rule := range extendedProviderModelRules {
+		if rule.exact {
+			if clean == rule.pattern {
+				return rule.canonical, true
+			}
+		} else if strings.Contains(clean, rule.pattern) {
+			return rule.canonical, true
+		}
 	}
 	return "", false
 }
