@@ -31,7 +31,7 @@ type aliasSnapshot struct {
 // Resolution is strictly single-hop (so cycles such as A->B and B->A, swaps,
 // and catch-all "*" defaults never loop or hijack explicit targets) and
 // preserves OpenRouter variant suffixes (:nitro, :floor, :free, :thinking,
-// :online) when the alias target does not specify one.
+// :online, :exacto) when the alias target does not specify one.
 type ModelAliasResolver struct {
 	mu    sync.RWMutex
 	state aliasSnapshot
@@ -119,7 +119,7 @@ func resolveOneHop(model string, snap aliasSnapshot) (string, bool) {
 	}
 
 	// 2. If the model carries a canonical OpenRouter variant suffix (:nitro,
-	// :floor, :free, :thinking, :online), match its BaseModel and preserve the
+	// :floor, :free, :thinking, :online, :exacto), match its BaseModel and preserve the
 	// suffix unless the target already specifies a variant or @preset.
 	parsed := ParseModelVariant(model)
 	if parsed.Variant.Suffix() != "" && parsed.BaseModel != "" {

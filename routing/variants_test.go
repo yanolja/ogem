@@ -24,6 +24,7 @@ func TestVariantKindStringSuffixAndIsValid(t *testing.T) {
 		{VariantThinking, "thinking", ":thinking", true},
 		{VariantOnline, "online", ":online", true},
 		{VariantPreset, "preset", "", true},
+		{VariantExacto, "exacto", ":exacto", true},
 		{VariantKind(99), "VariantKind(99)", "", false},
 	}
 
@@ -100,6 +101,34 @@ func TestParseModelVariant(t *testing.T) {
 			wantBase:  "gemini-4-carbon",
 			wantKind:  VariantOnline,
 			wantValid: true,
+		},
+		{
+			name:      "exacto suffix",
+			raw:       "openai/gpt-6.2-sol:exacto",
+			wantBase:  "openai/gpt-6.2-sol",
+			wantKind:  VariantExacto,
+			wantValid: true,
+		},
+		{
+			name:      "exacto suffix case insensitive with @batch",
+			raw:       "claude-sonnet-5-5:EXACTO@batch",
+			wantBase:  "claude-sonnet-5-5@batch",
+			wantKind:  VariantExacto,
+			wantValid: true,
+		},
+		{
+			name:      "preserves Ollama tag while stripping trailing :exacto",
+			raw:       "qwen3.8:27b:exacto",
+			wantBase:  "qwen3.8:27b",
+			wantKind:  VariantExacto,
+			wantValid: true,
+		},
+		{
+			name:      "bare exacto suffix fails closed",
+			raw:       ":exacto",
+			wantBase:  "",
+			wantKind:  VariantExacto,
+			wantValid: false,
 		},
 		{
 			name:      "case insensitive suffix with surrounding spaces",
@@ -361,6 +390,52 @@ func TestApplyVariantToPreferences(t *testing.T) {
 		assert.Equal(t, "ollama", survivors[0].Provider)
 	})
 
+	t.Run("exacto sets RequireParameters true and defensively clones all preference fields", func(t *testing.T) {
+		imgCap := 0.05
+		reqCap := 0.01
+		minTPS := 100.0
+		maxLat := 1.5
+		in := ProviderPreferences{
+			Only:                   []string{"anthropic", "openai"},
+			Quantizations:          []string{"fp8", "bf16"},
+			MaxPrice:               &PriceLimit{Prompt: 3.0, HasPrompt: true, Image: &imgCap, Request: &reqCap},
+			RequiredCaps:           &RequiredCapabilities{Tools: true, StructuredOutput: true},
+			PreferredMinThroughput: &PercentileThreshold{Flat: &minTPS},
+			PreferredMaxLatency:    &PercentileThreshold{P90: &maxLat},
+		}
+		out := ApplyVariantToPreferences(VariantExacto, in)
+		assert.True(t, out.RequireParameters)
+		assert.False(t, in.RequireParameters, "input prefs must not be mutated")
+
+		// Mutate all cloned slices/pointers and verify input remains untouched.
+		out.Quantizations[0] = "int4"
+		*out.MaxPrice.Image = 99.0
+		*out.MaxPrice.Request = 99.0
+		out.RequiredCaps.Tools = false
+		*out.PreferredMinThroughput.Flat = 1.0
+		*out.PreferredMaxLatency.P90 = 99.0
+
+		assert.Equal(t, "fp8", in.Quantizations[0])
+		assert.Equal(t, 0.05, *in.MaxPrice.Image)
+		assert.Equal(t, 0.01, *in.MaxPrice.Request)
+		assert.True(t, in.RequiredCaps.Tools)
+		assert.Equal(t, 100.0, *in.PreferredMinThroughput.Flat)
+		assert.Equal(t, 1.5, *in.PreferredMaxLatency.P90)
+
+		// Verify integration with FilterAndRankCandidates: non-tool-capable provider excluded.
+		exactoPrefs := ApplyVariantToPreferences(VariantExacto, ProviderPreferences{
+			RequiredCaps: &RequiredCapabilities{Tools: true},
+		})
+		candidates := []EndpointCandidate{
+			{Index: 0, Provider: "flaky", SupportsTools: boolPtr(false)},
+			{Index: 1, Provider: "reliable", SupportsTools: boolPtr(true)},
+		}
+		survivors, err := FilterAndRankCandidates(candidates, exactoPrefs)
+		require.NoError(t, err)
+		require.Len(t, survivors, 1)
+		assert.Equal(t, "reliable", survivors[0].Provider)
+	})
+
 	t.Run("thinking, online, none, and preset return cloned preferences unchanged", func(t *testing.T) {
 		promptCap := 2.0
 		in := ProviderPreferences{
@@ -385,6 +460,7 @@ func TestVariantHelpers(t *testing.T) {
 	assert.Equal(t, "high", VariantReasoningEffort(VariantThinking))
 	assert.Equal(t, "", VariantReasoningEffort(VariantNone))
 	assert.Equal(t, "", VariantReasoningEffort(VariantNitro))
+	assert.Equal(t, "", VariantReasoningEffort(VariantExacto))
 
 	models1 := OnlinePreferredModels()
 	require.Contains(t, models1, "sonar-pro")

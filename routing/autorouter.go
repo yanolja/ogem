@@ -89,11 +89,25 @@ func DefaultAutoRouterConfig() AutoRouterConfig {
 	}
 }
 
-// IsAutoModel reports whether model is a dynamic auto-routing alias
+// IsAutoModel reports whether model is a general dynamic auto-routing alias
 // ("ogem/auto", "openrouter/auto", or "auto", case-insensitive).
+// Free-only auto-routing meta-models ("openrouter/free", "ogem/free") are
+// intentionally matched separately by IsFreeAutoModel so callers can
+// distinguish general auto-routing from free-only auto-routing.
 func IsAutoModel(model string) bool {
 	switch strings.ToLower(strings.TrimSpace(model)) {
 	case "ogem/auto", "openrouter/auto", "auto":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsFreeAutoModel reports whether model is a free-tier auto-routing meta-model
+// ("openrouter/free" or "ogem/free", case-insensitive).
+func IsFreeAutoModel(model string) bool {
+	switch strings.ToLower(strings.TrimSpace(model)) {
+	case "openrouter/free", "ogem/free":
 		return true
 	default:
 		return false
@@ -388,7 +402,7 @@ func sanitizeAvailableModels(availableModels []string) []normalizedAvailable {
 	out := make([]normalizedAvailable, 0, len(availableModels))
 	for _, raw := range availableModels {
 		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || IsAutoModel(trimmed) {
+		if trimmed == "" || IsAutoModel(trimmed) || IsFreeAutoModel(trimmed) {
 			continue
 		}
 		lower := strings.ToLower(trimmed)
@@ -401,10 +415,17 @@ func sanitizeAvailableModels(availableModels []string) []normalizedAvailable {
 	return out
 }
 
-func matchAvailableModel(preferred string, available []normalizedAvailable, used map[string]struct{}) (normalizedAvailable, bool) {
+func matchAvailableModelWithOptions(preferred string, available []normalizedAvailable, used map[string]struct{}, stripFreeSuffix bool) (normalizedAvailable, bool) {
 	prefLower := strings.ToLower(strings.TrimSpace(preferred))
 	if prefLower == "" {
 		return normalizedAvailable{}, false
+	}
+
+	candidateKey := func(av normalizedAvailable) string {
+		if stripFreeSuffix {
+			return strings.TrimSuffix(av.lower, ":free")
+		}
+		return av.lower
 	}
 
 	// Pass 1: exact case-insensitive match.
@@ -412,7 +433,7 @@ func matchAvailableModel(preferred string, available []normalizedAvailable, used
 		if _, taken := used[av.lower]; taken {
 			continue
 		}
-		if av.lower == prefLower {
+		if candidateKey(av) == prefLower {
 			return av, true
 		}
 	}
@@ -423,7 +444,7 @@ func matchAvailableModel(preferred string, available []normalizedAvailable, used
 		if _, taken := used[av.lower]; taken {
 			continue
 		}
-		if strings.HasSuffix(av.lower, suffix) {
+		if strings.HasSuffix(candidateKey(av), suffix) {
 			return av, true
 		}
 	}
@@ -435,7 +456,8 @@ func matchAvailableModel(preferred string, available []normalizedAvailable, used
 			if _, taken := used[av.lower]; taken {
 				continue
 			}
-			if strings.HasSuffix(prefLower, "/"+av.lower) {
+			key := candidateKey(av)
+			if key != "" && strings.HasSuffix(prefLower, "/"+key) {
 				return av, true
 			}
 		}
@@ -444,11 +466,7 @@ func matchAvailableModel(preferred string, available []normalizedAvailable, used
 	return normalizedAvailable{}, false
 }
 
-// SelectAutoModel inspects prompt complexity signals from req and selects the
-// highest-priority matching model from availableModels along with ordered
-// fallbacks. Never mutates req, availableModels, or cfg.
-// Fails closed with ErrNoAvailableModels when no routable models are provided.
-func SelectAutoModel(req *openai.ChatCompletionRequest, availableModels []string, cfg AutoRouterConfig) (AutoRouteDecision, error) {
+func selectAutoModelInternal(req *openai.ChatCompletionRequest, availableModels []string, cfg AutoRouterConfig, freeOnly bool) (AutoRouteDecision, error) {
 	if req == nil {
 		return AutoRouteDecision{}, errors.New("chat completion request is required")
 	}
@@ -467,7 +485,7 @@ func SelectAutoModel(req *openai.ChatCompletionRequest, availableModels []string
 
 	for _, tier := range tierSearchOrder(targetTier) {
 		for _, pref := range tierModels(cfg, tier) {
-			if av, ok := matchAvailableModel(pref, available, used); ok {
+			if av, ok := matchAvailableModelWithOptions(pref, available, used, freeOnly); ok {
 				if !matchedAnyTier {
 					matchedTier = tier
 					matchedAnyTier = true
@@ -492,6 +510,9 @@ func SelectAutoModel(req *openai.ChatCompletionRequest, availableModels []string
 	} else if matchedTier != targetTier {
 		reason = fmt.Sprintf("%s (fell back to %s tier: no %s tier model available)", reason, matchedTier.String(), targetTier.String())
 	}
+	if freeOnly {
+		reason = "free auto-router: " + reason
+	}
 
 	decision := AutoRouteDecision{
 		SelectedModel: ordered[0],
@@ -502,4 +523,21 @@ func SelectAutoModel(req *openai.ChatCompletionRequest, availableModels []string
 		decision.Fallbacks = ordered[1:]
 	}
 	return decision, nil
+}
+
+// SelectAutoModel inspects prompt complexity signals from req and selects the
+// highest-priority matching model from availableModels along with ordered
+// fallbacks. Never mutates req, availableModels, or cfg.
+// Fails closed with ErrNoAvailableModels when no routable models are provided.
+func SelectAutoModel(req *openai.ChatCompletionRequest, availableModels []string, cfg AutoRouterConfig) (AutoRouteDecision, error) {
+	return selectAutoModelInternal(req, availableModels, cfg, false)
+}
+
+// SelectFreeAutoModel inspects prompt complexity signals from req and selects
+// the highest-priority matching model from availableFreeModels (handling both
+// plain free/local model IDs and ":free"-suffixed model IDs) along with ordered
+// fallbacks. Never mutates req or availableFreeModels.
+// Fails closed with ErrNoAvailableModels when no routable free models are provided.
+func SelectFreeAutoModel(req *openai.ChatCompletionRequest, availableFreeModels []string) (AutoRouteDecision, error) {
+	return selectAutoModelInternal(req, availableFreeModels, AutoRouterConfig{}, true)
 }

@@ -14,7 +14,7 @@ const (
 )
 
 // VariantKind is a closed enum identifying OpenRouter-compatible model variant
-// suffixes (:nitro, :floor, :free, :thinking, :online) and @preset/<slug>.
+// suffixes (:nitro, :floor, :free, :thinking, :online, :exacto) and @preset/<slug>.
 type VariantKind uint8
 
 const (
@@ -32,6 +32,8 @@ const (
 	VariantOnline
 	// VariantPreset indicates a named preset reference ("@preset/<slug>").
 	VariantPreset
+	// VariantExacto routes strictly to high-reliability providers supporting requested parameters.
+	VariantExacto
 )
 
 // String returns the canonical lowercase name of v.
@@ -51,16 +53,18 @@ func (v VariantKind) String() string {
 		return "online"
 	case VariantPreset:
 		return "preset"
+	case VariantExacto:
+		return "exacto"
 	default:
 		return fmt.Sprintf("VariantKind(%d)", uint8(v))
 	}
 }
 
-// Suffix returns the wire suffix (e.g. ":nitro") for the five suffix-based
+// Suffix returns the wire suffix (e.g. ":nitro") for the six suffix-based
 // variants, or "" for VariantNone, VariantPreset, and invalid values.
 func (v VariantKind) Suffix() string {
 	switch v {
-	case VariantNitro, VariantFloor, VariantFree, VariantThinking, VariantOnline:
+	case VariantNitro, VariantFloor, VariantFree, VariantThinking, VariantOnline, VariantExacto:
 		return ":" + v.String()
 	default:
 		return ""
@@ -69,7 +73,7 @@ func (v VariantKind) Suffix() string {
 
 // IsValid reports whether v is a defined VariantKind enum value.
 func (v VariantKind) IsValid() bool {
-	return v <= VariantPreset
+	return v <= VariantExacto
 }
 
 // ParsedModelVariant holds the parsed components of a raw model identifier.
@@ -93,9 +97,9 @@ func (p ParsedModelVariant) Valid() bool {
 }
 
 // ParseModelVariant parses OpenRouter-compatible variant suffixes (:nitro,
-// :floor, :free, :thinking, :online) and "@preset/<slug>" references from raw.
+// :floor, :free, :thinking, :online, :exacto) and "@preset/<slug>" references from raw.
 //
-// Only the five canonical variant suffixes are ever stripped; Ollama/local
+// Only the six canonical variant suffixes are ever stripped; Ollama/local
 // parameter tags (e.g. "qwen3.8:27b", "llama4:scout", "gpt-oss:20b") and
 // Bedrock version suffixes (e.g. "anthropic.claude-sonnet-5-5-v1:0") are always
 // preserved verbatim. "@batch" qualifiers are preserved regardless of whether
@@ -174,6 +178,8 @@ func parseCanonicalVariantName(s string) (VariantKind, bool) {
 		return VariantThinking, true
 	case "online":
 		return VariantOnline, true
+	case "exacto":
+		return VariantExacto, true
 	default:
 		return VariantNone, false
 	}
@@ -208,6 +214,8 @@ func isValidPresetSlug(slug string) bool {
 //   - VariantNitro sets Sort = SortThroughput when prefs.Sort == SortDefault.
 //   - VariantFloor sets Sort = SortPrice when prefs.Sort == SortDefault.
 //   - VariantFree enforces MaxPrice = $0/$0 (free/local endpoints only).
+//   - VariantExacto sets RequireParameters = true for high-reliability tool and
+//     structured-output routing.
 func ApplyVariantToPreferences(variant VariantKind, prefs ProviderPreferences) ProviderPreferences {
 	out := cloneProviderPreferences(prefs)
 	switch variant {
@@ -222,6 +230,8 @@ func ApplyVariantToPreferences(variant VariantKind, prefs ProviderPreferences) P
 	case VariantFree:
 		zero := 0.0
 		out.MaxPrice = NewPriceLimit(&zero, &zero)
+	case VariantExacto:
+		out.RequireParameters = true
 	}
 	return out
 }
@@ -247,19 +257,49 @@ func OnlinePreferredModels() []string {
 	return slices.Clone(defaultOnlineModels)
 }
 
+func cloneFloatPtr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func clonePercentileThreshold(t *PercentileThreshold) *PercentileThreshold {
+	if t == nil {
+		return nil
+	}
+	return &PercentileThreshold{
+		Flat: cloneFloatPtr(t.Flat),
+		P50:  cloneFloatPtr(t.P50),
+		P75:  cloneFloatPtr(t.P75),
+		P90:  cloneFloatPtr(t.P90),
+		P99:  cloneFloatPtr(t.P99),
+	}
+}
+
 func cloneProviderPreferences(prefs ProviderPreferences) ProviderPreferences {
 	out := prefs
 	out.Order = slices.Clone(prefs.Order)
 	out.Only = slices.Clone(prefs.Only)
 	out.Ignore = slices.Clone(prefs.Ignore)
+	out.Quantizations = slices.Clone(prefs.Quantizations)
 	if prefs.AllowFallbacks != nil {
 		v := *prefs.AllowFallbacks
 		out.AllowFallbacks = &v
 	}
 	if prefs.MaxPrice != nil {
 		cp := *prefs.MaxPrice
+		cp.Image = cloneFloatPtr(prefs.MaxPrice.Image)
+		cp.Request = cloneFloatPtr(prefs.MaxPrice.Request)
 		out.MaxPrice = &cp
 	}
+	if prefs.RequiredCaps != nil {
+		cp := *prefs.RequiredCaps
+		out.RequiredCaps = &cp
+	}
+	out.PreferredMinThroughput = clonePercentileThreshold(prefs.PreferredMinThroughput)
+	out.PreferredMaxLatency = clonePercentileThreshold(prefs.PreferredMaxLatency)
 	return out
 }
 
