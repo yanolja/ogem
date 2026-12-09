@@ -1,13 +1,16 @@
 package e2e_test
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +44,7 @@ type StubSuite struct {
 
 	mu                    sync.Mutex
 	fineTuningStatus      map[string]string
+	batchStatus           map[string]string
 	openAIImageEditFields []string
 	realtimeHeaders       []http.Header
 	bflPollCounts         map[string]int
@@ -48,6 +52,10 @@ type StubSuite struct {
 	openAIChatSeq         atomic.Int64
 	watsonxIAMCount       atomic.Int64
 	watsonxAuthRetryCount atomic.Int64
+	gcpOAuthTokenCount    atomic.Int64
+	circuitFailRemaining  atomic.Int32
+	hedgeSlowCalls        atomic.Int64
+	hedgeFastCalls        atomic.Int64
 	mcpDeletedSessions    []string
 
 	mcpServer *httptest.Server
@@ -59,6 +67,7 @@ func newStubSuite(t testing.TB, proxy *SandboxProxy) *StubSuite {
 	s := &StubSuite{
 		proxy:            proxy,
 		fineTuningStatus: make(map[string]string),
+		batchStatus:      make(map[string]string),
 		bflPollCounts:    make(map[string]int),
 	}
 
@@ -79,11 +88,26 @@ func newStubSuite(t testing.TB, proxy *SandboxProxy) *StubSuite {
 	proxy.RegisterHost("us-south.ml.cloud.ibm.com", http.HandlerFunc(s.handleWatsonx))
 	proxy.RegisterHost("api.deepseek.com", http.HandlerFunc(s.handleDeepSeek))
 	proxy.RegisterHost("sandbox-res.openai.azure.com", http.HandlerFunc(s.handleAzureOpenAI))
+	proxy.RegisterHost("oauth2.googleapis.com", http.HandlerFunc(s.handleGCPOAuth2))
+	proxy.RegisterHost("us-central1-aiplatform.googleapis.com", s.vertexAIHandler("us-central1-aiplatform.googleapis.com"))
+	proxy.RegisterHost("us-east5-aiplatform.googleapis.com", s.vertexAIHandler("us-east5-aiplatform.googleapis.com"))
+	proxy.RegisterHost("aiplatform.googleapis.com", s.vertexAIHandler("aiplatform.googleapis.com"))
+	proxy.RegisterHost("bedrock-runtime.us-east-1.amazonaws.com", s.bedrockHandler("bedrock-runtime.us-east-1.amazonaws.com"))
+	proxy.RegisterHost("bedrock-runtime.eu-west-1.amazonaws.com", s.bedrockHandler("bedrock-runtime.eu-west-1.amazonaws.com"))
+	proxy.RegisterHost("api.writer.com", http.HandlerFunc(s.handleWriter))
+	proxy.RegisterHost("llm-gateway.assemblyai.com", http.HandlerFunc(s.handleAssemblyAI))
+	proxy.RegisterHost("api.voyageai.com", http.HandlerFunc(s.handleVoyage))
+	proxy.RegisterHost("hedge-slow.sandbox.test", http.HandlerFunc(s.handleHedgeSlow))
+	proxy.RegisterHost("hedge-fast.sandbox.test", http.HandlerFunc(s.handleHedgeFast))
 
 	s.mcpServer = httptest.NewServer(http.HandlerFunc(s.handleLocalMCP))
 	t.Cleanup(s.mcpServer.Close)
 
 	return s
+}
+
+func (s *StubSuite) SetCircuitFailRemaining(n int32) {
+	s.circuitFailRemaining.Store(n)
 }
 
 func (s *StubSuite) MCPURL() string {
@@ -202,6 +226,19 @@ func (s *StubSuite) handleOpenAI(w http.ResponseWriter, r *http.Request) {
 				"model": "gpt-realtime",
 			},
 		})
+	case r.Method == http.MethodPost && path == "/v1/realtime/transcription_sessions":
+		writeStubJSON(w, http.StatusOK, map[string]any{
+			"id":     "tsess_sandbox_1",
+			"object": "realtime.transcription_session",
+			"client_secret": map[string]any{
+				"value":      "ek_sandbox_transcription_secret",
+				"expires_at": time.Now().Add(10 * time.Minute).Unix(),
+			},
+		})
+	case r.Method == http.MethodPost && path == "/v1/realtime/calls":
+		w.Header().Set("Content-Type", "application/sdp")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=sandbox-sdp-answer\r\nt=0 0\r\n"))
 	case r.Method == http.MethodGet && path == "/v1/realtime":
 		s.handleOpenAIRealtimeWS(w, r)
 	case r.Method == http.MethodPost && path == "/v1/files":
@@ -214,6 +251,8 @@ func (s *StubSuite) handleOpenAI(w http.ResponseWriter, r *http.Request) {
 			"purpose":    "fine-tune",
 			"status":     "processed",
 		})
+	case strings.HasPrefix(path, "/v1/batches"):
+		s.handleOpenAIBatches(w, r)
 	case strings.HasPrefix(path, "/v1/fine_tuning/jobs"):
 		s.handleOpenAIFineTuning(w, r)
 	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/v1/models/"):
@@ -253,12 +292,48 @@ func (s *StubSuite) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if model == "gpt-circuit-400" {
+		writeStubJSON(w, http.StatusBadRequest, map[string]any{
+			"error": map[string]any{
+				"message": "simulated client 400 error",
+				"type":    "invalid_request_error",
+				"code":    "invalid_request",
+			},
+		})
+		return
+	}
+	if model == "gpt-circuit-500" {
+		if s.circuitFailRemaining.Add(-1) >= 0 {
+			writeStubJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": map[string]any{
+					"message": "simulated upstream 500 failure",
+					"type":    "server_error",
+					"code":    "internal_error",
+				},
+			})
+			return
+		}
+		writeStubJSON(w, http.StatusOK, map[string]any{
+			"id":      "chatcmpl-circuit-recovered",
+			"object":  "chat.completion",
+			"created": time.Now().Unix(),
+			"model":   model,
+			"choices": []map[string]any{
+				{"index": 0, "message": map[string]any{"role": "assistant", "content": "circuit-recovered-ok"}, "finish_reason": "stop"},
+			},
+			"usage": map[string]any{"prompt_tokens": 6, "completion_tokens": 4, "total_tokens": 10},
+		})
+		return
+	}
 
 	stream, _ := body["stream"].(bool)
 	_, hasTools := body["tools"]
 	promptJoined := extractAllStrings(body["messages"])
 	wantToolCall := hasTools && strings.Contains(promptJoined, "use_tool")
 	replyText := "openai-ok:" + model
+	if strings.Contains(promptJoined, "emit_forbidden_post") {
+		replyText = "safe output with forbidden_secret_token inside"
+	}
 
 	chatID := "chatcmpl-sandbox-" + strconv.FormatInt(s.openAIChatSeq.Add(1), 10)
 	if stream {
@@ -280,7 +355,8 @@ func (s *StubSuite) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 			"id": chatID, "object": "chat.completion.chunk", "created": now, "model": model,
 			"choices": []map[string]any{{"index": 0, "delta": map[string]any{"role": "assistant"}}},
 		})
-		if wantToolCall {
+		switch {
+		case wantToolCall:
 			writeSSEChunk(map[string]any{
 				"id": chatID, "object": "chat.completion.chunk", "created": now, "model": model,
 				"choices": []map[string]any{{"index": 0, "delta": map[string]any{
@@ -295,7 +371,31 @@ func (s *StubSuite) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 				"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "tool_calls"}},
 				"usage":   map[string]any{"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
 			})
-		} else {
+		case strings.Contains(promptJoined, "emit_forbidden_stream"):
+			for _, tok := range []string{"safe prefix ", "forbidden_", "secret_token", " trailing"} {
+				writeSSEChunk(map[string]any{
+					"id": chatID, "object": "chat.completion.chunk", "created": now, "model": model,
+					"choices": []map[string]any{{"index": 0, "delta": map[string]any{"content": tok}}},
+				})
+			}
+			writeSSEChunk(map[string]any{
+				"id": chatID, "object": "chat.completion.chunk", "created": now, "model": model,
+				"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18},
+			})
+		case strings.Contains(promptJoined, "emit_pii_stream"):
+			for _, tok := range []string{"reach ", "bob.smith@", "example.org", " or ssn ", "987-65-", "4321", " please"} {
+				writeSSEChunk(map[string]any{
+					"id": chatID, "object": "chat.completion.chunk", "created": now, "model": model,
+					"choices": []map[string]any{{"index": 0, "delta": map[string]any{"content": tok}}},
+				})
+			}
+			writeSSEChunk(map[string]any{
+				"id": chatID, "object": "chat.completion.chunk", "created": now, "model": model,
+				"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 9, "total_tokens": 19},
+			})
+		default:
 			writeSSEChunk(map[string]any{
 				"id": chatID, "object": "chat.completion.chunk", "created": now, "model": model,
 				"choices": []map[string]any{{"index": 0, "delta": map[string]any{"content": replyText}}},
@@ -1647,6 +1747,756 @@ func (s *StubSuite) handleLocalMCP(w http.ResponseWriter, r *http.Request) {
 			"error":   map[string]any{"code": -32601, "message": "method not found: " + rpc.Method},
 		})
 	}
+}
+
+// -----------------------------------------------------------------------------
+// 16. OpenAI Batches API (/v1/batches*)
+// -----------------------------------------------------------------------------
+
+func (s *StubSuite) handleOpenAIBatches(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/batches")
+	now := time.Now().Unix()
+
+	if rest == "" {
+		switch r.Method {
+		case http.MethodPost:
+			var body struct {
+				InputFileID      string `json:"input_file_id"`
+				Endpoint         string `json:"endpoint"`
+				CompletionWindow string `json:"completion_window"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			batchID := "batch_sandbox_1"
+			s.mu.Lock()
+			s.batchStatus[batchID] = "in_progress"
+			s.mu.Unlock()
+			writeStubJSON(w, http.StatusOK, map[string]any{
+				"id":                batchID,
+				"object":            "batch",
+				"endpoint":          body.Endpoint,
+				"input_file_id":     body.InputFileID,
+				"completion_window": body.CompletionWindow,
+				"status":            "in_progress",
+				"created_at":        now,
+			})
+			return
+		case http.MethodGet:
+			s.mu.Lock()
+			st := s.batchStatus["batch_sandbox_1"]
+			if st == "" {
+				st = "in_progress"
+			}
+			s.mu.Unlock()
+			writeStubJSON(w, http.StatusOK, map[string]any{
+				"object": "list",
+				"data": []map[string]any{
+					{
+						"id":                "batch_sandbox_1",
+						"object":            "batch",
+						"endpoint":          "/v1/chat/completions",
+						"input_file_id":     "file-upstream-ft-1",
+						"completion_window": "24h",
+						"status":            st,
+						"created_at":        now,
+					},
+				},
+				"first_id": "batch_sandbox_1",
+				"last_id":  "batch_sandbox_1",
+				"has_more": false,
+			})
+			return
+		}
+	}
+
+	parts := strings.Split(strings.TrimPrefix(rest, "/"), "/")
+	batchID := parts[0]
+	action := ""
+	if len(parts) == 2 {
+		action = parts[1]
+	}
+
+	s.mu.Lock()
+	st := s.batchStatus[batchID]
+	if st == "" {
+		st = "in_progress"
+	}
+	s.mu.Unlock()
+
+	switch {
+	case action == "" && r.Method == http.MethodGet:
+		writeStubJSON(w, http.StatusOK, map[string]any{
+			"id":                batchID,
+			"object":            "batch",
+			"endpoint":          "/v1/chat/completions",
+			"input_file_id":     "file-upstream-ft-1",
+			"completion_window": "24h",
+			"status":            st,
+			"created_at":        now,
+		})
+	case action == "cancel" && r.Method == http.MethodPost:
+		s.mu.Lock()
+		s.batchStatus[batchID] = "cancelling"
+		s.mu.Unlock()
+		writeStubJSON(w, http.StatusOK, map[string]any{
+			"id":                batchID,
+			"object":            "batch",
+			"endpoint":          "/v1/chat/completions",
+			"input_file_id":     "file-upstream-ft-1",
+			"completion_window": "24h",
+			"status":            "cancelling",
+			"created_at":        now,
+		})
+	default:
+		s.proxy.RecordUnexpected(w, r, "api.openai.com")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 17. GCP OAuth2 (oauth2.googleapis.com) & Vertex AI (*.aiplatform.googleapis.com)
+// -----------------------------------------------------------------------------
+
+func (s *StubSuite) handleGCPOAuth2(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && r.URL.Path == "/token" {
+		s.gcpOAuthTokenCount.Add(1)
+		// #nosec G101 -- synthetic OAuth2 token returned by local air-gapped MITM test stub
+		writeStubJSON(w, http.StatusOK, map[string]any{
+			"access_token": "sandbox-gcp-token",
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		})
+		return
+	}
+	s.proxy.RecordUnexpected(w, r, "oauth2.googleapis.com")
+}
+
+func (s *StubSuite) vertexAIHandler(host string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sandbox-gcp-token" {
+			writeStubJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": map[string]any{
+					"code":    401,
+					"message": "expected Authorization: Bearer sandbox-gcp-token",
+					"status":  "UNAUTHENTICATED",
+				},
+			})
+			return
+		}
+
+		path := r.URL.Path
+
+		// Model Garden MaaS OpenAI-compatible endpoints (/v1/... or /v1beta1/.../endpoints/openapi/...)
+		if strings.Contains(path, "/endpoints/openapi/") {
+			switch {
+			case r.Method == http.MethodPost && strings.HasSuffix(path, "/endpoints/openapi/chat/completions"):
+				s.handleModelGardenChat(w, r)
+				return
+			case r.Method == http.MethodPost && strings.HasSuffix(path, "/endpoints/openapi/embeddings"):
+				var body struct {
+					Model string `json:"model"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				writeStubJSON(w, http.StatusOK, map[string]any{
+					"object": "list",
+					"model":  body.Model,
+					"data":   []map[string]any{{"object": "embedding", "index": 0, "embedding": []float64{0.2, 0.4, 0.6}}},
+					"usage":  map[string]any{"prompt_tokens": 4, "total_tokens": 4},
+				})
+				return
+			}
+			s.proxy.RecordUnexpected(w, r, host)
+			return
+		}
+
+		// Vertex AI Anthropic Claude (:rawPredict & :streamRawPredict)
+		if idx := strings.Index(path, "/publishers/anthropic/models/"); idx >= 0 && r.Method == http.MethodPost {
+			rest := path[idx+len("/publishers/anthropic/models/"):]
+			model, action, ok := strings.Cut(rest, ":")
+			if ok {
+				switch action {
+				case "rawPredict":
+					s.handleVertexClaudeSync(w, model)
+					return
+				case "streamRawPredict":
+					s.handleVertexClaudeStream(w, model)
+					return
+				}
+			}
+			s.proxy.RecordUnexpected(w, r, host)
+			return
+		}
+
+		// Vertex AI Gemini (:generateContent & :streamGenerateContent)
+		if idx := strings.Index(path, "/publishers/google/models/"); idx >= 0 && r.Method == http.MethodPost {
+			rest := path[idx+len("/publishers/google/models/"):]
+			model, action, ok := strings.Cut(rest, ":")
+			if ok {
+				switch action {
+				case "generateContent":
+					s.handleVertexGeminiSync(w, model)
+					return
+				case "streamGenerateContent":
+					s.handleVertexGeminiStream(w, model)
+					return
+				}
+			}
+			s.proxy.RecordUnexpected(w, r, host)
+			return
+		}
+
+		s.proxy.RecordUnexpected(w, r, host)
+	})
+}
+
+func (s *StubSuite) handleVertexGeminiSync(w http.ResponseWriter, model string) {
+	sigB64 := base64.StdEncoding.EncodeToString([]byte("vertex-gemini-sig"))
+	writeStubJSON(w, http.StatusOK, map[string]any{
+		"candidates": []map[string]any{
+			{
+				"index": 0,
+				"content": map[string]any{
+					"role": "model",
+					"parts": []map[string]any{
+						{"thought": true, "text": "vertex reasoning", "thoughtSignature": sigB64},
+						{"text": "vertex-gemini-sync-ok:" + model},
+					},
+				},
+				"finishReason": "STOP",
+			},
+		},
+		"usageMetadata": map[string]any{
+			"promptTokenCount":     12,
+			"candidatesTokenCount": 7,
+			"thoughtsTokenCount":   3,
+			"totalTokenCount":      22,
+		},
+	})
+}
+
+func (s *StubSuite) handleVertexGeminiStream(w http.ResponseWriter, model string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+
+	c1, _ := json.Marshal(map[string]any{
+		"candidates": []map[string]any{
+			{
+				"index":   0,
+				"content": map[string]any{"role": "model", "parts": []map[string]any{{"text": "vertex-gemini-stream-ok:" + model}}},
+			},
+		},
+	})
+	c2, _ := json.Marshal(map[string]any{
+		"candidates": []map[string]any{
+			{
+				"index":        0,
+				"content":      map[string]any{"role": "model", "parts": []map[string]any{{"text": ""}}},
+				"finishReason": "STOP",
+			},
+		},
+		"usageMetadata": map[string]any{"promptTokenCount": 9, "candidatesTokenCount": 5, "totalTokenCount": 14},
+	})
+	_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", c1, c2)
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func (s *StubSuite) handleVertexClaudeSync(w http.ResponseWriter, model string) {
+	writeStubJSON(w, http.StatusOK, map[string]any{
+		"id":            "msg_vertex_claude_sync_1",
+		"type":          "message",
+		"role":          "assistant",
+		"model":         model,
+		"stop_reason":   "end_turn",
+		"stop_sequence": nil,
+		"content": []map[string]any{
+			{"type": "text", "text": "vertex-claude-sync-ok:" + model},
+		},
+		"usage": map[string]any{
+			"input_tokens":  18,
+			"output_tokens": 9,
+		},
+	})
+}
+
+func (s *StubSuite) handleVertexClaudeStream(w http.ResponseWriter, model string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+
+	emit := func(eventName string, payload any) {
+		b, _ := json.Marshal(payload)
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, b)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	emit("message_start", map[string]any{
+		"type": "message_start",
+		"message": map[string]any{
+			"id": "msg_vertex_claude_stream_1", "type": "message", "role": "assistant", "model": model, "content": []any{},
+			"stop_reason": nil, "stop_sequence": nil,
+			"usage": map[string]any{"input_tokens": 16, "output_tokens": 1},
+		},
+	})
+	emit("content_block_start", map[string]any{
+		"type": "content_block_start", "index": 0,
+		"content_block": map[string]any{"type": "text", "text": ""},
+	})
+	emit("content_block_delta", map[string]any{
+		"type": "content_block_delta", "index": 0,
+		"delta": map[string]any{"type": "text_delta", "text": "vertex-claude-stream-ok:" + model},
+	})
+	emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
+	emit("message_delta", map[string]any{
+		"type":  "message_delta",
+		"delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil},
+		"usage": map[string]any{"output_tokens": 11},
+	})
+	emit("message_stop", map[string]any{"type": "message_stop"})
+}
+
+func (s *StubSuite) handleModelGardenChat(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Model         string `json:"model"`
+		Stream        bool   `json:"stream"`
+		StreamOptions *struct {
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeStubJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "bad json"}})
+		return
+	}
+
+	now := time.Now().Unix()
+	if body.Stream {
+		if body.StreamOptions == nil || !body.StreamOptions.IncludeUsage {
+			writeStubJSON(w, http.StatusBadRequest, map[string]any{
+				"error": map[string]any{"message": "modelgarden streaming requires stream_options.include_usage=true"},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+
+		c1, _ := json.Marshal(map[string]any{
+			"id": "chatcmpl-mg-stream-1", "object": "chat.completion.chunk", "created": now, "model": body.Model,
+			"choices": []map[string]any{{"index": 0, "delta": map[string]any{"role": "assistant", "content": "modelgarden-stream-ok:" + body.Model}}},
+		})
+		c2, _ := json.Marshal(map[string]any{
+			"id": "chatcmpl-mg-stream-1", "object": "chat.completion.chunk", "created": now, "model": body.Model,
+			"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16},
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", c1, c2)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return
+	}
+
+	writeStubJSON(w, http.StatusOK, map[string]any{
+		"id":      "chatcmpl-mg-sync-1",
+		"object":  "chat.completion",
+		"created": now,
+		"model":   body.Model,
+		"choices": []map[string]any{
+			{"index": 0, "message": map[string]any{"role": "assistant", "content": "modelgarden-ok:" + body.Model}, "finish_reason": "stop"},
+		},
+		"usage": map[string]any{"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14},
+	})
+}
+
+// -----------------------------------------------------------------------------
+// 18. AWS Bedrock (bedrock-runtime.*.amazonaws.com)
+// -----------------------------------------------------------------------------
+
+func (s *StubSuite) bedrockHandler(host string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+			writeStubJSON(w, http.StatusForbidden, map[string]any{
+				"message": "missing AWS SigV4 Authorization header",
+			})
+			return
+		}
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/model/") {
+			s.proxy.RecordUnexpected(w, r, host)
+			return
+		}
+
+		rest := strings.TrimPrefix(r.URL.Path, "/model/")
+		var (
+			modelID  string
+			isStream bool
+		)
+		switch {
+		case strings.HasSuffix(rest, "/invoke-with-response-stream"):
+			modelID = strings.TrimSuffix(rest, "/invoke-with-response-stream")
+			isStream = true
+		case strings.HasSuffix(rest, "/invoke"):
+			modelID = strings.TrimSuffix(rest, "/invoke")
+		default:
+			s.proxy.RecordUnexpected(w, r, host)
+			return
+		}
+		if unescaped, err := url.PathUnescape(modelID); err == nil {
+			modelID = unescaped
+		}
+
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeStubJSON(w, http.StatusBadRequest, map[string]any{"message": "bad json"})
+			return
+		}
+
+		if isStream {
+			s.handleBedrockStream(w, modelID)
+			return
+		}
+
+		switch {
+		case strings.Contains(modelID, "anthropic.claude"):
+			_, hasTools := body["tools"]
+			promptJoined := extractAllStrings(body["messages"])
+			if hasTools && strings.Contains(promptJoined, "use_tool") {
+				writeStubJSON(w, http.StatusOK, map[string]any{
+					"id":          "msg_bedrock_tool_1",
+					"type":        "message",
+					"role":        "assistant",
+					"stop_reason": "tool_use",
+					"content": []map[string]any{
+						{
+							"type":  "tool_use",
+							"id":    "toolu_bedrock_1",
+							"name":  "get_weather",
+							"input": map[string]any{"city": "Seoul"},
+						},
+					},
+					"usage": map[string]any{"input_tokens": 14, "output_tokens": 9},
+				})
+				return
+			}
+			writeStubJSON(w, http.StatusOK, map[string]any{
+				"id":          "msg_bedrock_sync_1",
+				"type":        "message",
+				"role":        "assistant",
+				"stop_reason": "end_turn",
+				"content": []map[string]any{
+					{"type": "text", "text": "bedrock-claude-ok:" + modelID},
+				},
+				"usage": map[string]any{"input_tokens": 12, "output_tokens": 7},
+			})
+
+		case strings.Contains(modelID, "meta.llama"):
+			promptStr, _ := body["prompt"].(string)
+			if !strings.Contains(promptStr, "<|begin_of_text|>") || !strings.Contains(promptStr, "<|start_header_id|>user<|end_header_id|>") {
+				writeStubJSON(w, http.StatusBadRequest, map[string]any{
+					"message": "expected Llama 3 special-token prompt format",
+				})
+				return
+			}
+			writeStubJSON(w, http.StatusOK, map[string]any{
+				"generation":             "bedrock-llama-ok:" + modelID,
+				"prompt_token_count":     11,
+				"generation_token_count": 6,
+				"stop_reason":            "stop",
+			})
+
+		case strings.Contains(modelID, "titan-embed"):
+			writeStubJSON(w, http.StatusOK, map[string]any{
+				"embedding":           []float64{0.1, 0.2, 0.3, 0.4},
+				"inputTextTokenCount": 5,
+			})
+
+		case strings.Contains(modelID, "cohere.embed"):
+			writeStubJSON(w, http.StatusOK, map[string]any{
+				"embeddings": map[string]any{
+					"float": [][]float64{{0.25, 0.5, 0.75}},
+				},
+			})
+
+		case strings.Contains(modelID, "nova-canvas"):
+			taskType, _ := body["taskType"].(string)
+			if taskType != "TEXT_IMAGE" {
+				writeStubJSON(w, http.StatusBadRequest, map[string]any{"message": "expected TEXT_IMAGE taskType"})
+				return
+			}
+			writeStubJSON(w, http.StatusOK, map[string]any{
+				"images": []string{minimalPNGBase64},
+			})
+
+		default:
+			s.proxy.RecordUnexpected(w, r, host)
+		}
+	})
+}
+
+func (s *StubSuite) handleBedrockStream(w http.ResponseWriter, modelID string) {
+	w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+
+	events := []map[string]any{
+		{
+			"type": "message_start",
+			"message": map[string]any{
+				"id": "msg_br_stream_1", "type": "message", "role": "assistant", "content": []any{},
+				"usage": map[string]any{"input_tokens": 11},
+			},
+		},
+		{
+			"type":          "content_block_start",
+			"index":         0,
+			"content_block": map[string]any{"type": "text", "text": ""},
+		},
+		{
+			"type":  "content_block_delta",
+			"index": 0,
+			"delta": map[string]any{"type": "text_delta", "text": "bedrock-claude-stream-ok:" + modelID},
+		},
+		{"type": "content_block_stop", "index": 0},
+		{
+			"type":  "message_delta",
+			"delta": map[string]any{"stop_reason": "end_turn"},
+			"usage": map[string]any{"output_tokens": 8},
+		},
+		{"type": "message_stop"},
+	}
+
+	for _, ev := range events {
+		raw, _ := json.Marshal(ev)
+		frame := encodeBedrockEventStreamFrame(raw)
+		_, _ = w.Write(frame)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+}
+
+// encodeBedrockEventStreamFrame encodes a single AWS EventStream binary frame
+// carrying a Bedrock PayloadPart JSON envelope ({"bytes":"<base64>"}).
+func encodeBedrockEventStreamFrame(chunkJSON []byte) []byte {
+	payload, _ := json.Marshal(map[string]string{
+		"bytes": base64.StdEncoding.EncodeToString(chunkJSON),
+	})
+
+	var hdrBuf bytes.Buffer
+	writeStrHeader := func(name, val string) {
+		// #nosec G115 -- static short AWS header names are always < 32 bytes
+		hdrBuf.WriteByte(byte(len(name)))
+		hdrBuf.WriteString(name)
+		hdrBuf.WriteByte(7) // AWS EventStream string value type
+		var valLen [2]byte
+		// #nosec G115 -- static short AWS header values are always < 64 bytes
+		binary.BigEndian.PutUint16(valLen[:], uint16(len(val)))
+		hdrBuf.Write(valLen[:])
+		hdrBuf.WriteString(val)
+	}
+	writeStrHeader(":message-type", "event")
+	writeStrHeader(":event-type", "chunk")
+	writeStrHeader(":content-type", "application/json")
+
+	headers := hdrBuf.Bytes()
+	totalLen := 12 + len(headers) + len(payload) + 4
+
+	frame := make([]byte, 0, totalLen)
+	var prelude [8]byte
+	// #nosec G115 -- test stub EventStream frames are small (< 4 KiB)
+	binary.BigEndian.PutUint32(prelude[0:4], uint32(totalLen))
+	// #nosec G115 -- test stub EventStream header length is < 128 bytes
+	binary.BigEndian.PutUint32(prelude[4:8], uint32(len(headers)))
+
+	var preludeCRC [4]byte
+	binary.BigEndian.PutUint32(preludeCRC[:], crc32.ChecksumIEEE(prelude[:]))
+
+	frame = append(frame, prelude[:]...)
+	frame = append(frame, preludeCRC[:]...)
+	frame = append(frame, headers...)
+	frame = append(frame, payload...)
+
+	var msgCRC [4]byte
+	binary.BigEndian.PutUint32(msgCRC[:], crc32.ChecksumIEEE(frame))
+	frame = append(frame, msgCRC[:]...)
+	return frame
+}
+
+// -----------------------------------------------------------------------------
+// 19. Special Compat Presets (api.writer.com, llm-gateway.assemblyai.com, api.voyageai.com)
+// -----------------------------------------------------------------------------
+
+func (s *StubSuite) handleWriter(w http.ResponseWriter, r *http.Request) {
+	// Writer preset MUST POST to /v1/chat (NOT /v1/chat/completions).
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/chat" {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		writeStubJSON(w, http.StatusOK, map[string]any{
+			"id":      "chatcmpl-writer-sandbox-1",
+			"object":  "chat.completion",
+			"created": time.Now().Unix(),
+			"model":   body.Model,
+			"choices": []map[string]any{
+				{"index": 0, "message": map[string]any{"role": "assistant", "content": "writer-chat-path-ok:" + body.Model}, "finish_reason": "stop"},
+			},
+			"usage": map[string]any{"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11},
+		})
+		return
+	}
+	s.proxy.RecordUnexpected(w, r, "api.writer.com")
+}
+
+func (s *StubSuite) handleAssemblyAI(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
+		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		if authHdr == "" || strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+			writeStubJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": map[string]any{"message": "AssemblyAI requires raw Authorization header without Bearer prefix"},
+			})
+			return
+		}
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		writeStubJSON(w, http.StatusOK, map[string]any{
+			"id":      "chatcmpl-assemblyai-sandbox-1",
+			"object":  "chat.completion",
+			"created": time.Now().Unix(),
+			"model":   body.Model,
+			"choices": []map[string]any{
+				{"index": 0, "message": map[string]any{"role": "assistant", "content": "assemblyai-raw-auth-ok:" + body.Model}, "finish_reason": "stop"},
+			},
+			"usage": map[string]any{"prompt_tokens": 6, "completion_tokens": 4, "total_tokens": 10},
+		})
+		return
+	}
+	s.proxy.RecordUnexpected(w, r, "llm-gateway.assemblyai.com")
+}
+
+func (s *StubSuite) handleVoyage(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/rerank" {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeStubJSON(w, http.StatusBadRequest, map[string]any{"detail": "bad json"})
+			return
+		}
+		if _, hasTopN := body["top_n"]; hasTopN {
+			writeStubJSON(w, http.StatusBadRequest, map[string]any{"detail": "Voyage AI expects top_k, not top_n"})
+			return
+		}
+		if _, hasTopK := body["top_k"]; !hasTopK {
+			writeStubJSON(w, http.StatusBadRequest, map[string]any{"detail": "Voyage AI requires top_k"})
+			return
+		}
+		model, _ := body["model"].(string)
+		writeStubJSON(w, http.StatusOK, map[string]any{
+			"object": "list",
+			"model":  model,
+			"data": []map[string]any{
+				{"index": 1, "relevance_score": 0.95},
+				{"index": 0, "relevance_score": 0.42},
+			},
+			"usage": map[string]any{"prompt_tokens": 8, "total_tokens": 8},
+		})
+		return
+	}
+	s.proxy.RecordUnexpected(w, r, "api.voyageai.com")
+}
+
+// -----------------------------------------------------------------------------
+// 20. Deterministic Speculative Hedging Stubs (hedge-slow / hedge-fast)
+// -----------------------------------------------------------------------------
+
+func (s *StubSuite) handleHedgeSlow(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+		s.proxy.RecordUnexpected(w, r, "hedge-slow.sandbox.test")
+		return
+	}
+	s.hedgeSlowCalls.Add(1)
+	timer := time.NewTimer(300 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-r.Context().Done():
+		return
+	case <-timer.C:
+	}
+	writeStubJSON(w, http.StatusOK, map[string]any{
+		"id":      "chatcmpl-hedge-slow-1",
+		"object":  "chat.completion",
+		"created": time.Now().Unix(),
+		"model":   "gpt-hedge-test",
+		"choices": []map[string]any{
+			{"index": 0, "message": map[string]any{"role": "assistant", "content": "hedge-slow-ok"}, "finish_reason": "stop"},
+		},
+		"usage": map[string]any{"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+	})
+}
+
+func (s *StubSuite) handleHedgeFast(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+		s.proxy.RecordUnexpected(w, r, "hedge-fast.sandbox.test")
+		return
+	}
+	s.hedgeFastCalls.Add(1)
+	timer := time.NewTimer(5 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-r.Context().Done():
+		return
+	case <-timer.C:
+	}
+	writeStubJSON(w, http.StatusOK, map[string]any{
+		"id":      "chatcmpl-hedge-fast-1",
+		"object":  "chat.completion",
+		"created": time.Now().Unix(),
+		"model":   "gpt-hedge-test",
+		"choices": []map[string]any{
+			{"index": 0, "message": map[string]any{"role": "assistant", "content": "hedge-fast-ok"}, "finish_reason": "stop"},
+		},
+		"usage": map[string]any{"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+	})
+}
+
+// -----------------------------------------------------------------------------
+// 21. Local Mock Ollama Server (for --detect-local)
+// -----------------------------------------------------------------------------
+
+func newMockOllamaServer(t testing.TB) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/tags":
+			writeStubJSON(w, http.StatusOK, map[string]any{
+				"models": []map[string]any{
+					{"name": "llama4-local:8b"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
+			var body struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			writeStubJSON(w, http.StatusOK, map[string]any{
+				"id":      "chatcmpl-ollama-local-1",
+				"object":  "chat.completion",
+				"created": time.Now().Unix(),
+				"model":   body.Model,
+				"choices": []map[string]any{
+					{"index": 0, "message": map[string]any{"role": "assistant", "content": "ollama-local-ok:" + body.Model}, "finish_reason": "stop"},
+				},
+				"usage": map[string]any{"prompt_tokens": 6, "completion_tokens": 4, "total_tokens": 10},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
 }
 
 // -----------------------------------------------------------------------------

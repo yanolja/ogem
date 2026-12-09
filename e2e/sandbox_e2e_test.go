@@ -139,22 +139,41 @@ func baseSubprocessEnv(t testing.TB, sandbox *SandboxProxy, extraEnv []string) [
 // Pass an empty cfgYAML to boot in zero-config auto-discovery mode (no config.yaml on disk).
 func startSandboxedOgem(t testing.TB, sandbox *SandboxProxy, cfgYAML string, extraEnv []string) *ogemInstance {
 	t.Helper()
+	return startSandboxedOgemWithArgs(t, sandbox, cfgYAML, nil, extraEnv)
+}
+
+// startSandboxedOgemFromConfigPath boots the compiled ogem binary from an existing config file on disk.
+func startSandboxedOgemFromConfigPath(t testing.TB, sandbox *SandboxProxy, configPath string, extraEnv []string) *ogemInstance {
+	t.Helper()
+	return launchSandboxedOgem(t, sandbox, configPath, nil, extraEnv)
+}
+
+// startSandboxedOgemWithArgs launches ogem with optional inline YAML config and extra CLI flags.
+func startSandboxedOgemWithArgs(t testing.TB, sandbox *SandboxProxy, cfgYAML string, extraArgs []string, extraEnv []string) *ogemInstance {
+	t.Helper()
+
+	var configPath string
+	if strings.TrimSpace(cfgYAML) != "" {
+		workDir := t.TempDir()
+		configPath = filepath.Join(workDir, "config.yaml")
+		require.NoError(t, os.WriteFile(configPath, []byte(cfgYAML), 0o600))
+	}
+	return launchSandboxedOgem(t, sandbox, configPath, extraArgs, extraEnv)
+}
+
+func launchSandboxedOgem(t testing.TB, sandbox *SandboxProxy, configPath string, extraArgs []string, extraEnv []string) *ogemInstance {
+	t.Helper()
 
 	bin := compiledOgemBinary(t)
 	port := reserveLoopbackPort(t)
 	workDir := t.TempDir()
 
-	var (
-		args       []string
-		configPath string
-	)
-	if strings.TrimSpace(cfgYAML) != "" {
-		configPath = filepath.Join(workDir, "config.yaml")
-		require.NoError(t, os.WriteFile(configPath, []byte(cfgYAML), 0o600))
-		args = []string{"--config", configPath, "--port", fmt.Sprintf("%d", port)}
-	} else {
-		args = []string{"--port", fmt.Sprintf("%d", port)}
+	args := make([]string, 0, len(extraArgs)+4)
+	if strings.TrimSpace(configPath) != "" {
+		args = append(args, "--config", configPath)
 	}
+	args = append(args, extraArgs...)
+	args = append(args, "--port", fmt.Sprintf("%d", port))
 
 	// #nosec G204 -- invokes the freshly compiled local ogem binary in a sandboxed subprocess
 	cmd := exec.Command(bin, args...)
