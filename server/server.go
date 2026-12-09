@@ -74,7 +74,13 @@ type (
 	UnavailableError    struct{ error }
 )
 
-func (e NotFoundError) Unwrap() error { return e.error }
+func (e BadRequestError) Unwrap() error     { return e.error }
+func (e ForbiddenError) Unwrap() error      { return e.error }
+func (e NotFoundError) Unwrap() error       { return e.error }
+func (e InternalServerError) Unwrap() error { return e.error }
+func (e RateLimitError) Unwrap() error      { return e.error }
+func (e RequestTimeoutError) Unwrap() error { return e.error }
+func (e UnavailableError) Unwrap() error    { return e.error }
 
 // GuardrailBlockedError represents a content-policy block from the guardrails pipeline.
 type GuardrailBlockedError struct {
@@ -182,6 +188,10 @@ type ModelProxy struct {
 	// Bounded tenant-isolated Responses API & OpenRouter generation store
 	responseStore     protocol.ResponseStorage
 	responseStoreOnce sync.Once
+
+	// Active in-flight /v1/responses cancellations keyed by response ID
+	inflightRespMu sync.Mutex
+	inflightResps  map[string]*inflightResponse
 
 	// Optional multi-tenant manager for control-plane tenancy API and inference admission
 	tenantManager *tenancy.TenantManager
@@ -320,6 +330,38 @@ func (a *azureDeploymentEndpoint) ModerateContent(ctx context.Context, req *open
 	dep := a.resolveDeployment(*req.Model)
 	cp.Model = &dep
 	return a.Endpoint.ModerateContent(ctx, &cp)
+}
+
+func (a *azureDeploymentEndpoint) GenerateCompletion(ctx context.Context, req *openai.LegacyCompletionRequest) (*openai.LegacyCompletionResponse, error) {
+	if req == nil {
+		return a.Endpoint.GenerateCompletion(ctx, nil)
+	}
+	cp := *req
+	cp.Model = a.resolveDeployment(req.Model)
+	return a.Endpoint.GenerateCompletion(ctx, &cp)
+}
+
+func (a *azureDeploymentEndpoint) EditImage(ctx context.Context, req *openai.ImageEditRequest) (*openai.ImageGenerationResponse, error) {
+	if req == nil {
+		return a.Endpoint.EditImage(ctx, nil)
+	}
+	cp := *req
+	cp.Model = a.resolveDeployment(req.Model)
+	return a.Endpoint.EditImage(ctx, &cp)
+}
+
+var (
+	_ provider.TextCompletionEndpoint     = (*azureDeploymentEndpoint)(nil)
+	_ provider.ImageEditEndpoint          = (*azureDeploymentEndpoint)(nil)
+	_ provider.BatchEndpoint              = (*azureDeploymentEndpoint)(nil)
+	_ provider.FileStagingEndpoint        = (*azureDeploymentEndpoint)(nil)
+	_ provider.FineTuningExtendedEndpoint = (*azureDeploymentEndpoint)(nil)
+)
+
+type inflightResponse struct {
+	ownerID string
+	cancel  context.CancelFunc
+	model   string
 }
 
 // regionAliasEndpoint preserves the configured region label when an underlying provider
@@ -498,7 +540,17 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 		if region != "openai" {
 			return nil, fmt.Errorf("region is not supported for openai provider")
 		}
-		return openaiProvider.NewEndpoint("openai", "openai", "https://api.openai.com/v1", cfg.OpenAiApiKey)
+		ep, err := openaiProvider.NewEndpoint("openai", "openai", "https://api.openai.com/v1", cfg.OpenAiApiKey)
+		if err != nil {
+			return nil, err
+		}
+		if org := strings.TrimSpace(cfg.OpenAiOrganization); org != "" {
+			ep.SetOrganization(org)
+		}
+		if proj := strings.TrimSpace(cfg.OpenAiProject); proj != "" {
+			ep.SetProject(proj)
+		}
+		return ep, nil
 	case "azure":
 		if strings.TrimSpace(cfg.AzureBaseUrl) == "" {
 			return nil, fmt.Errorf("azure_base_url is required for azure provider")
@@ -542,7 +594,15 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 		if mgRegion == "" {
 			mgRegion = modelgarden.GlobalRegion
 		}
-		ep, err := modelgarden.NewEndpoint(project, mgRegion)
+		var (
+			ep  *modelgarden.Endpoint
+			err error
+		)
+		if apiVer := strings.TrimSpace(cfg.ModelGardenAPIVersion); apiVer != "" {
+			ep, err = modelgarden.NewEndpointWithAPIVersion(project, mgRegion, apiVer)
+		} else {
+			ep, err = modelgarden.NewEndpoint(project, mgRegion)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -563,6 +623,7 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 			IAMURL:    cfg.WatsonxIAMUrl,
 			APIKey:    cfg.WatsonxApiKey,
 			ProjectID: cfg.WatsonxProjectID,
+			SpaceID:   cfg.WatsonxSpaceID,
 		})
 	default:
 		if preset, ok := compat.LookupPreset(providerName); ok {
@@ -940,7 +1001,14 @@ func buildMCPGateway(cfg *config.Config, logger *zap.SugaredLogger) (*mcp.Gatewa
 	toolPolicy := mcp.NewToolPolicy(mcp.ToolPolicyConfig{
 		AllowAnonymous: cfg.AllowUnauthenticated,
 	})
-	return mcp.NewGateway(servers, toolPolicy, logger)
+	gw, err := mcp.NewGateway(servers, toolPolicy, logger)
+	if err != nil {
+		return nil, err
+	}
+	if gw != nil && len(cfg.AllowedOrigins) > 0 {
+		gw.SetAllowedOrigins(cfg.AllowedOrigins)
+	}
+	return gw, nil
 }
 
 func buildAuthGate(cfg *config.Config, authManager auth.Manager) *auth.Gate {

@@ -27,6 +27,7 @@ import (
 	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/gateway"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/state"
 )
 
@@ -1178,5 +1179,367 @@ func TestBuilder_FailClosedValidationAndHelpers(t *testing.T) {
 		// Ensure no goroutine explosion across tests.
 		_ = bytes.NewBuffer(nil)
 		assert.Greater(t, runtime.NumGoroutine(), 0)
+	})
+}
+
+type gwMegaEndpoint struct {
+	*mockEndpoint
+}
+
+func (g *gwMegaEndpoint) GenerateEmbedding(_ context.Context, req *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
+	return &openai.EmbeddingResponse{
+		Object: "list",
+		Model:  req.Model,
+		Data:   []openai.EmbeddingObject{{Object: "embedding", Index: 0, Embedding: []float32{0.5, 0.25}}},
+		Usage:  openai.EmbeddingUsage{PromptTokens: 4, TotalTokens: 4},
+	}, nil
+}
+
+func (g *gwMegaEndpoint) GenerateImage(_ context.Context, _ *openai.ImageGenerationRequest) (*openai.ImageGenerationResponse, error) {
+	b64 := "aW1n"
+	return &openai.ImageGenerationResponse{Created: 1, Data: []openai.ImageData{{B64JSON: &b64}}}, nil
+}
+
+func (g *gwMegaEndpoint) DeleteModel(_ context.Context, _ string) error { return nil }
+
+func (g *gwMegaEndpoint) ProxyRealtimeREST(_ context.Context, subpath, _ string, _ []byte) ([]byte, string, int, error) {
+	return []byte(`{"ok":true,"subpath":"` + subpath + `"}`), "application/json", http.StatusOK, nil
+}
+
+func (g *gwMegaEndpoint) ListFineTuningJobEvents(_ context.Context, _ string, _ *string, _ *int32) (*openai.FineTuningJobEventList, error) {
+	return &openai.FineTuningJobEventList{Object: "list", Data: []openai.FineTuningJobEvent{{ID: "ev-1"}}}, nil
+}
+
+func (g *gwMegaEndpoint) ListFineTuningJobCheckpoints(_ context.Context, _ string, _ *string, _ *int32) (*openai.FineTuningJobCheckpointList, error) {
+	return &openai.FineTuningJobCheckpointList{Object: "list", Data: []openai.FineTuningJobCheckpoint{{ID: "ck-1"}}}, nil
+}
+
+func (g *gwMegaEndpoint) PauseFineTuningJob(_ context.Context, jobID string) (*openai.FineTuningJob, error) {
+	return &openai.FineTuningJob{ID: jobID, Status: "paused"}, nil
+}
+
+func (g *gwMegaEndpoint) ResumeFineTuningJob(_ context.Context, jobID string) (*openai.FineTuningJob, error) {
+	return &openai.FineTuningJob{ID: jobID, Status: "running"}, nil
+}
+
+func (g *gwMegaEndpoint) CreateMessageBatch(_ context.Context, _ []byte, _ string) ([]byte, error) {
+	return []byte(`{"id":"msgbatch_gw_1","type":"message_batch","processing_status":"in_progress"}`), nil
+}
+
+func (g *gwMegaEndpoint) ListMessageBatches(_ context.Context, _, _ string) ([]byte, error) {
+	return []byte(`{"data":[{"id":"msgbatch_gw_1"}],"has_more":false}`), nil
+}
+
+func (g *gwMegaEndpoint) GetMessageBatch(_ context.Context, id, _ string) ([]byte, error) {
+	return []byte(`{"id":"` + id + `","type":"message_batch"}`), nil
+}
+
+func (g *gwMegaEndpoint) DeleteMessageBatch(_ context.Context, id, _ string) ([]byte, error) {
+	return []byte(`{"id":"` + id + `","type":"message_batch_deleted"}`), nil
+}
+
+func (g *gwMegaEndpoint) CancelMessageBatch(_ context.Context, id, _ string) ([]byte, error) {
+	return []byte(`{"id":"` + id + `","type":"message_batch","processing_status":"canceling"}`), nil
+}
+
+func (g *gwMegaEndpoint) GetMessageBatchResults(_ context.Context, _, _ string) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("{\"custom_id\":\"1\"}\n")), nil
+}
+
+func (g *gwMegaEndpoint) CreateResponse(_ context.Context, _ []byte) ([]byte, error) {
+	return []byte(`{"id":"resp_gw_nat","object":"response","status":"completed"}`), nil
+}
+
+func (g *gwMegaEndpoint) CreateResponseStream(_ context.Context, _ []byte) (io.ReadCloser, string, error) {
+	return io.NopCloser(strings.NewReader("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_gw_s\",\"status\":\"completed\"}}\n\n")), "text/event-stream", nil
+}
+
+func (g *gwMegaEndpoint) CompactResponse(_ context.Context, _ []byte) ([]byte, error) {
+	return []byte(`{"id":"resp_gw_compact","object":"response.compaction","output":[]}`), nil
+}
+
+var (
+	_ provider.ModelDeleteEndpoint        = (*gwMegaEndpoint)(nil)
+	_ provider.RealtimeRESTEndpoint       = (*gwMegaEndpoint)(nil)
+	_ provider.FineTuningExtendedEndpoint = (*gwMegaEndpoint)(nil)
+	_ provider.AnthropicBatchEndpoint     = (*gwMegaEndpoint)(nil)
+	_ provider.ResponsesEndpoint          = (*gwMegaEndpoint)(nil)
+)
+
+func TestA3_GatewayRouteWiringHeadersAndIsolation(t *testing.T) {
+	ep := &gwMegaEndpoint{mockEndpoint: &mockEndpoint{providerName: "openai", regionName: "openai"}}
+	cfg := testConfig(t)
+	cfg.AllowUnauthenticated = false
+	cfg.OgemApiKey = "gw-api-key"
+	cfg.MasterApiKey = "gw-master-key"
+	cfg.EnableVirtualKeys = true
+	cfg.AllowedOrigins = []string{"https://console.example.com"}
+
+	svc, err := gateway.NewBuilder().
+		WithConfig(cfg).
+		WithEndpoint(ep, "gpt-4o", "text-embedding-3-small", "gemini-2.5-flash", "imagen-3.0-generate-002").
+		WithLogger(zap.NewNop().Sugar()).
+		Build(context.Background())
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, svc.Close(context.Background())) }()
+
+	client := svc.HTTPClient()
+	doReq := func(method, path string, body string, headers map[string]string) *http.Response {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, reqErr := http.NewRequest(method, "http://ogem.local"+path, rdr)
+		require.NoError(t, reqErr)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, doErr := client.Do(req)
+		require.NoError(t, doErr)
+		return resp
+	}
+	authHdr := map[string]string{"Authorization": "Bearer gw-api-key"}
+	masterHdr := map[string]string{"Authorization": "Bearer gw-master-key"}
+
+	t.Run("OperationalProbesAndCORSHeaders", func(t *testing.T) {
+		for _, path := range []string{"/health/liveliness", "/health/liveness", "/health/readiness"} {
+			resp := doReq(http.MethodGet, path, "", nil)
+			_ = resp.Body.Close()
+			assert.Equal(t, http.StatusOK, resp.StatusCode, path)
+		}
+
+		// CORS preflight allows new provider/MCP/OpenRouter/LiteLLM headers and exposes response headers
+		pre := doReq(http.MethodOptions, "/v1/chat/completions", "", map[string]string{
+			"Origin":                         "https://console.example.com",
+			"Access-Control-Request-Method":  "POST",
+			"Access-Control-Request-Headers": "anthropic-beta,mcp-protocol-version,openai-organization,x-goog-api-client,x-litellm-api-key,x-openrouter-title",
+		})
+		_ = pre.Body.Close()
+		assert.Equal(t, "https://console.example.com", pre.Header.Get("Access-Control-Allow-Origin"))
+
+		actual := doReq(http.MethodGet, "/v1/models", "", map[string]string{
+			"Origin":        "https://console.example.com",
+			"Authorization": "Bearer gw-api-key",
+		})
+		_ = actual.Body.Close()
+		exposed := actual.Header.Get("Access-Control-Expose-Headers")
+		assert.Contains(t, exposed, "Mcp-Session-Id")
+		assert.Contains(t, exposed, "X-Request-Id")
+	})
+
+	t.Run("OpenRouterPrefixAndDiscoveryRoutes", func(t *testing.T) {
+		// /api/v1/key -> OpenRouter {"data":{...}} envelope
+		rKey := doReq(http.MethodGet, "/api/v1/key", "", authHdr)
+		bKey, _ := io.ReadAll(rKey.Body)
+		_ = rKey.Body.Close()
+		require.Equal(t, http.StatusOK, rKey.StatusCode)
+		assert.Contains(t, string(bKey), `"data":{`)
+
+		// /api/v1/models -> OpenRouter per-token string pricing
+		rMod := doReq(http.MethodGet, "/api/v1/models", "", authHdr)
+		bMod, _ := io.ReadAll(rMod.Body)
+		_ = rMod.Body.Close()
+		require.Equal(t, http.StatusOK, rMod.StatusCode)
+		assert.Contains(t, string(bMod), `"architecture":{`)
+
+		// /api/v1/models/count, /api/v1/models/{author}/{slug}/endpoints, /api/v1/endpoints/zdr, /api/v1/embeddings/models
+		for _, p := range []string{
+			"/api/v1/models/count",
+			"/api/v1/models/openai/gpt-4o/endpoints",
+			"/api/v1/endpoints/zdr",
+			"/api/v1/embeddings/models",
+		} {
+			r := doReq(http.MethodGet, p, "", authHdr)
+			_ = r.Body.Close()
+			assert.Equal(t, http.StatusOK, r.StatusCode, p)
+		}
+
+		// Method guard on /v1/models/.../endpoints & DELETE /v1/models/{id}
+		rEP405 := doReq(http.MethodPost, "/v1/models/openai/gpt-4o/endpoints", "", authHdr)
+		_ = rEP405.Body.Close()
+		assert.Equal(t, http.StatusMethodNotAllowed, rEP405.StatusCode)
+
+		rDel := doReq(http.MethodDelete, "/v1/models/ft:gpt-4o:1", "", authHdr)
+		bDel, _ := io.ReadAll(rDel.Body)
+		_ = rDel.Body.Close()
+		require.Equal(t, http.StatusOK, rDel.StatusCode)
+		assert.Contains(t, string(bDel), `"deleted":true`)
+
+		rMod405 := doReq(http.MethodPut, "/v1/models/gpt-4o", "", authHdr)
+		_ = rMod405.Body.Close()
+		assert.Equal(t, http.StatusMethodNotAllowed, rMod405.StatusCode)
+	})
+
+	t.Run("ResponsesAnthropicGeminiRealtimeAndExactPathValidation", func(t *testing.T) {
+		// Responses sub-endpoints + exact path validation
+		rInTok := doReq(http.MethodPost, "/v1/responses/input_tokens", `{"model":"gpt-4o","input":"hi"}`, authHdr)
+		_ = rInTok.Body.Close()
+		assert.Equal(t, http.StatusOK, rInTok.StatusCode)
+
+		rComp := doReq(http.MethodPost, "/v1/responses/compact", `{"model":"gpt-4o","input":"hi"}`, authHdr)
+		_ = rComp.Body.Close()
+		assert.Equal(t, http.StatusOK, rComp.StatusCode)
+
+		rCreate := doReq(http.MethodPost, "/v1/responses", `{"model":"gpt-4o","input":"hello"}`, authHdr)
+		var cr struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(rCreate.Body).Decode(&cr)
+		_ = rCreate.Body.Close()
+		require.Equal(t, http.StatusOK, rCreate.StatusCode)
+
+		rItems := doReq(http.MethodGet, "/v1/responses/"+cr.ID+"/input_items", "", authHdr)
+		_ = rItems.Body.Close()
+		assert.Equal(t, http.StatusOK, rItems.StatusCode)
+
+		rCancel := doReq(http.MethodPost, "/v1/responses/"+cr.ID+"/cancel", "", authHdr)
+		_ = rCancel.Body.Close()
+		assert.Equal(t, http.StatusOK, rCancel.StatusCode)
+
+		// Exact 404 & 405 checks on /v1/responses/, /v1/files/, /v1/batches/, /v1/fine_tuning/jobs/
+		for _, tc := range []struct {
+			method string
+			path   string
+			want   int
+		}{
+			{http.MethodGet, "/v1/responses/", http.StatusNotFound},
+			{http.MethodPut, "/v1/responses/r1", http.StatusMethodNotAllowed},
+			{http.MethodGet, "/v1/responses/r1/cancel", http.StatusMethodNotAllowed},
+			{http.MethodPost, "/v1/responses/r1/input_items", http.StatusMethodNotAllowed},
+			{http.MethodGet, "/v1/responses/r1/unknown", http.StatusNotFound},
+			{http.MethodGet, "/v1/responses/r1/a/b", http.StatusNotFound},
+			{http.MethodGet, "/v1/responses//cancel", http.StatusNotFound},
+			{http.MethodGet, "/v1/files/", http.StatusNotFound},
+			{http.MethodGet, "/v1/files/f1/stray", http.StatusNotFound},
+			{http.MethodPost, "/v1/files/f1/content", http.StatusMethodNotAllowed},
+			{http.MethodGet, "/v1/files/f1/a/b", http.StatusNotFound},
+			{http.MethodGet, "/v1/batches/", http.StatusNotFound},
+			{http.MethodGet, "/v1/batches/b1/stray", http.StatusNotFound},
+			{http.MethodGet, "/v1/batches/b1/cancel", http.StatusMethodNotAllowed},
+			{http.MethodGet, "/v1/batches/b1/a/b", http.StatusNotFound},
+			{http.MethodGet, "/v1/fine_tuning/jobs/", http.StatusNotFound},
+			{http.MethodPost, "/v1/fine_tuning/jobs/j1/events", http.StatusMethodNotAllowed},
+			{http.MethodPost, "/v1/fine_tuning/jobs/j1/checkpoints", http.StatusMethodNotAllowed},
+			{http.MethodGet, "/v1/fine_tuning/jobs/j1/pause", http.StatusMethodNotAllowed},
+			{http.MethodGet, "/v1/fine_tuning/jobs/j1/resume", http.StatusMethodNotAllowed},
+			{http.MethodGet, "/v1/fine_tuning/jobs/j1/unknown", http.StatusNotFound},
+			{http.MethodGet, "/v1/fine_tuning/jobs/j1/a/b", http.StatusNotFound},
+			{http.MethodGet, "/v1/fine_tuning/jobs//events", http.StatusNotFound},
+		} {
+			r := doReq(tc.method, tc.path, "", authHdr)
+			_ = r.Body.Close()
+			assert.Equal(t, tc.want, r.StatusCode, "%s %s", tc.method, tc.path)
+		}
+
+		// Fine-tuning extended routes dispatch through gateway (OgemApiKey has RoleMaster on data plane)
+		for _, tc := range []struct{ method, path string }{
+			{http.MethodGet, "/v1/fine_tuning/jobs/j1/events"},
+			{http.MethodGet, "/v1/fine_tuning/jobs/j1/checkpoints"},
+			{http.MethodPost, "/v1/fine_tuning/jobs/j1/pause"},
+			{http.MethodPost, "/v1/fine_tuning/jobs/j1/resume"},
+		} {
+			r := doReq(tc.method, tc.path, "", authHdr)
+			_ = r.Body.Close()
+			assert.Equal(t, http.StatusOK, r.StatusCode, tc.path)
+		}
+
+		// Anthropic /v1/models (auth + format + 405), /v1/messages/batches*
+		anthHdr := map[string]string{"x-api-key": "gw-api-key", "anthropic-version": "2023-06-01"}
+		rAMod := doReq(http.MethodGet, "/v1/models", "", anthHdr)
+		bAMod, _ := io.ReadAll(rAMod.Body)
+		_ = rAMod.Body.Close()
+		require.Equal(t, http.StatusOK, rAMod.StatusCode)
+		assert.Contains(t, string(bAMod), `"display_name"`)
+
+		rAMod1 := doReq(http.MethodGet, "/v1/models/gpt-4o", "", anthHdr)
+		_ = rAMod1.Body.Close()
+		assert.Equal(t, http.StatusOK, rAMod1.StatusCode)
+
+		rAMod405 := doReq(http.MethodPut, "/v1/models/gpt-4o", "", anthHdr)
+		_ = rAMod405.Body.Close()
+		assert.Equal(t, http.StatusMethodNotAllowed, rAMod405.StatusCode)
+
+		rBC := doReq(http.MethodPost, "/v1/messages/batches", `{"requests":[{"custom_id":"1","params":{"model":"gpt-4o"}}]}`, anthHdr)
+		_ = rBC.Body.Close()
+		assert.Equal(t, http.StatusOK, rBC.StatusCode)
+
+		for _, tc := range []struct {
+			method string
+			path   string
+			want   int
+		}{
+			{http.MethodGet, "/v1/messages/batches", http.StatusOK},
+			{http.MethodPut, "/v1/messages/batches", http.StatusMethodNotAllowed},
+			{http.MethodGet, "/v1/messages/batches/msgbatch_gw_1", http.StatusOK},
+			{http.MethodPost, "/v1/messages/batches/msgbatch_gw_1/cancel", http.StatusOK},
+			{http.MethodGet, "/v1/messages/batches/msgbatch_gw_1/results", http.StatusOK},
+			{http.MethodDelete, "/v1/messages/batches/msgbatch_gw_1", http.StatusOK},
+			{http.MethodGet, "/v1/messages/batches/", http.StatusNotFound},
+			{http.MethodPut, "/v1/messages/batches/b1", http.StatusMethodNotAllowed},
+			{http.MethodGet, "/v1/messages/batches/b1/cancel", http.StatusMethodNotAllowed},
+			{http.MethodPost, "/v1/messages/batches/b1/results", http.StatusMethodNotAllowed},
+			{http.MethodGet, "/v1/messages/batches/b1/unknown", http.StatusNotFound},
+			{http.MethodGet, "/v1/messages/batches/b1/a/b", http.StatusNotFound},
+		} {
+			r := doReq(tc.method, tc.path, "", anthHdr)
+			_ = r.Body.Close()
+			assert.Equal(t, tc.want, r.StatusCode, "%s %s", tc.method, tc.path)
+		}
+
+		// Gemini stable POST /v1/models/{model}:{action}
+		rGem := doReq(http.MethodPost, "/v1/models/gemini-2.5-flash:generateContent", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, map[string]string{"x-goog-api-key": "gw-api-key"})
+		_ = rGem.Body.Close()
+		assert.Equal(t, http.StatusOK, rGem.StatusCode)
+
+		// Realtime REST endpoints
+		for _, sub := range []string{"client_secrets", "sessions", "transcription_sessions", "calls"} {
+			r := doReq(http.MethodPost, "/v1/realtime/"+sub, `{"model":"gpt-4o"}`, authHdr)
+			_ = r.Body.Close()
+			assert.Equal(t, http.StatusOK, r.StatusCode, sub)
+		}
+	})
+
+	t.Run("LiteLLMDropInAndControlPlaneIsolation", func(t *testing.T) {
+		// Control-plane POST /key/generate: master allowed, NO CORS headers, non-POST 405, non-master 403
+		rGen405 := doReq(http.MethodGet, "/key/generate", "", masterHdr)
+		_ = rGen405.Body.Close()
+		assert.Equal(t, http.StatusMethodNotAllowed, rGen405.StatusCode)
+
+		rGen := doReq(http.MethodPost, "/key/generate", `{"key_alias":"lite-vk","models":["gpt-4o"]}`, map[string]string{
+			"Authorization": "Bearer gw-master-key",
+			"Origin":        "https://console.example.com",
+		})
+		var genBody struct {
+			Key string `json:"key"`
+		}
+		_ = json.NewDecoder(rGen.Body).Decode(&genBody)
+		_ = rGen.Body.Close()
+		require.Equal(t, http.StatusOK, rGen.StatusCode)
+		assert.Empty(t, rGen.Header.Get("Access-Control-Allow-Origin"), "/key/generate is control-plane and must never emit CORS")
+		require.NotEmpty(t, genBody.Key)
+
+		// Data-plane LiteLLM endpoints with x-litellm-api-key
+		liteHdr := map[string]string{"x-litellm-api-key": genBody.Key}
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodGet, "/model/info", ""},
+			{http.MethodGet, "/v1/model/info", ""},
+			{http.MethodGet, "/key/info", ""},
+			{http.MethodPost, "/spend/calculate", `{"model":"gpt-4o","prompt_tokens":10,"completion_tokens":5}`},
+			{http.MethodPost, "/utils/token_counter", `{"model":"gpt-4o","prompt":"hello"}`},
+			{http.MethodPost, "/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`},
+			{http.MethodPost, "/completions", `{"model":"gpt-4o","prompt":"hi"}`},
+			{http.MethodPost, "/embeddings", `{"model":"gpt-4o","input":"hi"}`},
+			{http.MethodGet, "/models", ""},
+			{http.MethodPost, "/responses", `{"model":"gpt-4o","input":"hi"}`},
+		} {
+			r := doReq(tc.method, tc.path, tc.body, liteHdr)
+			_ = r.Body.Close()
+			assert.Equal(t, http.StatusOK, r.StatusCode, "%s %s", tc.method, tc.path)
+		}
 	})
 }

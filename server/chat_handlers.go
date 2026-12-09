@@ -22,6 +22,8 @@ import (
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/provider/compat"
+	"github.com/yanolja/ogem/provider/openrouter"
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/security"
 	deepcopy "github.com/yanolja/ogem/utils/copy"
@@ -129,6 +131,10 @@ func (s *openAIChatStreamSink) WriteMidStreamError(err error) {
 }
 
 func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodPost {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
 	if httpRequest.Body != nil {
 		defer func() { _ = httpRequest.Body.Close() }()
 	}
@@ -190,19 +196,41 @@ func isDeterministicCacheable(req *openai.ChatCompletionRequest) bool {
 	return req != nil && req.Temperature != nil && math.Abs(float64(*req.Temperature)) < math.SmallestNonzeroFloat32
 }
 
-func cloneChatRequestWithModel(src *openai.ChatCompletionRequest, model string) *openai.ChatCompletionRequest {
-	cp := src.StripGatewayExtensions()
+func cloneChatRequestForEndpoint(src *openai.ChatCompletionRequest, ep *endpointStatus, model string) *openai.ChatCompletionRequest {
+	var cp *openai.ChatCompletionRequest
+	if isNativeGeminiEndpoint(ep) {
+		cp = src.StripGatewayExtensionsPreserveSafety()
+	} else {
+		cp = src.StripGatewayExtensions()
+	}
 	cp.Model = model
 	return cp
 }
 
+func withOpenRouterAttribution(ctx context.Context, ep *endpointStatus) context.Context {
+	if ep == nil || ep.endpoint == nil || ep.endpoint.Provider() != "openrouter" {
+		return ctx
+	}
+	attr := AppAttributionFromContext(ctx)
+	if attr.Referer == "" && attr.Title == "" && attr.Categories == "" {
+		return ctx
+	}
+	return openrouter.WithAttributionHeaders(ctx, openrouter.AttributionHeaders{
+		Referer:    attr.Referer,
+		Title:      attr.Title,
+		Categories: attr.Categories,
+	})
+}
+
 type preparedChatRequest struct {
-	req           *openai.ChatCompletionRequest
-	extraModels   []string
-	providerPrefs *routing.ProviderPreferences
-	piiMasker     *security.PIIMasker
-	maskPII       bool
-	streamRedact  bool
+	req              *openai.ChatCompletionRequest
+	extraModels      []string
+	providerPrefs    *routing.ProviderPreferences
+	piiMasker        *security.PIIMasker
+	maskPII          bool
+	streamRedact     bool
+	excludeReasoning bool
+	includeUsageCost bool
 }
 
 func hasMiddleOutTransform(transforms []string) bool {
@@ -227,9 +255,37 @@ func (s *ModelProxy) availableModelIDs(ctx context.Context) []string {
 	return out
 }
 
-// prepareChatRequest validates, resolves ogem/auto & OpenRouter per-request
-// models/provider preferences, applies inbound PII masking, evaluates
-// PhasePreCall guardrails, and runs middle-out context compression if requested.
+func (s *ModelProxy) isFreeModel(modelID, providerName string) bool {
+	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(modelID)), ":free") {
+		return true
+	}
+	if pricing, err := cost.GetModelPricingForProvider(providerName, modelID); err == nil {
+		return pricing.InputTokenPrice == 0 && pricing.OutputTokenPrice == 0
+	}
+	if preset, ok := compat.LookupPreset(providerName); ok && preset.Category == compat.CategoryLocal {
+		return true
+	}
+	return false
+}
+
+func (s *ModelProxy) availableFreeModelIDs(ctx context.Context) []string {
+	vk, hasVK := auth.IdentityFromContext(ctx).VirtualKey()
+	models := s.enumerateConfiguredModels()
+	out := make([]string, 0, len(models))
+	for _, m := range models {
+		if hasVK && !virtualKeyAllowsModel(vk, m.ID, m.OwnedBy) {
+			continue
+		}
+		if s.isFreeModel(m.ID, m.OwnedBy) {
+			out = append(out, m.ID)
+		}
+	}
+	return out
+}
+
+// prepareChatRequest validates, resolves ogem/auto, openrouter/free & OpenRouter
+// per-request models/provider preferences/reasoning/plugins, applies inbound PII
+// masking, evaluates PhasePreCall guardrails, and runs middle-out context compression.
 func (s *ModelProxy) prepareChatRequest(
 	ctx context.Context,
 	openAiRequest *openai.ChatCompletionRequest,
@@ -237,7 +293,7 @@ func (s *ModelProxy) prepareChatRequest(
 	if openAiRequest == nil || len(openAiRequest.Messages) == 0 {
 		return nil, BadRequestError{fmt.Errorf("no messages provided")}
 	}
-	if strings.TrimSpace(openAiRequest.Model) == "" {
+	if strings.TrimSpace(openAiRequest.Model) == "" && len(openAiRequest.Models) == 0 {
 		return nil, BadRequestError{fmt.Errorf("model is required")}
 	}
 
@@ -263,15 +319,26 @@ func (s *ModelProxy) prepareChatRequest(
 		providerPrefs = &enforced
 	}
 
-	extraModels := make([]string, 0, len(effectiveReq.Models))
-	for _, m := range effectiveReq.Models {
-		if trimmed := strings.TrimSpace(m); trimmed != "" {
-			extraModels = append(extraModels, s.resolveModelAlias(trimmed))
-		}
-	}
+	extraModels := s.resolveFallbackModels(effectiveReq.Models, effectiveReq.Model)
 
-	// Dynamic auto-routing (ogem/auto, openrouter/auto, auto).
-	if routing.IsAutoModel(effectiveReq.Model) {
+	// Dynamic auto-routing (ogem/auto, openrouter/auto, auto) and free auto-routing (openrouter/free, ogem/free).
+	if routing.IsFreeAutoModel(effectiveReq.Model) {
+		availableFree := s.availableFreeModelIDs(ctx)
+		decision, autoErr := routing.SelectFreeAutoModel(effectiveReq, availableFree)
+		if autoErr != nil {
+			return nil, UnavailableError{autoErr}
+		}
+		cp := *effectiveReq
+		cp.Model = decision.SelectedModel
+		effectiveReq = &cp
+		extraModels = append(extraModels, decision.Fallbacks...)
+		var base routing.ProviderPreferences
+		if providerPrefs != nil {
+			base = *providerPrefs
+		}
+		enforced := routing.ApplyVariantToPreferences(routing.VariantFree, base)
+		providerPrefs = &enforced
+	} else if routing.IsAutoModel(effectiveReq.Model) {
 		available := s.availableModelIDs(ctx)
 		decision, autoErr := routing.SelectAutoModel(effectiveReq, available, s.getAutoRouterConfig())
 		if autoErr != nil {
@@ -282,6 +349,13 @@ func (s *ModelProxy) prepareChatRequest(
 		effectiveReq = &cp
 		extraModels = append(extraModels, decision.Fallbacks...)
 	}
+
+	if providerPrefs != nil && providerPrefs.RequireParameters {
+		providerPrefs.RequiredCaps = requiredCapabilitiesForChat(effectiveReq)
+	}
+
+	excludeReasoning := openAiRequest.Reasoning != nil && openAiRequest.Reasoning.Exclude != nil && *openAiRequest.Reasoning.Exclude
+	includeUsageCost := openAiRequest.Usage != nil && openAiRequest.Usage.Include
 
 	// Apply inbound PII masking before guardrails, transforms, cache lookup, or upstream dispatch.
 	piiMasker, maskPII, streamPIIRedact := s.getPIIMasker()
@@ -324,13 +398,25 @@ func (s *ModelProxy) prepareChatRequest(
 	}
 
 	return &preparedChatRequest{
-		req:           effectiveReq,
-		extraModels:   extraModels,
-		providerPrefs: providerPrefs,
-		piiMasker:     piiMasker,
-		maskPII:       maskPII,
-		streamRedact:  streamPIIRedact,
+		req:              effectiveReq,
+		extraModels:      extraModels,
+		providerPrefs:    providerPrefs,
+		piiMasker:        piiMasker,
+		maskPII:          maskPII,
+		streamRedact:     streamPIIRedact,
+		excludeReasoning: excludeReasoning,
+		includeUsageCost: includeUsageCost,
 	}, nil
+}
+
+func stripChatResponseReasoning(resp *openai.ChatCompletionResponse) {
+	if resp == nil {
+		return
+	}
+	for i := range resp.Choices {
+		resp.Choices[i].Message.ReasoningContent = nil
+		resp.Choices[i].Message.ThinkingBlocks = nil
+	}
 }
 
 func maskChatResponsePII(masker *security.PIIMasker, resp *openai.ChatCompletionResponse) {
@@ -433,9 +519,12 @@ func (s *ModelProxy) executeChatCompletion(
 			if cloneErr != nil {
 				return nil, executionMeta{Model: primaryModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, InternalServerError{fmt.Errorf("failed to clone cached response")}
 			}
-			// Always enforce current outbound PII masking and PhasePostCall guardrails on cache hits.
+			// Always enforce current outbound PII masking, reasoning exclusion, and PhasePostCall guardrails on cache hits.
 			if maskPII && piiMasker != nil {
 				maskChatResponsePII(piiMasker, respCopy)
+			}
+			if prepared.excludeReasoning {
+				stripChatResponseReasoning(respCopy)
 			}
 			hitModel := respCopy.Model
 			if hitModel == "" {
@@ -489,7 +578,8 @@ func (s *ModelProxy) executeChatCompletion(
 		ChatRequest:     effectiveReq,
 		AllowHedge:      true,
 		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ChatCompletionResponse], error) {
-			reqCopy := cloneChatRequestWithModel(effectiveReq, resolvedModel)
+			reqCopy := cloneChatRequestForEndpoint(effectiveReq, ep, resolvedModel)
+			callCtx = withOpenRouterAttribution(callCtx, ep)
 			out, callErr := ep.endpoint.GenerateChatCompletion(callCtx, reqCopy)
 			if callErr != nil {
 				return endpointCallResult[*openai.ChatCompletionResponse]{}, callErr
@@ -498,12 +588,19 @@ func (s *ModelProxy) executeChatCompletion(
 				return endpointCallResult[*openai.ChatCompletionResponse]{}, fmt.Errorf("empty chat completion response")
 			}
 
-			// Apply outbound PII masking when enabled.
+			// Apply outbound PII masking and OpenRouter reasoning exclusion when enabled.
 			if maskPII && piiMasker != nil {
 				maskChatResponsePII(piiMasker, out)
 			}
+			if prepared.excludeReasoning {
+				stripChatResponseReasoning(out)
+			}
 
 			calculatedCost := cost.CalculateChatCostForProvider(ep.endpoint.Provider(), resolvedModel, out.Usage)
+			if out.Usage.Cost == nil && (calculatedCost > 0 || prepared.includeUsageCost) {
+				c := calculatedCost
+				out.Usage.Cost = &c
+			}
 			totalToks := int64(out.Usage.TotalTokens)
 			if totalToks == 0 {
 				totalToks = int64(out.Usage.PromptTokens + out.Usage.CompletionTokens)
@@ -702,6 +799,8 @@ func (s *ModelProxy) executeChatStream(
 			endpointPath,
 			reqStart,
 			streamPIIRedact,
+			prepared.excludeReasoning,
+			prepared.includeUsageCost,
 			piiMasker,
 			lease,
 			sink,
@@ -749,6 +848,8 @@ func (s *ModelProxy) streamAcrossEndpoints(
 	endpointPath string,
 	reqStart time.Time,
 	streamPIIRedact bool,
+	excludeReasoning bool,
+	includeUsageCost bool,
 	piiMasker *security.PIIMasker,
 	lease *inferenceQuotaLease,
 	sink streamSink,
@@ -817,6 +918,8 @@ func (s *ModelProxy) streamAcrossEndpoints(
 				endpointPath,
 				reqStart,
 				streamPIIRedact,
+				excludeReasoning,
+				includeUsageCost,
 				piiMasker,
 				lease,
 				sink,
@@ -864,9 +967,14 @@ func choiceDeltaHasNonContentPayload(c *openai.ChoiceDelta) bool {
 	return (c.FinishReason != nil && *c.FinishReason != "") ||
 		c.Delta.Role != nil ||
 		c.Delta.ReasoningContent != nil ||
+		(c.Delta.ThoughtSignature != nil && *c.Delta.ThoughtSignature != "") ||
+		(c.Delta.RedactedThinkingData != nil && *c.Delta.RedactedThinkingData != "") ||
+		c.Delta.Audio != nil ||
 		c.Delta.Refusal != nil ||
 		len(c.Delta.ToolCalls) > 0 ||
-		c.Delta.FunctionCall != nil
+		c.Delta.FunctionCall != nil ||
+		c.RawStopReason != "" ||
+		c.StopSequence != nil
 }
 
 func (s *ModelProxy) streamFromSingleEndpoint(
@@ -881,6 +989,8 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 	endpointPath string,
 	reqStart time.Time,
 	streamPIIRedact bool,
+	excludeReasoning bool,
+	includeUsageCost bool,
 	piiMasker *security.PIIMasker,
 	lease *inferenceQuotaLease,
 	sink streamSink,
@@ -902,12 +1012,12 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 	spanCtx, span := monitoring.StartGenAISpan(attemptCtx, operationNameFromEndpointPath(endpointPath), prov, reg, ep.modelStatus.Name)
 	defer span.End()
 
-	reqCopy := cloneChatRequestWithModel(effectiveReq, ep.modelStatus.Name)
+	reqCopy := cloneChatRequestForEndpoint(effectiveReq, ep, ep.modelStatus.Name)
 	streamEnabled := true
 	reqCopy.Stream = &streamEnabled
 
 	callStart := time.Now()
-	responseCh, errorCh := ep.endpoint.GenerateChatCompletionStream(spanCtx, reqCopy)
+	responseCh, errorCh := ep.endpoint.GenerateChatCompletionStream(withOpenRouterAttribution(spanCtx, ep), reqCopy)
 	guardrailPipeline := s.getGuardrails()
 	ownerID := cacheTenantPrefix(ctx)
 
@@ -1096,7 +1206,25 @@ streamLoop:
 				}
 			}
 
+			origServiceTier := chunk.ServiceTier
+			origFingerprint := chunk.SystemFingerprint
 			finalized := openai.FinalizeStreamResponse(prov, reg, ep.modelStatus.Name, &chunkCopy)
+			if origServiceTier != nil {
+				stCopy := *origServiceTier
+				finalized.ServiceTier = &stCopy
+			}
+			if origFingerprint != "" {
+				finalized.SystemFingerprint = origFingerprint
+			}
+			if finalized.Usage != nil && finalized.Usage.Cost == nil {
+				chunkCost := cost.CalculateChatCostForProvider(prov, ep.modelStatus.Name, *finalized.Usage)
+				if chunkCost > 0 || includeUsageCost {
+					uCopy := *finalized.Usage
+					c := chunkCost
+					uCopy.Cost = &c
+					finalized.Usage = &uCopy
+				}
+			}
 			lastChunkID = finalized.Id
 			lastCreated = finalized.Created
 
@@ -1104,6 +1232,11 @@ streamLoop:
 				keptChoices := make([]openai.ChoiceDelta, 0, len(finalized.Choices))
 				for i := range finalized.Choices {
 					c := finalized.Choices[i]
+					if excludeReasoning {
+						c.Delta.ReasoningContent = nil
+						c.Delta.ThoughtSignature = nil
+						c.Delta.RedactedThinkingData = nil
+					}
 					choiceIdx := int(c.Index)
 					st := getChoiceState(choiceIdx)
 					hasFinish := c.FinishReason != nil && *c.FinishReason != ""
@@ -1212,7 +1345,7 @@ streamLoop:
 
 		if retryAfter, isRL := classifyRateLimitError(streamErr); isRL {
 			s.disableRateLimitedEndpointFor(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias), retryAfter)
-			return committed, RateLimitError{fmt.Errorf("upstream rate limit exceeded")}
+			return committed, mapUpstreamRateLimitError(streamErr)
 		}
 		if isClientCancel {
 			return committed, RequestTimeoutError{fmt.Errorf("request canceled")}
@@ -1232,7 +1365,7 @@ streamLoop:
 				"error", streamErr,
 			)
 		}
-		return committed, InternalServerError{fmt.Errorf("failed to generate streaming completion")}
+		return committed, mapUpstreamStatusError(streamErr, InternalServerError{fmt.Errorf("failed to generate streaming completion")})
 	}
 
 	// Flush all remaining buffered text across all choices through unified output policy before terminating.

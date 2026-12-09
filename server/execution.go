@@ -170,19 +170,59 @@ func mapTenantAdmissionError(err error) error {
 	return ForbiddenError{err}
 }
 
+func sanitizeUpstreamHTTPStatusError(httpErr *provider.HTTPStatusError) *provider.HTTPStatusError {
+	if httpErr == nil {
+		return nil
+	}
+	return &provider.HTTPStatusError{
+		StatusCode: httpErr.StatusCode,
+		Code:       sanitizePublicErrorMessage(httpErr.Code, ""),
+		Type:       sanitizePublicErrorMessage(httpErr.Type, ""),
+		Message:    sanitizePublicErrorMessage(httpErr.Message, ""),
+		RetryAfter: httpErr.RetryAfter,
+	}
+}
+
 func mapUpstreamClientError(httpErr *provider.HTTPStatusError) error {
 	if httpErr == nil {
 		return BadRequestError{fmt.Errorf("invalid upstream request")}
 	}
-	msg := sanitizePublicErrorMessage(httpErr.Message, "Invalid request")
+	sanitized := sanitizeUpstreamHTTPStatusError(httpErr)
 	switch httpErr.StatusCode {
 	case http.StatusForbidden:
-		return ForbiddenError{fmt.Errorf("%s", msg)}
+		return ForbiddenError{sanitized}
 	case http.StatusNotFound:
-		return NotFoundError{fmt.Errorf("%s", msg)}
+		return NotFoundError{sanitized}
 	default:
-		return BadRequestError{fmt.Errorf("%s", msg)}
+		return BadRequestError{sanitized}
 	}
+}
+
+func mapUpstreamRateLimitError(callErr error) error {
+	var httpErr *provider.HTTPStatusError
+	if errors.As(callErr, &httpErr) && httpErr != nil && httpErr.StatusCode >= http.StatusBadRequest {
+		return RateLimitError{sanitizeUpstreamHTTPStatusError(httpErr)}
+	}
+	return RateLimitError{fmt.Errorf("upstream rate limit exceeded")}
+}
+
+func mapUpstreamStatusError(callErr error, fallback error) error {
+	var httpErr *provider.HTTPStatusError
+	if errors.As(callErr, &httpErr) && httpErr != nil {
+		if httpErr.StatusCode == http.StatusTooManyRequests {
+			return RateLimitError{sanitizeUpstreamHTTPStatusError(httpErr)}
+		}
+		if httpErr.IsClientError() {
+			return mapUpstreamClientError(httpErr)
+		}
+		if httpErr.StatusCode == http.StatusRequestTimeout || httpErr.StatusCode == http.StatusGatewayTimeout {
+			return RequestTimeoutError{sanitizeUpstreamHTTPStatusError(httpErr)}
+		}
+		if httpErr.StatusCode == 529 {
+			return UnavailableError{sanitizeUpstreamHTTPStatusError(httpErr)}
+		}
+	}
+	return fallback
 }
 
 // resolveTenantID resolves the verified tenant identifier bound to ctx:
@@ -872,7 +912,7 @@ func executeAcrossEndpoints[T any](
 
 				if retryAfter, isRL := classifyRateLimitError(callErr); isRL {
 					s.disableRateLimitedEndpointFor(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias), retryAfter)
-					lastErr = RateLimitError{fmt.Errorf("upstream rate limit exceeded")}
+					lastErr = mapUpstreamRateLimitError(callErr)
 					continue
 				}
 
@@ -891,7 +931,7 @@ func executeAcrossEndpoints[T any](
 						"error", callErr,
 					)
 				}
-				lastErr = InternalServerError{fmt.Errorf("upstream inference failed")}
+				lastErr = mapUpstreamStatusError(callErr, InternalServerError{fmt.Errorf("upstream inference failed")})
 				continue
 			}
 
@@ -1043,8 +1083,8 @@ func executeHedgedPair[T any](
 
 	if hedgeErr != nil {
 		// Refund TPM reservations and record router/circuit-breaker/rate-limit feedback for launched candidates.
-		var rateLimited bool
-		var clientErr error
+		var rateLimitErr error
+		var mappedErr error
 		for i := 0; i < 2; i++ {
 			ep := pair[i]
 			prov, reg := ep.endpoint.Provider(), ep.endpoint.Region()
@@ -1073,12 +1113,11 @@ func executeHedgedPair[T any](
 					}
 				}
 				if retryAfter, isRL := classifyRateLimitError(cErr); isRL {
-					rateLimited = true
+					rateLimitErr = mapUpstreamRateLimitError(cErr)
 					s.disableRateLimitedEndpointFor(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias), retryAfter)
 				}
-				var httpErr *provider.HTTPStatusError
-				if errors.As(cErr, &httpErr) && httpErr != nil && httpErr.IsClientError() {
-					clientErr = mapUpstreamClientError(httpErr)
+				if candidateErr := mapUpstreamStatusError(cErr, nil); candidateErr != nil {
+					mappedErr = candidateErr
 				}
 			} else if breakerAcquired && s.circuitBreakers != nil {
 				s.circuitBreakers.ReleaseProbe(prov, reg)
@@ -1087,11 +1126,11 @@ func executeHedgedPair[T any](
 		if ctx.Err() != nil {
 			return zero, executionMeta{}, RequestTimeoutError{fmt.Errorf("request canceled")}
 		}
-		if rateLimited {
-			return zero, executionMeta{}, RateLimitError{fmt.Errorf("upstream rate limit exceeded")}
+		if rateLimitErr != nil {
+			return zero, executionMeta{}, rateLimitErr
 		}
-		if clientErr != nil {
-			return zero, executionMeta{}, clientErr
+		if mappedErr != nil {
+			return zero, executionMeta{}, mappedErr
 		}
 		return zero, executionMeta{}, InternalServerError{fmt.Errorf("hedged upstream inference failed")}
 	}

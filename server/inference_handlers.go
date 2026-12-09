@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"strconv"
 	"strings"
@@ -36,15 +37,16 @@ func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *op
 		estTokens += protocol.EstimateTextTokens(item)
 	}
 	estTokens += embeddingRequest.TokenInputCount()
+	resolvedRawModel := s.resolveModelAlias(strings.TrimSpace(embeddingRequest.Model))
 
 	return executeModelOperation(ctx, s, modelExecOptions[*openai.EmbeddingResponse]{
 		EndpointPath:    "/v1/embeddings",
-		RawModel:        embeddingRequest.Model,
+		RawModel:        resolvedRawModel,
 		EstimatedTokens: estTokens,
 		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.EmbeddingResponse], error) {
 			reqCopy := *embeddingRequest
 			reqCopy.Model = resolvedModel
-			resp, callErr := ep.endpoint.GenerateEmbedding(callCtx, &reqCopy)
+			resp, callErr := ep.endpoint.GenerateEmbedding(withOpenRouterAttribution(callCtx, ep), &reqCopy)
 			if callErr != nil {
 				return endpointCallResult[*openai.EmbeddingResponse]{}, callErr
 			}
@@ -67,6 +69,10 @@ func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *op
 }
 
 func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodPost {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
 	if httpRequest.Body != nil {
 		defer func() { _ = httpRequest.Body.Close() }()
 	}
@@ -118,7 +124,48 @@ func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequ
 	}
 }
 
+func (s *ModelProxy) generateImage(ctx context.Context, imageRequest *openai.ImageGenerationRequest) (*openai.ImageGenerationResponse, executionMeta, error) {
+	if imageRequest == nil {
+		return nil, executionMeta{}, BadRequestError{fmt.Errorf("image request is required")}
+	}
+	reqCopyBase := *imageRequest
+	if reqCopyBase.Model == nil || strings.TrimSpace(*reqCopyBase.Model) == "" {
+		defaultModel := "gpt-image-1.5"
+		reqCopyBase.Model = &defaultModel
+	}
+	resolvedRawModel := s.resolveModelAlias(strings.TrimSpace(*reqCopyBase.Model))
+
+	return executeModelOperation(ctx, s, modelExecOptions[*openai.ImageGenerationResponse]{
+		EndpointPath:    "/v1/images/generations",
+		RawModel:        resolvedRawModel,
+		EstimatedTokens: protocol.EstimateTextTokens(reqCopyBase.Prompt),
+		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ImageGenerationResponse], error) {
+			reqCopy := reqCopyBase
+			modelCopy := resolvedModel
+			reqCopy.Model = &modelCopy
+			resp, callErr := ep.endpoint.GenerateImage(withOpenRouterAttribution(callCtx, ep), &reqCopy)
+			if callErr != nil {
+				return endpointCallResult[*openai.ImageGenerationResponse]{}, callErr
+			}
+			if resp == nil {
+				return endpointCallResult[*openai.ImageGenerationResponse]{}, fmt.Errorf("empty image generation response")
+			}
+			numImages := len(resp.Data)
+			calcCost := cost.CalculateImageCost(resolvedModel, &reqCopy, numImages)
+			return endpointCallResult[*openai.ImageGenerationResponse]{
+				Value:       resp,
+				TotalTokens: int64(numImages),
+				CostUSD:     calcCost,
+			}, nil
+		},
+	})
+}
+
 func (s *ModelProxy) HandleImages(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodPost {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
 	if httpRequest.Body != nil {
 		defer func() { _ = httpRequest.Body.Close() }()
 	}
@@ -137,35 +184,7 @@ func (s *ModelProxy) HandleImages(httpResponse http.ResponseWriter, httpRequest 
 		return
 	}
 
-	if imageRequest.Model == nil || strings.TrimSpace(*imageRequest.Model) == "" {
-		defaultModel := "gpt-image-1.5"
-		imageRequest.Model = &defaultModel
-	}
-
-	imageResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.ImageGenerationResponse]{
-		EndpointPath:    "/v1/images/generations",
-		RawModel:        *imageRequest.Model,
-		EstimatedTokens: protocol.EstimateTextTokens(imageRequest.Prompt),
-		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ImageGenerationResponse], error) {
-			reqCopy := imageRequest
-			modelCopy := resolvedModel
-			reqCopy.Model = &modelCopy
-			resp, callErr := ep.endpoint.GenerateImage(callCtx, &reqCopy)
-			if callErr != nil {
-				return endpointCallResult[*openai.ImageGenerationResponse]{}, callErr
-			}
-			if resp == nil {
-				return endpointCallResult[*openai.ImageGenerationResponse]{}, fmt.Errorf("empty image generation response")
-			}
-			numImages := len(resp.Data)
-			calcCost := cost.CalculateImageCost(resolvedModel, &reqCopy, numImages)
-			return endpointCallResult[*openai.ImageGenerationResponse]{
-				Value:       resp,
-				TotalTokens: int64(numImages),
-				CostUSD:     calcCost,
-			}, nil
-		},
-	})
+	imageResponse, meta, err := s.generateImage(httpRequest.Context(), &imageRequest)
 	if err != nil {
 		handleError(httpResponse, err)
 		return
@@ -206,32 +225,60 @@ func (s *ModelProxy) HandleImageEdits(httpResponse http.ResponseWriter, httpRequ
 		return
 	}
 
-	imageFile, imageHeader, err := httpRequest.FormFile("image")
-	if err != nil {
+	var imageHeaders []*multipart.FileHeader
+	if httpRequest.MultipartForm != nil {
+		imageHeaders = append(imageHeaders, httpRequest.MultipartForm.File["image"]...)
+		imageHeaders = append(imageHeaders, httpRequest.MultipartForm.File["image[]"]...)
+	}
+	if len(imageHeaders) == 0 {
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_image", "Image file is required")
 		return
 	}
-	defer func() { _ = imageFile.Close() }()
 
-	imageData, tooLarge, err := readBoundedAudioUpload(imageFile)
-	if err != nil {
-		writeBodyReadError(httpResponse, err)
-		return
-	}
-	if tooLarge {
-		protocol.WriteOpenAIError(httpResponse, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Image file exceeds maximum allowed size")
-		return
-	}
-	if len(imageData) == 0 {
-		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "empty_image", "Image file must not be empty")
-		return
+	var (
+		primaryData     []byte
+		primaryName     string
+		additionalData  [][]byte
+		additionalNames []string
+		totalImageBytes int64
+	)
+	for idx, fh := range imageHeaders {
+		f, openErr := fh.Open()
+		if openErr != nil {
+			protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_image", "Failed to open image file")
+			return
+		}
+		data, tooLarge, readErr := readBoundedAudioUpload(f)
+		_ = f.Close()
+		if readErr != nil {
+			writeBodyReadError(httpResponse, readErr)
+			return
+		}
+		totalImageBytes += int64(len(data))
+		if tooLarge || totalImageBytes > maxUploadBodyBytes {
+			protocol.WriteOpenAIError(httpResponse, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Image file exceeds maximum allowed size")
+			return
+		}
+		if len(data) == 0 {
+			protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "empty_image", "Image file must not be empty")
+			return
+		}
+		if idx == 0 {
+			primaryData = data
+			primaryName = fh.Filename
+		} else {
+			additionalData = append(additionalData, data)
+			additionalNames = append(additionalNames, fh.Filename)
+		}
 	}
 
 	editReq := &openai.ImageEditRequest{
-		Model:         strings.TrimSpace(httpRequest.FormValue("model")),
-		Prompt:        prompt,
-		ImageData:     imageData,
-		ImageFilename: imageHeader.Filename,
+		Model:                strings.TrimSpace(httpRequest.FormValue("model")),
+		Prompt:               prompt,
+		ImageData:            primaryData,
+		ImageFilename:        primaryName,
+		AdditionalImages:     additionalData,
+		AdditionalImageNames: additionalNames,
 	}
 	if editReq.Model == "" {
 		editReq.Model = "gpt-image-1.5"
@@ -271,6 +318,27 @@ func (s *ModelProxy) HandleImageEdits(httpResponse http.ResponseWriter, httpRequ
 	}
 	if user := strings.TrimSpace(httpRequest.FormValue("user")); user != "" {
 		editReq.User = &user
+	}
+	if background := strings.TrimSpace(httpRequest.FormValue("background")); background != "" {
+		editReq.Background = &background
+	}
+	if quality := strings.TrimSpace(httpRequest.FormValue("quality")); quality != "" {
+		editReq.Quality = &quality
+	}
+	if fidelity := strings.TrimSpace(httpRequest.FormValue("input_fidelity")); fidelity != "" {
+		editReq.InputFidelity = &fidelity
+	}
+	if outFmt := strings.TrimSpace(httpRequest.FormValue("output_format")); outFmt != "" {
+		editReq.OutputFormat = &outFmt
+	}
+	if compStr := strings.TrimSpace(httpRequest.FormValue("output_compression")); compStr != "" {
+		compParsed, parseErr := strconv.ParseInt(compStr, 10, 32)
+		if parseErr != nil || compParsed < 0 || compParsed > 100 {
+			protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_output_compression", "Parameter 'output_compression' must be an integer between 0 and 100")
+			return
+		}
+		compVal := int32(compParsed)
+		editReq.OutputCompression = &compVal
 	}
 
 	imageResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.ImageGenerationResponse]{
@@ -330,7 +398,38 @@ func readBoundedAudioUpload(file io.Reader) ([]byte, bool, error) {
 	return data, false, nil
 }
 
+func collectFormValues(form *multipart.Form, keys ...string) []string {
+	if form == nil {
+		return nil
+	}
+	var out []string
+	for _, key := range keys {
+		for _, v := range form.Value[key] {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+func defaultAudioResponseContentType(responseFormat *string) string {
+	if responseFormat != nil {
+		switch strings.ToLower(strings.TrimSpace(*responseFormat)) {
+		case "vtt":
+			return "text/vtt; charset=utf-8"
+		case "text", "srt":
+			return "text/plain; charset=utf-8"
+		}
+	}
+	return "application/json"
+}
+
 func (s *ModelProxy) HandleAudioTranscriptions(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodPost {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
 	if httpRequest.Body == nil {
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
 		return
@@ -347,7 +446,10 @@ func (s *ModelProxy) HandleAudioTranscriptions(httpResponse http.ResponseWriter,
 	}
 
 	audioRequest := &openai.AudioTranscriptionRequest{
-		Model: strings.TrimSpace(httpRequest.FormValue("model")),
+		Model:                  strings.TrimSpace(httpRequest.FormValue("model")),
+		TimestampGranularities: collectFormValues(httpRequest.MultipartForm, "timestamp_granularities[]", "timestamp_granularities"),
+		Include:                collectFormValues(httpRequest.MultipartForm, "include[]", "include"),
+		ChunkingStrategy:       strings.TrimSpace(httpRequest.FormValue("chunking_strategy")),
 	}
 	if language := httpRequest.FormValue("language"); language != "" {
 		audioRequest.Language = &language
@@ -394,7 +496,7 @@ func (s *ModelProxy) HandleAudioTranscriptions(httpResponse http.ResponseWriter,
 	audioRequest.ContentType = handler.Header.Get("Content-Type")
 
 	if audioRequest.Model == "" {
-		audioRequest.Model = "gpt-4o-transcribe"
+		audioRequest.Model = "whisper-1"
 	}
 
 	audioResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.AudioTranscriptionResponse]{
@@ -428,12 +530,28 @@ func (s *ModelProxy) HandleAudioTranscriptions(httpResponse http.ResponseWriter,
 	}
 
 	writeAttributionHeaders(httpResponse, meta)
+	if len(audioResponse.RawBody) > 0 {
+		ct := strings.TrimSpace(audioResponse.ContentType)
+		if ct == "" {
+			ct = defaultAudioResponseContentType(audioRequest.ResponseFormat)
+		}
+		httpResponse.Header().Set("Content-Type", ct)
+		// #nosec G705 -- upstream audio transcription payload with explicit Content-Type and nosniff
+		if _, err := httpResponse.Write(audioResponse.RawBody); err != nil {
+			s.logger.Warnw("Failed to write raw transcription response", "error", err)
+		}
+		return
+	}
 	if err := writeJSON(httpResponse, audioResponse); err != nil {
 		s.logger.Errorw("Failed to encode transcription response", "error", err)
 	}
 }
 
 func (s *ModelProxy) HandleAudioTranslations(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodPost {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
 	if httpRequest.Body == nil {
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request body")
 		return
@@ -494,7 +612,7 @@ func (s *ModelProxy) HandleAudioTranslations(httpResponse http.ResponseWriter, h
 	audioRequest.ContentType = handler.Header.Get("Content-Type")
 
 	if audioRequest.Model == "" {
-		audioRequest.Model = "gpt-4o-transcribe"
+		audioRequest.Model = "whisper-1"
 	}
 
 	audioResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.AudioTranslationResponse]{
@@ -528,6 +646,18 @@ func (s *ModelProxy) HandleAudioTranslations(httpResponse http.ResponseWriter, h
 	}
 
 	writeAttributionHeaders(httpResponse, meta)
+	if len(audioResponse.RawBody) > 0 {
+		ct := strings.TrimSpace(audioResponse.ContentType)
+		if ct == "" {
+			ct = defaultAudioResponseContentType(audioRequest.ResponseFormat)
+		}
+		httpResponse.Header().Set("Content-Type", ct)
+		// #nosec G705 -- upstream audio translation payload with explicit Content-Type and nosniff
+		if _, err := httpResponse.Write(audioResponse.RawBody); err != nil {
+			s.logger.Warnw("Failed to write raw translation response", "error", err)
+		}
+		return
+	}
 	if err := writeJSON(httpResponse, audioResponse); err != nil {
 		s.logger.Errorw("Failed to encode translation response", "error", err)
 	}
@@ -557,6 +687,10 @@ func ttsContentType(format *string) string {
 }
 
 func (s *ModelProxy) HandleAudioSpeech(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodPost {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
 	if httpRequest.Body != nil {
 		defer func() { _ = httpRequest.Body.Close() }()
 	}
@@ -611,14 +745,22 @@ func (s *ModelProxy) HandleAudioSpeech(httpResponse http.ResponseWriter, httpReq
 	}
 
 	writeAttributionHeaders(httpResponse, meta)
-	httpResponse.Header().Set("Content-Type", ttsContentType(speechRequest.ResponseFormat))
-	// #nosec G705 -- binary audio synthesis response with explicit audio/* Content-Type and nosniff
+	if speechRequest.StreamFormat != nil && strings.EqualFold(strings.TrimSpace(*speechRequest.StreamFormat), "sse") {
+		httpResponse.Header().Set("Content-Type", "text/event-stream")
+	} else {
+		httpResponse.Header().Set("Content-Type", ttsContentType(speechRequest.ResponseFormat))
+	}
+	// #nosec G705 -- binary audio synthesis or SSE audio response with explicit Content-Type and nosniff
 	if _, err := httpResponse.Write(speechResponse.Data); err != nil {
 		s.logger.Warnw("Failed to write speech response", "error", err)
 	}
 }
 
 func (s *ModelProxy) HandleModerations(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodPost {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
 	if httpRequest.Body != nil {
 		defer func() { _ = httpRequest.Body.Close() }()
 	}
@@ -637,6 +779,11 @@ func (s *ModelProxy) HandleModerations(httpResponse http.ResponseWriter, httpReq
 		return
 	}
 
+	if !moderationRequest.HasInput() {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_input", "No input provided")
+		return
+	}
+
 	if moderationRequest.Model == nil || strings.TrimSpace(*moderationRequest.Model) == "" {
 		defaultModel := "omni-moderation-latest"
 		moderationRequest.Model = &defaultModel
@@ -645,6 +792,14 @@ func (s *ModelProxy) HandleModerations(httpResponse http.ResponseWriter, httpReq
 	estTokens := 0
 	for _, input := range moderationRequest.Input {
 		estTokens += protocol.EstimateTextTokens(input)
+	}
+	for _, part := range moderationRequest.MultiModalInput {
+		if part.Text != nil {
+			estTokens += protocol.EstimateTextTokens(*part.Text)
+		}
+		if part.ImageURL != nil {
+			estTokens += 85
+		}
 	}
 
 	moderationResponse, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.ModerationResponse]{
@@ -682,6 +837,10 @@ func (s *ModelProxy) HandleModerations(httpResponse http.ResponseWriter, httpReq
 }
 
 func (s *ModelProxy) HandleCostEstimate(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodPost {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
 	if httpRequest.Body != nil {
 		defer func() { _ = httpRequest.Body.Close() }()
 	}

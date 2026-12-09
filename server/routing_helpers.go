@@ -142,7 +142,7 @@ func (s *ModelProxy) resolveModelChainWithExtra(rawModel string, extraModels []s
 
 	addUnique := func(m string) {
 		m = strings.TrimSpace(m)
-		if m == "" || routing.IsAutoModel(m) {
+		if m == "" || routing.IsAutoModel(m) || routing.IsFreeAutoModel(m) {
 			return
 		}
 		if _, exists := seen[m]; exists {
@@ -197,10 +197,55 @@ func isEndpointZDR(ep provider.AiEndpoint) bool {
 	if z, ok := ep.(zdrProvider); ok {
 		return z.ZeroDataRetention()
 	}
-	if alias, ok := ep.(*regionAliasEndpoint); ok && alias != nil {
-		return isEndpointZDR(alias.AiEndpoint)
+	if unwrapped := unwrapEndpoint(ep); unwrapped != nil && unwrapped != ep {
+		if z, ok := unwrapped.(zdrProvider); ok {
+			return z.ZeroDataRetention()
+		}
 	}
 	return false
+}
+
+func isFiniteNonNeg(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+func cloneFloat64Ptr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func convertOpenAIPercentileThreshold(name string, src *openai.PercentileThreshold) (*routing.PercentileThreshold, error) {
+	if src == nil {
+		return nil, nil
+	}
+	for _, p := range []*float64{src.Value, src.P50, src.P75, src.P90, src.P99} {
+		if p != nil && !isFiniteNonNeg(*p) {
+			return nil, BadRequestError{fmt.Errorf("invalid %s: values must be non-negative finite numbers", name)}
+		}
+	}
+	return &routing.PercentileThreshold{
+		Flat: cloneFloat64Ptr(src.Value),
+		P50:  cloneFloat64Ptr(src.P50),
+		P75:  cloneFloat64Ptr(src.P75),
+		P90:  cloneFloat64Ptr(src.P90),
+		P99:  cloneFloat64Ptr(src.P99),
+	}, nil
+}
+
+func convertRoutingPercentileThreshold(src *routing.PercentileThreshold) *openai.PercentileThreshold {
+	if src == nil {
+		return nil
+	}
+	return &openai.PercentileThreshold{
+		Value: cloneFloat64Ptr(src.Flat),
+		P50:   cloneFloat64Ptr(src.P50),
+		P75:   cloneFloat64Ptr(src.P75),
+		P90:   cloneFloat64Ptr(src.P90),
+		P99:   cloneFloat64Ptr(src.P99),
+	}
 }
 
 func parseProviderPreferences(raw *openai.ProviderRoutingPrefs) (*routing.ProviderPreferences, error) {
@@ -215,26 +260,50 @@ func parseProviderPreferencesWithPriceLimit(raw *openai.ProviderRoutingPrefs, ra
 	if err != nil {
 		return nil, BadRequestError{err}
 	}
+	sortPartition, err := routing.ParseSortPartition(raw.SortPartition)
+	if err != nil {
+		return nil, BadRequestError{err}
+	}
 	dataPolicy, err := routing.ParseDataPolicy(raw.DataCollection)
 	if err != nil {
 		return nil, BadRequestError{err}
 	}
+	minThroughput, err := convertOpenAIPercentileThreshold("preferred_min_throughput", raw.PreferredMinThroughput)
+	if err != nil {
+		return nil, err
+	}
+	maxLatency, err := convertOpenAIPercentileThreshold("preferred_max_latency", raw.PreferredMaxLatency)
+	if err != nil {
+		return nil, err
+	}
 	var maxPrice *routing.PriceLimit
 	if rawPriceLimit != nil {
-		if math.IsNaN(rawPriceLimit.Prompt) || math.IsInf(rawPriceLimit.Prompt, 0) || rawPriceLimit.Prompt < 0 ||
-			math.IsNaN(rawPriceLimit.Completion) || math.IsInf(rawPriceLimit.Completion, 0) || rawPriceLimit.Completion < 0 {
+		if !isFiniteNonNeg(rawPriceLimit.Prompt) || !isFiniteNonNeg(rawPriceLimit.Completion) ||
+			(rawPriceLimit.Image != nil && !isFiniteNonNeg(*rawPriceLimit.Image)) ||
+			(rawPriceLimit.Request != nil && !isFiniteNonNeg(*rawPriceLimit.Request)) {
 			return nil, BadRequestError{fmt.Errorf("invalid max_price: values must be non-negative finite numbers")}
 		}
 		cp := *rawPriceLimit
+		cp.Image = cloneFloat64Ptr(rawPriceLimit.Image)
+		cp.Request = cloneFloat64Ptr(rawPriceLimit.Request)
 		maxPrice = &cp
 	} else if raw.MaxPrice != nil {
-		if math.IsNaN(raw.MaxPrice.Prompt) || math.IsInf(raw.MaxPrice.Prompt, 0) || raw.MaxPrice.Prompt < 0 ||
-			math.IsNaN(raw.MaxPrice.Completion) || math.IsInf(raw.MaxPrice.Completion, 0) || raw.MaxPrice.Completion < 0 {
+		if !isFiniteNonNeg(raw.MaxPrice.Prompt) || !isFiniteNonNeg(raw.MaxPrice.Completion) ||
+			!isFiniteNonNeg(raw.MaxPrice.Image) || !isFiniteNonNeg(raw.MaxPrice.Request) {
 			return nil, BadRequestError{fmt.Errorf("invalid max_price: values must be non-negative finite numbers")}
 		}
 		hasPrompt := raw.MaxPrice.Prompt > 0
 		hasCompletion := raw.MaxPrice.Completion > 0
-		if !hasPrompt && !hasCompletion {
+		var imgPtr, reqPtr *float64
+		if raw.MaxPrice.Image > 0 {
+			v := raw.MaxPrice.Image
+			imgPtr = &v
+		}
+		if raw.MaxPrice.Request > 0 {
+			v := raw.MaxPrice.Request
+			reqPtr = &v
+		}
+		if !hasPrompt && !hasCompletion && imgPtr == nil && reqPtr == nil {
 			// Explicit non-nil MaxPrice struct with zero ceilings enforces free-only ($0.00).
 			hasPrompt = true
 			hasCompletion = true
@@ -242,6 +311,8 @@ func parseProviderPreferencesWithPriceLimit(raw *openai.ProviderRoutingPrefs, ra
 		maxPrice = &routing.PriceLimit{
 			Prompt:        raw.MaxPrice.Prompt,
 			Completion:    raw.MaxPrice.Completion,
+			Image:         imgPtr,
+			Request:       reqPtr,
 			HasPrompt:     hasPrompt,
 			HasCompletion: hasCompletion,
 		}
@@ -254,14 +325,19 @@ func parseProviderPreferencesWithPriceLimit(raw *openai.ProviderRoutingPrefs, ra
 	}
 
 	prefs := &routing.ProviderPreferences{
-		Order:          append([]string(nil), raw.Order...),
-		Only:           append([]string(nil), raw.Only...),
-		Ignore:         append([]string(nil), raw.Ignore...),
-		AllowFallbacks: allowFallbacks,
-		Sort:           sortOrder,
-		ZDR:            raw.ZDR,
-		DataCollection: dataPolicy,
-		MaxPrice:       maxPrice,
+		Order:                  append([]string(nil), raw.Order...),
+		Only:                   append([]string(nil), raw.Only...),
+		Ignore:                 append([]string(nil), raw.Ignore...),
+		AllowFallbacks:         allowFallbacks,
+		Sort:                   sortOrder,
+		SortPartition:          sortPartition,
+		ZDR:                    raw.ZDR,
+		DataCollection:         dataPolicy,
+		MaxPrice:               maxPrice,
+		RequireParameters:      raw.RequireParameters,
+		Quantizations:          append([]string(nil), raw.Quantizations...),
+		PreferredMinThroughput: minThroughput,
+		PreferredMaxLatency:    maxLatency,
 	}
 	return prefs, nil
 }
@@ -306,16 +382,30 @@ func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs
 			}
 		}
 
+		var supportsTools, supportsStructured, supportsVision, supportsReasoning *bool
+		switch strings.ToLower(ep.endpoint.Provider()) {
+		case "elevenlabs", "deepgram", "bfl":
+			f := false
+			supportsTools = &f
+			supportsStructured = &f
+			supportsVision = &f
+			supportsReasoning = &f
+		}
+
 		candidates[i] = routing.EndpointCandidate{
-			Index:             i,
-			Provider:          ep.endpoint.Provider(),
-			Region:            ep.endpoint.Region(),
-			ZeroDataRetention: isEndpointZDR(ep.endpoint),
-			HasPricing:        hasPricing,
-			InputPricePer1M:   inputPrice,
-			OutputPricePer1M:  outputPrice,
-			Latency:           latency,
-			ThroughputTPS:     throughputTPS,
+			Index:                    i,
+			Provider:                 ep.endpoint.Provider(),
+			Region:                   ep.endpoint.Region(),
+			ZeroDataRetention:        isEndpointZDR(ep.endpoint),
+			HasPricing:               hasPricing,
+			InputPricePer1M:          inputPrice,
+			OutputPricePer1M:         outputPrice,
+			Latency:                  latency,
+			ThroughputTPS:            throughputTPS,
+			SupportsTools:            supportsTools,
+			SupportsStructuredOutput: supportsStructured,
+			SupportsVision:           supportsVision,
+			SupportsReasoning:        supportsReasoning,
 		}
 	}
 
@@ -595,9 +685,14 @@ func hasProviderPreferences(prefs routing.ProviderPreferences) bool {
 		len(prefs.Ignore) > 0 ||
 		prefs.AllowFallbacks != nil ||
 		prefs.Sort != routing.SortDefault ||
+		prefs.SortPartition != routing.SortPartitionDefault ||
 		prefs.ZDR ||
 		prefs.DataCollection != routing.DataPolicyDefault ||
-		prefs.MaxPrice != nil
+		prefs.MaxPrice != nil ||
+		prefs.RequireParameters ||
+		len(prefs.Quantizations) > 0 ||
+		prefs.PreferredMinThroughput != nil ||
+		prefs.PreferredMaxLatency != nil
 }
 
 func providerPrefsToOpenAI(prefs *routing.ProviderPreferences) *openai.ProviderRoutingPrefs {
@@ -605,22 +700,148 @@ func providerPrefsToOpenAI(prefs *routing.ProviderPreferences) *openai.ProviderR
 		return nil
 	}
 	out := &openai.ProviderRoutingPrefs{
-		Order:          append([]string(nil), prefs.Order...),
-		Only:           append([]string(nil), prefs.Only...),
-		Ignore:         append([]string(nil), prefs.Ignore...),
-		Sort:           prefs.Sort.String(),
-		ZDR:            prefs.ZDR,
-		DataCollection: prefs.DataCollection.String(),
+		Order:                  append([]string(nil), prefs.Order...),
+		Only:                   append([]string(nil), prefs.Only...),
+		Ignore:                 append([]string(nil), prefs.Ignore...),
+		RequireParameters:      prefs.RequireParameters,
+		Sort:                   prefs.Sort.String(),
+		SortPartition:          prefs.SortPartition.String(),
+		ZDR:                    prefs.ZDR,
+		DataCollection:         prefs.DataCollection.String(),
+		Quantizations:          append([]string(nil), prefs.Quantizations...),
+		PreferredMinThroughput: convertRoutingPercentileThreshold(prefs.PreferredMinThroughput),
+		PreferredMaxLatency:    convertRoutingPercentileThreshold(prefs.PreferredMaxLatency),
 	}
 	if prefs.AllowFallbacks != nil {
 		v := *prefs.AllowFallbacks
 		out.AllowFallbacks = &v
 	}
 	if prefs.MaxPrice != nil {
-		out.MaxPrice = &openai.ProviderMaxPrice{
+		mp := &openai.ProviderMaxPrice{
 			Prompt:     prefs.MaxPrice.Prompt,
 			Completion: prefs.MaxPrice.Completion,
 		}
+		if prefs.MaxPrice.Image != nil {
+			mp.Image = *prefs.MaxPrice.Image
+		}
+		if prefs.MaxPrice.Request != nil {
+			mp.Request = *prefs.MaxPrice.Request
+		}
+		out.MaxPrice = mp
+	}
+	return out
+}
+
+func cloneOpenAIPercentileThreshold(src *openai.PercentileThreshold) *openai.PercentileThreshold {
+	if src == nil {
+		return nil
+	}
+	return &openai.PercentileThreshold{
+		Value: cloneFloat64Ptr(src.Value),
+		P50:   cloneFloat64Ptr(src.P50),
+		P75:   cloneFloat64Ptr(src.P75),
+		P90:   cloneFloat64Ptr(src.P90),
+		P99:   cloneFloat64Ptr(src.P99),
+	}
+}
+
+func requiredCapabilitiesForChat(req *openai.ChatCompletionRequest) *routing.RequiredCapabilities {
+	if req == nil {
+		return nil
+	}
+	caps := &routing.RequiredCapabilities{
+		Tools:            len(req.Tools) > 0 || len(req.Functions) > 0,
+		StructuredOutput: req.ResponseFormat != nil && strings.EqualFold(strings.TrimSpace(req.ResponseFormat.Type), "json_schema"),
+	}
+	if req.ReasoningEffort != nil && strings.TrimSpace(*req.ReasoningEffort) != "" && !strings.EqualFold(strings.TrimSpace(*req.ReasoningEffort), "none") {
+		caps.Reasoning = true
+	}
+	if req.Thinking != nil && !strings.EqualFold(strings.TrimSpace(req.Thinking.Type), "disabled") {
+		caps.Reasoning = true
+	}
+	if req.Reasoning != nil {
+		if req.Reasoning.Enabled != nil && *req.Reasoning.Enabled {
+			caps.Reasoning = true
+		}
+		if strings.TrimSpace(req.Reasoning.Effort) != "" && !strings.EqualFold(strings.TrimSpace(req.Reasoning.Effort), "none") {
+			caps.Reasoning = true
+		}
+		if req.Reasoning.MaxTokens != nil && *req.Reasoning.MaxTokens > 0 {
+			caps.Reasoning = true
+		}
+	}
+	for _, msg := range req.Messages {
+		if msg.Content == nil {
+			continue
+		}
+		for _, part := range msg.Content.Parts {
+			pt := strings.ToLower(strings.TrimSpace(part.Type))
+			if part.GetImageURL() != nil || pt == "image_url" || pt == "image" {
+				caps.Vision = true
+				break
+			}
+		}
+		if caps.Vision {
+			break
+		}
+	}
+	if !caps.Tools && !caps.StructuredOutput && !caps.Vision && !caps.Reasoning {
+		return nil
+	}
+	return caps
+}
+
+// resolveFallbackModels resolves aliases, @preset/<slug> expansions, and variant
+// suffixes (:nitro, :floor, :free, :thinking, :online, :exacto) for each fallback
+// candidate in models[], preserving order and deduplicating against primaryModel.
+func (s *ModelProxy) resolveFallbackModels(rawModels []string, primaryModel string) []string {
+	if len(rawModels) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rawModels)+1)
+	if p := strings.TrimSpace(primaryModel); p != "" {
+		seen[p] = struct{}{}
+	}
+	out := make([]string, 0, len(rawModels))
+	addResolved := func(candidate string) {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" || routing.IsAutoModel(trimmed) || routing.IsFreeAutoModel(trimmed) {
+			return
+		}
+		resolved := s.resolveModelAlias(trimmed)
+		v := routing.ParseModelVariant(resolved)
+		if v.Variant != routing.VariantNone && v.Variant != routing.VariantPreset && v.Valid() {
+			resolved = v.BaseModel
+		}
+		if resolved == "" || routing.IsAutoModel(resolved) || routing.IsFreeAutoModel(resolved) {
+			return
+		}
+		if _, dup := seen[resolved]; dup {
+			return
+		}
+		seen[resolved] = struct{}{}
+		out = append(out, resolved)
+	}
+
+	for _, raw := range rawModels {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		resolved := s.resolveModelAlias(trimmed)
+		v := routing.ParseModelVariant(resolved)
+		if v.Variant == routing.VariantPreset && v.Valid() {
+			if preset, ok := s.getPresets().Lookup(v.PresetSlug); ok {
+				if pm := strings.TrimSpace(preset.Model); pm != "" {
+					addResolved(pm)
+				}
+				for _, extra := range preset.Models {
+					addResolved(extra)
+				}
+			}
+			continue
+		}
+		addResolved(resolved)
 	}
 	return out
 }
@@ -671,22 +892,35 @@ func (s *ModelProxy) resolveInboundChatRequestDetailed(req *openai.ChatCompletio
 	if req == nil {
 		return nil, routing.VariantNone, BadRequestError{fmt.Errorf("request is required")}
 	}
-	if strings.TrimSpace(req.Model) == "" {
-		return nil, routing.VariantNone, BadRequestError{fmt.Errorf("model is required")}
-	}
 
 	out := *req
 	if len(req.Models) > 0 {
 		out.Models = append([]string(nil), req.Models...)
 	}
+	if strings.TrimSpace(out.Model) == "" && len(out.Models) > 0 {
+		for i, candidate := range out.Models {
+			if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+				out.Model = trimmed
+				out.Models = append([]string(nil), out.Models[i+1:]...)
+				break
+			}
+		}
+	}
+	if strings.TrimSpace(out.Model) == "" {
+		return nil, routing.VariantNone, BadRequestError{fmt.Errorf("model is required")}
+	}
 	if len(req.Transforms) > 0 {
 		out.Transforms = append([]string(nil), req.Transforms...)
+	}
+	if len(req.Plugins) > 0 {
+		out.Plugins = append([]openai.OpenRouterPlugin(nil), req.Plugins...)
 	}
 	if req.Provider != nil {
 		pCopy := *req.Provider
 		pCopy.Order = append([]string(nil), req.Provider.Order...)
 		pCopy.Only = append([]string(nil), req.Provider.Only...)
 		pCopy.Ignore = append([]string(nil), req.Provider.Ignore...)
+		pCopy.Quantizations = append([]string(nil), req.Provider.Quantizations...)
 		if req.Provider.AllowFallbacks != nil {
 			v := *req.Provider.AllowFallbacks
 			pCopy.AllowFallbacks = &v
@@ -695,7 +929,49 @@ func (s *ModelProxy) resolveInboundChatRequestDetailed(req *openai.ChatCompletio
 			mp := *req.Provider.MaxPrice
 			pCopy.MaxPrice = &mp
 		}
+		pCopy.PreferredMinThroughput = cloneOpenAIPercentileThreshold(req.Provider.PreferredMinThroughput)
+		pCopy.PreferredMaxLatency = cloneOpenAIPercentileThreshold(req.Provider.PreferredMaxLatency)
 		out.Provider = &pCopy
+	}
+
+	// Apply OpenRouter unified reasoning config (effort, max_tokens, enabled).
+	if out.Reasoning != nil {
+		if out.Reasoning.Enabled != nil && !*out.Reasoning.Enabled {
+			out.ReasoningEffort = nil
+			out.Thinking = &openai.ThinkingConfig{Type: "disabled"}
+		} else {
+			if effort := strings.TrimSpace(out.Reasoning.Effort); effort != "" && out.ReasoningEffort == nil {
+				out.ReasoningEffort = &effort
+			}
+			if out.Reasoning.MaxTokens != nil && *out.Reasoning.MaxTokens > 0 && out.Thinking == nil {
+				budget := *out.Reasoning.MaxTokens
+				out.Thinking = &openai.ThinkingConfig{
+					Type:         "enabled",
+					BudgetTokens: &budget,
+				}
+			}
+			if out.Reasoning.Enabled != nil && *out.Reasoning.Enabled && out.ReasoningEffort == nil && out.Thinking == nil {
+				effort := "medium"
+				out.ReasoningEffort = &effort
+			}
+		}
+	}
+
+	// Apply OpenRouter plugins ("web" -> web_search_options, "context-compression" -> middle-out).
+	for _, plugin := range out.Plugins {
+		if plugin.Enabled != nil && !*plugin.Enabled {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(plugin.ID)) {
+		case "web":
+			if out.WebSearchOptions == nil {
+				out.WebSearchOptions = &openai.WebSearchOptions{}
+			}
+		case "context-compression":
+			if !hasMiddleOutTransform(out.Transforms) {
+				out.Transforms = append(out.Transforms, "middle-out")
+			}
+		}
 	}
 
 	// 1. Apply single-hop CLIProxyAPI-style model alias resolution.

@@ -26,21 +26,40 @@ import (
 )
 
 const (
-	requestIDHeader         = "X-Request-ID"
-	maxRequestIDLength      = 128
-	appRefererHeader        = "HTTP-Referer"
-	appTitleHeader          = "X-Title"
-	maxAppAttributionLength = 256
+	requestIDHeader             = "X-Request-ID"
+	maxRequestIDLength          = 128
+	appRefererHeader            = "HTTP-Referer"
+	appTitleHeader              = "X-Title"
+	appOpenRouterTitleHeader    = "X-OpenRouter-Title"
+	appOpenRouterCategoryHeader = "X-OpenRouter-Categories"
+	maxAppAttributionLength     = 256
 )
 
 type requestIDContextKey struct{}
 type appAttributionContextKey struct{}
+type openRouterPrefixContextKey struct{}
+
+// WithOpenRouterPrefix marks ctx as originating from an OpenRouter /api/v1/* drop-in route.
+func WithOpenRouterPrefix(ctx context.Context) context.Context {
+	return context.WithValue(ctx, openRouterPrefixContextKey{}, true)
+}
+
+// IsOpenRouterPrefix reports whether ctx originated from an OpenRouter /api/v1/* drop-in route.
+func IsOpenRouterPrefix(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(openRouterPrefixContextKey{}).(bool)
+	return v
+}
 
 // AppAttribution captures sanitized OpenRouter-compatible application attribution
-// headers (HTTP-Referer, X-Title) without ever recording prompt content or secrets.
+// headers (HTTP-Referer, X-OpenRouter-Title/X-Title, X-OpenRouter-Categories)
+// without ever recording prompt content or secrets.
 type AppAttribution struct {
-	Referer string
-	Title   string
+	Referer    string
+	Title      string
+	Categories string
 }
 
 // AppAttributionFromContext returns any sanitized AppAttribution attached to ctx.
@@ -73,31 +92,39 @@ func sanitizeAppHeaderValue(raw string, maxBytes int) string {
 	return strings.TrimSpace(b.String())
 }
 
-// AppAttributionMiddleware captures sanitized HTTP-Referer and X-Title headers
-// (bounded length, no control chars) onto the active OTel trace span as
-// ogem.app.referer / ogem.app.title and attaches them to request context.
+// AppAttributionMiddleware captures sanitized HTTP-Referer, X-OpenRouter-Title (fallback X-Title),
+// and X-OpenRouter-Categories headers (bounded length, no control chars) onto the active OTel trace
+// span as ogem.app.referer / ogem.app.title / ogem.app.categories and attaches them to request context.
 func AppAttributionMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		referer := sanitizeAppHeaderValue(r.Header.Get(appRefererHeader), maxAppAttributionLength)
-		title := sanitizeAppHeaderValue(r.Header.Get(appTitleHeader), maxAppAttributionLength)
-		if referer == "" && title == "" {
+		title := sanitizeAppHeaderValue(r.Header.Get(appOpenRouterTitleHeader), maxAppAttributionLength)
+		if title == "" {
+			title = sanitizeAppHeaderValue(r.Header.Get(appTitleHeader), maxAppAttributionLength)
+		}
+		categories := sanitizeAppHeaderValue(r.Header.Get(appOpenRouterCategoryHeader), maxAppAttributionLength)
+		if referer == "" && title == "" && categories == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
 		ctx := r.Context()
 		if span := trace.SpanFromContext(ctx); span.IsRecording() {
-			attrs := make([]attribute.KeyValue, 0, 2)
+			attrs := make([]attribute.KeyValue, 0, 3)
 			if referer != "" {
 				attrs = append(attrs, attribute.String("ogem.app.referer", referer))
 			}
 			if title != "" {
 				attrs = append(attrs, attribute.String("ogem.app.title", title))
 			}
+			if categories != "" {
+				attrs = append(attrs, attribute.String("ogem.app.categories", categories))
+			}
 			span.SetAttributes(attrs...)
 		}
 		ctx = context.WithValue(ctx, appAttributionContextKey{}, AppAttribution{
-			Referer: referer,
-			Title:   title,
+			Referer:    referer,
+			Title:      title,
+			Categories: categories,
 		})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -235,7 +262,7 @@ func RecoveryMiddleware(logger *zap.SugaredLogger) func(http.Handler) http.Handl
 						switch {
 						case strings.HasPrefix(r.URL.Path, "/v1/messages") || strings.HasPrefix(r.URL.Path, "/api/v1/messages"):
 							protocol.WriteAnthropicError(tw, http.StatusInternalServerError, "api_error", "Internal server error")
-						case strings.HasPrefix(r.URL.Path, "/v1beta/models"):
+						case strings.HasPrefix(r.URL.Path, "/v1beta/models") || (r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/models/") && strings.Contains(r.URL.Path, ":")):
 							protocol.WriteGeminiError(tw, http.StatusInternalServerError, "INTERNAL", "Internal server error")
 						default:
 							protocol.WriteOpenAIError(tw, http.StatusInternalServerError, "server_error", "internal_error", "Internal server error")
@@ -271,13 +298,48 @@ func normalizeRouteTemplate(rawPath string) string {
 		}
 		return "/v1/batches/{id}"
 	case strings.HasPrefix(path, "/v1/fine_tuning/jobs/"):
-		if strings.HasSuffix(path, "/cancel") {
+		switch {
+		case strings.HasSuffix(path, "/cancel"):
 			return "/v1/fine_tuning/jobs/{id}/cancel"
+		case strings.HasSuffix(path, "/events"):
+			return "/v1/fine_tuning/jobs/{id}/events"
+		case strings.HasSuffix(path, "/checkpoints"):
+			return "/v1/fine_tuning/jobs/{id}/checkpoints"
+		case strings.HasSuffix(path, "/pause"):
+			return "/v1/fine_tuning/jobs/{id}/pause"
+		case strings.HasSuffix(path, "/resume"):
+			return "/v1/fine_tuning/jobs/{id}/resume"
+		default:
+			return "/v1/fine_tuning/jobs/{id}"
 		}
-		return "/v1/fine_tuning/jobs/{id}"
+	case path == "/v1/responses/input_tokens":
+		return "/v1/responses/input_tokens"
+	case path == "/v1/responses/compact":
+		return "/v1/responses/compact"
 	case strings.HasPrefix(path, "/v1/responses/"):
-		return "/v1/responses/{id}"
+		switch {
+		case strings.HasSuffix(path, "/cancel"):
+			return "/v1/responses/{id}/cancel"
+		case strings.HasSuffix(path, "/input_items"):
+			return "/v1/responses/{id}/input_items"
+		default:
+			return "/v1/responses/{id}"
+		}
+	case strings.HasPrefix(path, "/v1/messages/batches/"):
+		switch {
+		case strings.HasSuffix(path, "/cancel"):
+			return "/v1/messages/batches/{id}/cancel"
+		case strings.HasSuffix(path, "/results"):
+			return "/v1/messages/batches/{id}/results"
+		default:
+			return "/v1/messages/batches/{id}"
+		}
+	case path == "/v1/models/count":
+		return "/v1/models/count"
 	case strings.HasPrefix(path, "/v1/models/"):
+		if strings.HasSuffix(path, "/endpoints") {
+			return "/v1/models/{id}/endpoints"
+		}
 		return "/v1/models/{id}"
 	case strings.HasPrefix(path, "/v1/providers/"):
 		return "/v1/providers/{id}"
@@ -418,7 +480,7 @@ func (s *ModelProxy) RateLimitMiddleware(next http.Handler) http.Handler {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/v1/messages"):
 			proto = errorProtocolAnthropic
-		case strings.HasPrefix(r.URL.Path, "/v1beta/models"):
+		case strings.HasPrefix(r.URL.Path, "/v1beta/models") || (r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/models/") && strings.Contains(r.URL.Path, ":")):
 			proto = errorProtocolGemini
 		}
 		if !s.enforceInboundRateLimitWithProtocol(w, r, proto) {

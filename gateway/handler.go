@@ -27,6 +27,18 @@ func writeMethodNotAllowed(w http.ResponseWriter) {
 	protocol.WriteOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 }
 
+func writeNotFound(w http.ResponseWriter) {
+	protocol.WriteOpenAIError(w, http.StatusNotFound, "not_found_error", "not_found", "Not found")
+}
+
+func writeAnthropicMethodNotAllowed(w http.ResponseWriter) {
+	protocol.WriteAnthropicError(w, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed")
+}
+
+func writeAnthropicNotFound(w http.ResponseWriter) {
+	protocol.WriteAnthropicError(w, http.StatusNotFound, "not_found_error", "Not found")
+}
+
 // BuildHTTPHandler constructs the canonical ogem HTTP handler separating
 // data-plane routes (explicitly configured CORS only and /api/v1/* OpenRouter
 // drop-in aliasing), control-plane routes (/admin/*, /v1/keys*, /v1/routing/*,
@@ -51,9 +63,49 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	apiMux := http.NewServeMux()
 
 	// Model & provider discovery and caller key self-inspection (tenant-filtered)
-	apiMux.HandleFunc("/v1/models", proxy.HandleAuthentication(proxy.HandleListModels))
-	apiMux.HandleFunc("/v1/models/", proxy.HandleAuthentication(proxy.HandleGetModel))
+	apiMux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(r.Header.Get("anthropic-version")) != "" {
+			proxy.HandleAnthropicAuthentication(proxy.HandleListModels)(w, r)
+			return
+		}
+		proxy.HandleAuthentication(proxy.HandleListModels)(w, r)
+	})
+	apiMux.HandleFunc("/v1/models/count", proxy.HandleAuthentication(proxy.HandleModelsCount))
+	apiMux.HandleFunc("/v1/models/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/v1/models/")
+		if strings.HasSuffix(rest, "/endpoints") {
+			if r.Method == http.MethodGet {
+				proxy.HandleAuthentication(proxy.HandleModelEndpoints)(w, r)
+			} else {
+				writeMethodNotAllowed(w)
+			}
+			return
+		}
+		if r.Method == http.MethodPost && strings.Contains(rest, ":") {
+			proxy.HandleGeminiAuthentication(proxy.HandleGeminiModelAction)(w, r)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			if strings.TrimSpace(r.Header.Get("anthropic-version")) != "" {
+				proxy.HandleAnthropicAuthentication(proxy.HandleGetModel)(w, r)
+				return
+			}
+			proxy.HandleAuthentication(proxy.HandleGetModel)(w, r)
+		case http.MethodDelete:
+			proxy.HandleAuthentication(proxy.HandleDeleteModel)(w, r)
+		default:
+			if strings.TrimSpace(r.Header.Get("anthropic-version")) != "" {
+				writeAnthropicMethodNotAllowed(w)
+				return
+			}
+			writeMethodNotAllowed(w)
+		}
+	})
+	apiMux.HandleFunc("/v1/endpoints/zdr", proxy.HandleAuthentication(proxy.HandleZDREndpoints))
+	apiMux.HandleFunc("/v1/embeddings/models", proxy.HandleAuthentication(proxy.HandleEmbeddingModels))
 	apiMux.HandleFunc("/v1/providers", proxy.HandleAuthentication(proxy.HandleListProviders))
+	apiMux.HandleFunc("/v1/key", proxy.HandleAuthentication(proxy.HandleAuthKeyInfo))
 	apiMux.HandleFunc("/v1/auth/key", proxy.HandleAuthentication(proxy.HandleAuthKeyInfo))
 	apiMux.HandleFunc("/v1/credits", proxy.HandleAuthentication(proxy.HandleGetCredits))
 	apiMux.HandleFunc("/v1/generation", proxy.HandleAuthentication(proxy.HandleGetGeneration))
@@ -62,18 +114,104 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	apiMux.HandleFunc("/v1/chat/completions", proxy.HandleAuthentication(proxy.HandleChatCompletions))
 	apiMux.HandleFunc("/v1/completions", proxy.HandleAuthentication(proxy.HandleCompletions))
 	apiMux.HandleFunc("/v1/responses", proxy.HandleAuthentication(proxy.HandleResponses))
+	apiMux.HandleFunc("/v1/responses/input_tokens", proxy.HandleAuthentication(proxy.HandleResponsesInputTokens))
+	apiMux.HandleFunc("/v1/responses/compact", proxy.HandleAuthentication(proxy.HandleResponsesCompact))
 	apiMux.HandleFunc("/v1/responses/", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			proxy.HandleAuthentication(proxy.HandleGetResponse)(w, r)
-		case http.MethodDelete:
-			proxy.HandleAuthentication(proxy.HandleDeleteResponse)(w, r)
+		rest := strings.TrimPrefix(r.URL.Path, "/v1/responses/")
+		parts := strings.Split(rest, "/")
+		switch len(parts) {
+		case 1:
+			if parts[0] == "" {
+				writeNotFound(w)
+				return
+			}
+			switch r.Method {
+			case http.MethodGet:
+				proxy.HandleAuthentication(proxy.HandleGetResponse)(w, r)
+			case http.MethodDelete:
+				proxy.HandleAuthentication(proxy.HandleDeleteResponse)(w, r)
+			default:
+				writeMethodNotAllowed(w)
+			}
+		case 2:
+			if parts[0] == "" {
+				writeNotFound(w)
+				return
+			}
+			switch parts[1] {
+			case "cancel":
+				if r.Method == http.MethodPost {
+					proxy.HandleAuthentication(proxy.HandleCancelResponse)(w, r)
+				} else {
+					writeMethodNotAllowed(w)
+				}
+			case "input_items":
+				if r.Method == http.MethodGet {
+					proxy.HandleAuthentication(proxy.HandleGetResponseInputItems)(w, r)
+				} else {
+					writeMethodNotAllowed(w)
+				}
+			default:
+				writeNotFound(w)
+			}
 		default:
-			writeMethodNotAllowed(w)
+			writeNotFound(w)
 		}
 	})
 	apiMux.HandleFunc("/v1/messages", proxy.HandleAnthropicAuthentication(proxy.HandleMessages))
 	apiMux.HandleFunc("/v1/messages/count_tokens", proxy.HandleAnthropicAuthentication(proxy.HandleMessagesCountTokens))
+	apiMux.HandleFunc("/v1/messages/batches", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			proxy.HandleAnthropicAuthentication(proxy.HandleAnthropicMessageBatchCreate)(w, r)
+		case http.MethodGet:
+			proxy.HandleAnthropicAuthentication(proxy.HandleAnthropicMessageBatchList)(w, r)
+		default:
+			writeAnthropicMethodNotAllowed(w)
+		}
+	})
+	apiMux.HandleFunc("/v1/messages/batches/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/v1/messages/batches/")
+		parts := strings.Split(rest, "/")
+		switch len(parts) {
+		case 1:
+			if parts[0] == "" {
+				writeAnthropicNotFound(w)
+				return
+			}
+			switch r.Method {
+			case http.MethodGet:
+				proxy.HandleAnthropicAuthentication(proxy.HandleAnthropicMessageBatchGet)(w, r)
+			case http.MethodDelete:
+				proxy.HandleAnthropicAuthentication(proxy.HandleAnthropicMessageBatchDelete)(w, r)
+			default:
+				writeAnthropicMethodNotAllowed(w)
+			}
+		case 2:
+			if parts[0] == "" {
+				writeAnthropicNotFound(w)
+				return
+			}
+			switch parts[1] {
+			case "cancel":
+				if r.Method == http.MethodPost {
+					proxy.HandleAnthropicAuthentication(proxy.HandleAnthropicMessageBatchCancel)(w, r)
+				} else {
+					writeAnthropicMethodNotAllowed(w)
+				}
+			case "results":
+				if r.Method == http.MethodGet {
+					proxy.HandleAnthropicAuthentication(proxy.HandleAnthropicMessageBatchResults)(w, r)
+				} else {
+					writeAnthropicMethodNotAllowed(w)
+				}
+			default:
+				writeAnthropicNotFound(w)
+			}
+		default:
+			writeAnthropicNotFound(w)
+		}
+	})
 	apiMux.HandleFunc("/v1/embeddings", proxy.HandleAuthentication(proxy.HandleEmbeddings))
 	apiMux.HandleFunc("/v1/rerank", proxy.HandleAuthentication(proxy.HandleRerank))
 	apiMux.HandleFunc("/v1/tokens/count", proxy.HandleAuthentication(proxy.HandleCountTokens))
@@ -89,12 +227,16 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	apiMux.HandleFunc("/v1beta/models", proxy.HandleGeminiAuthentication(proxy.HandleGeminiListModels))
 	apiMux.HandleFunc("/v1beta/models/", proxy.HandleGeminiAuthentication(proxy.HandleGeminiModelAction))
 
-	// MCP Tool Gateway & WebSocket Realtime API proxy
+	// MCP Tool Gateway & Realtime API (WebSocket + REST)
 	apiMux.HandleFunc("/v1/mcp", proxy.HandleAuthentication(proxy.HandleMCP))
 	apiMux.HandleFunc("/v1/mcp/tools", proxy.HandleAuthentication(proxy.HandleMCPListTools))
-	apiMux.HandleFunc("/v1/realtime", proxy.HandleAuthentication(proxy.HandleRealtime))
+	apiMux.HandleFunc("/v1/realtime", proxy.HandleRealtimeAuthentication(proxy.HandleRealtime))
+	apiMux.HandleFunc("/v1/realtime/client_secrets", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
+	apiMux.HandleFunc("/v1/realtime/sessions", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
+	apiMux.HandleFunc("/v1/realtime/transcription_sessions", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
+	apiMux.HandleFunc("/v1/realtime/calls", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
 
-	// Files API endpoints (tenant-scoped)
+	// Files API endpoints (tenant-scoped, exact segment validation)
 	apiMux.HandleFunc("/v1/files", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:
@@ -106,25 +248,38 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 		}
 	})
 	apiMux.HandleFunc("/v1/files/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/content") {
+		rest := strings.TrimPrefix(r.URL.Path, "/v1/files/")
+		parts := strings.Split(rest, "/")
+		switch len(parts) {
+		case 1:
+			if parts[0] == "" {
+				writeNotFound(w)
+				return
+			}
+			switch r.Method {
+			case http.MethodGet:
+				proxy.HandleAuthentication(proxy.HandleFilesRetrieve)(w, r)
+			case http.MethodDelete:
+				proxy.HandleAuthentication(proxy.HandleFilesDelete)(w, r)
+			default:
+				writeMethodNotAllowed(w)
+			}
+		case 2:
+			if parts[0] == "" || parts[1] != "content" {
+				writeNotFound(w)
+				return
+			}
 			if r.Method == http.MethodGet {
 				proxy.HandleAuthentication(proxy.HandleFilesContent)(w, r)
 			} else {
 				writeMethodNotAllowed(w)
 			}
-			return
-		}
-		switch r.Method {
-		case http.MethodGet:
-			proxy.HandleAuthentication(proxy.HandleFilesRetrieve)(w, r)
-		case http.MethodDelete:
-			proxy.HandleAuthentication(proxy.HandleFilesDelete)(w, r)
 		default:
-			writeMethodNotAllowed(w)
+			writeNotFound(w)
 		}
 	})
 
-	// Fine-tuning API endpoints (tenant-scoped)
+	// Fine-tuning API endpoints (tenant-scoped, exact segment validation)
 	apiMux.HandleFunc("/v1/fine_tuning/jobs", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:
@@ -136,22 +291,64 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 		}
 	})
 	apiMux.HandleFunc("/v1/fine_tuning/jobs/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/cancel") {
-			if r.Method == http.MethodPost {
-				proxy.HandleAuthentication(proxy.HandleFineTuningJobCancel)(w, r)
+		rest := strings.TrimPrefix(r.URL.Path, "/v1/fine_tuning/jobs/")
+		parts := strings.Split(rest, "/")
+		switch len(parts) {
+		case 1:
+			if parts[0] == "" {
+				writeNotFound(w)
+				return
+			}
+			if r.Method == http.MethodGet {
+				proxy.HandleAuthentication(proxy.HandleFineTuningJobGet)(w, r)
 			} else {
 				writeMethodNotAllowed(w)
 			}
-			return
-		}
-		if r.Method == http.MethodGet {
-			proxy.HandleAuthentication(proxy.HandleFineTuningJobGet)(w, r)
-		} else {
-			writeMethodNotAllowed(w)
+		case 2:
+			if parts[0] == "" {
+				writeNotFound(w)
+				return
+			}
+			switch parts[1] {
+			case "cancel":
+				if r.Method == http.MethodPost {
+					proxy.HandleAuthentication(proxy.HandleFineTuningJobCancel)(w, r)
+				} else {
+					writeMethodNotAllowed(w)
+				}
+			case "events":
+				if r.Method == http.MethodGet {
+					proxy.HandleAuthentication(proxy.HandleFineTuningJobEvents)(w, r)
+				} else {
+					writeMethodNotAllowed(w)
+				}
+			case "checkpoints":
+				if r.Method == http.MethodGet {
+					proxy.HandleAuthentication(proxy.HandleFineTuningJobCheckpoints)(w, r)
+				} else {
+					writeMethodNotAllowed(w)
+				}
+			case "pause":
+				if r.Method == http.MethodPost {
+					proxy.HandleAuthentication(proxy.HandleFineTuningJobPause)(w, r)
+				} else {
+					writeMethodNotAllowed(w)
+				}
+			case "resume":
+				if r.Method == http.MethodPost {
+					proxy.HandleAuthentication(proxy.HandleFineTuningJobResume)(w, r)
+				} else {
+					writeMethodNotAllowed(w)
+				}
+			default:
+				writeNotFound(w)
+			}
+		default:
+			writeNotFound(w)
 		}
 	})
 
-	// Batch API endpoints (tenant-scoped)
+	// Batch API endpoints (tenant-scoped, exact segment validation)
 	apiMux.HandleFunc("/v1/batches", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:
@@ -163,27 +360,64 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 		}
 	})
 	apiMux.HandleFunc("/v1/batches/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/cancel") {
+		rest := strings.TrimPrefix(r.URL.Path, "/v1/batches/")
+		parts := strings.Split(rest, "/")
+		switch len(parts) {
+		case 1:
+			if parts[0] == "" {
+				writeNotFound(w)
+				return
+			}
+			if r.Method == http.MethodGet {
+				proxy.HandleAuthentication(proxy.HandleBatchesGet)(w, r)
+			} else {
+				writeMethodNotAllowed(w)
+			}
+		case 2:
+			if parts[0] == "" || parts[1] != "cancel" {
+				writeNotFound(w)
+				return
+			}
 			if r.Method == http.MethodPost {
 				proxy.HandleAuthentication(proxy.HandleBatchesCancel)(w, r)
 			} else {
 				writeMethodNotAllowed(w)
 			}
-			return
-		}
-		if r.Method == http.MethodGet {
-			proxy.HandleAuthentication(proxy.HandleBatchesGet)(w, r)
-		} else {
-			writeMethodNotAllowed(w)
+		default:
+			writeNotFound(w)
 		}
 	})
+
+	// LiteLLM drop-in data-plane endpoints & unprefixed OpenAI aliases
+	apiMux.HandleFunc("/rerank", proxy.HandleAuthentication(proxy.HandleRerank))
+	apiMux.HandleFunc("/model/info", proxy.HandleAuthentication(proxy.HandleLiteLLMModelInfo))
+	apiMux.HandleFunc("/v1/model/info", proxy.HandleAuthentication(proxy.HandleLiteLLMModelInfo))
+	apiMux.HandleFunc("/key/info", proxy.HandleAuthentication(proxy.HandleLiteLLMKeyInfo))
+	apiMux.HandleFunc("/spend/calculate", proxy.HandleAuthentication(proxy.HandleSpendCalculate))
+	apiMux.HandleFunc("/utils/token_counter", proxy.HandleAuthentication(proxy.HandleCountTokens))
+	apiMux.HandleFunc("/chat/completions", proxy.HandleAuthentication(proxy.HandleChatCompletions))
+	apiMux.HandleFunc("/completions", proxy.HandleAuthentication(proxy.HandleCompletions))
+	apiMux.HandleFunc("/embeddings", proxy.HandleAuthentication(proxy.HandleEmbeddings))
+	apiMux.HandleFunc("/models", proxy.HandleAuthentication(proxy.HandleListModels))
+	apiMux.HandleFunc("/responses", proxy.HandleAuthentication(proxy.HandleResponses))
 
 	apiHandler := rewriteOpenRouterAPIPrefix(apiMux)
 	if cfg != nil && len(cfg.AllowedOrigins) > 0 {
 		corsMiddleware := cors.New(cors.Options{
 			AllowedOrigins: cfg.AllowedOrigins,
 			AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-			AllowedHeaders: []string{"Authorization", "Content-Type", "x-api-key", "x-goog-api-key", "anthropic-version", "X-Request-ID", "traceparent", "HTTP-Referer", "X-Title"},
+			AllowedHeaders: []string{
+				"Authorization", "Content-Type", "x-api-key", "x-goog-api-key",
+				"anthropic-version", "anthropic-beta", "anthropic-dangerous-direct-browser-access",
+				"anthropic-workspace-id", "anthropic-user-profile-id",
+				"x-goog-api-client", "x-goog-user-project",
+				"MCP-Protocol-Version", "Mcp-Session-Id", "Last-Event-ID",
+				"OpenAI-Beta", "OpenAI-Organization", "OpenAI-Project",
+				"X-Request-ID", "traceparent",
+				"HTTP-Referer", "X-Title", "X-OpenRouter-Title", "X-OpenRouter-Categories",
+				"x-litellm-api-key",
+			},
+			ExposedHeaders: []string{"Mcp-Session-Id", "MCP-Protocol-Version", "X-Request-ID", "request-id"},
 			Debug:          false,
 		})
 		apiHandler = corsMiddleware.Handler(apiHandler)
@@ -212,6 +446,13 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 				writeMethodNotAllowed(w)
 			}
 		})
+		controlMux.HandleFunc("/key/generate", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				writeMethodNotAllowed(w)
+				return
+			}
+			proxy.HandleLiteLLMCreateKey(w, r)
+		})
 	}
 	proxy.RegisterAdminRoutes(controlMux)
 	proxy.RegisterRoutingRoutes(controlMux)
@@ -223,9 +464,12 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	}
 
 	rootMux := http.NewServeMux()
-	// Operational probes & Prometheus metrics (standard K8s/Prometheus scrape paths)
+	// Operational probes & Prometheus metrics (standard K8s, LiteLLM, and Prometheus scrape paths)
 	rootMux.HandleFunc("/healthz", proxy.HandleHealthz)
+	rootMux.HandleFunc("/health/liveliness", proxy.HandleHealthz)
+	rootMux.HandleFunc("/health/liveness", proxy.HandleHealthz)
 	rootMux.HandleFunc("/readyz", proxy.HandleReadyz)
+	rootMux.HandleFunc("/health/readiness", proxy.HandleReadyz)
 	rootMux.HandleFunc("/health", proxy.HandleHealth)
 	rootMux.HandleFunc("/metrics", proxy.HandleMetrics)
 
@@ -234,6 +478,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	rootMux.Handle("/admin/", controlMux)
 	rootMux.Handle("/v1/keys", controlMux)
 	rootMux.Handle("/v1/keys/", controlMux)
+	rootMux.Handle("/key/generate", controlMux)
 	rootMux.Handle("/v1/routing/", controlMux)
 	if cfg != nil && cfg.EnableTenancyAPI {
 		rootMux.Handle("/tenants", controlMux)
@@ -268,7 +513,7 @@ func applyUserMiddlewares(handler http.Handler, middlewares []func(http.Handler)
 func rewriteOpenRouterAPIPrefix(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
-			cloned := r.Clone(r.Context())
+			cloned := r.Clone(server.WithOpenRouterPrefix(r.Context()))
 			urlCopy := *r.URL
 			urlCopy.Path = strings.TrimPrefix(r.URL.Path, "/api")
 			if urlCopy.RawPath != "" && strings.HasPrefix(urlCopy.RawPath, "/api/v1/") {
