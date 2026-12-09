@@ -13,7 +13,7 @@ Ogem es un gateway de IA de alto rendimiento escrito en **Go 1.26+** en un únic
 
 | Capacidad | **Ogem (Go 1.26+)** | LiteLLM Proxy | OpenRouter | CLIProxyAPI |
 |---|---|---|---|---|
-| **Despliegue y consumo** | Binario estático único (~25 MB RAM, <20 ms arranque) + inicio sin configuración | Python + Postgres + Prisma | SaaS gestionado | Binario ligero en Go |
+| **Despliegue y consumo** | Binario estático único (~25 MB RAM, <20 ms arranque), inicio sin config, `ogem run` y Go `gateway` embebible | Python + Postgres + Prisma | SaaS gestionado | Binario Go + `sdk/cliproxy` |
 | **3 protocolos de entrada** | **OpenAI** (`/v1/*`, `/api/v1/*`, `/v1/responses`, `/v1/realtime` WS) + **Anthropic** `/v1/messages` + **Gemini** `/v1beta/models/*` | OpenAI + adaptadores parciales | OpenAI + Anthropic beta | OpenAI + Claude/Gemini CLI |
 | **Proveedores y `KeyPool`** | **138 integrados** (18 nativos + 120 presets + personalizados) con `<PROVIDER>_API_KEYS` universal (cooldown 429) y `GET /v1/providers` | ~110 proveedores vía Python SDKs / router manual | Catálogo gestionado | Cuentas CLI / OAuth |
 | **Enrutamiento y hedging** | `ogem/auto`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online`, `@preset/*`, `model_aliases`, `provider`, `middle-out`, hedging, breakers de 3 estados | Fallbacks básicos y etiquetas | Nativo (`openrouter/auto`, variantes, `provider`) | Solo failover + alias |
@@ -26,6 +26,7 @@ Ogem es un gateway de IA de alto rendimiento escrito en **Go 1.26+** en un únic
 ## Características clave
 
 - **Inicio sin configuración y cambio en 1 clic**: arranca al instante solo con variables de entorno (`--detect-local` descubre Ollama/LM Studio/vLLM/SGLang), migra LiteLLM o CLIProxyAPI con `ogem migrate`, conecta agentes de código en 1 comando con `ogem env` y administra todo desde `/admin`.
+- **Proxy Go en proceso y CLI efímero (`ogem run`)**: embebe Ogem directamente en Go con `github.com/yanolja/ogem/gateway` (llamadas sin sockets `ChatCompletion`/`ChatCompletionStream`, HTTP en memoria `Handler()`/`RoundTripper()`/`HTTPClient()` o servidor embebido `Start(ctx)`/`Run(ctx)`), o envuelve cualquier agente CLI sin demonio con `ogem run -- claude`.
 - **3 protocolos de entrada nativos**: enruta peticiones OpenAI (`/v1/*` y alias OpenRouter `/api/v1/*`, `/v1/responses`, `/v1/realtime` WS), Anthropic (`/v1/messages`) y Google Gemini (`/v1beta/models/*`) hacia cualquier proveedor sin cambiar SDKs.
 - **138 proveedores integrados y `KeyPool` universal**: 18 nativos/empresariales (incl. ElevenLabs, Deepgram, BFL FLUX e IBM watsonx.ai), 120 presets declarativos y endpoints personalizados (`GET /v1/providers`), con failover 429/401/403 y atestación ZDR.
 - **Enrutamiento inteligente y seguridad Zero-Trust**: `ogem/auto`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online`, `@preset/<name>`, `model_aliases` con comodines, filtros `provider`, `middle-out`, hedging especulativo, breakers de 3 estados, `auth.Gate`, guardrails, PII en SSE, defensa SSRF, caché semántica y recarga `SIGHUP` gratis.
@@ -54,6 +55,9 @@ ogem migrate --from cliproxyapi config.yaml --output ogem.yaml --env .env
 
 # Conecta Claude Code, Codex, Gemini CLI u OpenRouter en 1 comando
 eval "$(ogem env --target claude-code)"   # también: codex | gemini-cli | openrouter | cursor | all
+
+# O ejecuta cualquier CLI con un proxy efímero sin demonio (127.0.0.1:0, token de sesión de 256 bits)
+OPENAI_API_KEY="sk-..." CLAUDE_API_KEY="sk-ant-..." ogem run -- claude
 ```
 
 ### 3. Primera solicitud y consola `/admin`
@@ -86,7 +90,7 @@ Las siguientes guías de referencia están redactadas **en inglés (English)**:
 
 | Guía (en inglés) | Contenido |
 |---|---|
-| **[1-Click Switch & Migration](../migration.md)** | Inicio sin configuración (`scripts/install.sh`, `--detect-local`, `ogem init`/`doctor`/`providers`), cambio desde OpenRouter (`/api/v1/*`), LiteLLM y CLIProxyAPI (`ogem migrate`, `ogem env`), despliegue cloud/K8s y `/admin` |
+| **[1-Click Switch & Migration](../migration.md)** | Inicio sin configuración (`scripts/install.sh`, `--detect-local`, `ogem init`/`doctor`/`providers`), `ogem run` efímero, Go `gateway` embebible, cambio desde OpenRouter (`/api/v1/*`), LiteLLM y CLIProxyAPI (`ogem migrate`, `ogem env`), despliegue cloud/K8s y `/admin` |
 | [Protocols & APIs](../protocols-and-apis.md) | API completa de OpenAI (`/v1/*`, `/api/v1/*`, `/v1/responses`, `/v1/realtime`, `/v1/credits`, `GET /v1/providers`), Anthropic `/v1/messages`, Gemini `/v1beta/*`, MCP `/v1/mcp` y `/v1/generation` |
 | [Supported Providers](../providers.md) | 18 proveedores nativos/empresariales, 120 presets declarativos en 5 categorías, `GET /v1/providers`, rotación multicuenta `KeyPool` universal y proveedores personalizados |
 | [Routing & Reliability](../routing-and-reliability.md) | `ogem/auto`, variantes `:nitro`/`:floor`/`:free`/`:thinking`/`:online`, `@preset/<name>`, `model_aliases`, restricciones `provider`, `middle-out`, hedging, circuit breakers de 3 estados y `@batch` |

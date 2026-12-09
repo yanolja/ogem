@@ -2,7 +2,7 @@
 
 # 1-Click Switch, Migration & Deployment Guide
 
-Switch to Ogem in under a minute—with **zero `config.yaml` required** for instant startup, automated 1-command migration from **OpenRouter**, **LiteLLM**, and **CLIProxyAPI**, 1-click cloud & Kubernetes deployments, and a built-in 4-tab **`/admin`** console.
+Switch to Ogem in under a minute—with **zero `config.yaml` required** for instant startup, zero-daemon ephemeral CLI sessions (`ogem run`), an embeddable in-process Go proxy (`github.com/yanolja/ogem/gateway`), automated 1-command migration from **OpenRouter**, **LiteLLM**, and **CLIProxyAPI**, 1-click cloud & Kubernetes deployments, and a built-in 4-tab **`/admin`** console.
 
 ---
 
@@ -42,6 +42,7 @@ OPEN_GEMINI_API_KEY="ogem_secret" ogem --detect-local
 | Command | Purpose |
 |---|---|
 | `ogem [--config path] [--detect-local]` | Start the gateway (falls back to zero-config auto-discovery when `config.yaml` is absent or `AUTO_DISCOVER=true`). |
+| `ogem run [flags] -- <cmd> [args...]` | Launch an ephemeral in-process proxy on `127.0.0.1:0` with a fresh 256-bit session token, inject client env vars, run `<cmd>`, and shut down on exit (zero daemon, zero `eval`). |
 | `ogem init` | Generate a clean, secret-free starter `config.yaml` and companion `.env` with cryptographically random `ogem_` and `ogem_master_` tokens (`chmod 600 .env`). |
 | `ogem doctor` | Run self-checks on config syntax, fail-closed auth posture, detected providers, multi-account pools, and local/upstream reachability. |
 | `ogem providers` | List all 138 built-in providers with category, auth env var hints, ZDR status, and active state. |
@@ -223,7 +224,186 @@ When migrating a CLIProxyAPI config that references `oauth-model-alias` or `auth
 
 ---
 
-## 5. 1-Click Cloud & Kubernetes Deploy
+## 5. In-Process Proxy: Ephemeral CLI (`ogem run`) & Embeddable Go SDK (`gateway`)
+
+Need Ogem without managing a long-running background daemon—either around a single coding agent session or embedded directly inside your own Go binary? Ogem ships both a one-shot CLI wrapper (`ogem run`) and a first-class embeddable Go package (`github.com/yanolja/ogem/gateway`).
+
+### One-Shot Ephemeral CLI Proxy (`ogem run`)
+
+Wrap Claude Code, Codex, Gemini CLI, or any other tool in a single command—**zero background daemon, zero `eval`, and zero port conflicts**:
+
+```bash
+# Run Claude Code through an ephemeral per-session Ogem proxy
+OPENAI_API_KEY="sk-..." CLAUDE_API_KEY="sk-ant-..." ogem run -- claude
+
+# Auto-probe local Ollama/LM Studio/vLLM/SGLang and launch Codex CLI
+ogem run --detect-local -- codex
+
+# Target Gemini CLI explicitly
+ogem run --target gemini-cli -- gemini
+```
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--config <path>` | `config.yaml` | YAML config path (automatically falls back to zero-config auto-discovery when absent). |
+| `--auto` | `false` | Force zero-config environment auto-discovery even if `config.yaml` exists. |
+| `--detect-local` | `false` | Probe local inference servers (Ollama, LM Studio, vLLM, SGLang) during auto-discovery. |
+| `--target <name>` | `all` | Client environment preset to inject: `all`, `claude-code`, `codex`, `gemini-cli`, `openai`, `openrouter`, or `cursor`. |
+| `--listen <addr>` | `127.0.0.1:0` | Loopback bind address for the ephemeral session proxy (`:0` selects a free OS port). |
+
+**Why `ogem run` beats managing a background daemon for local coding agents:**
+
+- **Zero background daemon & zero port conflicts**: Binds `127.0.0.1:0` for the exact lifetime of `<cmd>` and shuts down cleanly on exit, so you can run unlimited concurrent agent terminals side-by-side.
+- **Automatic 256-bit ephemeral per-session token & key isolation**: Generates a random 256-bit session token and injects `OGEM_BASE_URL`, `OGEM_API_KEY`, and target client env vars (`ANTHROPIC_*`, `OPENAI_*`, `GOOGLE_GEMINI_*`, `OPENROUTER_*`) into the child process—keeping your real upstream provider API keys isolated inside `ogem` and never exposed to the child CLI.
+- **TUI-safe quiet output**: Suppresses noisy gateway logs on stdout/stderr so interactive terminal UIs (Claude Code, Codex, Gemini CLI) render cleanly.
+- **Clean signal forwarding & exit-code propagation**: Forwards OS signals cleanly to the child process and exits with the child's exact status code.
+
+### Embeddable In-Process Go Proxy (`github.com/yanolja/ogem/gateway`)
+
+Construct an embeddable `*gateway.Service` with the immutable fluent `gateway.NewBuilder()` API:
+
+- **Config & discovery**: `WithConfig(cfg)`, `WithConfigPath(path)`, `WithAutoDiscover(bool)`, `WithDetectLocal(bool)`
+- **Networking & runtime**: `WithListenAddr(addr)`, `WithPort(port)`, `WithLogger(logger)`, `WithStateManager(sm)`
+- **Extensibility & lifecycle**: `WithEndpoint(ep, models...)`, `WithMiddleware(mw)`, `WithDisablePingLoop(bool)`, `WithDisableTracing(bool)`, `.Build(ctx)`
+
+Once built, `*gateway.Service` supports **3 in-process modes**, plus atomic `svc.Reload(ctx)` and idempotent `svc.Close(ctx)` (safe to call across all 3 modes):
+
+#### Mode A — Zero-Socket Direct Go Calls (0 TCP sockets, 0 JSON framing)
+
+Call `svc.ChatCompletion(ctx, req)` or `svc.ChatCompletionStream(ctx, req)` directly through the full routing, alias/preset, failover, circuit-breaker, hedging, guardrails, and caching pipeline. Register custom in-process `provider.AiEndpoint` implementations via `WithEndpoint` or dynamically via `svc.RegisterEndpoint(ep, models...)` (preserved across `Reload(ctx)`):
+
+```go
+svc, err := gateway.NewBuilder().
+	WithConfig(&config.Config{
+		AllowUnauthenticated: true,
+		FileStorageDir:       tmpDir,
+	}).
+	WithEndpoint(ep, "demo-model").
+	Build(context.Background())
+if err != nil {
+	panic(err)
+}
+defer func() { _ = svc.Close(context.Background()) }()
+
+prompt := "Hello from Go"
+resp, err := svc.ChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+	Model: "demo-model",
+	Messages: []openai.Message{
+		{Role: "user", Content: &openai.MessageContent{String: &prompt}},
+	},
+})
+if err != nil {
+	panic(err)
+}
+fmt.Println(*resp.Choices[0].Message.Content.String)
+
+// Streaming directly over typed Go channels (no HTTP/SSE framing):
+chunkCh, errCh := svc.ChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+	Model:    "demo-model",
+	Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &prompt}}},
+})
+for chunk := range chunkCh {
+	_ = chunk // handle typed *openai.ChatCompletionStreamResponse
+}
+if err := <-errCh; err != nil {
+	panic(err)
+}
+```
+
+#### Mode B — Zero-Socket In-Process HTTP (0 TCP sockets, full SSE streaming)
+
+Access the full OpenAI (`/v1/*`), OpenRouter (`/api/v1/*`), Anthropic (`/v1/messages`), Gemini (`/v1beta/*`), MCP (`/v1/mcp`), and control-plane HTTP surface in memory with **zero TCP ports**:
+
+- **`svc.Handler()`**: Mount the canonical `http.Handler` inside any Go `http.Server`, Chi, Gin, or Echo router.
+- **`svc.RoundTripper()` & `svc.HTTPClient()`**: Streaming-safe `io.Pipe` transport (`gateway.NewInProcessRoundTripper`) that plugs straight into official OpenAI, Anthropic, Gemini, or Ogem Go SDKs via their custom `*http.Client` option:
+
+```go
+svc, err := gateway.NewBuilder().
+	WithConfig(&config.Config{
+		AllowUnauthenticated: true,
+		FileStorageDir:       tmpDir,
+	}).
+	WithEndpoint(ep, "demo-model").
+	Build(context.Background())
+if err != nil {
+	panic(err)
+}
+defer func() { _ = svc.Close(context.Background()) }()
+
+// Zero TCP sockets: requests execute directly in memory via svc.HTTPClient().
+req, err := http.NewRequestWithContext(
+	context.Background(),
+	http.MethodPost,
+	"http://ogem.local/api/v1/chat/completions",
+	strings.NewReader(`{"model":"demo-model","messages":[{"role":"user","content":"hi"}]}`),
+)
+if err != nil {
+	panic(err)
+}
+req.Header.Set("Content-Type", "application/json")
+
+resp, err := svc.HTTPClient().Do(req)
+if err != nil {
+	panic(err)
+}
+defer func() { _ = resp.Body.Close() }()
+
+var parsed openai.ChatCompletionResponse
+if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	panic(err)
+}
+fmt.Println(resp.StatusCode, *parsed.Choices[0].Message.Content.String)
+```
+
+#### Mode C — Embedded Loopback / Network Server (`Start` & `Run`)
+
+Bind a hardened `net/http.Server` on an ephemeral loopback port (`127.0.0.1:0`) or explicit network address—either non-blocking with `svc.Start(ctx)` (returns `baseURL`, also readable via `svc.URL()` / `svc.Addr()`) or blocking CLIProxyAPI-style with `svc.Run(ctx)`:
+
+```go
+svc, err := gateway.NewBuilder().
+	WithConfig(&config.Config{
+		AllowUnauthenticated: true,
+		FileStorageDir:       tmpDir,
+	}).
+	WithListenAddr("127.0.0.1:0").
+	Build(context.Background())
+if err != nil {
+	panic(err)
+}
+defer func() { _ = svc.Close(context.Background()) }()
+
+baseURL, err := svc.Start(context.Background()) // or blocking: err = svc.Run(ctx)
+if err != nil {
+	panic(err)
+}
+
+req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/healthz", nil)
+if err != nil {
+	panic(err)
+}
+resp, err := (&http.Client{}).Do(req)
+if err != nil {
+	panic(err)
+}
+_, _ = io.ReadAll(resp.Body)
+_ = resp.Body.Close()
+fmt.Println(resp.StatusCode)
+```
+
+### Ogem `gateway` vs. CLIProxyAPI `sdk/cliproxy`
+
+| Capability | **Ogem (`github.com/yanolja/ogem/gateway`)** | CLIProxyAPI (`sdk/cliproxy`) |
+|---|---|---|
+| **Builder & Blocking Server** | Immutable `gateway.NewBuilder()...Build(ctx)` + `Start(ctx)` (`127.0.0.1:0` → `URL()`) & blocking `Run(ctx)` + `Reload(ctx)` / idempotent `Close(ctx)` | `cliproxy.NewBuilder()...Build()` + blocking `Run(ctx)` |
+| **Zero-Socket Direct Go Calls** | **Native** — `ChatCompletion` & `ChatCompletionStream` (0 TCP sockets, 0 JSON framing) | Not available (requires TCP listener) |
+| **Zero-Socket In-Process HTTP** | **Native** — `Handler()`, `RoundTripper()`, & `HTTPClient()` with live SSE streaming for Go SDK injection & router mounting | Not available (requires TCP listener) |
+| **Custom In-Process Providers & Middleware** | `WithEndpoint(ep, models...)` / `RegisterEndpoint` (preserved across `Reload`) + `WithMiddleware` | Custom translator / server hooks |
+| **One-Shot Ephemeral CLI Proxy** | **`ogem run -- <cmd>`** (`127.0.0.1:0`, isolated 256-bit session token, TUI-safe quiet logs, exit-code propagation) | Background server + manual env setup |
+| **Protocols & Enterprise Controls** | 138 providers + 3-way OpenAI (`/api/v1/*`) / Anthropic / Gemini v1beta + MCP + guardrails + Valkey HA | Consumer CLI / OAuth pools + OpenAI / Claude / Gemini CLI |
+
+---
+
+## 6. 1-Click Cloud & Kubernetes Deploy
 
 Every deployment artifact ships ready to run with `AUTO_DISCOVER=true`, `/healthz` health checks, and non-root container execution (UID `10001`).
 
@@ -280,7 +460,7 @@ curl -fsS http://localhost:8080/healthz
 
 ---
 
-## 6. Built-In 4-Tab Admin Console (`/admin`)
+## 7. Built-In 4-Tab Admin Console (`/admin`)
 
 Open **`http://localhost:8080/admin`** directly from the single Ogem binary—zero external Node/React frontend or database required. The UI enforces strict CSP headers and keeps your Master Key **strictly in browser memory** (never in URLs, cookies, or `localStorage`).
 

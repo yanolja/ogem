@@ -13,7 +13,7 @@ Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリの 
 
 | 機能・特性 | **Ogem (Go 1.26+)** | LiteLLM Proxy | OpenRouter | CLIProxyAPI |
 |---|---|---|---|---|
-| **デプロイ・フットプリント** | 単一静的バイナリ（約 25 MB RAM・<20 ms 起動）+ ゼロ設定自動起動 | Python + Postgres + Prisma | ホスト型 SaaS 専用 | 軽量 Go バイナリ |
+| **デプロイ・フットプリント** | 単一静的バイナリ（約 25 MB RAM・<20 ms 起動）+ ゼロ設定起動 + `ogem run` + 組込み Go `gateway` | Python + Postgres + Prisma | ホスト型 SaaS 専用 | 軽量 Go バイナリ + `sdk/cliproxy` |
 | **3系統インバウンド API** | **OpenAI**（`/v1/*`, `/api/v1/*`, `/v1/responses`, `/v1/realtime` WS）+ **Anthropic** `/v1/messages` + **Gemini** `/v1beta/models/*` | OpenAI + 一部アダプター | OpenAI + Anthropic ベータ | OpenAI + Claude/Gemini CLI |
 | **プロバイダーと `KeyPool`** | **138 の標準プロバイダー**（ネイティブ 18 + プリセット 120 + カスタム）+ 共通 `<PROVIDER>_API_KEYS` 429 切替 + `GET /v1/providers` | 約 110 の Python SDK ラッパー / 手動構成 | ホスト型カタログ | 個人向け CLI / OAuth プール |
 | **スマートルーティング・ヘッジ** | `ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online`、`@preset/*`、`model_aliases`、`provider`、`middle-out`、ヘッジング、3状態ブレーカー | 基本フォールバック・タグ | ネイティブ（`openrouter/auto`、バリアント、`provider`） | アカウント切替 + エイリアス |
@@ -26,6 +26,7 @@ Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリの 
 ## 主な特徴
 
 - **ゼロ設定起動 & ワンクリック移行**: `config.yaml` なしで環境変数のみから即起動（`--detect-local` で Ollama/LM Studio/vLLM/SGLang を自動検出）、`ogem migrate` で LiteLLM / CLIProxyAPI 設定を変換、`ogem env` 1 行でコーディングエージェントを接続し、内蔵 4 タブ `/admin` コンソールで一元管理できます。
+- **インプロセス Go プロキシ & 一時 CLI (`ogem run`)**: `github.com/yanolja/ogem/gateway` により Go アプリへ直接組み込み（ゼロソケット `ChatCompletion`/`ChatCompletionStream`、インメモリ `Handler()`/`RoundTripper()`/`HTTPClient()`、組込み `Start(ctx)`/`Run(ctx)`）、または `ogem run -- claude` で常駐デーモンなしにコーディングエージェントを即座にラップ実行できます。
 - **3系統の統合インバウンドプロトコル**: SDK コードを書き換えずに OpenAI（`/v1/*`・OpenRouter 互換 `/api/v1/*`・`/v1/responses`・`/v1/realtime` WS）、Anthropic（`/v1/messages`）、Google Gemini（`/v1beta/models/*`）を任意のバックエンドへ透過ルーティングします。
 - **138 の組み込みプロバイダー & 共通 `KeyPool`**: ネイティブ・エンタープライズ 18 種（ElevenLabs、Deepgram、BFL FLUX、IBM watsonx.ai 含む）・宣言的プリセット 120 種・カスタムエンドポイント（`GET /v1/providers` で検出）に対応し、429/401/403 クールダウン切替と ZDR 検証を備えます。
 - **OpenRouter 級ルーティング & ゼロトラスト運用**: `ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online`、`@preset/<name>`、グロブ `model_aliases`、`provider` 制約、`middle-out` 圧縮、マルチリージョン投機的ヘッジング、3状態サーキットブレーカー、`auth.Gate`、ガードレール、SSE PII 秘匿、SSRF 対策、セマンティックキャッシュ、`SIGHUP` 無停止リロードを完全無料で提供します。
@@ -54,6 +55,9 @@ ogem migrate --from cliproxyapi config.yaml --output ogem.yaml --env .env
 
 # Claude Code / Codex / Gemini CLI / OpenRouter クライアントを 1 行で接続
 eval "$(ogem env --target claude-code)"   # codex | gemini-cli | openrouter | cursor | all 対応
+
+# または常駐デーモン不要の一時インプロセスプロキシで即起動（127.0.0.1:0・256-bit セッション鍵隔離）
+OPENAI_API_KEY="sk-..." CLAUDE_API_KEY="sk-ant-..." ogem run -- claude
 ```
 
 ### 3. 最初のリクエスト送信 & `/admin` コンソールを開く
@@ -86,7 +90,7 @@ curl http://localhost:8080/v1/chat/completions \
 
 | ガイド（英語） | 内容 |
 |---|---|
-| **[1-Click Switch & Migration](../migration.md)** | ゼロ設定起動（`scripts/install.sh`、`--detect-local`、`ogem init`/`doctor`/`providers`）、OpenRouter（`/api/v1/*`）・LiteLLM・CLIProxyAPI からの 1 クリック移行（`ogem migrate`、`ogem env`）、クラウド/K8s デプロイ、4 タブ `/admin` |
+| **[1-Click Switch & Migration](../migration.md)** | ゼロ設定起動（`scripts/install.sh`、`--detect-local`、`ogem init`/`doctor`/`providers`）、一時実行 `ogem run`、組込み Go `gateway`、OpenRouter（`/api/v1/*`）・LiteLLM・CLIProxyAPI からの 1 クリック移行（`ogem migrate`、`ogem env`）、クラウド/K8s デプロイ、4 タブ `/admin` |
 | [Protocols & APIs](../protocols-and-apis.md) | OpenAI 全エンドポイント（`/v1/*`, `/api/v1/*`, `/v1/responses`, `/v1/realtime`, `/v1/credits`, `GET /v1/providers`）、Anthropic `/v1/messages`、Gemini `/v1beta/*`、MCP `/v1/mcp`、`/v1/generation` |
 | [Supported Providers](../providers.md) | ネイティブ・エンタープライズ 18 種、5 カテゴリ宣言的プリセット 120 種、`GET /v1/providers` 検出、共通複数アカウント `KeyPool` ローテーション、カスタムプロバイダー |
 | [Routing & Reliability](../routing-and-reliability.md) | `ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online` バリアント、`@preset/<name>`、`model_aliases`、`provider` 制約、`middle-out` 圧縮、ヘッジング、3状態サーキットブレーカー、`@batch` |

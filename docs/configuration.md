@@ -272,12 +272,15 @@ Every API-key-authenticated provider across all **138 built-in providers** (both
 | Subcommand | Example | Description |
 |---|---|---|
 | *(default / serve)* | `ogem [--config path] [--detect-local]` | Starts the gateway; falls back to zero-config auto-discovery when `config.yaml` is missing or `AUTO_DISCOVER=true`. |
+| **`run`** | `ogem run [--detect-local] [--target claude-code] [--listen 127.0.0.1:0] -- claude` | Starts an ephemeral in-process proxy (default `127.0.0.1:0`) with an automatic 256-bit per-session auth token (isolating upstream keys), injects target client env vars, runs `<cmd>` quietly for TUI safety, forwards signals, and propagates the exit code (`--config`, `--auto`, `--detect-local`, `--target`, `--listen`). |
 | **`init`** | `ogem init` | Generates a secret-free starter `config.yaml` and companion `.env` with random 256-bit `ogem_` / `ogem_master_` tokens. |
 | **`migrate`** | `ogem migrate --from litellm litellm_config.yaml --output config.yaml --env .env` | Converts LiteLLM or CLIProxyAPI (`--from cliproxyapi`) YAML into Ogem YAML + secret-isolated `.env`. |
 | **`env`** | `eval "$(ogem env --target claude-code)"` | Emits strictly shell-escaped exports (`--shell sh\|fish\|powershell`) for `claude-code`, `codex`, `gemini-cli`, `openrouter`, `cursor`, `openai`, or `all`. |
 | **`doctor`** | `ogem doctor` | Runs self-checks on config syntax, fail-closed auth posture, detected providers/pools, and endpoint reachability. |
 | **`providers`** | `ogem providers` | Lists all 138 built-in providers with category, auth env vars, ZDR flag, and configured state. |
 | **`version`** | `ogem version` | Prints the compiled release tag and Git commit hash. |
+
+> **Embedding Ogem in Go:** You can also embed the full gateway runtime directly inside any Go application—with zero-socket direct calls (`ChatCompletion`, `ChatCompletionStream`), zero-socket in-process HTTP (`Handler()`, `RoundTripper()`, `HTTPClient()`), or an embedded server (`Start(ctx)`, `Run(ctx)`)—via **`github.com/yanolja/ogem/gateway`**. See [In-Process Proxy: Ephemeral CLI (`ogem run`) & Embeddable Go SDK (`gateway`)](migration.md#5-in-process-proxy-ephemeral-cli-ogem-run--embeddable-go-sdk-gateway).
 
 ---
 
@@ -354,7 +357,7 @@ docker buildx build \
 
 ## Related Guides
 
-- [1-Click Switch & Migration](migration.md) — Zero-config start, 1-click migration from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and 4-tab `/admin` console
+- [1-Click Switch & Migration](migration.md) — Zero-config start, ephemeral `ogem run`, embeddable Go `gateway`, 1-click migration from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and 4-tab `/admin` console
 - [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*`, Anthropic, Gemini, MCP, `/v1/credits`, `/admin`, and Realtime endpoints
 - [Providers & KeyPool](providers.md) — All 138 built-in providers (18 native/enterprise + 120 presets), `GET /v1/providers`, and custom OpenAI-compat definitions
 - [Routing & Reliability](routing-and-reliability.md) — Auto-router, `:nitro`/`:floor`/`:free`/`:thinking`/`:online` variants, `@preset/<name>`, `model_aliases`, `provider` preferences, hedging, and circuit breakers

@@ -13,7 +13,7 @@ Ogem 是一款使用 **Go 1.26+** 编写的高性能单静态二进制 AI 网关
 
 | 能力维度 | **Ogem (Go 1.26+)** | LiteLLM Proxy | OpenRouter | CLIProxyAPI |
 |---|---|---|---|---|
-| **部署与资源占用** | 单静态二进制（约 25 MB 内存、<20 ms 启动）+ 零配置即启 | Python + Postgres + Prisma | 托管 SaaS 专用 | 轻量 Go 二进制 |
+| **部署与资源占用** | 单静态二进制（约 25 MB 内存、<20 ms 启动）+ 零配置即启 + `ogem run` + 可嵌入 Go `gateway` | Python + Postgres + Prisma | 托管 SaaS 专用 | 轻量 Go 二进制 + `sdk/cliproxy` |
 | **三向入站协议** | **OpenAI**（`/v1/*`、`/api/v1/*`、`/v1/responses`、`/v1/realtime` WS）+ **Anthropic** `/v1/messages` + **Gemini** `/v1beta/models/*` | OpenAI + 部分适配 | OpenAI + Anthropic Beta | OpenAI + Claude/Gemini CLI |
 | **供应商覆盖与 `KeyPool`** | **138 家内置**（18 原生 + 120 预设 + 自定义）+ 全供应商 `<PROVIDER>_API_KEYS` 429 冷却切换 + `GET /v1/providers` | 约 110 家 Python SDK 封装 / 手动配置 | 托管目录 | 消费级 CLI / OAuth 池 |
 | **智能路由与对冲** | `ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online`、`@preset/*`、`model_aliases`、`provider`、`middle-out`、对冲、三态熔断器 | 基础回退与标签 | 原生（`openrouter/auto`、后缀变体、`provider`） | 账号故障转移 + 别名 |
@@ -26,6 +26,7 @@ Ogem 是一款使用 **Go 1.26+** 编写的高性能单静态二进制 AI 网关
 ## 核心特性一览
 
 - **零配置启动与一键切换**：无需 `config.yaml` 即可凭环境变量直接启动（`--detect-local` 自动探测 Ollama/LM Studio/vLLM/SGLang），使用 `ogem migrate` 一键转换 LiteLLM/CLIProxyAPI 配置，`ogem env` 一条命令接入编码代理，并通过内置 4 标签 `/admin` 控制台完成日常管理。
+- **进程内 Go 代理与一次性 CLI（`ogem run`）**：通过 `github.com/yanolja/ogem/gateway` 直接嵌入 Go 应用（零套接字 `ChatCompletion`/`ChatCompletionStream`、内存 HTTP `Handler()`/`RoundTripper()`/`HTTPClient()` 或内置 `Start(ctx)`/`Run(ctx)`），或用 `ogem run -- claude` 零守护进程一键托管任意编码代理。
 - **三向入站协议统一接入**：无需修改 SDK 代码，将 OpenAI（`/v1/*` 及 OpenRouter 兼容 `/api/v1/*`、`/v1/responses`、`/v1/realtime` WS）、Anthropic（`/v1/messages`）和 Google Gemini（`/v1beta/models/*`）请求透明路由至任意后端。
 - **138 家内置供应商与通用 `KeyPool`**：开箱覆盖 18 家原生/企业级供应商（含 ElevenLabs、Deepgram、BFL FLUX、IBM watsonx.ai）、120 个声明式预设与自定义端点（`GET /v1/providers` 动态发现），全量支持 429/401/403 冷却故障转移与 ZDR 校验。
 - **OpenRouter 级路由与零信任安全**：`ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online`、`@preset/<name>`、通配符 `model_aliases`、`provider` 约束、`middle-out` 压缩、多区域对冲、三态熔断器、`auth.Gate`、护栏、SSE PII 脱敏、SSRF 防护、语义缓存与 `SIGHUP` 热重载全部免费。
@@ -54,6 +55,9 @@ ogem migrate --from cliproxyapi config.yaml --output ogem.yaml --env .env
 
 # 一条命令将 Claude Code、Codex、Gemini CLI 或 OpenRouter 客户端指向 Ogem
 eval "$(ogem env --target claude-code)"   # 同时支持 codex | gemini-cli | openrouter | cursor | all
+
+# 或以零守护进程模式启动一次性会话代理（127.0.0.1:0，自动隔离 256 位会话令牌）
+OPENAI_API_KEY="sk-..." CLAUDE_API_KEY="sk-ant-..." ogem run -- claude
 ```
 
 ### 3. 发送首次请求并打开 `/admin`
@@ -86,7 +90,7 @@ curl http://localhost:8080/v1/chat/completions \
 
 | 参考文档（英文） | 核心内容 |
 |---|---|
-| **[1-Click Switch & Migration](../migration.md)** | 零配置启动（`scripts/install.sh`、`--detect-local`、`ogem init`/`doctor`/`providers`）、从 OpenRouter（`/api/v1/*`）/LiteLLM/CLIProxyAPI 一键切换（`ogem migrate`、`ogem env`）、云/K8s 部署与 4 标签 `/admin` |
+| **[1-Click Switch & Migration](../migration.md)** | 零配置启动（`scripts/install.sh`、`--detect-local`、`ogem init`/`doctor`/`providers`）、一次性 `ogem run`、可嵌入 Go `gateway`、从 OpenRouter（`/api/v1/*`）/LiteLLM/CLIProxyAPI 一键切换（`ogem migrate`、`ogem env`）、云/K8s 部署与 4 标签 `/admin` |
 | [Protocols & APIs](../protocols-and-apis.md) | OpenAI 完整接口（`/v1/*`、`/api/v1/*`、`/v1/responses`、`/v1/realtime`、`/v1/credits`、`GET /v1/providers`）、Anthropic `/v1/messages`、Gemini `/v1beta/*`、MCP `/v1/mcp` 与 `/v1/generation` |
 | [Supported Providers](../providers.md) | 18 家原生/企业级供应商、5 大分类 120 个声明式预设、`GET /v1/providers` 发现接口、通用多账号 `KeyPool` 轮换与自定义端点 |
 | [Routing & Reliability](../routing-and-reliability.md) | `ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online` 变体、`@preset/<name>`、`model_aliases`、`provider` 约束、`middle-out` 压缩、对冲、三态熔断器与 `@batch` |

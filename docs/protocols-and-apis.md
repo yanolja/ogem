@@ -234,9 +234,23 @@ Ogem embeds a zero-dependency 4-tab Admin Console at **`GET /admin`** (strict CS
 
 ---
 
+## 7. In-Process Go Embedding (`github.com/yanolja/ogem/gateway`)
+
+Every protocol surface above—and Ogem's full routing, failover, circuit-breaker, hedging, guardrails, and caching pipeline—can also be consumed **in-process inside any Go binary** via `github.com/yanolja/ogem/gateway` (`gateway.NewBuilder()...Build(ctx)`), with no separate daemon required:
+
+| Mode | Entry Points | Characteristics |
+|---|---|---|
+| **Zero-Socket Direct Go** | `svc.ChatCompletion(ctx, req)`, `svc.ChatCompletionStream(ctx, req)`, `WithEndpoint` / `svc.RegisterEndpoint` | 0 TCP sockets and 0 JSON/HTTP framing overhead; executes typed OpenAI requests directly through the proxy pipeline and supports custom in-process `provider.AiEndpoint` providers. |
+| **Zero-Socket In-Process HTTP** | `svc.Handler()`, `svc.RoundTripper()`, `svc.HTTPClient()` | 0 TCP sockets with live SSE streaming (`gateway.NewInProcessRoundTripper`). Mount `Handler()` in any `http.Server`/Chi/Gin/Echo router or inject `HTTPClient()` into official OpenAI, Anthropic, Gemini, or Ogem Go SDKs to exercise `/v1/*`, `/api/v1/*`, `/v1/messages`, `/v1beta/*`, and `/v1/mcp` in memory. |
+| **Embedded Server** | `svc.Start(ctx)` (`svc.URL()`), `svc.Run(ctx)`, `svc.Reload(ctx)`, `svc.Close(ctx)` | Binds an ephemeral loopback (`127.0.0.1:0`) or network `http.Server` with graceful draining and idempotent shutdown (also powers the one-shot `ogem run -- <cmd>` CLI wrapper). |
+
+See [In-Process Proxy: Ephemeral CLI (`ogem run`) & Embeddable Go SDK (`gateway`)](migration.md#5-in-process-proxy-ephemeral-cli-ogem-run--embeddable-go-sdk-gateway) for full builder options and copy-paste Go examples.
+
+---
+
 ## Related Guides
 
-- [1-Click Switch & Migration](migration.md) — Zero-config start, 1-click switch from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and `/admin` walkthrough
+- [1-Click Switch & Migration](migration.md) — Zero-config start, ephemeral `ogem run`, embeddable Go `gateway`, 1-click switch from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and `/admin` walkthrough
 - [Providers & KeyPool](providers.md) — All 18 native/enterprise providers, 120 presets across 5 categories, `GET /v1/providers`, and `KeyPool` rotation
 - [Routing & Reliability](routing-and-reliability.md) — `ogem/auto`, variants & `@preset/<name>`, `model_aliases`, `provider` preferences, `middle-out`, hedging, and circuit breakers
 - [Security & Operations](security-and-operations.md) — Auth gate, guardrails, streaming PII redaction, caching, and control-plane endpoints
