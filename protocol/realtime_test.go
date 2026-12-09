@@ -116,8 +116,10 @@ func TestRealtimeProxyBidirectionalTextAndBinary(t *testing.T) {
 		_ = resp.Body.Close()
 	}
 
-	// Verify active session counter while connected.
-	assert.Equal(t, int64(1), proxy.Stats().ActiveSessions)
+	// Verify active session counter while connected (wait briefly for post-Upgrade accounting).
+	require.Eventually(t, func() bool {
+		return proxy.Stats().ActiveSessions == 1
+	}, time.Second, 5*time.Millisecond)
 
 	// Send text frame.
 	textPayload := []byte(`{"type":"session.update","session":{"modalities":["text","audio"]}}`)
