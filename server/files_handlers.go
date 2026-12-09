@@ -454,7 +454,7 @@ func (s *ModelProxy) stageLocalFileToUpstream(
 	if s.fileManager == nil || ep == nil {
 		return localFileID, nil
 	}
-	stager, ok := ep.(provider.FileStagingEndpoint)
+	stager, ok := unwrapEndpoint(ep).(provider.FileStagingEndpoint)
 	if !ok {
 		return localFileID, nil
 	}
@@ -515,7 +515,7 @@ func (s *ModelProxy) stageUpstreamFileToLocal(
 		return localID, true
 	}
 
-	stager, hasStager := ep.(provider.FileStagingEndpoint)
+	stager, hasStager := unwrapEndpoint(ep).(provider.FileStagingEndpoint)
 	if !hasStager {
 		return trimmed, true
 	}
@@ -559,7 +559,7 @@ func (s *ModelProxy) rewriteBatchObjectFiles(
 	cp := *batch
 	ownerKey := fileOwnerMappingKey(scope, ownerID)
 	mappings := s.getUpstreamFileMappings()
-	_, hasStager := ep.(provider.FileStagingEndpoint)
+	_, hasStager := unwrapEndpoint(ep).(provider.FileStagingEndpoint)
 
 	if cp.InputFileID != "" && ep != nil {
 		if localID, ok := mappings.LookupLocal(ownerKey, ep.Provider(), ep.Region(), cp.InputFileID); ok {

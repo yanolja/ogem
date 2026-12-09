@@ -241,16 +241,32 @@ func (s *ModelProxy) prepareChatRequest(
 		return nil, BadRequestError{fmt.Errorf("model is required")}
 	}
 
-	providerPrefs, err := parseProviderPreferencesWithPriceLimit(openAiRequest.Provider, explicitPriceLimitFromContext(ctx))
+	effectiveReq, resolvedVariant, resolveErr := s.resolveInboundChatRequestDetailed(openAiRequest)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+
+	var explicitPriceLimit *routing.PriceLimit
+	if resolvedVariant != routing.VariantFree && openAiRequest.Provider != nil && openAiRequest.Provider.MaxPrice != nil {
+		explicitPriceLimit = explicitPriceLimitFromContext(ctx)
+	}
+	providerPrefs, err := parseProviderPreferencesWithPriceLimit(effectiveReq.Provider, explicitPriceLimit)
 	if err != nil {
 		return nil, err
 	}
+	if resolvedVariant == routing.VariantFree {
+		var base routing.ProviderPreferences
+		if providerPrefs != nil {
+			base = *providerPrefs
+		}
+		enforced := routing.ApplyVariantToPreferences(routing.VariantFree, base)
+		providerPrefs = &enforced
+	}
 
-	effectiveReq := openAiRequest
-	extraModels := make([]string, 0, len(openAiRequest.Models))
-	for _, m := range openAiRequest.Models {
+	extraModels := make([]string, 0, len(effectiveReq.Models))
+	for _, m := range effectiveReq.Models {
 		if trimmed := strings.TrimSpace(m); trimmed != "" {
-			extraModels = append(extraModels, trimmed)
+			extraModels = append(extraModels, s.resolveModelAlias(trimmed))
 		}
 	}
 
@@ -1252,6 +1268,7 @@ streamLoop:
 		s.circuitBreakers.RecordSuccess(prov, reg)
 		probeSettled = true
 	}
+	s.clearAccountCooldown(prov, reg)
 
 	streamMeta := settleConsumedUsage(http.StatusOK, upstreamLatency, "")
 	monitoring.RecordGenAISpanResult(span, clampInt32(streamMeta.InputTokens), clampInt32(streamMeta.OutputTokens), clampInt32(streamMeta.CachedTokens), streamMeta.CostUSD, nil)

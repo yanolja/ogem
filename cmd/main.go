@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"net/http"
 	"os"
@@ -22,29 +21,104 @@ import (
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/server"
 	"github.com/yanolja/ogem/state"
-	"github.com/yanolja/ogem/utils"
+)
+
+// Build-time metadata injected via ldflags (-X main.version=... -X main.commit=...).
+var (
+	version = "dev"
+	commit  = "none"
 )
 
 const (
 	defaultShutdownTimeout = 30 * time.Second
 	reloadTimeout          = 30 * time.Second
+	autoDiscoverTimeout    = 2 * time.Second
 )
 
+type serveOptions struct {
+	ConfigPath   string
+	AutoDiscover bool
+	DetectLocal  bool
+	Port         int
+}
+
 func main() {
-	logger := utils.Must(zap.NewProduction())
-	defer func() { _ = logger.Sync() }()
-	sugar := logger.Sugar()
-
-	configPath := flag.String("config", "config.yaml", "path to config file")
-	flag.Parse()
-
-	if err := run(*configPath, sugar); err != nil {
-		sugar.Fatalw("Server terminated with error", "error", err)
-	}
+	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 func run(configPath string, sugar *zap.SugaredLogger) error {
-	cfg, err := config.LoadConfig(configPath, sugar)
+	return runServe(serveOptions{ConfigPath: configPath}, sugar)
+}
+
+func loadOrDiscoverConfig(
+	configPath string,
+	autoDiscover, detectLocal bool,
+	portOverride int,
+	logger *zap.SugaredLogger,
+) (*config.Config, bool, []config.DetectedProvider, error) {
+	if portOverride < 0 || portOverride > 65535 {
+		return nil, false, nil, fmt.Errorf("invalid port %d: must be in 0..65535", portOverride)
+	}
+
+	effectivePath := strings.TrimSpace(configPath)
+	if effectivePath == "" {
+		effectivePath = "config.yaml"
+	}
+
+	envAuto := strings.EqualFold(strings.TrimSpace(os.Getenv("AUTO_DISCOVER")), "true")
+	envDetectLocal := strings.EqualFold(strings.TrimSpace(os.Getenv("DETECT_LOCAL")), "true")
+	effectiveDetectLocal := detectLocal || envDetectLocal
+
+	missingDefaultConfig := false
+	if effectivePath == "config.yaml" && strings.TrimSpace(os.Getenv("CONFIG_SOURCE")) == "" {
+		if _, statErr := os.Stat(effectivePath); errors.Is(statErr, os.ErrNotExist) {
+			missingDefaultConfig = true
+		}
+	}
+
+	if autoDiscover || envAuto || missingDefaultConfig {
+		ctx, cancel := context.WithTimeout(context.Background(), autoDiscoverTimeout)
+		defer cancel()
+
+		cfg, detected := config.DiscoverConfig(ctx, config.AutoDiscoverOptions{
+			DetectLocal: effectiveDetectLocal,
+		})
+		cfg.AutoDiscover = true
+		cfg.DetectLocal = effectiveDetectLocal
+		if portOverride > 0 {
+			cfg.Port = portOverride
+		}
+
+		if logger != nil {
+			names := make([]string, 0, len(detected))
+			totalAccounts := 0
+			for _, d := range detected {
+				names = append(names, d.Name)
+				totalAccounts += d.AccountCount
+			}
+			logger.Infow("Zero-config auto-discovery complete",
+				"providers", len(detected),
+				"accounts", totalAccounts,
+				"detected", names,
+				"detect_local", effectiveDetectLocal,
+				"port", cfg.Port,
+			)
+		}
+		return cfg, true, detected, nil
+	}
+
+	cfg, err := config.LoadConfig(effectivePath, logger)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	if portOverride > 0 {
+		cfg.Port = portOverride
+	}
+	return cfg, false, nil, nil
+}
+
+func runServe(opts serveOptions, sugar *zap.SugaredLogger) error {
+	cfg, autoDiscovered, _, err := loadOrDiscoverConfig(opts.ConfigPath, opts.AutoDiscover, opts.DetectLocal, opts.Port, sugar)
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
@@ -52,7 +126,11 @@ func run(configPath string, sugar *zap.SugaredLogger) error {
 	traceShutdown := initTracing(context.Background(), cfg, sugar)
 	defer shutdownTracing(traceShutdown, parseShutdownTimeout(cfg.ShutdownTimeout), sugar)
 
-	proxy, valkeyClose, err := setupProxyRuntime(configPath, cfg, sugar)
+	reloadPath := opts.ConfigPath
+	if autoDiscovered {
+		reloadPath = ""
+	}
+	proxy, valkeyClose, err := setupProxyRuntime(reloadPath, cfg, sugar)
 	if err != nil {
 		return err
 	}
@@ -166,6 +244,10 @@ func setupProxyRuntime(configPath string, cfg *config.Config, sugar *zap.Sugared
 		return nil, nil, fmt.Errorf("failed to create proxy server: %w", err)
 	}
 	proxy.SetConfigPath(configPath)
+	if adminServer := proxy.AdminServer(); adminServer != nil {
+		adminServer.SetProviderCatalog(proxy)
+		adminServer.SetAccountStatusProvider(proxy)
+	}
 	return proxy, valkeyClose, nil
 }
 
@@ -281,6 +363,7 @@ func buildHandler(proxy *server.ModelProxy, cfg *config.Config) http.Handler {
 	apiMux.HandleFunc("/v1/models/", proxy.HandleAuthentication(proxy.HandleGetModel))
 	apiMux.HandleFunc("/v1/providers", proxy.HandleAuthentication(proxy.HandleListProviders))
 	apiMux.HandleFunc("/v1/auth/key", proxy.HandleAuthentication(proxy.HandleAuthKeyInfo))
+	apiMux.HandleFunc("/v1/credits", proxy.HandleAuthentication(proxy.HandleGetCredits))
 	apiMux.HandleFunc("/v1/generation", proxy.HandleAuthentication(proxy.HandleGetGeneration))
 
 	// Core inference & protocol-translation endpoints
@@ -403,15 +486,15 @@ func buildHandler(proxy *server.ModelProxy, cfg *config.Config) http.Handler {
 		}
 	})
 
-	var apiHandler http.Handler = apiMux
+	apiHandler := rewriteOpenRouterAPIPrefix(apiMux)
 	if cfg != nil && len(cfg.AllowedOrigins) > 0 {
 		corsMiddleware := cors.New(cors.Options{
 			AllowedOrigins: cfg.AllowedOrigins,
 			AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-			AllowedHeaders: []string{"Authorization", "Content-Type", "x-api-key", "x-goog-api-key", "anthropic-version", "X-Request-ID", "traceparent"},
+			AllowedHeaders: []string{"Authorization", "Content-Type", "x-api-key", "x-goog-api-key", "anthropic-version", "X-Request-ID", "traceparent", "HTTP-Referer", "X-Title"},
 			Debug:          false,
 		})
-		apiHandler = corsMiddleware.Handler(apiMux)
+		apiHandler = corsMiddleware.Handler(apiHandler)
 	}
 
 	// Control-plane mux: master-key guarded, no CORS headers exposed to cross-origin browsers.
@@ -476,6 +559,26 @@ func buildHandler(proxy *server.ModelProxy, cfg *config.Config) http.Handler {
 		wrapped = monitoring.TracingMiddleware(cfg.OTelServiceName)(wrapped)
 	}
 	return wrapped
+}
+
+// rewriteOpenRouterAPIPrefix transparently maps OpenRouter drop-in /api/v1/*
+// data-plane requests onto the canonical /v1/* handlers without route duplication
+// and without exposing control-plane routes (/admin/*, /v1/keys*, /v1/routing/*).
+func rewriteOpenRouterAPIPrefix(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			cloned := r.Clone(r.Context())
+			urlCopy := *r.URL
+			urlCopy.Path = strings.TrimPrefix(r.URL.Path, "/api")
+			if urlCopy.RawPath != "" && strings.HasPrefix(urlCopy.RawPath, "/api/v1/") {
+				urlCopy.RawPath = strings.TrimPrefix(urlCopy.RawPath, "/api")
+			}
+			cloned.URL = &urlCopy
+			next.ServeHTTP(w, cloned)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func setupStateManager(valkeyEndpoint string) (state.Manager, func(), func(), error) {

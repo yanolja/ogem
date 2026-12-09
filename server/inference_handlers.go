@@ -278,11 +278,11 @@ func (s *ModelProxy) HandleImageEdits(httpResponse http.ResponseWriter, httpRequ
 		RawModel:        editReq.Model,
 		EstimatedTokens: protocol.EstimateTextTokens(editReq.Prompt),
 		FilterEndpoint: func(ep *endpointStatus) bool {
-			_, ok := ep.endpoint.(provider.ImageEditEndpoint)
+			_, ok := unwrapEndpoint(ep.endpoint).(provider.ImageEditEndpoint)
 			return ok
 		},
 		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ImageGenerationResponse], error) {
-			editEP, ok := ep.endpoint.(provider.ImageEditEndpoint)
+			editEP, ok := unwrapEndpoint(ep.endpoint).(provider.ImageEditEndpoint)
 			if !ok {
 				return endpointCallResult[*openai.ImageGenerationResponse]{}, fmt.Errorf("endpoint does not support image edits")
 			}

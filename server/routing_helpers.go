@@ -14,9 +14,14 @@ import (
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/provider/compat"
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/utils/array"
 )
+
+// ErrPresetNotFound is returned when an "@preset/<slug>" model reference does
+// not match any registered preset in ModelProxy's PresetRegistry.
+var ErrPresetNotFound = errors.New("preset not found")
 
 type endpointStatus struct {
 	// Endpoint to use for generating completions.
@@ -274,6 +279,11 @@ func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs
 			inputPrice = pricing.InputTokenPrice
 			outputPrice = pricing.OutputTokenPrice
 			hasPricing = true
+		} else if preset, ok := compat.LookupPreset(ep.endpoint.Provider()); ok && preset.Category == compat.CategoryLocal {
+			// Self-hosted local inference engines are $0/$0 free so :free variant routes cleanly to them.
+			inputPrice = 0
+			outputPrice = 0
+			hasPricing = true
 		}
 		latency := ep.latency
 		throughputTPS := 0.0
@@ -390,11 +400,12 @@ func (s *ModelProxy) sortedEndpoints(desiredProvider string, desiredRegion strin
 		fullModel = desiredProvider + "/" + model
 	}
 
+	desiredBaseRegion := baseRegionName(desiredRegion)
 	endpoints := []*endpointStatus{}
 	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, regionStatus ogem.RegionStatus, models []*ogem.SupportedModel) bool {
-		// Try exact provider/region filter first.
+		// Try exact provider/region filter first (supporting both base regions and explicit region#acct-N).
 		matchByFilter := (desiredProvider == "" || desiredProvider == providerName) &&
-			(desiredRegion == "" || desiredRegion == region)
+			(desiredRegion == "" || desiredRegion == region || desiredBaseRegion == region)
 
 		var modelStatus *ogem.SupportedModel
 		var found bool
@@ -413,23 +424,25 @@ func (s *ModelProxy) sortedEndpoints(desiredProvider string, desiredRegion strin
 			return false
 		}
 
-		endpoint, err := s.endpointLocked(providerName, region)
+		matchedEndpoints, err := s.endpointsForRegionLocked(providerName, region, desiredRegion)
 		if err != nil {
 			if s.logger != nil {
 				s.logger.Warnw("Failed to get endpoint", "provider", providerName, "region", region, "error", err)
 			}
 			return false
 		}
-		endpoints = append(endpoints, &endpointStatus{
-			endpoint:    endpoint,
-			latency:     regionStatus.Latency,
-			modelStatus: modelStatus,
-		})
+		for _, endpoint := range matchedEndpoints {
+			endpoints = append(endpoints, &endpointStatus{
+				endpoint:    endpoint,
+				latency:     regionStatus.Latency,
+				modelStatus: modelStatus,
+			})
+		}
 		return false
 	})
 
-	// Use default latency-based sorting if no router is configured
-	sort.Slice(endpoints, func(i, j int) bool {
+	// Use default latency-based sorting if no router is configured; preserve round-robin tie order.
+	sort.SliceStable(endpoints, func(i, j int) bool {
 		return endpoints[i].latency < endpoints[j].latency
 	})
 
@@ -497,6 +510,329 @@ func (s *ModelProxy) endpointLocked(providerName string, region string) (provide
 	return nil, fmt.Errorf("endpoint not found for provider: %s, region: %s", providerName, region)
 }
 
+// endpointsForRegionLocked returns all live endpoints backing (providerName, baseRegion),
+// including multi-account region#acct-N siblings rotated in round-robin order.
+// Caller must hold s.mutex.RLock or Lock.
+func (s *ModelProxy) endpointsForRegionLocked(providerName, baseRegion, desiredRegion string) ([]provider.AiEndpoint, error) {
+	if desiredRegion != "" && strings.Contains(desiredRegion, "#acct-") {
+		ep, err := s.endpointLocked(providerName, desiredRegion)
+		if err != nil {
+			return nil, err
+		}
+		return []provider.AiEndpoint{ep}, nil
+	}
+
+	acctPrefix := baseRegion + "#acct-"
+	matched := make([]provider.AiEndpoint, 0, 1)
+	for _, endpoint := range s.endpoints {
+		if endpoint == nil || endpoint.Provider() != providerName {
+			continue
+		}
+		reg := endpoint.Region()
+		if reg == baseRegion || strings.HasPrefix(reg, acctPrefix) {
+			matched = append(matched, endpoint)
+		}
+	}
+	if len(matched) == 0 {
+		return nil, fmt.Errorf("endpoint not found for provider: %s, region: %s", providerName, baseRegion)
+	}
+	if len(matched) > 1 {
+		s.accountRRMu.Lock()
+		offset := s.accountRRIdx % len(matched)
+		s.accountRRIdx = (s.accountRRIdx + 1) % len(matched)
+		s.accountRRMu.Unlock()
+		if offset > 0 {
+			rotated := make([]provider.AiEndpoint, len(matched))
+			copy(rotated, matched[offset:])
+			copy(rotated[len(matched)-offset:], matched[:offset])
+			matched = rotated
+		}
+	}
+	return matched, nil
+}
+
+func (s *ModelProxy) hasLiveConfiguredModel(model string) bool {
+	if s == nil || strings.TrimSpace(model) == "" {
+		return false
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+
+	found := false
+	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+		for _, m := range models {
+			if m == nil {
+				continue
+			}
+			if m.Name != model && !array.Contains(m.OtherNames, model) {
+				continue
+			}
+			acctPrefix := region + "#acct-"
+			for _, ep := range s.endpoints {
+				if ep != nil && ep.Provider() == providerName && (ep.Region() == region || strings.HasPrefix(ep.Region(), acctPrefix)) {
+					found = true
+					return true
+				}
+			}
+		}
+		return false
+	})
+	return found
+}
+
+func (s *ModelProxy) resolveModelAlias(model string) string {
+	aliases := s.getModelAliases()
+	if aliases == nil {
+		return model
+	}
+	resolved, _ := aliases.Resolve(model)
+	return resolved
+}
+
+func hasProviderPreferences(prefs routing.ProviderPreferences) bool {
+	return len(prefs.Order) > 0 ||
+		len(prefs.Only) > 0 ||
+		len(prefs.Ignore) > 0 ||
+		prefs.AllowFallbacks != nil ||
+		prefs.Sort != routing.SortDefault ||
+		prefs.ZDR ||
+		prefs.DataCollection != routing.DataPolicyDefault ||
+		prefs.MaxPrice != nil
+}
+
+func providerPrefsToOpenAI(prefs *routing.ProviderPreferences) *openai.ProviderRoutingPrefs {
+	if prefs == nil || !hasProviderPreferences(*prefs) {
+		return nil
+	}
+	out := &openai.ProviderRoutingPrefs{
+		Order:          append([]string(nil), prefs.Order...),
+		Only:           append([]string(nil), prefs.Only...),
+		Ignore:         append([]string(nil), prefs.Ignore...),
+		Sort:           prefs.Sort.String(),
+		ZDR:            prefs.ZDR,
+		DataCollection: prefs.DataCollection.String(),
+	}
+	if prefs.AllowFallbacks != nil {
+		v := *prefs.AllowFallbacks
+		out.AllowFallbacks = &v
+	}
+	if prefs.MaxPrice != nil {
+		out.MaxPrice = &openai.ProviderMaxPrice{
+			Prompt:     prefs.MaxPrice.Prompt,
+			Completion: prefs.MaxPrice.Completion,
+		}
+	}
+	return out
+}
+
+func hasSystemMessage(msgs []openai.Message) bool {
+	for _, m := range msgs {
+		if strings.EqualFold(m.Role, "system") || strings.EqualFold(m.Role, "developer") {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUniqueModels(existing, extra []string, primaryModel string) []string {
+	seen := make(map[string]struct{}, len(existing)+len(extra)+1)
+	if p := strings.TrimSpace(primaryModel); p != "" {
+		seen[p] = struct{}{}
+	}
+	out := make([]string, 0, len(existing)+len(extra))
+	for _, m := range existing {
+		if t := strings.TrimSpace(m); t != "" {
+			if _, ok := seen[t]; !ok {
+				seen[t] = struct{}{}
+				out = append(out, t)
+			}
+		}
+	}
+	for _, m := range extra {
+		if t := strings.TrimSpace(m); t != "" {
+			if _, ok := seen[t]; !ok {
+				seen[t] = struct{}{}
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+// resolveInboundChatRequest resolves CLIProxyAPI-style model aliases, OpenRouter
+// @preset/<slug> presets, and OpenRouter model variant suffixes (:nitro, :floor,
+// :free, :thinking, :online) without mutating req.
+func (s *ModelProxy) resolveInboundChatRequest(req *openai.ChatCompletionRequest) (*openai.ChatCompletionRequest, error) {
+	resolved, _, err := s.resolveInboundChatRequestDetailed(req)
+	return resolved, err
+}
+
+func (s *ModelProxy) resolveInboundChatRequestDetailed(req *openai.ChatCompletionRequest) (*openai.ChatCompletionRequest, routing.VariantKind, error) {
+	if req == nil {
+		return nil, routing.VariantNone, BadRequestError{fmt.Errorf("request is required")}
+	}
+	if strings.TrimSpace(req.Model) == "" {
+		return nil, routing.VariantNone, BadRequestError{fmt.Errorf("model is required")}
+	}
+
+	out := *req
+	if len(req.Models) > 0 {
+		out.Models = append([]string(nil), req.Models...)
+	}
+	if len(req.Transforms) > 0 {
+		out.Transforms = append([]string(nil), req.Transforms...)
+	}
+	if req.Provider != nil {
+		pCopy := *req.Provider
+		pCopy.Order = append([]string(nil), req.Provider.Order...)
+		pCopy.Only = append([]string(nil), req.Provider.Only...)
+		pCopy.Ignore = append([]string(nil), req.Provider.Ignore...)
+		if req.Provider.AllowFallbacks != nil {
+			v := *req.Provider.AllowFallbacks
+			pCopy.AllowFallbacks = &v
+		}
+		if req.Provider.MaxPrice != nil {
+			mp := *req.Provider.MaxPrice
+			pCopy.MaxPrice = &mp
+		}
+		out.Provider = &pCopy
+	}
+
+	// 1. Apply single-hop CLIProxyAPI-style model alias resolution.
+	model := strings.TrimSpace(out.Model)
+	if aliases := s.getModelAliases(); aliases != nil {
+		if resolved, matched := aliases.Resolve(model); matched {
+			model = resolved
+		}
+	}
+	out.Model = model
+
+	// 2. Parse OpenRouter model variant suffix or @preset/<slug>.
+	v := routing.ParseModelVariant(model)
+
+	// 3. Expand @preset/<slug> (fail-closed 400 on invalid slug, 404 on unknown preset).
+	if v.Variant == routing.VariantPreset {
+		if !v.Valid() {
+			return nil, routing.VariantNone, BadRequestError{fmt.Errorf("invalid preset identifier %q", model)}
+		}
+		preset, ok := s.getPresets().Lookup(v.PresetSlug)
+		if !ok {
+			return nil, routing.VariantNone, NotFoundError{fmt.Errorf("%w: %s", ErrPresetNotFound, v.PresetSlug)}
+		}
+
+		presetModel := strings.TrimSpace(preset.Model)
+		if presetModel == "" && len(preset.Models) > 0 {
+			presetModel = strings.TrimSpace(preset.Models[0])
+		}
+		if presetModel == "" {
+			return nil, routing.VariantNone, BadRequestError{fmt.Errorf("preset %q does not define a model", v.PresetSlug)}
+		}
+		if aliases := s.getModelAliases(); aliases != nil {
+			if resolved, matched := aliases.Resolve(presetModel); matched {
+				presetModel = resolved
+			}
+		}
+		out.Model = presetModel
+		out.Models = appendUniqueModels(out.Models, preset.Models, presetModel)
+
+		if sysPrompt := strings.TrimSpace(preset.SystemPrompt); sysPrompt != "" && !hasSystemMessage(out.Messages) {
+			sysCopy := sysPrompt
+			msgs := make([]openai.Message, 0, len(out.Messages)+1)
+			msgs = append(msgs, openai.Message{
+				Role: "system",
+				Content: &openai.MessageContent{
+					String: &sysCopy,
+				},
+			})
+			msgs = append(msgs, out.Messages...)
+			out.Messages = msgs
+		}
+		if out.Temperature == nil && preset.Temperature != nil {
+			t := *preset.Temperature
+			out.Temperature = &t
+		}
+		if out.MaxTokens == nil && out.MaxCompletionTokens == nil && preset.MaxTokens != nil {
+			mt := *preset.MaxTokens
+			out.MaxTokens = &mt
+		}
+		if out.ReasoningEffort == nil && strings.TrimSpace(preset.ReasoningEffort) != "" {
+			re := strings.TrimSpace(preset.ReasoningEffort)
+			out.ReasoningEffort = &re
+		}
+		if len(out.Transforms) == 0 && len(preset.Transforms) > 0 {
+			out.Transforms = append([]string(nil), preset.Transforms...)
+		}
+		if out.Provider == nil && preset.Provider != nil {
+			out.Provider = providerPrefsToOpenAI(preset.Provider)
+		}
+
+		// Re-parse the preset's target model in case it carries a suffix variant (:floor, :nitro, etc.).
+		// Disallow nested @preset->@preset references (fail closed, prevents cycles).
+		v = routing.ParseModelVariant(out.Model)
+		if v.Variant == routing.VariantPreset {
+			return nil, routing.VariantNone, BadRequestError{fmt.Errorf("nested preset reference in preset %q is not supported", preset.Name)}
+		}
+	}
+
+	// 4. Apply OpenRouter variant suffixes (:nitro, :floor, :free, :thinking, :online).
+	resolvedVariant := v.Variant
+	if v.Variant != routing.VariantNone {
+		if !v.Valid() {
+			return nil, routing.VariantNone, BadRequestError{fmt.Errorf("invalid model variant %q", out.Model)}
+		}
+		out.Model = v.BaseModel
+
+		var currentPrefs routing.ProviderPreferences
+		if out.Provider != nil {
+			parsedPrefs, err := parseProviderPreferences(out.Provider)
+			if err != nil {
+				return nil, routing.VariantNone, err
+			}
+			if parsedPrefs != nil {
+				currentPrefs = *parsedPrefs
+			}
+		}
+		mergedPrefs := routing.ApplyVariantToPreferences(v.Variant, currentPrefs)
+		if hasProviderPreferences(mergedPrefs) {
+			out.Provider = providerPrefsToOpenAI(&mergedPrefs)
+		}
+
+		if v.Variant == routing.VariantThinking && out.ReasoningEffort == nil {
+			if effort := routing.VariantReasoningEffort(v.Variant); effort != "" {
+				out.ReasoningEffort = &effort
+			}
+		}
+
+		if v.Variant == routing.VariantOnline {
+			if out.WebSearchOptions == nil {
+				out.WebSearchOptions = &openai.WebSearchOptions{}
+			}
+			onlineCandidates := routing.OnlinePreferredModels()
+			availableOnline := make([]string, 0, len(onlineCandidates))
+			baseIsOnline := false
+			for _, candidate := range onlineCandidates {
+				if strings.EqualFold(candidate, v.BaseModel) {
+					baseIsOnline = true
+				}
+				if s.hasLiveConfiguredModel(candidate) {
+					availableOnline = append(availableOnline, candidate)
+				}
+			}
+			if len(availableOnline) > 0 && !baseIsOnline {
+				out.Model = availableOnline[0]
+				fallbacks := make([]string, 0, len(availableOnline))
+				fallbacks = append(fallbacks, availableOnline[1:]...)
+				fallbacks = append(fallbacks, v.BaseModel)
+				out.Models = appendUniqueModels(fallbacks, out.Models, out.Model)
+			} else if len(availableOnline) > 1 && baseIsOnline {
+				out.Models = appendUniqueModels(out.Models, availableOnline, out.Model)
+			}
+		}
+	}
+
+	return &out, resolvedVariant, nil
+}
+
 func (s *ModelProxy) setEndpointPingHealth(providerName, region string, healthy bool) {
 	key := providerName + "/" + region
 	s.mutex.Lock()
@@ -536,7 +872,8 @@ func (s *ModelProxy) updateEndpointStatus(providerName string, region string, la
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	if err := s.endpointStatus.Update(providerName, region, func(regionStatus *ogem.RegionStatus) error {
+	baseReg := baseRegionName(region)
+	if err := s.endpointStatus.Update(providerName, baseReg, func(regionStatus *ogem.RegionStatus) error {
 		regionStatus.Latency = latency
 		regionStatus.LastChecked = time.Now()
 		return nil
@@ -569,10 +906,14 @@ func (s *ModelProxy) disableRateLimitedEndpoint(ctx context.Context, endpoint *e
 }
 
 func (s *ModelProxy) disableRateLimitedEndpointFor(ctx context.Context, endpoint *endpointStatus, modelOrAlias string, retryAfter time.Duration) {
-	if s.stateManager == nil || endpoint == nil {
+	if endpoint == nil {
 		return
 	}
 	cooldown := clampRateLimitCooldown(retryAfter)
+	s.markAccountCooldown(endpoint.endpoint.Provider(), endpoint.endpoint.Region(), cooldown)
+	if s.stateManager == nil {
+		return
+	}
 	if err := s.stateManager.Disable(ctx, endpoint.endpoint.Provider(), endpoint.endpoint.Region(), modelOrAlias, cooldown); err != nil && s.logger != nil {
 		s.logger.Warnw("Failed to disable rate-limited endpoint",
 			"error", err,

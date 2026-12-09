@@ -13,6 +13,7 @@ import (
 	"github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem"
+	"github.com/yanolja/ogem/admin"
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/files"
@@ -242,6 +243,7 @@ func parseProviderConfiguredFilter(raw string) (wantConfigured bool, active bool
 type activeProviderState struct {
 	configured bool
 	zdr        bool
+	accounts   int
 }
 
 func (s *ModelProxy) snapshotActiveProviders() map[string]activeProviderState {
@@ -258,17 +260,104 @@ func (s *ModelProxy) snapshotActiveProviders() map[string]activeProviderState {
 			continue
 		}
 		epZDR := isEndpointZDR(ep)
+		acctDelta := 1
+		if compatEP, ok := unwrapEndpoint(ep).(*compat.Endpoint); ok {
+			if n := len(compatEP.KeyPoolSnapshot()); n > 0 {
+				acctDelta = n
+			}
+		}
 		if prev, exists := active[name]; exists {
 			prev.zdr = prev.zdr && epZDR
+			prev.accounts += acctDelta
 			active[name] = prev
 		} else {
 			active[name] = activeProviderState{
 				configured: true,
 				zdr:        epZDR,
+				accounts:   acctDelta,
 			}
 		}
 	}
 	return active
+}
+
+// CatalogProviderSummaries returns sorted non-sensitive summaries for all 138
+// built-in providers (18 native + 120 OpenAI-compatible presets) annotated with
+// optional per-provider account counts (counts > 0 mark Configured = true).
+func CatalogProviderSummaries(accountCounts map[string]int) []admin.ProviderSummary {
+	presets := compat.AllPresets()
+	out := make([]admin.ProviderSummary, 0, len(nativeProviderCatalog)+len(presets))
+
+	for _, def := range nativeProviderCatalog {
+		accts := accountCounts[def.name]
+		out = append(out, admin.ProviderSummary{
+			Name:       def.name,
+			Type:       "native",
+			Category:   def.category.String(),
+			Configured: accts > 0,
+			ZDR:        def.zdr,
+			Accounts:   accts,
+		})
+	}
+	for _, preset := range presets {
+		accts := accountCounts[preset.Name]
+		out = append(out, admin.ProviderSummary{
+			Name:       preset.Name,
+			Type:       "preset",
+			Category:   preset.Category.String(),
+			Configured: accts > 0,
+			ZDR:        preset.ZeroDataRetention,
+			Accounts:   accts,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// ProviderSummaries implements admin.ProviderCatalogProvider returning all 138
+// built-in providers (18 native + 120 compat presets) with live Configured, ZDR,
+// and Accounts counts. Never exposes raw API keys or base URLs.
+func (s *ModelProxy) ProviderSummaries() []admin.ProviderSummary {
+	active := s.snapshotActiveProviders()
+	presets := compat.AllPresets()
+	out := make([]admin.ProviderSummary, 0, len(nativeProviderCatalog)+len(presets))
+
+	for _, def := range nativeProviderCatalog {
+		st := active[def.name]
+		zdr := def.zdr
+		if st.configured {
+			zdr = st.zdr
+		}
+		out = append(out, admin.ProviderSummary{
+			Name:       def.name,
+			Type:       "native",
+			Category:   def.category.String(),
+			Configured: st.configured,
+			ZDR:        zdr,
+			Accounts:   st.accounts,
+		})
+	}
+	for _, preset := range presets {
+		st := active[preset.Name]
+		zdr := preset.ZeroDataRetention
+		if st.configured {
+			zdr = st.zdr
+		}
+		out = append(out, admin.ProviderSummary{
+			Name:       preset.Name,
+			Type:       "preset",
+			Category:   preset.Category.String(),
+			Configured: st.configured,
+			ZDR:        zdr,
+			Accounts:   st.accounts,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
 }
 
 // HandleListProviders implements GET /v1/providers returning the sorted catalog
@@ -933,6 +1022,70 @@ func (s *ModelProxy) HandleGetGeneration(httpResponse http.ResponseWriter, httpR
 	}
 }
 
+type openRouterCreditsData struct {
+	TotalCredits float64 `json:"total_credits"`
+	TotalUsage   float64 `json:"total_usage"`
+	Unlimited    bool    `json:"unlimited,omitempty"`
+}
+
+type openRouterCreditsResponse struct {
+	Data openRouterCreditsData `json:"data"`
+}
+
+// HandleGetCredits implements GET /v1/credits and GET /api/v1/credits (OpenRouter
+// drop-in parity), reporting caller virtual-key budget/spend or global spend for
+// master/unbounded callers. Never exposes raw keys.
+func (s *ModelProxy) HandleGetCredits(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		protocol.WriteOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+
+	id := auth.IdentityFromContext(r.Context())
+	switch id.Role() {
+	case auth.RoleVirtualKey:
+		vk, ok := id.VirtualKey()
+		if !ok || vk == nil {
+			protocol.WriteOpenAIError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Unauthorized")
+			return
+		}
+		if s.authManager != nil {
+			if fresh, err := s.authManager.GetKey(r.Context(), vk.ID); err == nil && fresh != nil {
+				vk = fresh
+			}
+		}
+		usage := 0.0
+		if vk.UsageStats != nil {
+			usage = vk.UsageStats.TotalCost
+		}
+		data := openRouterCreditsData{
+			TotalUsage: usage,
+		}
+		if vk.Budget != nil {
+			data.TotalCredits = *vk.Budget
+		} else {
+			data.Unlimited = true
+		}
+		if err := writeJSON(w, openRouterCreditsResponse{Data: data}); err != nil && s.logger != nil {
+			s.logger.Errorw("Failed to encode credits response", "error", err)
+		}
+		return
+
+	default:
+		globalSpend := float64(s.totalCostMicroUSD.Load()) / 1_000_000.0
+		resp := openRouterCreditsResponse{
+			Data: openRouterCreditsData{
+				TotalCredits: 0,
+				TotalUsage:   globalSpend,
+				Unlimited:    true,
+			},
+		}
+		if err := writeJSON(w, resp); err != nil && s.logger != nil {
+			s.logger.Errorw("Failed to encode credits response", "error", err)
+		}
+	}
+}
+
 func (s *ModelProxy) applyLegacyTextPreCallPolicy(
 	ctx context.Context,
 	model string,
@@ -1103,6 +1256,49 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 		return
 	}
 
+	// Share unified alias / OpenRouter variant / @preset/<slug> resolution with chat completions.
+	probeChat := &openai.ChatCompletionRequest{
+		Model:       req.Model,
+		Temperature: req.Temperature,
+		MaxTokens:   req.MaxTokens,
+	}
+	resolvedChat, resolvedVariant, resolveErr := s.resolveInboundChatRequestDetailed(probeChat)
+	if resolveErr != nil {
+		handleError(httpResponse, resolveErr)
+		return
+	}
+	req.Model = resolvedChat.Model
+	if req.Temperature == nil {
+		req.Temperature = resolvedChat.Temperature
+	}
+	if req.MaxTokens == nil {
+		req.MaxTokens = resolvedChat.MaxTokens
+	}
+	providerPrefs, prefsErr := parseProviderPreferences(resolvedChat.Provider)
+	if prefsErr != nil {
+		handleError(httpResponse, prefsErr)
+		return
+	}
+	if resolvedVariant == routing.VariantFree {
+		var base routing.ProviderPreferences
+		if providerPrefs != nil {
+			base = *providerPrefs
+		}
+		enforced := routing.ApplyVariantToPreferences(routing.VariantFree, base)
+		providerPrefs = &enforced
+	}
+	extraModels := make([]string, 0, len(resolvedChat.Models))
+	for _, m := range resolvedChat.Models {
+		if trimmed := strings.TrimSpace(m); trimmed != "" {
+			extraModels = append(extraModels, s.resolveModelAlias(trimmed))
+		}
+	}
+	var presetSystemMsg *openai.Message
+	if len(resolvedChat.Messages) > 0 && strings.EqualFold(resolvedChat.Messages[0].Role, "system") {
+		msgCopy := resolvedChat.Messages[0]
+		presetSystemMsg = &msgCopy
+	}
+
 	piiMasker, maskPII, _ := s.getPIIMasker()
 	pipeline := s.getGuardrails()
 
@@ -1117,9 +1313,11 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 	completionResp, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.LegacyCompletionResponse]{
 		EndpointPath:    "/v1/completions",
 		RawModel:        req.Model,
+		ExtraModels:     extraModels,
+		ProviderPrefs:   providerPrefs,
 		EstimatedTokens: estTokens,
 		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.LegacyCompletionResponse], error) {
-			if textEP, ok := ep.endpoint.(provider.TextCompletionEndpoint); ok {
+			if textEP, ok := unwrapEndpoint(ep.endpoint).(provider.TextCompletionEndpoint); ok {
 				reqCopy := req
 				reqCopy.Model = resolvedModel
 				resp, callErr := textEP.GenerateCompletion(callCtx, &reqCopy)
@@ -1144,16 +1342,19 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 
 			// Transparently adapt sanitized prompt to ChatCompletionRequest for chat-only providers.
 			promptCopy := promptText
-			chatReq := &openai.ChatCompletionRequest{
-				Model: resolvedModel,
-				Messages: []openai.Message{
-					{
-						Role: "user",
-						Content: &openai.MessageContent{
-							String: &promptCopy,
-						},
-					},
+			messages := make([]openai.Message, 0, 2)
+			if presetSystemMsg != nil {
+				messages = append(messages, *presetSystemMsg)
+			}
+			messages = append(messages, openai.Message{
+				Role: "user",
+				Content: &openai.MessageContent{
+					String: &promptCopy,
 				},
+			})
+			chatReq := &openai.ChatCompletionRequest{
+				Model:            resolvedModel,
+				Messages:         messages,
 				MaxTokens:        req.MaxTokens,
 				Temperature:      req.Temperature,
 				TopP:             req.TopP,
@@ -1163,6 +1364,8 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 				FrequencyPenalty: req.FrequencyPenalty,
 				Seed:             req.Seed,
 				User:             req.User,
+				ReasoningEffort:  resolvedChat.ReasoningEffort,
+				WebSearchOptions: resolvedChat.WebSearchOptions,
 			}
 
 			chatResp, callErr := ep.endpoint.GenerateChatCompletion(callCtx, chatReq)
@@ -1307,11 +1510,11 @@ func (s *ModelProxy) HandleRerank(httpResponse http.ResponseWriter, httpRequest 
 		RawModel:        req.Model,
 		EstimatedTokens: estTokens,
 		FilterEndpoint: func(ep *endpointStatus) bool {
-			_, ok := ep.endpoint.(provider.RerankEndpoint)
+			_, ok := unwrapEndpoint(ep.endpoint).(provider.RerankEndpoint)
 			return ok
 		},
 		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.RerankResponse], error) {
-			rerankEP, ok := ep.endpoint.(provider.RerankEndpoint)
+			rerankEP, ok := unwrapEndpoint(ep.endpoint).(provider.RerankEndpoint)
 			if !ok {
 				return endpointCallResult[*openai.RerankResponse]{}, fmt.Errorf("endpoint does not support rerank")
 			}
@@ -1361,7 +1564,7 @@ func (s *ModelProxy) selectBatchEndpoints() []batchEndpointHandle {
 	endpoints := s.snapshotEndpoints()
 	batchEPs := make([]batchEndpointHandle, 0, len(endpoints))
 	for _, ep := range endpoints {
-		if batchEP, ok := ep.(provider.BatchEndpoint); ok {
+		if batchEP, ok := unwrapEndpoint(ep).(provider.BatchEndpoint); ok {
 			batchEPs = append(batchEPs, batchEndpointHandle{ep: ep, batch: batchEP})
 		}
 	}
