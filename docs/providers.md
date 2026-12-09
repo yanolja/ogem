@@ -2,22 +2,21 @@
 
 # Providers & Multi-Account KeyPool
 
-Ogem ships with **138 built-in first-class providers**—**18 native & enterprise adapters** plus **120 declarative OpenAI-compatible presets** across 5 categories (surpassing LiteLLM's ~110 distinct real providers)—powered by multi-account `KeyPool` rotation, and also supports arbitrary custom OpenAI-compatible endpoints via `config.yaml`.
+Ogem ships with **137 built-in first-class providers**—**17 native & enterprise adapters** plus **120 declarative OpenAI-compatible presets** across 5 categories (surpassing LiteLLM's ~110 distinct real providers)—powered by multi-account `KeyPool` rotation, and also supports arbitrary custom OpenAI-compatible endpoints via `config.yaml`.
 
 Inspect all built-in and active providers at runtime via [`GET /v1/providers`](#3-runtime-provider-discovery-get-v1providers).
 
 ---
 
-## 1. Native & Enterprise Providers (18 Built-In)
+## 1. Native & Enterprise Providers (17 Built-In)
 
 | Provider | Config Key | Auth Env / Method | Representative December 2026 Models |
 |---|---|---|---|
 | **OpenAI** | `openai` | `OPENAI_API_KEY` (+ optional `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`) | `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-luna`, `gpt-5.6`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.4-nano`, `text-embedding-3-large`, `gpt-image-1.5`, `gpt-4o-transcribe`, `gpt-4o-mini-tts`, `omni-moderation-latest` |
 | **Azure OpenAI** | `azure` | `AZURE_OPENAI_API_KEY` (or `"Bearer <entra-token>"`) + `AZURE_OPENAI_ENDPOINT` | `gpt-6.2-sol`, `gpt-5.4`, `gpt-5.4-mini`, `text-embedding-3-large`, `gpt-image-1.5` (Azure v1 `/openai/v1/...` or custom deployment map via `azure_deployments` / `AZURE_OPENAI_DEPLOYMENTS`) |
 | **Anthropic** | `claude` | `CLAUDE_API_KEY` | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-opus-4-8`, `claude-sonnet-4-6`, `claude-haiku-4-5` |
-| **Vertex Claude** | `vclaude` | `GOOGLE_CLOUD_PROJECT` + GCP ADC | Multi-region Vertex-hosted Claude 5.x & 4.x |
 | **Google AI Studio** | `studio` | `GENAI_STUDIO_API_KEY` | `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-embedding-2`, `gemini-nano-banana-2.1`, `imagen-4.0-generate-001` |
-| **Google Vertex AI** | `vertex` | `GOOGLE_CLOUD_PROJECT` + GCP ADC | Multi-region Gemini 4 / 3.8 / 3.5 series, `gemini-embedding-2`, `imagen-4.0-generate-001`, `gemini-nano-banana-2.1`, fine-tuned endpoints |
+| **Google Vertex AI** | `vertex` *(legacy alias: `vclaude`)* | `GOOGLE_CLOUD_PROJECT` + GCP ADC (+ optional `GOOGLE_CLOUD_REGION`, `VERTEX_CLAUDE_REGION` / legacy `VCLAUDE_REGION`) | Multi-region Gemini 4.x / 3.x series, Claude 5.x / 4.x on Vertex (auto-routed for `claude-*`), `gemini-embedding-2`, `imagen-4.0-generate-001`, `gemini-nano-banana-2.1`, fine-tuned endpoints (`vclaude` remains supported as a deprecated legacy alias) |
 | **Vertex Model Garden** | `modelgarden` | `MODEL_GARDEN_PROJECT` + GCP ADC (+ optional `MODEL_GARDEN_REGION`, `MODELGARDEN_API_VERSION`) | `meta/llama-4-scout-17b-16e-instruct-maas`, `deepseek-ai/deepseek-v3.2-maas`, `qwen/qwen3.8-27b-maas` |
 | **AWS Bedrock** | `bedrock` | AWS IAM role or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Region-aware cross-region Claude 5.x / 4.x (`us.`/`eu.`/`apac.`/`global.`), Amazon Nova (`nova-pro`, `nova-lite`, `nova-micro`, `nova-canvas`), Meta Llama 4 / 3.3, Mistral, Cohere (`cohere.embed-*`), Amazon Titan (`titan-text`, `titan-embed-text-v2`), Stability SD3.5 (`stability.sd3*`) |
 | **Cohere** | `cohere` | `COHERE_API_KEY` | `command-a-plus-05-2026`, `command-a-03-2025`, `command-a-reasoning-08-2025`, `embed-v4.0`, `rerank-v4.0-pro`, `rerank-v4.0-fast` |
@@ -40,12 +39,13 @@ Inspect all built-in and active providers at runtime via [`GET /v1/providers`](#
   - Supports both the **Azure OpenAI v1 API** (`/openai/v1/...`, enabled when `azure_api_version: "v1"` or `azure_base_url` ends with `/openai/v1`, requiring no `api-version` query parameter) and legacy deployment-scoped paths (`/openai/deployments/{deployment}/...?api-version=...`).
   - Supports **Microsoft Entra ID Bearer authentication** (prefixing `AZURE_OPENAI_API_KEY` with `Bearer ` sends `Authorization: Bearer <token>` instead of `api-key`).
   - Implements full **Batch API** (`/v1/batches`), upstream file staging, legacy `/v1/completions`, multipart `/v1/images/edits` (including `image[]`), extended fine-tuning (`events`, `checkpoints`, `pause`, `resume`), audio transcriptions/translations/speech (`text`/`srt`/`vtt`/`verbose_json`), and v1 `/moderations`.
-- **Anthropic Claude (`claude`) & Vertex Claude (`vclaude`)**:
+- **Anthropic Claude (`claude`) & Vertex AI Claude (`vertex`, legacy alias `vclaude`)**:
   - Forwards `anthropic-beta` and `anthropic-version` headers, supports `thinking.type: "adaptive"` (with optional `display`) alongside `"enabled"`/`"disabled"`, preserves `thinking` `signature` and `redacted_thinking` blocks across multi-turn conversations, and supports `output_config` (`effort` + structured `format`).
   - Maps root JSON Schema `properties`, `required`, and extra fields directly onto Anthropic's `ToolInputSchemaParam`, supports `document` blocks (PDF/text/URL/Files API) and `tool_result` with `is_error` + multimodal nested blocks, and supports `5m` & `1h` ephemeral prompt caching on messages, system blocks, tools, and top-level `cache_control`.
   - Accounts for uncached, `cache_read`, and `cache_creation` (`5m` & `1h`) prompt tokens across both sync and streaming responses (with provider-aware prompt-cache read/write billing using a 1.25× default cache-creation multiplier).
   - Strictly respects explicit `max_tokens` / `max_completion_tokens` caps when extended thinking or `reasoning_effort` is enabled—clamping thinking budgets rather than silently inflating caller output limits—enforces a shared per-request `image.Budget`, and implements native `POST /v1/messages/count_tokens` and `/v1/messages/batches*` (CRUD, cancel, results).
 - **Google AI Studio (`studio`) & Google Vertex AI (`vertex`)**:
+  - Unified `vertex` automatically routes `claude-*` models to Claude-on-Vertex alongside Gemini, Imagen, and embeddings under a single GCP ADC configuration (`vclaude` remains supported as a deprecated legacy alias).
   - Supports native embeddings (`gemini-embedding-2`) and image generation across both Imagen 4 (`imagen-4.0-generate-001`) and multimodal Gemini image models (`gemini-nano-banana-2.1`).
   - Uses cycle-safe recursive `$ref`/`$defs` schema expansion (bounded to max depth `32` and max `2048` nodes while preserving shared DAG definitions).
   - Forwards explicit `safetySettings` without overriding to `BLOCK_NONE`, preserves base64 `thoughtSignature` tokens across sync and streaming turns, and enforces the shared per-request `image.Budget`.
@@ -257,7 +257,7 @@ Built-in presets marked `ZDR = Yes` carry Zero Data Retention attestation bound 
 
 ## 3. Runtime Provider Discovery (`GET /v1/providers`)
 
-Query `GET /v1/providers` (authenticated via the same `Authorization: Bearer` / `x-api-key` / `x-litellm-api-key` gate as `/v1/models`) to inspect the full built-in catalog of 138 providers plus any configured custom OpenAI-compatible endpoints without exposing raw credentials:
+Query `GET /v1/providers` (authenticated via the same `Authorization: Bearer` / `x-api-key` / `x-litellm-api-key` gate as `/v1/models`) to inspect the full built-in catalog of 137 providers plus any configured custom OpenAI-compatible endpoints without exposing raw credentials:
 
 - **Filters**:
   - `?category=<category>` — filter by provider category (`native`, `enterprise`, `inference`, `aggregator`, `regional`, `local`, `custom`).
@@ -265,7 +265,7 @@ Query `GET /v1/providers` (authenticated via the same `Authorization: Bearer` / 
 - **Returned Metadata**: Provider `name`, `category`, `default_base_url`, `env_api_key`, `env_base_url`, `zero_data_retention`, `capabilities`, and `configured` state.
 
 ```bash
-# List all 138 built-in providers + any custom providers
+# List all 137 built-in providers + any custom providers
 curl http://localhost:8080/v1/providers \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
 

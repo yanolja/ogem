@@ -5,7 +5,7 @@
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](../../LICENSE)
 
-Ogem은 **Go 1.26+**으로 작성된 초경량 단일 정적 바이너리 AI 게이트웨이입니다(~25 MB RAM, <20 ms 콜드 스타트). **3방향 통합 인바운드 프로토콜**(OpenAI + OpenRouter `/api/v1/*` 별칭, Anthropic Messages, Google Gemini v1beta), 내장 **MCP 게이트웨이**, **138개 기본 프로바이더**(네이티브·엔터프라이즈 18 + 선언형 프리셋 120 + 커스텀), 전 프로바이더 다중 계정 **`<PROVIDER>_API_KEYS` `KeyPool`**, OpenRouter 수준 스마트 라우팅(`:nitro`/`:floor`/`:free`/`:thinking`/`:online`, `@preset/<name>`, `model_aliases`), 4탭 내장 **`/admin`** 콘솔을 하나의 바이너리로 통합했습니다—**100% Apache 2.0, 페이월 없음**.
+Ogem은 **Go 1.26+**으로 작성된 초경량 단일 정적 바이너리 AI 게이트웨이입니다(~25 MB RAM, <20 ms 콜드 스타트). **3방향 통합 인바운드 프로토콜**(OpenAI + OpenRouter `/api/v1/*` 별칭, Anthropic Messages, Google Gemini v1beta), 내장 **MCP 게이트웨이**, **137개 기본 프로바이더**(네이티브·엔터프라이즈 17 + 선언형 프리셋 120 + 커스텀), 전 프로바이더 다중 계정 **`<PROVIDER>_API_KEYS` `KeyPool`**, OpenRouter 수준 스마트 라우팅(`:nitro`/`:floor`/`:free`/`:thinking`/`:online`, `@preset/<name>`, `model_aliases`), 4탭 내장 **`/admin`** 콘솔을 하나의 바이너리로 통합했습니다—**100% Apache 2.0, 페이월 없음**.
 
 ---
 
@@ -15,7 +15,7 @@ Ogem은 **Go 1.26+**으로 작성된 초경량 단일 정적 바이너리 AI 게
 |---|---|---|---|---|
 | **배포 및 리소스** | 단일 정적 바이너리 (~25 MB RAM, <20 ms 시작) + 무설정 시작 + `ogem run` + 임베디드 Go `gateway` | Python + Postgres + Prisma | 호스팅 SaaS 전용 | 경량 Go 바이너리 + `sdk/cliproxy` |
 | **3방향 인바운드 프로토콜** | **OpenAI** (`/v1/*`, `/api/v1/*`, `/v1/responses`, `/v1/realtime` WS) + **Anthropic** `/v1/messages` + **Gemini** `/v1beta/models/*` | OpenAI + 일부 어댑터 | OpenAI + Anthropic 베타 | OpenAI + Claude/Gemini CLI |
-| **프로바이더 및 `KeyPool`** | **138개 기본 제공**(네이티브 18 + 프리셋 120 + 커스텀) + 전 프로바이더 `<PROVIDER>_API_KEYS` 429 페일오버 + `GET /v1/providers` | 약 110개 Python SDK 래퍼 / 수동 라우터 | 호스팅 카탈로그 | 소비자 CLI / OAuth 풀 |
+| **프로바이더 및 `KeyPool`** | **137개 기본 제공**(네이티브 17 + 프리셋 120 + 커스텀) + 전 프로바이더 `<PROVIDER>_API_KEYS` 429 페일오버 + `GET /v1/providers` | 약 110개 Python SDK 래퍼 / 수동 라우터 | 호스팅 카탈로그 | 소비자 CLI / OAuth 풀 |
 | **스마트 라우팅 및 헤징** | `ogem/auto`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online`, `@preset/*`, `model_aliases`, `provider`, `middle-out`, 헤징, 3단계 서킷 브레이커 | 기본 폴백 및 태그 | 네이티브 (`openrouter/auto`, 변형 접미사, `provider`) | 계정 페일오버 + 별칭 |
 | **MCP, 가드레일 & 관리자 UI** | 내장 **MCP** (`/v1/mcp`), 가드레일, SSE PII 마스킹, 무의존 4탭 `/admin` 콘솔 | 가드레일·MCP·UI 다수 Enterprise 유료 | 호스팅 UI + 기본 모더레이션 | 미지원 |
 | **캐시, 관측성, 핫 리로드** | 정책 버전 시맨틱 캐시 + Valkey HA + OTel `gen_ai.*`, Prometheus `/metrics`, `/v1/generation`, `/v1/credits` + `SIGHUP` 리로드 | 외부 Redis; 감사 로그 유료 | 호스팅 UI + `/v1/generation`, `/v1/credits` | 기본 로그 |
@@ -28,7 +28,7 @@ Ogem은 **Go 1.26+**으로 작성된 초경량 단일 정적 바이너리 AI 게
 - **무설정 시작 & 원클릭 전환**: `config.yaml` 없이 환경 변수만으로 즉시 실행하고(`--detect-local`로 Ollama/LM Studio/vLLM/SGLang 자동 탐지), `ogem migrate`로 LiteLLM/CLIProxyAPI 설정을 변환하며, `ogem env` 한 줄로 코딩 에이전트를 연결하고, 내장 4탭 `/admin` 콘솔에서 키·프로바이더·플레이그라운드를 관리합니다.
 - **인프로세스 Go 프록시 & 일회성 CLI (`ogem run`)**: `github.com/yanolja/ogem/gateway` 패키지로 Go 앱에 직접 임베딩하거나(소켓 없는 `ChatCompletion`/`ChatCompletionStream`, 인메모리 `Handler()`/`RoundTripper()`/`HTTPClient()`, 임베디드 `Start(ctx)`/`Run(ctx)`), `ogem run -- claude`로 백그라운드 데몬 없이 코딩 에이전트를 즉시 실행합니다.
 - **3방향 통합 인바운드 프로토콜**: SDK 코드 수정 없이 OpenAI(`/v1/*`, OpenRouter 드롭인 `/api/v1/*`, `/v1/responses`, `/v1/realtime` WS), Anthropic(`/v1/messages`), Google Gemini(`/v1beta/models/*`) 요청을 모든 백엔드로 라우팅합니다.
-- **138개 기본 프로바이더 & 범용 `KeyPool`**: 네이티브·엔터프라이즈 18종(ElevenLabs, Deepgram, BFL FLUX, IBM watsonx.ai 포함)과 선언형 프리셋 120종, 커스텀 엔드포인트(`GET /v1/providers` 조회)를 지원하며 429/401/403 쿨다운 페일오버와 ZDR 검증을 제공합니다.
+- **137개 기본 프로바이더 & 범용 `KeyPool`**: 네이티브·엔터프라이즈 17종(ElevenLabs, Deepgram, BFL FLUX, IBM watsonx.ai 포함)과 선언형 프리셋 120종, 커스텀 엔드포인트(`GET /v1/providers` 조회)를 지원하며 429/401/403 쿨다운 페일오버와 ZDR 검증을 제공합니다.
 - **OpenRouter 수준 라우팅 & 제로 트러스트 운영**: `ogem/auto`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online`, `@preset/<name>`, 와일드카드 `model_aliases`, `provider` 제약, `middle-out` 압축, 멀티 리전 헤징, 3단계 서킷 브레이커, Fail-Closed `auth.Gate`, 가드레일, SSE PII 마스킹, SSRF 방어, 시맨틱 캐시, `SIGHUP` 무중단 리로드를 모두 무료로 제공합니다.
 
 ---
@@ -69,7 +69,7 @@ curl http://localhost:8080/v1/chat/completions \
   -d '{"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "Ogem의 멀티 리전 헤징을 한 문장으로 설명해 주세요."}]}'
 ```
 
-브라우저에서 **`http://localhost:8080/admin`**을 열면 4탭 관리자 콘솔(Overview·계정 풀 상태, 가상 키·Quick Connect, 138 프로바이더 탐색기, API 플레이그라운드)을 바로 사용할 수 있습니다.
+브라우저에서 **`http://localhost:8080/admin`**을 열면 4탭 관리자 콘솔(Overview·계정 풀 상태, 가상 키·Quick Connect, 137 프로바이더 탐색기, API 플레이그라운드)을 바로 사용할 수 있습니다.
 
 > **로컬 개발 참고:** Ogem은 기본값이 **실패 시 차단(Fail-Closed)**입니다(`ALLOW_UNAUTHENTICATED=false`). 인증 없이 로컬 테스트할 때만 명시적으로 `ALLOW_UNAUTHENTICATED=true`를 설정하세요.
 
@@ -92,7 +92,7 @@ curl http://localhost:8080/v1/chat/completions \
 |---|---|
 | **[1-Click Switch & Migration](../migration.md)** | 무설정 시작(`scripts/install.sh`, `--detect-local`, `ogem init`/`doctor`/`providers`), 일회성 `ogem run`, 임베디드 Go `gateway`, OpenRouter(`/api/v1/*`)·LiteLLM·CLIProxyAPI 원클릭 전환(`ogem migrate`, `ogem env`), 클라우드/K8s 배포, 4탭 `/admin` 콘솔 |
 | [Protocols & APIs](../protocols-and-apis.md) | OpenAI 전체 API(`/v1/*`, `/api/v1/*`, `/v1/responses`, `/v1/realtime`, `/v1/credits`, `GET /v1/providers`), Anthropic `/v1/messages`, Gemini `/v1beta/*`, MCP `/v1/mcp`, `/v1/generation` |
-| [Supported Providers](../providers.md) | 네이티브·엔터프라이즈 프로바이더 18종, 5개 카테고리 선언형 프리셋 120종, `GET /v1/providers` 조회, 범용 다중 계정 `KeyPool` 로테이션, 커스텀 엔드포인트 |
+| [Supported Providers](../providers.md) | 네이티브·엔터프라이즈 프로바이더 17종, 5개 카테고리 선언형 프리셋 120종, `GET /v1/providers` 조회, 범용 다중 계정 `KeyPool` 로테이션, 커스텀 엔드포인트 |
 | [Routing & Reliability](../routing-and-reliability.md) | `ogem/auto`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online` 변형, `@preset/<name>`, `model_aliases`, `provider` 제약, `middle-out` 압축, 헤징, 3단계 서킷 브레이커, `@batch` |
 | [Security & Operations](../security-and-operations.md) | `auth.Gate`·가상 키·JWT/OAuth2, 가드레일·스트리밍 SSE PII 마스킹, SSRF 방어, 시맨틱 캐시·Valkey HA, OTel·Prometheus·`SIGHUP` 핫 리로드 |
 | [Configuration Reference](../configuration.md) | 무설정 자동 탐지, CLI 서브커맨드, 전체 YAML 스키마, `<PROVIDER>_API_KEYS`, Render/Railway/Fly.io/Helm/Docker 배포 가이드 |

@@ -1,19 +1,25 @@
 # vClaude Provider (Claude on Vertex AI)
 
-This directory contains the Vertex AI Claude provider (`vclaude`), maintained directly in Go with real upstream SSE streaming (`Messages.NewStreaming`), prompt caching (`cache_control`), thinking/reasoning token forwarding, and SSRF-safe multimodal image handling.
+> [!WARNING]
+> **Deprecated:** `vclaude` has been merged into the unified **`vertex`** provider (`providers.vertex`), which natively routes `claude-*` models alongside Gemini and Imagen on Google Cloud Vertex AI (using `VERTEX_CLAUDE_REGION`, with legacy alias `VCLAUDE_REGION`). Please configure Claude-on-Vertex models under `providers.vertex` for all new deployments; `providers.vclaude` and the `vclaude` provider name remain supported as a backwards-compatible legacy alias. See [`provider/vertex/README.md`](../vertex/README.md) and [`docs/providers.md`](../../docs/providers.md).
+
+This directory contains the legacy Vertex AI Claude provider package (`vclaude`), maintained directly in Go with real upstream SSE streaming (`Messages.NewStreaming`), prompt caching (`cache_control`), thinking/reasoning token forwarding, and SSRF-safe multimodal image handling.
 
 ## Configuration & Authentication
 
-The `vclaude` provider uses Google Cloud Application Default Credentials (ADC) and requires:
+Both unified `vertex` and the legacy `vclaude` alias use Google Cloud Application Default Credentials (ADC) and require:
 
 - `GOOGLE_CLOUD_PROJECT`: Your GCP project ID with Vertex AI Claude models enabled.
+- `VERTEX_CLAUDE_REGION` *(optional, default `us-east5`; legacy alias `VCLAUDE_REGION`)*: Region used for Claude-on-Vertex auto-discovery.
 - Standard GCP ADC (`gcloud auth application-default login` or `GOOGLE_APPLICATION_CREDENTIALS`).
 
-### Example `config.yaml` Snippet
+### Recommended `config.yaml` Snippet (`providers.vertex`)
+
+Configure `claude-*` models directly under `providers.vertex` (existing `providers.vclaude` configs continue working as a backwards-compatible alias):
 
 ```yaml
 providers:
-  vclaude:
+  vertex:
     regions:
       us-east5:
         models:

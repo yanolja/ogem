@@ -34,7 +34,7 @@ All data-plane OpenAI endpoints accept `Authorization: Bearer <key>`, falling ba
 | `/v1/batches` & `/v1/batches/{id}[/cancel]` | `POST`, `GET` | Async batch lifecycle with durable upstream file staging (`output_file_id` and `error_file_id` staged back into the caller's tenant-scoped local file namespace) on OpenAI and Azure OpenAI. Also see inline `@batch` routing in [Routing & Reliability](routing-and-reliability.md). |
 | `/v1/rerank` | `POST` | Cross-encoder document reranking (Cohere `rerank-v4.0-pro` / `rerank-v4.0-fast`, Together, Voyage with `top_k`, Jina). Also served at LiteLLM root alias `POST /rerank`. |
 | `/v1/models` & `/v1/models/{id}` | `GET`, `DELETE` | Tenant-filtered catalog of configured models and context/pricing metadata (returns Anthropic-native model format when `anthropic-version` header is present), plus `DELETE /v1/models/{id}` to remove fine-tuned/custom models on supporting providers. Also served at root alias `GET /models`. |
-| `/v1/providers` | `GET` | Discovery catalog of all 138 built-in providers (18 native/enterprise + 120 `provider/compat` presets) and custom endpoints, with category, capabilities, env var hints, ZDR attestation, and live configured state. Supports `?category=<native\|enterprise\|inference\|aggregator\|regional\|local\|custom>` and `?configured=true\|false` filters. |
+| `/v1/providers` | `GET` | Discovery catalog of all 137 built-in providers (17 native/enterprise + 120 `provider/compat` presets) and custom endpoints, with category, capabilities, env var hints, ZDR attestation, and live configured state. Supports `?category=<native\|enterprise\|inference\|aggregator\|regional\|local\|custom>` and `?configured=true\|false` filters. |
 | `/v1/tokens/count` | `POST` | Deterministic multi-script BPE token counting with `context_window`, `remaining_tokens`, and `exceeds_window` reporting (zero external vocabulary downloads). |
 | `/v1/cost/estimate` | `POST` | Unauthenticated, rate-limited pre-flight USD cost estimation. |
 | `/v1/realtime` | `GET` (WebSocket) | Fail-closed GA bidirectional WebSocket proxy for voice/realtime agents (`ENABLE_REALTIME=true`), accepting `model`, `call_id`, or `intent=transcription` and browser `Sec-WebSocket-Protocol` authentication. |
@@ -103,16 +103,16 @@ curl "http://localhost:8080/v1/providers?configured=true" \
 Ogem natively speaks the Anthropic Messages protocol as a drop-in replacement for **Claude Code** and official Anthropic SDKs via `ANTHROPIC_BASE_URL`:
 
 - **`POST /v1/messages`** — Sync and SSE streaming (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`) with full extended thinking, system prompts, and tool calling.
-- **`POST /v1/messages/count_tokens`** — Native Anthropic upstream token counting (`provider.AnthropicTokenCounter` on `claude` and `vclaude`, forwarding `anthropic-beta`) with deterministic local BPE fallback across other providers.
+- **`POST /v1/messages/count_tokens`** — Native Anthropic upstream token counting (`provider.AnthropicTokenCounter` on `claude` and `vertex` — including legacy alias `vclaude` — forwarding `anthropic-beta`) with deterministic local BPE fallback across other providers.
 - **`/v1/messages/batches*`** — Full Anthropic Message Batches CRUD and streaming results: `POST /v1/messages/batches`, `GET /v1/messages/batches`, `GET /v1/messages/batches/{id}`, `POST /v1/messages/batches/{id}/cancel`, `DELETE /v1/messages/batches/{id}`, and `GET /v1/messages/batches/{id}/results` (JSONL stream).
 - **Anthropic-Native `GET /v1/models` & `GET /v1/models/{id}`** — When the `anthropic-version` header is present, Ogem serves Anthropic's native model listing/object format (`type: "model"`, `display_name`, `created_at`, `first_id`/`last_id`/`has_more`).
-- **Headers & Authentication**: Accepts `x-api-key`, `Authorization: Bearer`, or `x-litellm-api-key`. Forwards client `anthropic-beta` and `anthropic-version` headers to upstream Claude/Vertex Claude endpoints and returns Anthropic's `request-id` response header.
+- **Headers & Authentication**: Accepts `x-api-key`, `Authorization: Bearer`, or `x-litellm-api-key`. Forwards client `anthropic-beta` and `anthropic-version` headers to upstream Claude/Vertex AI Claude endpoints and returns Anthropic's `request-id` response header.
 - **Extended Thinking, Structured Output & Content Blocks**:
   - Supports `thinking.type: "adaptive"` (with optional `display`) alongside `"enabled"` (`budget_tokens`) and `"disabled"`, preserving `thinking` `signature` and `redacted_thinking` (`data`) blocks faithfully across multi-turn conversations.
   - Supports `output_config` (`effort` and structured output `format` JSON Schema).
   - Supports `document` content blocks (base64 PDF, plain text, URL, and Files API `file_id`) and `tool_result` blocks with `is_error` and multimodal nested content (text, images, documents).
   - Supports `5m` and `1h` ephemeral prompt caching (`cache_control: {"type": "ephemeral", "ttl": "5m"|"1h"}`) on messages, system blocks, tool definitions, and top-level `cache_control`, with granular `ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` usage reporting.
-- **Cross-Provider Routing**: Routes transparently to **any** configured backend (Anthropic `claude`, Vertex `vclaude`, AWS `bedrock`, OpenAI, Gemini, DeepSeek, xAI, Mistral, Groq, etc.).
+- **Cross-Provider Routing**: Routes transparently to **any** configured backend (Anthropic `claude`, Vertex AI (`vertex`; legacy alias `vclaude`), AWS `bedrock`, OpenAI, Gemini, DeepSeek, xAI, Mistral, Groq, etc.).
 
 ```bash
 export ANTHROPIC_BASE_URL="http://localhost:8080"
@@ -298,10 +298,10 @@ Ogem embeds a zero-dependency 4-tab Admin Console at **`GET /admin`** (strict CS
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/admin` | `GET` | Embedded 4-tab UI: **Overview** (KPIs, reload, Account Pool Health), **Virtual Keys & Quick Connect** (key CRUD + copy-paste snippets for Claude Code, Codex/OpenAI/Cursor, Gemini CLI, OpenRouter `/api/v1`, MCP), **138 Providers Explorer**, and **API Playground** (live OpenAI/Anthropic/Gemini requests with `X-Ogem-*` headers). |
+| `/admin` | `GET` | Embedded 4-tab UI: **Overview** (KPIs, reload, Account Pool Health), **Virtual Keys & Quick Connect** (key CRUD + copy-paste snippets for Claude Code, Codex/OpenAI/Cursor, Gemini CLI, OpenRouter `/api/v1`, MCP), **137 Providers Explorer**, and **API Playground** (live OpenAI/Anthropic/Gemini requests with `X-Ogem-*` headers). |
 | `/admin/api/stats` | `GET` | Live runtime KPIs (requests, active requests, tokens, USD cost, active keys, endpoint count, uptime, memory, goroutines). |
 | `/admin/api/keys`, `/admin/api/keys/create`, `/admin/api/keys/delete` | `GET`, `POST`, `DELETE` | List masked virtual keys, issue scoped keys (models, budget, max requests), or revoke keys immediately. |
-| `/admin/api/providers` | `GET` | Non-sensitive catalog of all 138 built-in providers with category, configured state, ZDR flag, and multi-account counts. |
+| `/admin/api/providers` | `GET` | Non-sensitive catalog of all 137 built-in providers with category, configured state, ZDR flag, and multi-account counts. |
 | `/admin/api/accounts` | `GET` | Live healthy vs. cooling key counts per provider region (`KeyPool` health). |
 | `/admin/api/reload` | `POST` | Trigger atomic zero-downtime configuration hot-reload. |
 
@@ -324,7 +324,7 @@ See [In-Process Proxy: Ephemeral CLI (`ogem run`) & Embeddable Go SDK (`gateway`
 ## Related Guides
 
 - [1-Click Switch & Migration](migration.md) — Zero-config start, ephemeral `ogem run`, embeddable Go `gateway`, 1-click switch from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and `/admin` walkthrough
-- [Providers & KeyPool](providers.md) — All 18 native/enterprise providers, 120 presets across 5 categories, `GET /v1/providers`, and `KeyPool` rotation
+- [Providers & KeyPool](providers.md) — All 17 native/enterprise providers, 120 presets across 5 categories, `GET /v1/providers`, and `KeyPool` rotation
 - [Routing & Reliability](routing-and-reliability.md) — `ogem/auto`, variants & `@preset/<name>`, `model_aliases`, `provider` preferences, `middle-out`, hedging, and circuit breakers
 - [Security & Operations](security-and-operations.md) — Auth gate, guardrails, streaming PII redaction, caching, and control-plane endpoints
 - [Configuration & Deployment](configuration.md) — Complete `config.yaml` and environment variable reference

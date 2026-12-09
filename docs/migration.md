@@ -20,7 +20,7 @@ Optional installer overrides: `OGEM_VERSION=v1.0.0`, `OGEM_INSTALL_DIR=/usr/loca
 
 ### Instant Start with Environment Variables Only
 
-No `config.yaml` is needed. Export your gateway key and any provider key(s)—Ogem automatically scans all **18 native/enterprise providers** and **120 declarative presets** (138 total), honors multi-account `<PROVIDER>_API_KEYS` pools, and synthesizes December 2026 flagship catalogs, `auto_router` tiers, and cross-provider `fallback_models`:
+No `config.yaml` is needed. Export your gateway key and any provider key(s)—Ogem automatically scans all **17 native/enterprise providers** and **120 declarative presets** (137 total), honors multi-account `<PROVIDER>_API_KEYS` pools, and synthesizes December 2026 flagship catalogs, `auto_router` tiers, and cross-provider `fallback_models`:
 
 ```bash
 OPEN_GEMINI_API_KEY="ogem_secret" \
@@ -45,7 +45,7 @@ OPEN_GEMINI_API_KEY="ogem_secret" ogem --detect-local
 | `ogem run [flags] -- <cmd> [args...]` | Launch an ephemeral in-process proxy on `127.0.0.1:0` with a fresh 256-bit session token, inject client env vars, run `<cmd>`, and shut down on exit (zero daemon, zero `eval`). |
 | `ogem init` | Generate a clean, secret-free starter `config.yaml` and companion `.env` with cryptographically random `ogem_` and `ogem_master_` tokens (`chmod 600 .env`). |
 | `ogem doctor` | Run self-checks on config syntax, fail-closed auth posture, detected providers, multi-account pools, and local/upstream reachability. |
-| `ogem providers` | List all 138 built-in providers with category, auth env var hints, ZDR status, and active state. |
+| `ogem providers` | List all 137 built-in providers with category, auth env var hints, ZDR status, and active state. |
 | `ogem env --target <client> [--shell sh\|fish\|powershell]` | Emit strictly shell-escaped environment exports for Claude Code, Codex, Gemini CLI, OpenRouter, Cursor, OpenAI, or `all`. |
 | `ogem migrate --from <litellm\|cliproxyapi> <src>` | Translate an existing LiteLLM or CLIProxyAPI YAML into an Ogem `config.yaml` + secret-separated `.env` draft. |
 | `ogem version` | Print build version and Git commit metadata. |
@@ -183,7 +183,7 @@ chmod 600 .env
 
 ### What `ogem migrate --from cliproxyapi` Translates Automatically
 
-- **Universal multi-account `KeyPool` rotation across all 138 providers**: Consolidates `claude-api-key`, `gemini-api-key`, `codex-api-key`, `openai-api-key`, and `openai-compatibility` keys into comma-separated `<PROVIDER>_API_KEYS` entries in `.env` (with automatic round-robin scheduling and per-key `429`/`401`/`403` exponential cooldown failover).
+- **Universal multi-account `KeyPool` rotation across all 137 providers**: Consolidates `claude-api-key`, `gemini-api-key`, `codex-api-key`, `openai-api-key`, and `openai-compatibility` keys into comma-separated `<PROVIDER>_API_KEYS` entries in `.env` (with automatic round-robin scheduling and per-key `429`/`401`/`403` exponential cooldown failover).
 - **Alias rules**: Converts `oauth-model-alias` and per-model `alias` fields into Ogem's glob-capable `model_aliases`.
 - **Gateway auth separation**: Moves CLIProxyAPI `api-keys` out of YAML and into `OPEN_GEMINI_API_KEY` in `.env`.
 
@@ -229,8 +229,8 @@ model_aliases:
 
 Ogem **does not** import or scrape consumer subscription OAuth tokens/cookies (such as CLIProxyAPI `auth-dir` sessions) that violate provider Terms of Service. Instead, Ogem provides first-class, compliant production credentials:
 
-- **Official provider API keys** & universal multi-account **`KeyPool` (`<PROVIDER>_API_KEYS`)** across all 138 providers
-- **Google Cloud Application Default Credentials (ADC)** for Vertex AI, Vertex Claude, and Vertex Model Garden
+- **Official provider API keys** & universal multi-account **`KeyPool` (`<PROVIDER>_API_KEYS`)** across all 137 providers
+- **Google Cloud Application Default Credentials (ADC)** for unified Vertex AI (Gemini & Claude on Vertex; legacy alias `vclaude`) and Vertex Model Garden
 - **AWS IAM Roles / SSO / STS** for AWS Bedrock
 - **Enterprise OAuth2 / IBM Cloud IAM / RSA PEM JWT** for gateway & enterprise backends
 
@@ -413,7 +413,7 @@ fmt.Println(resp.StatusCode)
 | **Zero-Socket In-Process HTTP** | **Native** — `Handler()`, `RoundTripper()`, & `HTTPClient()` with live SSE streaming for Go SDK injection & router mounting | Not available (requires TCP listener) |
 | **Custom In-Process Providers & Middleware** | `WithEndpoint(ep, models...)` / `RegisterEndpoint` (preserved across `Reload`) + `WithMiddleware` | Custom translator / server hooks |
 | **One-Shot Ephemeral CLI Proxy** | **`ogem run -- <cmd>`** (`127.0.0.1:0`, isolated 256-bit session token, TUI-safe quiet logs, exit-code propagation) | Background server + manual env setup |
-| **Protocols & Enterprise Controls** | 138 providers + 3-way OpenAI (`/api/v1/*`) / Anthropic / Gemini v1beta + MCP + guardrails + Valkey HA | Consumer CLI / OAuth pools + OpenAI / Claude / Gemini CLI |
+| **Protocols & Enterprise Controls** | 137 providers + 3-way OpenAI (`/api/v1/*`) / Anthropic / Gemini v1beta + MCP + guardrails + Valkey HA | Consumer CLI / OAuth pools + OpenAI / Claude / Gemini CLI |
 
 ---
 
@@ -425,7 +425,7 @@ Every deployment artifact ships ready to run with `AUTO_DISCOVER=true`, `/health
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/yanolja/ogem)
 
-Defined in [`render.yaml`](../render.yaml): builds from `Dockerfile`, mounts a 1 GB persistent disk at `/app/data` (`KEY_STORE_PATH` & `FILE_STORAGE_DIR`), enables `AUTO_DISCOVER=true` and `/metrics`, auto-generates `OPEN_GEMINI_API_KEY` and `MASTER_API_KEY`, and prompts you for your provider keys (`OPENAI_API_KEY`, `CLAUDE_API_KEY`, `GENAI_STUDIO_API_KEY`, `DEEPSEEK_API_KEY`, or any of the 138 providers).
+Defined in [`render.yaml`](../render.yaml): builds from `Dockerfile`, mounts a 1 GB persistent disk at `/app/data` (`KEY_STORE_PATH` & `FILE_STORAGE_DIR`), enables `AUTO_DISCOVER=true` and `/metrics`, auto-generates `OPEN_GEMINI_API_KEY` and `MASTER_API_KEY`, and prompts you for your provider keys (`OPENAI_API_KEY`, `CLAUDE_API_KEY`, `GENAI_STUDIO_API_KEY`, `DEEPSEEK_API_KEY`, or any of the 137 providers).
 
 ### Railway
 
@@ -482,7 +482,7 @@ Open **`http://localhost:8080/admin`** directly from the single Ogem binary—ze
 |---|---|
 | **1. Overview** | Real-time KPI cards (requests, active requests, tokens, USD cost, active keys, endpoints, uptime, memory, goroutines), 1-click **Reload Config** (`POST /admin/api/reload`), optional 10s auto-refresh, and **Account Pool Health** (`GET /admin/api/accounts` showing healthy vs. cooling keys per provider/region). |
 | **2. Virtual Keys & Quick Connect** | Issue and revoke scoped virtual keys (`GET /admin/api/keys`, `POST /admin/api/keys/create`, `DELETE /admin/api/keys/delete`) with USD budgets, request caps, and model allowlists—plus 1-click copy-paste **Quick Connect** snippets for **Claude Code**, **Codex / OpenAI / Cursor**, **Gemini CLI**, **OpenRouter Drop-In** (`/api/v1`), and **MCP Client** (`/v1/mcp`). |
-| **3. 138 Providers Explorer** | Searchable, filterable catalog (`GET /admin/api/providers`) across all 138 built-in providers with **Configured / Available** status toggle, category filter, **ZDR Only** filter, and live multi-account counts. |
+| **3. 137 Providers Explorer** | Searchable, filterable catalog (`GET /admin/api/providers`) across all 137 built-in providers with **Configured / Available** status toggle, category filter, **ZDR Only** filter, and live multi-account counts. |
 | **4. API Playground** | Send live prompts across **OpenAI** (`/v1/chat/completions`), **Anthropic** (`/v1/messages`), and **Gemini** (`/v1beta/models/{model}:generateContent`) and inspect `X-Ogem-Provider`, `X-Ogem-Model`, `X-Ogem-Latency-Ms`, `X-Ogem-Cost-USD`, `X-Ogem-Cache`, and `X-Ogem-Hedged` headers alongside raw JSON responses. |
 
 ---
@@ -490,7 +490,7 @@ Open **`http://localhost:8080/admin`** directly from the single Ogem binary—ze
 ## Related Guides
 
 - [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*` OpenRouter aliases, Anthropic `/v1/messages`, Gemini `/v1beta/*`, MCP Gateway, and `/v1/credits`
-- [Providers & KeyPool](providers.md) — All 18 native/enterprise providers, 120 declarative presets, `GET /v1/providers`, and `KeyPool` rotation
+- [Providers & KeyPool](providers.md) — All 17 native/enterprise providers, 120 declarative presets, `GET /v1/providers`, and `KeyPool` rotation
 - [Routing & Reliability](routing-and-reliability.md) — `ogem/auto`, `openrouter/free`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto` variants, `@preset/<name>`, `model_aliases`, hedging, and circuit breakers
 - [Security & Operations](security-and-operations.md) — Fail-closed `auth.Gate`, guardrails, streaming PII redaction, caching, and observability
 - [Configuration & Deployment](configuration.md) — Complete `config.yaml`, environment variables, and deployment reference

@@ -2,7 +2,7 @@
 
 # Configuration & Deployment
 
-Ogem supports **zero-config startup** via `auto_discover` (`AUTO_DISCOVER=true`) when no `config.yaml` is present—automatically scanning environment variables across all **138 built-in providers** (18 native/enterprise + 120 declarative presets), honoring universal `<PROVIDER>_API_KEYS` multi-account pools, and optionally probing local inference engines (`--detect-local` / `DETECT_LOCAL=true`) for Ollama, LM Studio, vLLM, and SGLang within a bounded `250ms` timeout. When a YAML file is supplied, Ogem loads `CONFIG_SOURCE` (local file path or HTTPS URL up to `10 MiB` with optional `CONFIG_TOKEN` bearer auth; default [`../config.yaml`](../config.yaml)) and overlays environment variables so env values always take precedence over YAML. Startup logs automatically pass through `Config.Redacted()`, masking all API keys, webhook headers, MCP headers, and Realtime headers.
+Ogem supports **zero-config startup** via `auto_discover` (`AUTO_DISCOVER=true`) when no `config.yaml` is present—automatically scanning environment variables across all **137 built-in providers** (17 native/enterprise + 120 declarative presets), honoring universal `<PROVIDER>_API_KEYS` multi-account pools, and optionally probing local inference engines (`--detect-local` / `DETECT_LOCAL=true`) for Ollama, LM Studio, vLLM, and SGLang within a bounded `250ms` timeout. When a YAML file is supplied, Ogem loads `CONFIG_SOURCE` (local file path or HTTPS URL up to `10 MiB` with optional `CONFIG_TOKEN` bearer auth; default [`../config.yaml`](../config.yaml)) and overlays environment variables so env values always take precedence over YAML. Startup logs automatically pass through `Config.Redacted()`, masking all API keys, webhook headers, MCP headers, and Realtime headers.
 
 ---
 
@@ -134,7 +134,7 @@ mcp_servers:
     enabled: false
     allow_private_networks: false
 
-# Optional multi-account KeyPools & base URL overrides across all 138 providers
+# Optional multi-account KeyPools & base URL overrides across all 137 providers
 # (prefer universal <PROVIDER>_API_KEY / <PROVIDER>_API_KEYS / <PROVIDER>_BASE_URL env vars in production)
 provider_api_keys:
   openai: ["sk-openai-acct-1", "sk-openai-acct-2"]
@@ -172,6 +172,7 @@ providers:
             rate_key: "gpt-6.2-sol"
             rpm: 10_000
             tpm: 50_000_000
+  # Unified Vertex AI provider: routes Gemini, Imagen & claude-* models (legacy alias: vclaude)
   vertex:
     regions:
       # `default` is a template copied to every concrete region below (not itself routable).
@@ -198,7 +199,7 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 | Variable | Default | Purpose |
 |---|---|---|
 | `PORT` | `8080` | HTTP listen port |
-| `AUTO_DISCOVER` | `false` (`true` when `config.yaml` missing) | Zero-config auto-discovery across all 138 built-in providers from env vars |
+| `AUTO_DISCOVER` | `false` (`true` when `config.yaml` missing) | Zero-config auto-discovery across all 137 built-in providers from env vars |
 | `DETECT_LOCAL` | `false` | Concurrently probe local Ollama (`:11434`), LM Studio (`:1234`), vLLM (`:8000`), and SGLang (`:30000`) within `250ms` (same as `--detect-local`) |
 | `CONFIG_SOURCE` | `config.yaml` | Local YAML path or remote HTTP(S) URL (10 MiB max) |
 | `CONFIG_TOKEN` | — | Optional Bearer token for remote `CONFIG_SOURCE` fetches |
@@ -258,10 +259,10 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 
 ### Provider Credentials & Universal Multi-Account KeyPools
 
-Every API-key-authenticated provider across all **138 built-in providers** (both the 18 native/enterprise adapters and all 120 `provider/compat` presets) supports **universal comma-separated `<PROVIDER>_API_KEYS`** multi-account `KeyPool` rotation with automatic per-key `429`/`401`/`403` exponential cooldown failover:
+Every API-key-authenticated provider across all **137 built-in providers** (both the 17 native/enterprise adapters and all 120 `provider/compat` presets) supports **universal comma-separated `<PROVIDER>_API_KEYS`** multi-account `KeyPool` rotation with automatic per-key `429`/`401`/`403` exponential cooldown failover:
 
-- **18 Native & Enterprise Providers**:
-  - Core & Cloud LLMs: `OPENAI_API_KEY` / `OPENAI_API_KEYS`, optional **`OPENAI_ORG_ID`** (or `OPENAI_ORGANIZATION` → `openai_organization`, sends `OpenAI-Organization` header) and **`OPENAI_PROJECT_ID`** (or `OPENAI_PROJECT` → `openai_project`, sends `OpenAI-Project` header), `CLAUDE_API_KEY` / `CLAUDE_API_KEYS`, `GENAI_STUDIO_API_KEY` / `GENAI_STUDIO_API_KEYS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`, `MODEL_GARDEN_PROJECT`, `MODEL_GARDEN_REGION`, **`MODELGARDEN_API_VERSION`** (`modelgarden_api_version`, default `"v1"`, supports `"v1beta1"` for preview MaaS models), `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_API_KEYS` (prefix with `"Bearer "` for Entra ID tokens), `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION` (`"v1"` for Azure OpenAI v1 API), `AZURE_OPENAI_DEPLOYMENTS`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `HUGGINGFACE_API_KEY` / `HUGGINGFACE_API_KEYS`, `HUGGINGFACE_BASE_URL` (default `https://router.huggingface.co/v1`), `COHERE_API_KEY` / `COHERE_API_KEYS`, `GROQ_API_KEY` / `GROQ_API_KEYS`, `MISTRAL_API_KEY` / `MISTRAL_API_KEYS`, `OPENROUTER_API_KEY` / `OPENROUTER_API_KEYS`, `XAI_API_KEY` / `XAI_API_KEYS`.
+- **17 Native & Enterprise Providers**:
+  - Core & Cloud LLMs: `OPENAI_API_KEY` / `OPENAI_API_KEYS`, optional **`OPENAI_ORG_ID`** (or `OPENAI_ORGANIZATION` → `openai_organization`, sends `OpenAI-Organization` header) and **`OPENAI_PROJECT_ID`** (or `OPENAI_PROJECT` → `openai_project`, sends `OpenAI-Project` header), `CLAUDE_API_KEY` / `CLAUDE_API_KEYS`, `GENAI_STUDIO_API_KEY` / `GENAI_STUDIO_API_KEYS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_REGION` (default `"us-central1"`), **`VERTEX_CLAUDE_REGION`** (legacy alias `VCLAUDE_REGION`, default `"us-east5"` for Claude-on-Vertex auto-discovery under unified `vertex`), `GOOGLE_APPLICATION_CREDENTIALS`, `MODEL_GARDEN_PROJECT`, `MODEL_GARDEN_REGION`, **`MODELGARDEN_API_VERSION`** (`modelgarden_api_version`, default `"v1"`, supports `"v1beta1"` for preview MaaS models), `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_API_KEYS` (prefix with `"Bearer "` for Entra ID tokens), `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION` (`"v1"` for Azure OpenAI v1 API), `AZURE_OPENAI_DEPLOYMENTS`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `HUGGINGFACE_API_KEY` / `HUGGINGFACE_API_KEYS`, `HUGGINGFACE_BASE_URL` (default `https://router.huggingface.co/v1`), `COHERE_API_KEY` / `COHERE_API_KEYS`, `GROQ_API_KEY` / `GROQ_API_KEYS`, `MISTRAL_API_KEY` / `MISTRAL_API_KEYS`, `OPENROUTER_API_KEY` / `OPENROUTER_API_KEYS`, `XAI_API_KEY` / `XAI_API_KEYS`.
   - Native Media & IBM Enterprise:
     - **ElevenLabs** (`elevenlabs`): `ELEVENLABS_API_KEY` / `ELEVENLABS_API_KEYS`, optional `ELEVENLABS_BASE_URL` (default `https://api.elevenlabs.io/v1`).
     - **Deepgram** (`deepgram`): `DEEPGRAM_API_KEY` / `DEEPGRAM_API_KEYS`, optional `DEEPGRAM_BASE_URL` (default `https://api.deepgram.com/v1`).
@@ -270,7 +271,7 @@ Every API-key-authenticated provider across all **138 built-in providers** (both
 - **120 Built-In Presets (`provider/compat`)**:
   - **Uniform Convention**: Every built-in preset follows `<PROVIDER>_API_KEY` (single key), `<PROVIDER>_API_KEYS` (comma-separated multi-account `KeyPool`, e.g., `DEEPSEEK_API_KEYS="sk-1,sk-2"`), and `<PROVIDER>_BASE_URL` (endpoint override).
   - **Representative Presets & Provider-Native Env Names**: `DEEPSEEK_API_KEY`, `UPSTAGE_API_KEY`, `MINIMAX_API_KEY`, `BASETEN_API_KEY`, `SCALEWAY_API_KEY` / `SCW_SECRET_KEY`, `OVHCLOUD_API_KEY`, `DATABRICKS_API_KEY`, `SNOWFLAKE_API_KEY`, `GITHUB_TOKEN` (`GITHUB_MODELS_BASE_URL`), `VERCEL_AI_GATEWAY_API_KEY` (`VERCEL_AI_GATEWAY_BASE_URL`), `FRIENDLI_TOKEN`, `REPLICATE_API_TOKEN`, `HEROKU_INFERENCE_KEY` (`HEROKU_INFERENCE_URL`), `AWS_BEARER_TOKEN_BEDROCK`, `ARK_API_KEY` (`ARK_BASE_URL`, Volcengine), `LAMBDA_API_KEY`, `HYPERBOLIC_API_KEY`, `AI21_API_KEY`, `WRITER_API_KEY`, `SILICONFLOW_API_KEY`, plus 13 self-hosted/local zero-cost engines (`OLLAMA_BASE_URL`, `VLLM_BASE_URL`, `LMSTUDIO_BASE_URL`, `SGLANG_BASE_URL`, `LLAMACPP_BASE_URL`, `DOCKER_MODEL_RUNNER_BASE_URL`, `XINFERENCE_BASE_URL`, etc.).
-  - **Runtime Discovery**: Call `GET /v1/providers` (or run `ogem providers`, or open the 4-tab `/admin` console) to inspect exact `env_api_key`, `env_base_url`, capabilities, ZDR status, and active state for all 138 built-in providers. See [Providers & KeyPool](providers.md) for the complete 5-category catalog.
+  - **Runtime Discovery**: Call `GET /v1/providers` (or run `ogem providers`, or open the 4-tab `/admin` console) to inspect exact `env_api_key`, `env_base_url`, capabilities, ZDR status, and active state for all 137 built-in providers. See [Providers & KeyPool](providers.md) for the complete 5-category catalog.
 
 ---
 
@@ -284,7 +285,7 @@ Every API-key-authenticated provider across all **138 built-in providers** (both
 | **`migrate`** | `ogem migrate --from litellm litellm_config.yaml --output config.yaml --env .env` | Converts LiteLLM or CLIProxyAPI (`--from cliproxyapi`) YAML into Ogem YAML + secret-isolated `.env`. |
 | **`env`** | `eval "$(ogem env --target claude-code)"` | Emits strictly shell-escaped exports (`--shell sh\|fish\|powershell`) for `claude-code`, `codex`, `gemini-cli`, `openrouter`, `cursor`, `openai`, or `all`. |
 | **`doctor`** | `ogem doctor` | Runs self-checks on config syntax, fail-closed auth posture, detected providers/pools, and endpoint reachability. |
-| **`providers`** | `ogem providers` | Lists all 138 built-in providers with category, auth env vars, ZDR flag, and configured state. |
+| **`providers`** | `ogem providers` | Lists all 137 built-in providers with category, auth env vars, ZDR flag, and configured state. |
 | **`version`** | `ogem version` | Prints the compiled release tag and Git commit hash. |
 
 > **Embedding Ogem in Go:** You can also embed the full gateway runtime directly inside any Go application—with zero-socket direct calls (`ChatCompletion`, `ChatCompletionStream`), zero-socket in-process HTTP (`Handler()`, `RoundTripper()`, `HTTPClient()`), or an embedded server (`Start(ctx)`, `Run(ctx)`)—via **`github.com/yanolja/ogem/gateway`**. See [In-Process Proxy: Ephemeral CLI (`ogem run`) & Embeddable Go SDK (`gateway`)](migration.md#5-in-process-proxy-ephemeral-cli-ogem-run--embeddable-go-sdk-gateway).
@@ -366,7 +367,7 @@ docker buildx build \
 
 - [1-Click Switch & Migration](migration.md) — Zero-config start, ephemeral `ogem run`, embeddable Go `gateway`, 1-click migration from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and 4-tab `/admin` console
 - [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*`, Anthropic, Gemini, MCP, `/v1/credits`, `/admin`, and Realtime endpoints
-- [Providers & KeyPool](providers.md) — All 138 built-in providers (18 native/enterprise + 120 presets), `GET /v1/providers`, and custom OpenAI-compat definitions
+- [Providers & KeyPool](providers.md) — All 137 built-in providers (17 native/enterprise + 120 presets), `GET /v1/providers`, and custom OpenAI-compat definitions
 - [Routing & Reliability](routing-and-reliability.md) — Auto-router (`ogem/auto`, `openrouter/free`), `:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto` variants, `@preset/<name>`, `model_aliases`, `provider` preferences, hedging, and circuit breakers
 - [Security & Operations](security-and-operations.md) — Auth gate, guardrails, `/readyz`, hot-reload, and graceful shutdown
 - [SDKs & Development](sdks-and-development.md) — Official SDKs and local Go 1.26+ build & test workflow

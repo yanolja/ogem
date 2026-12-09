@@ -249,7 +249,7 @@ circuit_breaker:
 
 - [1-Click Switch & Migration](migration.md) — Zero-config start, OpenRouter/LiteLLM/CLIProxyAPI migration, and client `ogem env` setup
 - [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*`, Anthropic, Gemini, MCP, and OpenRouter attribution & credits
-- [Providers & KeyPool](providers.md) — All 18 native/enterprise providers, 120 presets, `GET /v1/providers`, and universal `KeyPool` rotation
+- [Providers & KeyPool](providers.md) — All 17 native/enterprise providers, 120 presets, `GET /v1/providers`, and universal `KeyPool` rotation
 - [Security & Operations](security-and-operations.md) — Zero-trust auth, guardrails, `/readyz`, hot-reload, and observability
 - [Configuration & Deployment](configuration.md) — Complete `config.yaml` and environment variable reference
 - [SDKs & Development](sdks-and-development.md) — Official Go, Python, and JS/TS SDKs
