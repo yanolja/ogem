@@ -146,9 +146,7 @@ func TestGenerateSpeech(t *testing.T) {
 			{"mp3", "mp3_44100_128", "audio/mpeg", "tts-1", "eleven_flash_v2_5"},
 			{"pcm", "pcm_24000", "audio/pcm", "tts-1-hd", "eleven_multilingual_v2"},
 			{"opus", "opus_48000_128", "audio/opus", "eleven_flash_v2_5", "eleven_flash_v2_5"},
-			{"wav", "wav_44100", "audio/wav", "eleven_turbo_v2_5", "eleven_turbo_v2_5"},
-			{"flac", "pcm_44100", "audio/flac", "", "eleven_multilingual_v2"},
-			{"aac", "mp3_44100_128", "audio/mpeg", "", "eleven_multilingual_v2"},
+			{"wav", "wav_24000", "audio/wav", "eleven_turbo_v2_5", "eleven_turbo_v2_5"},
 			{"mp3_44100_192", "mp3_44100_192", "application/octet-stream", "", "eleven_multilingual_v2"},
 		}
 		for _, tc := range formatCases {
@@ -165,6 +163,14 @@ func TestGenerateSpeech(t *testing.T) {
 			require.NotNil(t, gotBody.VoiceSettings)
 			require.NotNil(t, gotBody.VoiceSettings.Speed)
 			assert.InDelta(t, 1.15, float64(*gotBody.VoiceSettings.Speed), 1e-5)
+		}
+		// Boundary speed values 0.7 and 1.2 must succeed.
+		for _, okSpeed := range []float32{0.7, 1.0, 1.2} {
+			_, err := ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{
+				Input: "speed boundary",
+				Speed: f32Ptr(okSpeed),
+			})
+			require.NoError(t, err, "speed=%v", okSpeed)
 		}
 	})
 
@@ -183,18 +189,26 @@ func TestGenerateSpeech(t *testing.T) {
 			require.Error(t, err, "voice=%q", badVoice)
 		}
 
-		_, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{
-			Input:          "hi",
-			ResponseFormat: strPtr("midi"),
-		})
-		require.Error(t, err)
+		for _, badFormat := range []string{"flac", "aac", "midi"} {
+			_, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{
+				Input:          "hi",
+				ResponseFormat: strPtr(badFormat),
+			})
+			require.Error(t, err, "format=%q", badFormat)
+			var statusErr *provider.HTTPStatusError
+			require.ErrorAs(t, err, &statusErr, "format=%q must return typed 400", badFormat)
+			assert.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+		}
 
-		for _, badSpeed := range []float32{0, -0.5, float32(math.NaN()), float32(math.Inf(1))} {
+		for _, badSpeed := range []float32{0, -0.5, 0.69, 1.21, 2.0, float32(math.NaN()), float32(math.Inf(1))} {
 			_, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{
 				Input: "hi",
 				Speed: f32Ptr(badSpeed),
 			})
-			require.Error(t, err)
+			require.Error(t, err, "speed=%v", badSpeed)
+			var statusErr *provider.HTTPStatusError
+			require.ErrorAs(t, err, &statusErr)
+			assert.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
 		}
 	})
 }
@@ -321,21 +335,32 @@ func TestTranscribeAudio(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "hello from elevenlabs scribe", resp.Text)
 		assert.Equal(t, "xi-stt-key", gotAPIKey)
-		assert.Equal(t, "scribe_v1", gotModelID)
+		assert.Equal(t, "scribe_v2", gotModelID)
 		assert.Equal(t, "en", gotLang)
 		assert.Equal(t, "sample.wav", gotFilename)
 		assert.Equal(t, payload, gotFileContent)
 	})
 
-	t.Run("supports custom model_id without language", func(t *testing.T) {
-		resp, err := ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
-			AudioData: []byte("audio-data"),
-			Model:     "scribe_v1_experimental",
-		})
-		require.NoError(t, err)
-		assert.Equal(t, "hello from elevenlabs scribe", resp.Text)
-		assert.Equal(t, "scribe_v1_experimental", gotModelID)
-		assert.Equal(t, "", gotLang)
+	t.Run("maps OpenAI STT aliases to scribe_v2 and preserves native models", func(t *testing.T) {
+		for _, tc := range []struct {
+			in   string
+			want string
+		}{
+			{"whisper-1", "scribe_v2"},
+			{"gpt-4o-transcribe", "scribe_v2"},
+			{"GPT-4O-MINI-TRANSCRIBE", "scribe_v2"},
+			{"scribe_v1", "scribe_v1"},
+			{"scribe_v2_realtime", "scribe_v2_realtime"},
+		} {
+			resp, err := ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+				AudioData: []byte("audio-data"),
+				Model:     tc.in,
+			})
+			require.NoError(t, err, "model=%q", tc.in)
+			assert.Equal(t, "hello from elevenlabs scribe", resp.Text)
+			assert.Equal(t, tc.want, gotModelID)
+			assert.Equal(t, "", gotLang)
+		}
 	})
 
 	t.Run("fails closed on nil request and empty audio", func(t *testing.T) {
@@ -393,6 +418,12 @@ func TestPing(t *testing.T) {
 	require.NoError(t, err)
 
 	lat, err := ep.Ping(context.Background())
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, lat, int64(0))
+
+	// 403 Forbidden from a TTS/STT-scoped key lacking models_read is treated as reachable.
+	statusCode = http.StatusForbidden
+	lat, err = ep.Ping(context.Background())
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, lat, int64(0))
 

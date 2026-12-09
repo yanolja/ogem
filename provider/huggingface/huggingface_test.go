@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,9 +23,35 @@ func TestHuggingFaceEndpointValidationAndHelpers(t *testing.T) {
 		ep, err := NewEndpoint("hf-global", "", "hf-key")
 		require.NoError(t, err)
 		defer func() { _ = ep.Shutdown() }()
-		assert.Equal(t, "https://router.huggingface.co/hf-inference", ep.baseUrl.String())
+		assert.Equal(t, "https://router.huggingface.co/v1", ep.baseUrl.String())
 		assert.Equal(t, "huggingface", ep.Provider())
 		assert.Equal(t, "hf-global", ep.Region())
+		assert.Equal(t, "https://router.huggingface.co/v1/chat/completions", ep.endpointURL("/chat/completions"))
+		assert.Equal(t, "https://router.huggingface.co/v1/embeddings", ep.endpointURL("/embeddings"))
+		assert.Equal(t, "https://router.huggingface.co/v1/audio/transcriptions", ep.endpointURL("/audio/transcriptions"))
+		assert.Equal(t, "https://router.huggingface.co/v1/models", ep.endpointURL("/models"))
+
+		imgURL, err := ep.hfInferenceModelURL("black-forest-labs/FLUX.1-dev")
+		require.NoError(t, err)
+		assert.Equal(t, "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-dev", imgURL)
+	})
+
+	t.Run("legacy hf-inference base URL and custom bare base URL normalize cleanly", func(t *testing.T) {
+		legacyEP, err := NewEndpoint("hf-global", "https://router.huggingface.co/hf-inference/", "hf-key")
+		require.NoError(t, err)
+		defer func() { _ = legacyEP.Shutdown() }()
+		assert.Equal(t, "https://router.huggingface.co/v1/chat/completions", legacyEP.endpointURL("/chat/completions"))
+		imgURL, err := legacyEP.hfInferenceModelURL("suno/bark")
+		require.NoError(t, err)
+		assert.Equal(t, "https://router.huggingface.co/hf-inference/models/suno/bark", imgURL)
+
+		customEP, err := NewEndpoint("hf-local", "http://127.0.0.1:8080?trace=1", "hf-key")
+		require.NoError(t, err)
+		defer func() { _ = customEP.Shutdown() }()
+		assert.Equal(t, "http://127.0.0.1:8080/chat/completions?trace=1", customEP.endpointURL("/chat/completions"))
+		imgURL, err = customEP.hfInferenceModelURL("org/my model")
+		require.NoError(t, err)
+		assert.Equal(t, "http://127.0.0.1:8080/hf-inference/models/org/my%20model?trace=1", imgURL)
 	})
 
 	t.Run("invalid URLs rejected", func(t *testing.T) {
@@ -37,6 +62,10 @@ func TestHuggingFaceEndpointValidationAndHelpers(t *testing.T) {
 		_, err = NewEndpoint("huggingface", "ftp://router.huggingface.co", "hf-key")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "must use http or https scheme")
+
+		_, err = NewEndpoint("huggingface", "https://", "hf-key")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "host is required")
 	})
 
 	t.Run("escapeModelPath validation", func(t *testing.T) {
@@ -54,11 +83,16 @@ func TestHuggingFaceEndpointValidationAndHelpers(t *testing.T) {
 		}
 	})
 
-	t.Run("clampEstimatedTokens bounds", func(t *testing.T) {
-		assert.Equal(t, int32(0), clampEstimatedTokens(0))
-		assert.Equal(t, int32(0), clampEstimatedTokens(-5))
-		assert.Equal(t, int32(30), clampEstimatedTokens(3))
-		assert.Equal(t, int32(math.MaxInt32), clampEstimatedTokens(math.MaxInt32/10+1))
+	t.Run("parseImageSize validation", func(t *testing.T) {
+		w, h, err := parseImageSize("1024x768")
+		require.NoError(t, err)
+		assert.Equal(t, 1024, w)
+		assert.Equal(t, 768, h)
+
+		for _, bad := range []string{"1024", "0x512", "512x-1", "abcx512", "512xdef"} {
+			_, _, err := parseImageSize(bad)
+			require.Error(t, err, "size=%q", bad)
+		}
 	})
 }
 
@@ -66,6 +100,7 @@ func TestHuggingFaceChatAndStream(t *testing.T) {
 	statusCode := http.StatusOK
 	bodyOverride := ""
 	var lastStreamFlag *bool
+	var lastModel string
 	var lastPath string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -75,6 +110,7 @@ func TestHuggingFaceChatAndStream(t *testing.T) {
 		var payload openai.ChatCompletionRequest
 		_ = json.NewDecoder(r.Body).Decode(&payload)
 		lastStreamFlag = payload.Stream
+		lastModel = payload.Model
 
 		if statusCode != http.StatusOK {
 			w.WriteHeader(statusCode)
@@ -89,8 +125,8 @@ func TestHuggingFaceChatAndStream(t *testing.T) {
 		if r.Header.Get("Accept") == "text/event-stream" {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = w.Write([]byte(
-				"data: {\"id\":\"hf-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-oss-120b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello hf\"}}]}\n\n" +
-					"data: {\"id\":\"hf-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-oss-120b\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n" +
+				"data: {\"id\":\"hf-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-oss-120b:fastest\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello hf\"}}]}\n\n" +
+					"data: {\"id\":\"hf-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-oss-120b:fastest\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n" +
 					"data: [DONE]\n\n",
 			))
 			return
@@ -99,7 +135,7 @@ func TestHuggingFaceChatAndStream(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
 			Id:     "hf-chat-1",
 			Object: "chat.completion",
-			Model:  "openai/gpt-oss-120b",
+			Model:  "openai/gpt-oss-120b:fastest",
 			Choices: []openai.Choice{
 				{Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{String: ptr("chat ok")}}, FinishReason: "stop"},
 			},
@@ -107,7 +143,7 @@ func TestHuggingFaceChatAndStream(t *testing.T) {
 	}))
 	defer server.Close()
 
-	ep, err := NewEndpoint("huggingface", server.URL, "hf-key")
+	ep, err := NewEndpoint("huggingface", server.URL+"/v1", "hf-key")
 	require.NoError(t, err)
 	defer func() { _ = ep.Shutdown() }()
 
@@ -115,15 +151,16 @@ func TestHuggingFaceChatAndStream(t *testing.T) {
 		_, err := ep.GenerateChatCompletion(context.Background(), nil)
 		require.Error(t, err)
 
-		_, err = ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{Model: "../bad"})
+		_, err = ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{Model: "   "})
 		require.Error(t, err)
 
 		resp, err := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
-			Model:    "openai/gpt-oss-120b",
+			Model:    "openai/gpt-oss-120b:fastest",
 			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: ptr("hi")}}},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "/models/openai/gpt-oss-120b/v1/chat/completions", lastPath)
+		assert.Equal(t, "/v1/chat/completions", lastPath)
+		assert.Equal(t, "openai/gpt-oss-120b:fastest", lastModel)
 		require.NotNil(t, lastStreamFlag)
 		assert.False(t, *lastStreamFlag)
 		assert.Equal(t, "chat ok", *resp.Choices[0].Message.Content.String)
@@ -160,7 +197,7 @@ func TestHuggingFaceChatAndStream(t *testing.T) {
 		require.Error(t, <-errCh)
 
 		respCh, errCh = ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
-			Model:    "openai/gpt-oss-120b",
+			Model:    "openai/gpt-oss-120b:fastest",
 			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: ptr("hi")}}},
 		})
 		var sb strings.Builder
@@ -174,6 +211,8 @@ func TestHuggingFaceChatAndStream(t *testing.T) {
 			}
 		}
 		assert.NoError(t, <-errCh)
+		assert.Equal(t, "/v1/chat/completions", lastPath)
+		assert.Equal(t, "openai/gpt-oss-120b:fastest", lastModel)
 		assert.Equal(t, "hello hf", sb.String())
 		assert.Equal(t, int32(10), totalTokens)
 
@@ -205,11 +244,11 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 	ttsBytes := []byte{0x49, 0x44, 0x33, 0x04, 0x00}
 
 	statusCode := http.StatusOK
-	plainTextAudio := false
-	invalidEmbedJSON := false
+	invalidJSON := false
 	var lastImgPayload map[string]any
 	var lastTTSPayload map[string]any
-	var lastAudioTask string
+	var lastEmbedReq openai.EmbeddingRequest
+	var lastAudioFields map[string]string
 	var lastPath string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -223,22 +262,25 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 		}
 
 		switch {
-		case strings.Contains(r.URL.Path, "/pipeline/feature-extraction/"):
-			if invalidEmbedJSON {
+		case r.URL.Path == "/v1/embeddings":
+			lastEmbedReq = openai.EmbeddingRequest{}
+			_ = json.NewDecoder(r.Body).Decode(&lastEmbedReq)
+			if invalidJSON {
 				_, _ = w.Write([]byte(`not-json`))
 				return
 			}
-			_, _ = w.Write([]byte(`[[0.1, 0.2], [0.3, 0.4]]`))
-		case strings.Contains(r.URL.Path, "FLUX"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]},{"object":"embedding","index":1,"embedding":[0.3,0.4]}],"usage":{"prompt_tokens":8,"total_tokens":8}}`))
+		case strings.HasPrefix(r.URL.Path, "/hf-inference/models/") && strings.Contains(r.URL.Path, "FLUX"):
 			lastImgPayload = nil
 			_ = json.NewDecoder(r.Body).Decode(&lastImgPayload)
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(pngBytes)
-		case strings.Contains(r.URL.Path, "whisper"):
+		case r.URL.Path == "/v1/audio/transcriptions" || r.URL.Path == "/v1/audio/translations":
 			mr, err := r.MultipartReader()
 			require.NoError(t, err)
 			var got []byte
-			lastAudioTask = ""
+			lastAudioFields = make(map[string]string)
 			for {
 				p, err := mr.NextPart()
 				if errors.Is(err, io.EOF) {
@@ -247,60 +289,82 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 				require.NoError(t, err)
 				data, err := io.ReadAll(p)
 				require.NoError(t, err)
-				switch p.FormName() {
-				case "inputs":
+				if p.FormName() == "file" {
 					got = data
-				case "task":
-					lastAudioTask = string(data)
+				} else {
+					lastAudioFields[p.FormName()] = string(data)
 				}
 			}
 			assert.True(t, bytes.Equal(audioBytes, got))
-			if plainTextAudio {
-				_, _ = w.Write([]byte("raw plain transcript"))
+			if invalidJSON {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{invalid-json`))
 				return
 			}
-			if lastAudioTask == "translate" {
+			switch lastAudioFields["response_format"] {
+			case "text":
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = w.Write([]byte("raw plain transcript"))
+				return
+			case "srt":
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write([]byte("1\n00:00:00,000 --> 00:00:01,000\nhello srt\n"))
+				return
+			case "vtt":
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write([]byte("WEBVTT\n\n00:00.000 --> 00:01.000\nhello vtt\n"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/v1/audio/translations" {
 				_, _ = w.Write([]byte(`{"text":"hf translated"}`))
 			} else {
 				_, _ = w.Write([]byte(`{"text":"hf transcribed"}`))
 			}
-		case strings.Contains(r.URL.Path, "bark") || strings.Contains(r.URL.Path, "custom-tts"):
+		case strings.HasPrefix(r.URL.Path, "/hf-inference/models/") && (strings.Contains(r.URL.Path, "bark") || strings.Contains(r.URL.Path, "custom-tts")):
 			lastTTSPayload = nil
 			_ = json.NewDecoder(r.Body).Decode(&lastTTSPayload)
 			w.Header().Set("Content-Type", "audio/wav")
 			_, _ = w.Write(ttsBytes)
-		case r.URL.Path == "/":
-			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"openai/gpt-oss-120b"}]}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer server.Close()
 
-	ep, err := NewEndpoint("huggingface", server.URL, "hf-key")
+	ep, err := NewEndpoint("huggingface", server.URL+"/v1", "hf-key")
 	require.NoError(t, err)
 	defer func() { _ = ep.Shutdown() }()
 
-	t.Run("embeddings", func(t *testing.T) {
+	t.Run("embeddings via /v1/embeddings with encoding_format", func(t *testing.T) {
 		_, err := ep.GenerateEmbedding(context.Background(), nil)
 		require.Error(t, err)
 
-		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "../bad", Input: []string{"hi"}})
+		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "  ", Input: []string{"hi"}})
 		require.Error(t, err)
 
 		resp, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
-			Model: "BAAI/bge-large-en-v1.5",
-			Input: []string{"doc1", "doc2"},
+			Model:          "BAAI/bge-large-en-v1.5",
+			Input:          []string{"doc1", "doc2"},
+			EncodingFormat: ptr("base64"),
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "/pipeline/feature-extraction/BAAI/bge-large-en-v1.5", lastPath)
+		assert.Equal(t, "/v1/embeddings", lastPath)
+		assert.Equal(t, "BAAI/bge-large-en-v1.5", lastEmbedReq.Model)
+		assert.Equal(t, []string{"doc1", "doc2"}, lastEmbedReq.Input)
+		assert.Equal(t, "list", resp.Object)
+		assert.Equal(t, "BAAI/bge-large-en-v1.5", resp.Model)
 		require.Len(t, resp.Data, 2)
-		assert.Equal(t, []float32{0.1, 0.2}, resp.Data[0].Embedding)
-		assert.Equal(t, int32(20), resp.Usage.TotalTokens)
+		assert.Equal(t, "base64", resp.Data[0].EncodingFormat)
+		assert.NotEmpty(t, resp.Data[0].RawBase64)
+		assert.Equal(t, int32(8), resp.Usage.TotalTokens)
 
-		invalidEmbedJSON = true
+		invalidJSON = true
 		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "BAAI/bge-large-en-v1.5", Input: []string{"doc1"}})
-		invalidEmbedJSON = false
+		invalidJSON = false
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to decode embeddings")
 
@@ -315,33 +379,53 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 		require.Error(t, err)
 	})
 
-	t.Run("image generation base64 PNG and options", func(t *testing.T) {
+	t.Run("image generation nests parameters under parameters key", func(t *testing.T) {
 		_, err := ep.GenerateImage(context.Background(), nil)
+		require.Error(t, err)
+
+		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: "  "})
 		require.Error(t, err)
 
 		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Model: ptr("../bad"), Prompt: "x"})
 		require.Error(t, err)
 
+		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: "x", Size: ptr("bad-size")})
+		require.Error(t, err)
+
 		n := int32(2)
 		imgResp, err := ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{
-			Model:  ptr("black-forest-labs/FLUX.1-schnell"),
-			Prompt: "a mountain",
-			N:      &n,
+			Model:   ptr("black-forest-labs/FLUX.1-schnell"),
+			Prompt:  "a mountain",
+			N:       &n,
+			Quality: ptr("hd"),
+			Size:    ptr("1024x768"),
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "/models/black-forest-labs/FLUX.1-schnell", lastPath)
-		assert.Equal(t, float64(50), lastImgPayload["num_inference_steps"])
-		assert.Equal(t, 7.5, lastImgPayload["guidance_scale"])
+		assert.Equal(t, "/hf-inference/models/black-forest-labs/FLUX.1-schnell", lastPath)
+		assert.Equal(t, "a mountain", lastImgPayload["inputs"])
+		_, hasTopSteps := lastImgPayload["num_inference_steps"]
+		assert.False(t, hasTopSteps, "num_inference_steps must be nested under parameters, not top-level")
+		params, ok := lastImgPayload["parameters"].(map[string]any)
+		require.True(t, ok, "parameters object must be present")
+		assert.Equal(t, float64(50), params["num_inference_steps"])
+		assert.Equal(t, 7.5, params["guidance_scale"])
+		assert.Equal(t, float64(1024), params["width"])
+		assert.Equal(t, float64(768), params["height"])
 		require.Len(t, imgResp.Data, 1)
 		require.NotNil(t, imgResp.Data[0].B64JSON)
 		decoded, err := base64.StdEncoding.DecodeString(*imgResp.Data[0].B64JSON)
 		require.NoError(t, err)
 		assert.Equal(t, pngBytes, decoded)
 
-		// Default model
-		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: "default"})
+		// N > 1 alone does not inject nonsensical num_inference_steps/guidance_scale.
+		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{
+			Prompt: "default",
+			N:      &n,
+		})
 		require.NoError(t, err)
-		assert.Equal(t, "/models/black-forest-labs/FLUX.1-dev", lastPath)
+		assert.Equal(t, "/hf-inference/models/black-forest-labs/FLUX.1-dev", lastPath)
+		_, hasParams := lastImgPayload["parameters"]
+		assert.False(t, hasParams)
 
 		statusCode = http.StatusBadGateway
 		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: "fail"})
@@ -354,32 +438,50 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 		require.Error(t, err)
 	})
 
-	t.Run("audio transcription JSON and plain text fallback", func(t *testing.T) {
+	t.Run("audio transcription via /v1/audio/transcriptions JSON and text/srt/vtt", func(t *testing.T) {
 		_, err := ep.TranscribeAudio(context.Background(), nil)
 		require.Error(t, err)
 
 		_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{Model: "openai/whisper-large-v3-turbo"})
 		require.Error(t, err)
 
-		_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{Model: "../bad", AudioData: audioBytes})
-		require.Error(t, err)
-
+		temp := float32(0.2)
 		trResp, err := ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
-			Filename:  "speech.wav",
-			AudioData: audioBytes,
+			Filename:    "speech.wav",
+			AudioData:   audioBytes,
+			Language:    ptr("en"),
+			Prompt:      ptr("tech terms"),
+			Temperature: &temp,
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "/models/openai/whisper-large-v3-turbo", lastPath)
+		assert.Equal(t, "/v1/audio/transcriptions", lastPath)
+		assert.Equal(t, defaultAudioModel, lastAudioFields["model"])
+		assert.Equal(t, "en", lastAudioFields["language"])
+		assert.Equal(t, "tech terms", lastAudioFields["prompt"])
+		assert.Equal(t, "0.2", lastAudioFields["temperature"])
 		assert.Equal(t, "hf transcribed", trResp.Text)
 
-		plainTextAudio = true
-		trResp, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
-			Model:     "openai/whisper-large-v3-turbo",
-			AudioData: audioBytes,
-		})
-		plainTextAudio = false
-		require.NoError(t, err)
-		assert.Equal(t, "raw plain transcript", trResp.Text)
+		for _, tc := range []struct {
+			format string
+			want   string
+		}{
+			{"text", "raw plain transcript"},
+			{"srt", "hello srt"},
+			{"vtt", "WEBVTT"},
+		} {
+			trResp, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+				Model:          "openai/whisper-large-v3-turbo",
+				AudioData:      audioBytes,
+				ResponseFormat: ptr(tc.format),
+			})
+			require.NoError(t, err, "format=%s", tc.format)
+			assert.Contains(t, trResp.Text, tc.want)
+		}
+
+		invalidJSON = true
+		_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{AudioData: audioBytes})
+		invalidJSON = false
+		require.Error(t, err)
 
 		statusCode = http.StatusInternalServerError
 		_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{AudioData: audioBytes})
@@ -392,33 +494,36 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 		require.Error(t, err)
 	})
 
-	t.Run("audio translation JSON and plain text fallback", func(t *testing.T) {
+	t.Run("audio translation via /v1/audio/translations JSON and plain text", func(t *testing.T) {
 		_, err := ep.TranslateAudio(context.Background(), nil)
 		require.Error(t, err)
 
 		_, err = ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{Model: "openai/whisper-large-v3-turbo"})
 		require.Error(t, err)
 
-		_, err = ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{Model: "../bad", AudioData: audioBytes})
-		require.Error(t, err)
-
 		trResp, err := ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{
 			Filename:  "clip.wav",
 			AudioData: audioBytes,
+			Prompt:    ptr("translate to english"),
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "/models/openai/whisper-large-v3-turbo", lastPath)
-		assert.Equal(t, "translate", lastAudioTask)
+		assert.Equal(t, "/v1/audio/translations", lastPath)
+		assert.Equal(t, defaultAudioModel, lastAudioFields["model"])
+		assert.Equal(t, "translate to english", lastAudioFields["prompt"])
 		assert.Equal(t, "hf translated", trResp.Text)
 
-		plainTextAudio = true
 		trResp, err = ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{
-			Model:     "openai/whisper-large-v3-turbo",
-			AudioData: audioBytes,
+			Model:          "openai/whisper-large-v3-turbo",
+			AudioData:      audioBytes,
+			ResponseFormat: ptr("text"),
 		})
-		plainTextAudio = false
 		require.NoError(t, err)
 		assert.Equal(t, "raw plain transcript", trResp.Text)
+
+		invalidJSON = true
+		_, err = ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{AudioData: audioBytes})
+		invalidJSON = false
+		require.Error(t, err)
 
 		statusCode = http.StatusBadRequest
 		_, err = ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{AudioData: audioBytes})
@@ -431,7 +536,7 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 		require.Error(t, err)
 	})
 
-	t.Run("speech synthesis", func(t *testing.T) {
+	t.Run("speech synthesis via /hf-inference/models/{model}", func(t *testing.T) {
 		_, err := ep.GenerateSpeech(context.Background(), nil)
 		require.Error(t, err)
 
@@ -443,7 +548,7 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 			Voice: "v2/en_speaker_6",
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "/models/suno/bark", lastPath)
+		assert.Equal(t, "/hf-inference/models/suno/bark", lastPath)
 		assert.Equal(t, "hello from bark", lastTTSPayload["inputs"])
 		assert.Equal(t, "v2/en_speaker_6", lastTTSPayload["voice"])
 		assert.Equal(t, ttsBytes, resp.Data)
@@ -453,7 +558,7 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 			Input: "custom",
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "/models/org/custom-tts", lastPath)
+		assert.Equal(t, "/hf-inference/models/org/custom-tts", lastPath)
 
 		statusCode = http.StatusServiceUnavailable
 		_, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{Input: "fail"})
@@ -485,9 +590,10 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 		require.Error(t, err)
 	})
 
-	t.Run("ping success, failure, and cancelled context", func(t *testing.T) {
+	t.Run("ping via GET /v1/models success, failure, and cancelled context", func(t *testing.T) {
 		lat, err := ep.Ping(context.Background())
 		require.NoError(t, err)
+		assert.Equal(t, "/v1/models", lastPath)
 		assert.GreaterOrEqual(t, lat, int64(0))
 
 		statusCode = http.StatusUnauthorized

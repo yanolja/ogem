@@ -74,6 +74,12 @@ type Preset struct {
 	RequiresAPIKey                 bool              `json:"requires_api_key"`
 	ZeroDataRetention              bool              `json:"zero_data_retention"`
 	MaxCompletionTokensAsMaxTokens bool              `json:"max_completion_tokens_as_max_tokens,omitempty"`
+	AuthHeader                     string            `json:"auth_header,omitempty"`
+	AuthPrefix                     string            `json:"auth_prefix,omitempty"`
+	NoAuthPrefix                   bool              `json:"no_auth_prefix,omitempty"`
+	ChatPath                       string            `json:"chat_path,omitempty"`
+	RerankTopKField                bool              `json:"rerank_top_k_field,omitempty"`
+	SupportsWebSearchOptions       bool              `json:"supports_web_search_options,omitempty"`
 	DefaultHeaders                 map[string]string `json:"default_headers,omitempty"`
 	Capabilities                   Capabilities      `json:"capabilities"`
 }
@@ -86,6 +92,31 @@ func withZDR() presetOption {
 
 func withMaxTokensCompat() presetOption {
 	return func(p *Preset) { p.MaxCompletionTokensAsMaxTokens = true }
+}
+
+func withChatPath(path string) presetOption {
+	return func(p *Preset) { p.ChatPath = path }
+}
+
+func withRawAuthHeader() presetOption {
+	return func(p *Preset) { p.NoAuthPrefix = true }
+}
+
+func withRerankTopK() presetOption {
+	return func(p *Preset) { p.RerankTopKField = true }
+}
+
+func withWebSearchOptions() presetOption {
+	return func(p *Preset) { p.SupportsWebSearchOptions = true }
+}
+
+func withHeader(k, v string) presetOption {
+	return func(p *Preset) {
+		if p.DefaultHeaders == nil {
+			p.DefaultHeaders = make(map[string]string)
+		}
+		p.DefaultHeaders[k] = v
+	}
 }
 
 func withEnvKey(envAPIKey string) presetOption {
@@ -163,7 +194,7 @@ var builtinPresets = indexPresets([]Preset{
 	// --- Enterprise & Sovereign Cloud (20) ---
 	cloudPreset("cloudflare", CategoryEnterprise, "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1", "@cf/meta/llama-4-scout-17b-16e-instruct", capsChatEmbed),
 	cloudPreset("nvidia", CategoryEnterprise, "https://integrate.api.nvidia.com/v1", "meta/llama-4-scout-17b-16e-instruct", capsChatEmbed),
-	cloudPreset("azure_ai", CategoryEnterprise, "https://models.inference.ai.azure.com", "gpt-5.4-mini", capsChatEmbed),
+	cloudPreset("azure_ai", CategoryEnterprise, "https://{resource}.services.ai.azure.com/models", "gpt-5.4-mini", capsChatEmbed),
 	cloudPreset("github", CategoryEnterprise, "https://models.github.ai/inference", "openai/gpt-5.4-mini", capsChatEmbed, withEnv("GITHUB_TOKEN", "GITHUB_MODELS_BASE_URL")),
 	cloudPreset("databricks", CategoryEnterprise, "https://{workspace}.cloud.databricks.com/serving-endpoints", "databricks-meta-llama-4-scout", capsChatEmbed, withZDR()),
 	cloudPreset("snowflake", CategoryEnterprise, "https://{account_id}.snowflakecomputing.com/api/v2/cortex/v1", "llama4-scout", capsChatEmbed, withZDR()),
@@ -177,7 +208,7 @@ var builtinPresets = indexPresets([]Preset{
 	cloudPreset("datarobot", CategoryEnterprise, "https://app.datarobot.com/api/v2/genai/llmgw", "azure/gpt-5.4-mini", capsChat, withZDR(), withEnvKey("DATAROBOT_API_TOKEN")),
 	cloudPreset("huawei_maas", CategoryEnterprise, "https://api-ap-southeast-1.modelarts-maas.com/openai/v1", "deepseek-v3", capsChat),
 	cloudPreset("clarifai", CategoryEnterprise, "https://api.clarifai.com/v2/ext/openai/v1", "openai/chat-completion/models/gpt-5-4-mini", capsChatEmbed),
-	cloudPreset("predibase", CategoryEnterprise, "https://serving.app.predibase.com/v1", "llama-4-scout", capsChat, withZDR()),
+	cloudPreset("predibase", CategoryEnterprise, "https://serving.app.predibase.com/{tenant_id}/deployments/v2/llms/{model}/v1", "llama-4-scout", capsChat, withZDR()),
 	cloudPreset("crusoe", CategoryEnterprise, "https://api.inference.crusoecloud.com/v1", "meta-llama/Llama-4-Scout-17B-16E-Instruct", capsChat, withZDR(), withMaxTokensCompat()),
 	cloudPreset("gmi", CategoryEnterprise, "https://api.gmi-serving.com/v1", "deepseek-ai/DeepSeek-V3", capsChat, withZDR()),
 	cloudPreset("oci", CategoryEnterprise, "https://inference.generativeai.us-chicago-1.oci.oraclecloud.com/openai/v1", "meta.llama-4-scout", capsChatEmbed, withZDR()),
@@ -185,13 +216,13 @@ var builtinPresets = indexPresets([]Preset{
 	// --- Fast Inference, Serverless GPU & Frontier Labs (54) ---
 	cloudPreset("together", CategoryInference, "https://api.together.xyz/v1", "meta-llama/Llama-4-Scout-17B-16E-Instruct", Capabilities{Chat: true, Stream: true, Embeddings: true, Rerank: true, Images: true}),
 	cloudPreset("fireworks", CategoryInference, "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/deepseek-v3p1", Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true, Audio: true, TextCompletions: true}, withZDR()),
-	cloudPreset("perplexity", CategoryInference, "https://api.perplexity.ai", "sonar", capsChat, withZDR()),
+	cloudPreset("perplexity", CategoryInference, "https://api.perplexity.ai", "sonar", capsChat, withZDR(), withMaxTokensCompat(), withWebSearchOptions()),
 	cloudPreset("cerebras", CategoryInference, "https://api.cerebras.ai/v1", "llama-4-scout-17b-16e-instruct", capsChat, withZDR()),
 	cloudPreset("sambanova", CategoryInference, "https://api.sambanova.ai/v1", "Meta-Llama-4-Scout-17B-16E-Instruct", capsChat, withZDR()),
 	cloudPreset("deepinfra", CategoryInference, "https://api.deepinfra.com/v1/openai", "meta-llama/Llama-4-Scout-17B-16E-Instruct", capsChatEmbedImages, withZDR()),
-	cloudPreset("nebius", CategoryInference, "https://api.studio.nebius.com/v1", "Qwen/Qwen3.8-27B", capsChatEmbedImages, withZDR()),
+	cloudPreset("nebius", CategoryInference, "https://api.tokenfactory.nebius.com/v1", "Qwen/Qwen3.8-27B", capsChatEmbedImages, withZDR()),
 	cloudPreset("novita", CategoryInference, "https://api.novita.ai/v3/openai", "deepseek/deepseek-v3", capsChatComplete),
-	cloudPreset("voyage", CategoryInference, "https://api.voyageai.com/v1", "voyage-4-lite", capsEmbedRerank, withZDR()),
+	cloudPreset("voyage", CategoryInference, "https://api.voyageai.com/v1", "voyage-4-lite", capsEmbedRerank, withZDR(), withRerankTopK()),
 	cloudPreset("jina", CategoryInference, "https://api.jina.ai/v1", "jina-embeddings-v4", capsEmbedRerank, withZDR()),
 	cloudPreset("meta", CategoryInference, "https://api.meta.ai/v1", "Llama-4-Scout-17B-16E-Instruct", capsChat),
 	cloudPreset("baseten", CategoryInference, "https://inference.baseten.co/v1", "deepseek-ai/DeepSeek-V3", capsChatEmbed, withZDR()),
@@ -201,16 +232,16 @@ var builtinPresets = indexPresets([]Preset{
 	cloudPreset("featherless", CategoryInference, "https://api.featherless.ai/v1", "Qwen/Qwen3.8-27B-Instruct", capsChatComplete),
 	cloudPreset("nscale", CategoryInference, "https://inference.api.nscale.com/v1", "meta-llama/Llama-4-Scout-17B-16E-Instruct", capsChatEmbed, withZDR()),
 	cloudPreset("inception", CategoryInference, "https://api.inceptionlabs.ai/v1", "mercury-coder-small", capsChatComplete),
-	cloudPreset("ai21", CategoryInference, "https://api.ai21.com/studio/v1", "jamba-mini", capsChat),
+	cloudPreset("ai21", CategoryInference, "https://api.ai21.com/studio/v1", "jamba-mini", capsChat, withMaxTokensCompat()),
 	cloudPreset("wandb", CategoryInference, "https://api.inference.wandb.ai/v1", "meta-llama/Llama-4-Scout-17B-16E-Instruct", capsChat),
 	cloudPreset("morph", CategoryInference, "https://api.morphllm.com/v1", "morph-v3-fast", capsChat),
-	cloudPreset("codestral", CategoryInference, "https://codestral.mistral.ai/v1", "codestral-latest", capsChatComplete),
+	cloudPreset("codestral", CategoryInference, "https://codestral.mistral.ai/v1", "codestral-latest", capsChatComplete, withMaxTokensCompat()),
 	cloudPreset("reka", CategoryInference, "https://api.reka.ai/v1", "reka-flash-3", capsChat),
-	cloudPreset("writer", CategoryInference, "https://api.writer.com/v1", "palmyra-x5", capsChat, withZDR()),
+	cloudPreset("writer", CategoryInference, "https://api.writer.com/v1", "palmyra-x5", capsChat, withZDR(), withChatPath("/chat")),
 	cloudPreset("nous", CategoryInference, "https://inference-api.nousresearch.com/v1", "Hermes-4-70B", capsChat),
-	cloudPreset("arcee", CategoryInference, "https://conductor.arcee.ai/v1", "auto", capsChat),
+	cloudPreset("arcee", CategoryInference, "https://models.arcee.ai/v1", "auto", capsChat),
 	cloudPreset("v0", CategoryInference, "https://api.v0.dev/v1", "v0-1.5-md", capsChat),
-	cloudPreset("cognition", CategoryInference, "https://api.cognition.ai/v1", "cognition-default", capsChat),
+	cloudPreset("replicate", CategoryInference, "https://openai-proxy.replicate.com/v1", "default", capsChat, withEnvKey("REPLICATE_API_TOKEN")),
 	cloudPreset("parasail", CategoryInference, "https://api.parasail.io/v1", "parasail-llama-4-scout", capsChat, withZDR()),
 	cloudPreset("veniceai", CategoryInference, "https://api.venice.ai/api/v1", "llama-3.3-70b", capsChatImages, withZDR(), withEnv("VENICE_AI_API_KEY", "VENICE_AI_BASE_URL")),
 	cloudPreset("chutes", CategoryInference, "https://llm.chutes.ai/v1", "deepseek-ai/DeepSeek-V3", capsChat, withMaxTokensCompat()),
@@ -245,13 +276,14 @@ var builtinPresets = indexPresets([]Preset{
 	cloudPreset("aihubmix", CategoryAggregator, "https://aihubmix.com/v1", "gpt-6-luna", capsChatEmbedImages),
 	cloudPreset("poe", CategoryAggregator, "https://api.poe.com/v1", "Claude-Sonnet-5.5", capsChat, withMaxTokensCompat()),
 	cloudPreset("nanogpt", CategoryAggregator, "https://nano-gpt.com/api/v1", "chatgpt-5.4-mini", capsChatImages, withMaxTokensCompat()),
-	cloudPreset("apertis", CategoryAggregator, "https://api.stima.tech/v1", "gpt-6-luna", capsChat, withMaxTokensCompat(), withEnvKey("STIMA_API_KEY")),
+	// Apertis (formerly Stima; STIMA_API_KEY was the legacy env name).
+	cloudPreset("apertis", CategoryAggregator, "https://api.apertis.ai/v1", "gpt-6-luna", capsChat, withMaxTokensCompat()),
 	cloudPreset("aiand", CategoryAggregator, "https://api.aiand.com/v1", "default", capsChat),
 	cloudPreset("inferenceapis", CategoryAggregator, "https://api.inferenceapis.com/v1", "default", capsChat),
 	cloudPreset("hostinger_router", CategoryAggregator, "https://router.hostinger.com/v1", "default", capsChatEmbed),
 	cloudPreset("clf_ai_gateway", CategoryAggregator, "https://api.clfaigateway.dev/v1", "default", capsChat),
 	cloudPreset("requesty", CategoryAggregator, "https://router.requesty.ai/v1", "openai/gpt-6-luna", capsChat),
-	cloudPreset("assemblyai", CategoryAggregator, "https://llm-gateway.assemblyai.com/v1", "default", capsChat),
+	cloudPreset("assemblyai", CategoryAggregator, "https://llm-gateway.assemblyai.com/v1", "default", capsChat, withRawAuthHeader()),
 	cloudPreset("charity_engine", CategoryAggregator, "https://api.charityengine.services/remotejobs/v2/inference", "default", capsChat, withMaxTokensCompat()),
 
 	// --- APAC, Global & Regional Frontier Labs (19) ---
@@ -280,7 +312,8 @@ var builtinPresets = indexPresets([]Preset{
 	localPreset("vllm", "http://localhost:8000/v1", "default", capsChatEmbedComplete),
 	localPreset("lmstudio", "http://localhost:1234/v1", "default", capsChatEmbed),
 	localPreset("sglang", "http://localhost:30000/v1", "default", capsChatEmbedComplete),
-	localPreset("llamacpp", "http://localhost:8081/v1", "default", capsChatEmbedComplete),
+	// Classic llama-server default port 8080 (newer builds may also listen on 9931).
+	localPreset("llamacpp", "http://localhost:8080/v1", "default", capsChatEmbedComplete),
 	localPreset("llamafile", "http://localhost:8080/v1", "default", capsChatEmbedComplete),
 	localPreset("docker", "http://model-runner.docker.internal/engines/llama.cpp/v1", "default", capsChatEmbed, withEnv("DOCKER_MODEL_RUNNER_API_KEY", "DOCKER_MODEL_RUNNER_BASE_URL")),
 	localPreset("xinference", "http://localhost:9997/v1", "default", Capabilities{Chat: true, Stream: true, Embeddings: true, Rerank: true, Images: true, Audio: true}),
@@ -288,7 +321,7 @@ var builtinPresets = indexPresets([]Preset{
 	localPreset("localai", "http://localhost:8080/v1", "default", Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true, Audio: true, TextCompletions: true}),
 	localPreset("triton", "http://localhost:8000/v1", "default", capsChatEmbedComplete),
 	localPreset("oobabooga", "http://localhost:5000/v1", "default", capsChatComplete),
-	localPreset("lemonade", "http://localhost:8000/api/v1", "default", capsChatEmbed),
+	localPreset("lemonade", "http://localhost:13305/api/v1", "default", capsChatEmbed),
 })
 
 func indexPresets(presets []Preset) map[string]Preset {

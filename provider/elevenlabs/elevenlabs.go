@@ -23,8 +23,11 @@ const (
 	defaultBaseURL      = "https://api.elevenlabs.io/v1"
 	defaultTTSModel     = "eleven_multilingual_v2"
 	defaultFastTTSModel = "eleven_flash_v2_5"
-	defaultSTTModel     = "scribe_v1"
+	defaultSTTModel     = "scribe_v2"
 	defaultVoiceID      = "21m00Tcm4TlvDq8ikWAM"
+
+	minSpeechSpeed float32 = 0.7
+	maxSpeechSpeed float32 = 1.2
 )
 
 var _ provider.AiEndpoint = (*Endpoint)(nil)
@@ -151,6 +154,16 @@ func resolveTTSModel(model string) string {
 	}
 }
 
+func resolveSTTModel(model string) string {
+	trimmed := strings.TrimSpace(model)
+	switch strings.ToLower(trimmed) {
+	case "", "whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe":
+		return defaultSTTModel
+	default:
+		return trimmed
+	}
+}
+
 func resolveOutputFormat(format *string) (outputFormat string, accept string, err error) {
 	if format == nil || strings.TrimSpace(*format) == "" {
 		return "mp3_44100_128", "audio/mpeg", nil
@@ -164,16 +177,22 @@ func resolveOutputFormat(format *string) (outputFormat string, accept string, er
 	case "opus":
 		return "opus_48000_128", "audio/opus", nil
 	case "wav":
-		return "wav_44100", "audio/wav", nil
-	case "flac":
-		return "pcm_44100", "audio/flac", nil
-	case "aac":
-		return "mp3_44100_128", "audio/mpeg", nil
+		return "wav_24000", "audio/wav", nil
+	case "flac", "aac":
+		return "", "", &provider.HTTPStatusError{
+			StatusCode: http.StatusBadRequest,
+			Code:       "invalid_request_error",
+			Message:    fmt.Sprintf("unsupported response_format %q for elevenlabs: codec not natively supported", normalized),
+		}
 	default:
 		if strings.Contains(normalized, "_") {
 			return normalized, "application/octet-stream", nil
 		}
-		return "", "", fmt.Errorf("unsupported response_format %q for elevenlabs", normalized)
+		return "", "", &provider.HTTPStatusError{
+			StatusCode: http.StatusBadRequest,
+			Code:       "invalid_request_error",
+			Message:    fmt.Sprintf("unsupported response_format %q for elevenlabs", normalized),
+		}
 	}
 }
 
@@ -201,9 +220,14 @@ func (e *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpe
 		ModelID: resolveTTSModel(request.Model),
 	}
 	if request.Speed != nil {
-		speedVal := float64(*request.Speed)
-		if math.IsNaN(speedVal) || math.IsInf(speedVal, 0) || speedVal <= 0 {
-			return nil, fmt.Errorf("speech speed must be a finite positive number")
+		speed := *request.Speed
+		speedVal := float64(speed)
+		if math.IsNaN(speedVal) || math.IsInf(speedVal, 0) || speed < minSpeechSpeed || speed > maxSpeechSpeed {
+			return nil, &provider.HTTPStatusError{
+				StatusCode: http.StatusBadRequest,
+				Code:       "invalid_request_error",
+				Message:    fmt.Sprintf("speech speed must be between %.1f and %.1f for elevenlabs", minSpeechSpeed, maxSpeechSpeed),
+			}
 		}
 		payload.VoiceSettings = &voiceSettings{Speed: request.Speed}
 	}
@@ -262,10 +286,7 @@ func (e *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 		return nil, err
 	}
 
-	modelID := strings.TrimSpace(request.Model)
-	if modelID == "" {
-		modelID = defaultSTTModel
-	}
+	modelID := resolveSTTModel(request.Model)
 	if err := writer.WriteField("model_id", modelID); err != nil {
 		return nil, fmt.Errorf("failed to write model_id field: %w", err)
 	}
@@ -314,6 +335,8 @@ func (e *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 }
 
 // Ping verifies upstream ElevenLabs connectivity via GET /models.
+// A 403 Forbidden response indicates a valid key scoped without models_read permission and
+// is treated as reachable; 401 Unauthorized, 429, and 5xx fail closed.
 func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 	targetURL := e.buildURL("/models", nil)
@@ -335,6 +358,9 @@ func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 		_ = resp.Body.Close()
 	}()
 
+	if resp.StatusCode == http.StatusForbidden {
+		return time.Since(start), nil
+	}
 	if err := provider.CheckHTTPStatus(resp); err != nil {
 		return 0, err
 	}

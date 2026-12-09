@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -23,17 +24,24 @@ const (
 
 	defaultBaseURL      = "https://api.bfl.ai/v1"
 	defaultImageModel   = "flux-pro-1.1"
+	defaultEditModel    = "flux-kontext-pro"
+	defaultFillModel    = "flux-pro-1.0-fill"
 	defaultPollInterval = 500 * time.Millisecond
+	maxNotFoundPolls    = 5
 	defaultWidth        = 1024
 	defaultHeight       = 1024
 	minDimension        = 256
-	maxDimension        = 2048
+	maxDimensionLegacy  = 1440
+	maxDimensionFlux2   = 2048
 	dimensionStep       = 32
 )
 
-var _ provider.AiEndpoint = (*Endpoint)(nil)
+var (
+	_ provider.AiEndpoint        = (*Endpoint)(nil)
+	_ provider.ImageEditEndpoint = (*Endpoint)(nil)
+)
 
-// Endpoint implements provider.AiEndpoint for Black Forest Labs (FLUX) native image generation.
+// Endpoint implements provider.AiEndpoint and provider.ImageEditEndpoint for Black Forest Labs (FLUX) native image APIs.
 type Endpoint struct {
 	region       string
 	baseURL      *url.URL
@@ -43,9 +51,20 @@ type Endpoint struct {
 }
 
 type generateRequest struct {
-	Prompt string `json:"prompt"`
-	Width  int    `json:"width,omitempty"`
-	Height int    `json:"height,omitempty"`
+	Prompt      string `json:"prompt"`
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+	AspectRatio string `json:"aspect_ratio,omitempty"`
+}
+
+type editRequest struct {
+	Prompt      string `json:"prompt"`
+	InputImage  string `json:"input_image,omitempty"`
+	Image       string `json:"image,omitempty"`
+	Mask        string `json:"mask,omitempty"`
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+	AspectRatio string `json:"aspect_ratio,omitempty"`
 }
 
 type submitResponse struct {
@@ -137,7 +156,27 @@ func (e *Endpoint) buildURL(relPath string, query url.Values) string {
 	return u.String()
 }
 
-func parseDimensions(size *string) (int, int, error) {
+func isUltraModel(model string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(model)), "-ultra")
+}
+
+func isFlux2Model(model string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "flux-2")
+}
+
+func isFillModel(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasSuffix(lower, "-fill") || strings.Contains(lower, "-fill-")
+}
+
+func maxDimensionForModel(model string) int {
+	if isFlux2Model(model) {
+		return maxDimensionFlux2
+	}
+	return maxDimensionLegacy
+}
+
+func parseRawDimensions(size *string) (int, int, error) {
 	if size == nil || strings.TrimSpace(*size) == "" {
 		return defaultWidth, defaultHeight, nil
 	}
@@ -153,17 +192,88 @@ func parseDimensions(size *string) (int, int, error) {
 	if err != nil || h <= 0 {
 		return 0, 0, fmt.Errorf("invalid image height in size %q", *size)
 	}
-	return clampDimension(w), clampDimension(h), nil
+	return w, h, nil
 }
 
-func clampDimension(v int) int {
+func parseDimensions(size *string, maxDim int) (int, int, error) {
+	w, h, err := parseRawDimensions(size)
+	if err != nil {
+		return 0, 0, err
+	}
+	return clampDimension(w, maxDim), clampDimension(h, maxDim), nil
+}
+
+func clampDimension(v, maxDim int) int {
 	if v < minDimension {
 		return minDimension
 	}
-	if v > maxDimension {
-		return maxDimension
+	if v > maxDim {
+		return maxDim
 	}
 	return ((v + dimensionStep/2) / dimensionStep) * dimensionStep
+}
+
+func deriveAspectRatio(size *string) (string, error) {
+	w, h, err := parseRawDimensions(size)
+	if err != nil {
+		return "", err
+	}
+	const (
+		maxRatio = 21.0 / 9.0
+		minRatio = 9.0 / 21.0
+	)
+	ratio := float64(w) / float64(h)
+	if ratio >= maxRatio {
+		return "21:9", nil
+	}
+	if ratio <= minRatio {
+		return "9:21", nil
+	}
+	g := gcd(w, h)
+	return fmt.Sprintf("%d:%d", w/g, h/g), nil
+}
+
+func gcd(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+func isAllowedPollingURL(baseURL, pollURL *url.URL) bool {
+	if baseURL == nil || pollURL == nil {
+		return false
+	}
+	if pollURL.User != nil {
+		return false
+	}
+	if provider.SameOrigin(baseURL, pollURL) {
+		return true
+	}
+	if !isBFLHTTPSHost(baseURL) || !isBFLHTTPSHost(pollURL) {
+		return false
+	}
+	return pollURL.EscapedPath() == "/v1/get_result"
+}
+
+func isBFLHTTPSHost(u *url.URL) bool {
+	if u == nil || u.User != nil {
+		return false
+	}
+	if strings.ToLower(strings.TrimSpace(u.Scheme)) != "https" {
+		return false
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || net.ParseIP(host) != nil {
+		return false
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	return host == "bfl.ai" || strings.HasSuffix(host, ".bfl.ai")
 }
 
 func resolveResponseFormat(format *string) (string, error) {
@@ -196,8 +306,58 @@ func (e *Endpoint) GenerateImage(ctx context.Context, request *openai.ImageGener
 		return nil, err
 	}
 
-	width, height, err := parseDimensions(request.Size)
+	responseFormat, err := resolveResponseFormat(request.ResponseFormat)
 	if err != nil {
+		return nil, err
+	}
+
+	payload := generateRequest{
+		Prompt: request.Prompt,
+	}
+	if isUltraModel(model) {
+		aspectRatio, err := deriveAspectRatio(request.Size)
+		if err != nil {
+			return nil, err
+		}
+		payload.AspectRatio = aspectRatio
+	} else {
+		width, height, err := parseDimensions(request.Size, maxDimensionForModel(model))
+		if err != nil {
+			return nil, err
+		}
+		payload.Width = width
+		payload.Height = height
+	}
+
+	pollURL, err := e.submitTask(ctx, model, payload)
+	if err != nil {
+		return nil, err
+	}
+	return e.pollUntilReady(ctx, pollURL, responseFormat)
+}
+
+// EditImage implements provider.ImageEditEndpoint for Black Forest Labs FLUX editing models
+// (FLUX.2, FLUX Kontext, and FLUX Pro Fill) using the same validated async polling flow.
+func (e *Endpoint) EditImage(ctx context.Context, request *openai.ImageEditRequest) (*openai.ImageGenerationResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("image edit request is required")
+	}
+	if strings.TrimSpace(request.Prompt) == "" {
+		return nil, fmt.Errorf("image edit prompt is required")
+	}
+	if len(request.ImageData) == 0 {
+		return nil, fmt.Errorf("image edit input image is required")
+	}
+
+	model := strings.TrimSpace(request.Model)
+	if model == "" {
+		if len(request.MaskData) > 0 {
+			model = defaultFillModel
+		} else {
+			model = defaultEditModel
+		}
+	}
+	if err := provider.ValidatePathSegmentID(model, "model"); err != nil {
 		return nil, err
 	}
 
@@ -206,16 +366,47 @@ func (e *Endpoint) GenerateImage(ctx context.Context, request *openai.ImageGener
 		return nil, err
 	}
 
-	pollURL, err := e.submitTask(ctx, model, generateRequest{
+	imageB64 := base64.StdEncoding.EncodeToString(request.ImageData)
+	payload := editRequest{
 		Prompt: request.Prompt,
-		Width:  width,
-		Height: height,
-	})
+	}
+	switch {
+	case isFillModel(model):
+		payload.Image = imageB64
+		if len(request.MaskData) > 0 {
+			payload.Mask = base64.StdEncoding.EncodeToString(request.MaskData)
+		}
+	case isFlux2Model(model):
+		payload.InputImage = imageB64
+		if request.Size != nil && strings.TrimSpace(*request.Size) != "" {
+			width, height, err := parseDimensions(request.Size, maxDimensionForModel(model))
+			if err != nil {
+				return nil, err
+			}
+			payload.Width = width
+			payload.Height = height
+		}
+	default:
+		payload.InputImage = imageB64
+		if request.Size != nil && strings.TrimSpace(*request.Size) != "" {
+			aspectRatio, err := deriveAspectRatio(request.Size)
+			if err != nil {
+				return nil, err
+			}
+			payload.AspectRatio = aspectRatio
+		}
+	}
+
+	pollURL, err := e.submitTask(ctx, model, payload)
 	if err != nil {
 		return nil, err
 	}
+	return e.pollUntilReady(ctx, pollURL, responseFormat)
+}
 
+func (e *Endpoint) pollUntilReady(ctx context.Context, pollURL, responseFormat string) (*openai.ImageGenerationResponse, error) {
 	interval := time.Duration(e.pollInterval.Load())
+	notFoundCount := 0
 	for {
 		result, err := e.pollOnce(ctx, pollURL)
 		if err != nil {
@@ -225,11 +416,20 @@ func (e *Endpoint) GenerateImage(ctx context.Context, request *openai.ImageGener
 		switch result.Status {
 		case "Ready":
 			return e.buildImageResponse(ctx, result, responseFormat)
-		case "Pending", "Queued", "Processing", "Task in queue":
+		case "Pending", "Queued", "Processing", "Generating", "Task in queue":
+			notFoundCount = 0
 			if err := sleepWithContext(ctx, interval); err != nil {
 				return nil, err
 			}
-		case "Error", "Content Moderated", "Request Moderated", "Task not found":
+		case "Task not found":
+			notFoundCount++
+			if notFoundCount >= maxNotFoundPolls {
+				return nil, fmt.Errorf("bfl image generation failed: %s", result.Status)
+			}
+			if err := sleepWithContext(ctx, interval); err != nil {
+				return nil, err
+			}
+		case "Error", "Failed", "Content Moderated", "Request Moderated":
 			return nil, fmt.Errorf("bfl image generation failed: %s", result.Status)
 		default:
 			return nil, fmt.Errorf("bfl image generation returned unexpected status %q", result.Status)
@@ -237,7 +437,7 @@ func (e *Endpoint) GenerateImage(ctx context.Context, request *openai.ImageGener
 	}
 }
 
-func (e *Endpoint) submitTask(ctx context.Context, model string, payload generateRequest) (string, error) {
+func (e *Endpoint) submitTask(ctx context.Context, model string, payload any) (string, error) {
 	jsonData, err := json.Marshal(payload)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal image request: %w", err)
@@ -281,7 +481,7 @@ func (e *Endpoint) submitTask(ctx context.Context, model string, payload generat
 		if err != nil {
 			return "", fmt.Errorf("invalid polling_url: %w", err)
 		}
-		if !provider.SameOrigin(e.baseURL, parsedPoll) {
+		if !isAllowedPollingURL(e.baseURL, parsedPoll) {
 			return "", fmt.Errorf("polling_url origin mismatch rejected")
 		}
 		return parsedPoll.String(), nil
@@ -305,7 +505,7 @@ func (e *Endpoint) pollOnce(ctx context.Context, pollURL string) (*pollResponse,
 	req.Header.Set("x-key", e.apiKey)
 	req.Header.Set("Accept", "application/json")
 
-	// #nosec G704 -- pollURL is either derived from validated baseURL or verified against baseURL with provider.SameOrigin.
+	// #nosec G704 -- pollURL is either derived from validated baseURL or verified against baseURL with isAllowedPollingURL.
 	resp, err := e.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to poll image task: %w", err)
@@ -415,13 +615,11 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// Ping verifies upstream BFL connectivity and authentication via GET /get_result?id=ping-health.
-// Both 2xx and 404 (unknown synthetic task ID after auth) are treated as healthy; 401/403/429/5xx fail closed.
+// Ping verifies upstream BFL connectivity and authentication via GET /credits.
+// Only 2xx responses are treated as healthy; 401/403/404/429/5xx fail closed.
 func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
-	query := url.Values{}
-	query.Set("id", "ping-health")
-	targetURL := e.buildURL("/get_result", query)
+	targetURL := e.buildURL("/credits", nil)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -440,9 +638,6 @@ func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 		_ = resp.Body.Close()
 	}()
 
-	if resp.StatusCode == http.StatusNotFound {
-		return time.Since(start), nil
-	}
 	if err := provider.CheckHTTPStatus(resp); err != nil {
 		return 0, err
 	}
