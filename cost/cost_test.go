@@ -616,6 +616,14 @@ func TestExtendedProvidersAndOpenWeightCloudHosts(t *testing.T) {
 		"nvidia",
 		"cloudflare",
 		"modelgarden",
+		"scaleway",
+		"ovhcloud",
+		"baseten",
+		"friendli",
+		"lambda",
+		"hyperbolic",
+		"crusoe",
+		"siliconflow",
 	}
 
 	for _, prov := range openWeightProviders {
@@ -687,7 +695,21 @@ func TestLocalZeroCostProvidersAndOverrides(t *testing.T) {
 	t.Cleanup(resetDefaultPricing)
 	resetDefaultPricing()
 
-	localProviders := []string{"ollama", "vllm", "lmstudio"}
+	localProviders := []string{
+		"ollama",
+		"vllm",
+		"lmstudio",
+		"sglang",
+		"llamacpp",
+		"llamafile",
+		"docker",
+		"xinference",
+		"infinity",
+		"localai",
+		"triton",
+		"oobabooga",
+		"lemonade",
+	}
 
 	for _, prov := range localProviders {
 		t.Run(prov+" returns zero cost by default", func(t *testing.T) {
@@ -734,11 +756,13 @@ func TestLocalZeroCostProvidersAndOverrides(t *testing.T) {
 	}
 
 	t.Run("prefixed local model names without explicit provider return zero cost", func(t *testing.T) {
-		assert.Equal(t, 0.0, CalculateCost("ollama/deepseek-r1", 1_000_000, 1_000_000))
-		assert.Equal(t, 0.0, CalculateCost("vllm/custom-lora-7b", 1_000_000, 1_000_000))
-		assert.Equal(t, 0.0, CalculateCost("lmstudio/qwen3.8-27b", 1_000_000, 1_000_000))
-		assert.Equal(t, 0.0, CalculateEmbeddingCost("ollama/nomic-embed-text", openai.EmbeddingUsage{TotalTokens: 1_000_000}))
-		assert.Equal(t, 0.0, CalculateImageCost("ollama/flux-local", nil, 2))
+		for _, prov := range localProviders {
+			assert.Equal(t, 0.0, CalculateCost(prov+"/deepseek-r1", 1_000_000, 1_000_000), "chat cost for %s", prov)
+			assert.Equal(t, 0.0, CalculateCost(prov+"/custom-lora-7b", 1_000_000, 1_000_000), "custom chat cost for %s", prov)
+			assert.Equal(t, 0.0, CalculateEmbeddingCost(prov+"/nomic-embed-text", openai.EmbeddingUsage{TotalTokens: 1_000_000}), "embedding cost for %s", prov)
+			assert.Equal(t, 0.0, CalculateImageCost(prov+"/flux-dev", nil, 2), "image cost for %s", prov)
+			assert.Equal(t, 128000, ContextWindow("", prov+"/deepseek-r1"), "context window preserved for %s", prov)
+		}
 	})
 
 	t.Run("explicit LoadPricingFile override takes precedence over zero-cost local defaults", func(t *testing.T) {
@@ -788,6 +812,31 @@ func TestLocalZeroCostProvidersAndOverrides(t *testing.T) {
 		assert.InDelta(t, 0.09, CalculateCost("ollama/deepseek-r1", 1_000_000, 1_000_000), 1e-9)
 		// Global cloud deepseek-r1 must remain untouched ($0.55 + $2.19 = $2.74).
 		assert.InDelta(t, 2.74, CalculateDetailedCost("deepseek", "deepseek-r1", 1_000_000, 0, 1_000_000, 0), 1e-9)
+
+		// UpdateModelPricing override on newly added local engines (e.g., sglang, localai) takes precedence.
+		UpdateModelPricing("sglang", "deepseek-r1", ModelPricing{
+			InputTokenPrice:  0.04,
+			OutputTokenPrice: 0.08,
+			ContextWindow:    128000,
+		})
+		assert.InDelta(t, 0.12, CalculateDetailedCost("sglang", "deepseek-r1", 1_000_000, 0, 1_000_000, 0), 1e-9)
+		assert.InDelta(t, 0.12, CalculateCost("sglang/deepseek-r1", 1_000_000, 1_000_000), 1e-9)
+		// Non-overridden sibling local engines stay $0.00.
+		assert.Equal(t, 0.0, CalculateCost("llamacpp/deepseek-r1", 1_000_000, 1_000_000))
+		assert.Equal(t, 0.0, CalculateCost("lemonade/deepseek-r1", 1_000_000, 1_000_000))
+
+		// Flat pricing file with sglang/ prefix does not clobber global cloud pricing.
+		sglangPath := filepath.Join(t.TempDir(), "sglang-flat.json")
+		sglangFlat := `{
+			"sglang/solar-pro2": {
+				"input_token_price": 0.01,
+				"output_token_price": 0.02
+			}
+		}`
+		require.NoError(t, os.WriteFile(sglangPath, []byte(sglangFlat), 0600))
+		require.NoError(t, LoadPricingFile(sglangPath))
+		assert.InDelta(t, 0.03, CalculateCost("sglang/solar-pro2", 1_000_000, 1_000_000), 1e-9)
+		assert.InDelta(t, 1.00, CalculateDetailedCost("upstage", "solar-pro2", 1_000_000, 0, 1_000_000, 0), 1e-9)
 	})
 }
 
@@ -842,6 +891,69 @@ func TestNewProviderPrefixNormalization(t *testing.T) {
 		{"qwen/qwen-max", "qwen-max"},
 		{"openrouter/deepseek/deepseek-chat", "deepseek-chat"},
 		{"custom-sonar-v2", "custom-sonar-v2"},
+
+		// Expanded 138-provider catalog prefixes & flagship normalization
+		{"upstage/solar-pro2", "solar-pro2"},
+		{"upstage/solar-pro-2", "solar-pro2"},
+		{"upstage/solar-mini", "solar-mini"},
+		{"upstage/embedding-passage", "embedding-passage"},
+		{"minimax/minimax-m1", "minimax-m1"},
+		{"openrouter/minimax/minimax-m1", "minimax-m1"},
+		{"minimax/minimax-text-01", "minimax-text-01"},
+		{"ai21/jamba-large", "jamba-large"},
+		{"ai21/jamba-mini", "jamba-mini"},
+		{"amazon_nova/nova-2-pro-v1", "nova-2-pro-v1"},
+		{"bedrock/us.amazon.nova-2-pro-v1:0", "nova-2-pro-v1"},
+		{"amazon_nova/nova-2-lite-v1", "nova-2-lite-v1"},
+		{"amazon_nova/nova-micro-v1", "nova-micro-v1"},
+		{"bedrock/amazon.nova-micro-v1:0", "nova-micro-v1"},
+		{"inception/mercury-coder-small", "mercury-coder-small"},
+		{"inception/mercury", "mercury"},
+		{"inception/mercury-20260501", "mercury"},
+		{"custom-mercury-v2", "custom-mercury-v2"},
+		{"reka/reka-flash-3", "reka-flash-3"},
+		{"reka/reka-core", "reka-core"},
+		{"writer/palmyra-x5", "palmyra-x5"},
+		{"writer/palmyra-x4", "palmyra-x4"},
+		{"stepfun/step-2-mini", "step-2-mini"},
+		{"stepfun/step-2-16k", "step-2-16k"},
+		{"volcengine/doubao-1.5-pro-32k", "doubao-1.5-pro-32k"},
+		{"volcengine/doubao-1-5-pro-32k", "doubao-1.5-pro-32k"},
+		{"tencent/hunyuan-turbo", "hunyuan-turbo"},
+		{"zai/glm-5", "glm-5"},
+		{"sarvam/sarvam-m", "sarvam-m"},
+		{"watsonx/ibm/granite-4-h-small", "ibm/granite-4-h-small"},
+		{"watsonx/granite-4-h-small", "ibm/granite-4-h-small"},
+		{"watsonx/ibm/granite-3-8b-instruct", "ibm/granite-3-8b-instruct"},
+		{"bfl/flux-pro-1.1", "flux-pro-1.1"},
+		{"bfl/flux-pro-1.1-ultra", "flux-pro-1.1-ultra"},
+		{"bfl/flux-kontext-pro", "flux-kontext-pro"},
+		{"bfl/flux-dev", "flux-dev"},
+		{"elevenlabs/eleven_multilingual_v2", "eleven_multilingual_v2"},
+		{"elevenlabs/eleven_flash_v2_5", "eleven_flash_v2_5"},
+		{"elevenlabs/scribe_v1", "scribe_v1"},
+		{"deepgram/nova-3", "nova-3"},
+		{"deepgram/nova-3-20260501", "nova-3"},
+		{"custom-nova-3-model", "custom-nova-3-model"},
+		{"deepgram/aura-2-thalia-en", "aura-2-thalia-en"},
+		{"scaleway/meta-llama/llama-4-scout-17b-16e-instruct", "llama-4-scout-17b-16e-instruct"},
+		{"ovhcloud/deepseek-ai/deepseek-r1", "deepseek-r1"},
+		{"baseten/qwen/qwen3.8-27b", "qwen/qwen3.8-27b"},
+		{"friendli/meta-llama/llama-4-maverick-17b-128e-instruct", "llama-4-maverick-17b-128e-instruct"},
+		{"lambda/deepseek-r1", "deepseek-r1"},
+		{"hyperbolic/qwen/qwen-max", "qwen-max"},
+		{"crusoe/meta-llama/llama-4-scout-17b-16e-instruct", "llama-4-scout-17b-16e-instruct"},
+		{"siliconflow/deepseek-ai/deepseek-v3", "deepseek-v3"},
+		{"sglang/deepseek-r1", "deepseek-r1"},
+		{"llamacpp/meta-llama/llama-4-scout-17b-16e-instruct", "llama-4-scout-17b-16e-instruct"},
+		{"llamafile/qwen-max", "qwen-max"},
+		{"docker/deepseek-v3", "deepseek-v3"},
+		{"xinference/qwen3.8-27b", "qwen/qwen3.8-27b"},
+		{"infinity/jina-embeddings-v4", "jina-embeddings-v4"},
+		{"localai/flux-dev", "flux-dev"},
+		{"triton/ibm/granite-3-8b-instruct", "ibm/granite-3-8b-instruct"},
+		{"oobabooga/solar-mini", "solar-mini"},
+		{"lemonade/sarvam-m", "sarvam-m"},
 	}
 
 	for _, tc := range cases {
@@ -1270,5 +1382,150 @@ func TestCalculateChatCostWithAnthropicCacheReadAndWrite(t *testing.T) {
 		}
 		got := CalculateChatCostForProvider("claude", "claude-custom-cache", usage)
 		assert.InDelta(t, 5.80, got, 1e-12)
+	})
+}
+
+func TestExpanded138ProviderFlagshipCatalog(t *testing.T) {
+	t.Cleanup(ResetDefaultCatalog)
+	ResetDefaultCatalog()
+
+	chatCases := []struct {
+		provider  string
+		model     string
+		input     float64
+		output    float64
+		ctxWindow int
+	}{
+		// Upstage
+		{"upstage", "solar-pro2", 0.25, 0.75, 65536},
+		{"upstage", "solar-mini", 0.15, 0.15, 32768},
+		// MiniMax
+		{"minimax", "minimax-m1", 0.40, 2.20, 1000000},
+		{"minimax", "minimax-text-01", 0.20, 1.10, 1000000},
+		// AI21
+		{"ai21", "jamba-large", 2.00, 8.00, 256000},
+		{"ai21", "jamba-mini", 0.20, 0.40, 256000},
+		// Amazon Nova
+		{"amazon_nova", "nova-2-pro-v1", 1.25, 5.00, 300000},
+		{"amazon_nova", "nova-2-lite-v1", 0.30, 1.20, 300000},
+		{"amazon_nova", "nova-micro-v1", 0.035, 0.14, 128000},
+		// Inception
+		{"inception", "mercury-coder-small", 0.25, 1.00, 128000},
+		{"inception", "mercury", 0.25, 1.00, 128000},
+		// Reka
+		{"reka", "reka-flash-3", 0.20, 0.80, 128000},
+		{"reka", "reka-core", 3.00, 15.00, 128000},
+		// Writer
+		{"writer", "palmyra-x5", 0.60, 6.00, 1000000},
+		{"writer", "palmyra-x4", 2.50, 10.00, 128000},
+		// StepFun
+		{"stepfun", "step-2-mini", 0.30, 1.00, 128000},
+		{"stepfun", "step-2-16k", 1.50, 5.00, 16384},
+		// ByteDance Volcengine
+		{"volcengine", "doubao-1.5-pro-32k", 0.11, 0.28, 32768},
+		// Tencent
+		{"tencent", "hunyuan-turbo", 0.30, 1.00, 128000},
+		// Sarvam
+		{"sarvam", "sarvam-m", 0.20, 0.60, 128000},
+		// IBM watsonx
+		{"watsonx", "ibm/granite-4-h-small", 0.10, 0.30, 128000},
+		{"watsonx", "ibm/granite-3-8b-instruct", 0.10, 0.10, 128000},
+		// Z.AI (GLM alias)
+		{"zai", "glm-5", 0.50, 2.00, 128000},
+	}
+
+	for _, tc := range chatCases {
+		t.Run(tc.provider+"/"+tc.model, func(t *testing.T) {
+			p, err := GetModelPricingForProvider(tc.provider, tc.model)
+			require.NoError(t, err)
+			assert.InDelta(t, tc.input, p.InputTokenPrice, 1e-9)
+			assert.InDelta(t, tc.output, p.OutputTokenPrice, 1e-9)
+			assert.Equal(t, tc.ctxWindow, p.ContextWindow)
+			assert.Equal(t, tc.ctxWindow, ContextWindow(tc.provider, tc.model))
+
+			wantTotal := tc.input + tc.output
+			assert.InDelta(t, wantTotal, CalculateDetailedCost(tc.provider, tc.model, 1_000_000, 0, 1_000_000, 0), 1e-9)
+			assert.InDelta(t, wantTotal, CalculateCost(tc.provider+"/"+tc.model, 1_000_000, 1_000_000), 1e-9)
+		})
+	}
+
+	t.Run("Upstage embedding-passage pricing", func(t *testing.T) {
+		p, err := GetModelPricingForProvider("upstage", "embedding-passage")
+		require.NoError(t, err)
+		assert.InDelta(t, 0.02, p.InputTokenPrice, 1e-9)
+		assert.Equal(t, 0.0, p.OutputTokenPrice)
+		assert.InDelta(t, 0.02, CalculateEmbeddingCost("embedding-passage", openai.EmbeddingUsage{TotalTokens: 1_000_000}), 1e-9)
+		assert.InDelta(t, 0.02, CalculateEmbeddingCost("upstage/embedding-passage", openai.EmbeddingUsage{TotalTokens: 1_000_000}), 1e-9)
+		assert.InDelta(t, 0.01, CalculateEmbeddingCostForProvider("upstage", "embedding-passage", openai.EmbeddingUsage{TotalTokens: 500_000}), 1e-9)
+	})
+
+	t.Run("Black Forest Labs FLUX image pricing", func(t *testing.T) {
+		fluxCases := []struct {
+			model string
+			price float64
+		}{
+			{"flux-pro-1.1", 0.04},
+			{"flux-pro-1.1-ultra", 0.06},
+			{"flux-kontext-pro", 0.04},
+			{"flux-dev", 0.025},
+		}
+		for _, tc := range fluxCases {
+			p, err := GetModelPricingForProvider("bfl", tc.model)
+			require.NoError(t, err)
+			require.NotNil(t, p.ImagePricing)
+			assert.InDelta(t, tc.price, p.ImagePricing.StandardPrice, 1e-9)
+			assert.InDelta(t, tc.price*2, CalculateImageCost(tc.model, nil, 2), 1e-9)
+			assert.InDelta(t, tc.price*3, CalculateImageCost("bfl/"+tc.model, nil, 3), 1e-9)
+
+			est, err := EstimateCost(CostEstimateRequest{
+				Provider:   "bfl",
+				Model:      tc.model,
+				ImageCount: 4,
+			})
+			require.NoError(t, err)
+			assert.InDelta(t, tc.price*4, est.EstimatedCost, 1e-9)
+		}
+	})
+
+	t.Run("ElevenLabs and Deepgram audio pricing", func(t *testing.T) {
+		// ElevenLabs TTS
+		assert.InDelta(t, 0.18, CalculateAudioCost("elevenlabs", "eleven_multilingual_v2", 0, 1000), 1e-9)
+		assert.InDelta(t, 0.36, CalculateAudioCost("", "elevenlabs/eleven_multilingual_v2", 0, 2000), 1e-9)
+		assert.InDelta(t, 0.09, CalculateAudioCost("elevenlabs", "eleven_flash_v2_5", 0, 1000), 1e-9)
+		assert.InDelta(t, 0.045, CalculateAudioCost("", "elevenlabs/eleven_flash_v2_5", 0, 500), 1e-9)
+		// ElevenLabs STT
+		assert.InDelta(t, 0.0067, CalculateAudioCost("elevenlabs", "scribe_v1", 1.0, 0), 1e-9)
+		assert.InDelta(t, 0.0335, CalculateAudioCost("", "elevenlabs/scribe_v1", 5.0, 0), 1e-9)
+
+		// Deepgram STT & TTS
+		assert.InDelta(t, 0.0043, CalculateAudioCost("deepgram", "nova-3", 1.0, 0), 1e-9)
+		assert.InDelta(t, 0.043, CalculateAudioCost("", "deepgram/nova-3", 10.0, 0), 1e-9)
+		assert.InDelta(t, 0.030, CalculateAudioCost("deepgram", "aura-2-thalia-en", 0, 1000), 1e-9)
+		assert.InDelta(t, 0.060, CalculateAudioCost("", "deepgram/aura-2-thalia-en", 0, 2000), 1e-9)
+	})
+
+	t.Run("new open-weight cloud hosts infer provider and apply open-weight qwen pricing", func(t *testing.T) {
+		for _, prov := range []string{
+			"scaleway",
+			"ovhcloud",
+			"baseten",
+			"friendli",
+			"lambda",
+			"hyperbolic",
+			"crusoe",
+			"siliconflow",
+		} {
+			assert.InDelta(t, 2.00, CalculateDetailedCost("", prov+"/qwen/qwen3.8-27b", 1_000_000, 0, 1_000_000, 0), 1e-9, "provider %s", prov)
+		}
+	})
+
+	t.Run("provider-scoped override works via inferred prefix on new cloud providers", func(t *testing.T) {
+		UpdateModelPricing("upstage", "solar-pro2", ModelPricing{
+			InputTokenPrice:  0.20,
+			OutputTokenPrice: 0.60,
+			ContextWindow:    65536,
+		})
+		assert.InDelta(t, 0.80, CalculateCost("upstage/solar-pro2", 1_000_000, 1_000_000), 1e-9)
+		assert.InDelta(t, 1.00, CalculateCost("solar-pro2", 1_000_000, 1_000_000), 1e-9)
 	})
 }
