@@ -30,38 +30,40 @@ var (
 
 // Config configures a unified OpenAI-compatible multi-key Endpoint.
 type Config struct {
-	ProviderName      string
-	Region            string
-	BaseURL           string
-	APIKeys           []string
-	KeyPool           *KeyPool
-	Headers           map[string]string
-	PingModel         string
-	RequiresAPIKey    bool
-	ZeroDataRetention bool
-	Capabilities      Capabilities
-	HTTPClient        *http.Client
-	StreamHTTPClient  *http.Client
+	ProviderName                   string
+	Region                         string
+	BaseURL                        string
+	APIKeys                        []string
+	KeyPool                        *KeyPool
+	Headers                        map[string]string
+	PingModel                      string
+	RequiresAPIKey                 bool
+	ZeroDataRetention              bool
+	MaxCompletionTokensAsMaxTokens bool
+	Capabilities                   Capabilities
+	HTTPClient                     *http.Client
+	StreamHTTPClient               *http.Client
 }
 
 // Endpoint implements provider.AiEndpoint, provider.RerankEndpoint, and
 // provider.TextCompletionEndpoint for any OpenAI-compatible inference provider,
 // with built-in multi-account KeyPool rotation and failover.
 type Endpoint struct {
-	providerName            string
-	region                  string
-	baseURL                 *url.URL
-	keyPool                 *KeyPool
-	headers                 map[string]string
-	pingModel               string
-	requiresAPIKey          bool
-	zeroDataRetention       bool
-	capabilities            Capabilities
-	hasExplicitCapabilities bool
-	httpClient              *http.Client
-	streamClient            *http.Client
-	ownsHTTPClient          bool
-	ownsStreamClient        bool
+	providerName                   string
+	region                         string
+	baseURL                        *url.URL
+	keyPool                        *KeyPool
+	headers                        map[string]string
+	pingModel                      string
+	requiresAPIKey                 bool
+	zeroDataRetention              bool
+	maxCompletionTokensAsMaxTokens bool
+	capabilities                   Capabilities
+	hasExplicitCapabilities        bool
+	httpClient                     *http.Client
+	streamClient                   *http.Client
+	ownsHTTPClient                 bool
+	ownsStreamClient               bool
 }
 
 // NewEndpoint validates cfg and constructs a ready-to-use OpenAI-compatible Endpoint.
@@ -113,20 +115,21 @@ func NewEndpoint(cfg Config) (*Endpoint, error) {
 	}
 
 	return &Endpoint{
-		providerName:            providerName,
-		region:                  region,
-		baseURL:                 parsedBase,
-		keyPool:                 pool,
-		headers:                 headers,
-		pingModel:               strings.TrimSpace(cfg.PingModel),
-		requiresAPIKey:          cfg.RequiresAPIKey,
-		zeroDataRetention:       cfg.ZeroDataRetention,
-		capabilities:            cfg.Capabilities,
-		hasExplicitCapabilities: cfg.Capabilities != (Capabilities{}),
-		httpClient:              httpClient,
-		streamClient:            streamClient,
-		ownsHTTPClient:          ownsHTTP,
-		ownsStreamClient:        ownsStream,
+		providerName:                   providerName,
+		region:                         region,
+		baseURL:                        parsedBase,
+		keyPool:                        pool,
+		headers:                        headers,
+		pingModel:                      strings.TrimSpace(cfg.PingModel),
+		requiresAPIKey:                 cfg.RequiresAPIKey,
+		zeroDataRetention:              cfg.ZeroDataRetention,
+		maxCompletionTokensAsMaxTokens: cfg.MaxCompletionTokensAsMaxTokens,
+		capabilities:                   cfg.Capabilities,
+		hasExplicitCapabilities:        cfg.Capabilities != (Capabilities{}),
+		httpClient:                     httpClient,
+		streamClient:                   streamClient,
+		ownsHTTPClient:                 ownsHTTP,
+		ownsStreamClient:               ownsStream,
 	}, nil
 }
 
@@ -154,15 +157,16 @@ func NewPresetEndpoint(presetName, region, baseURLOverride string, apiKeys []str
 	}
 
 	return NewEndpoint(Config{
-		ProviderName:      preset.Name,
-		Region:            region,
-		BaseURL:           baseURL,
-		APIKeys:           apiKeys,
-		Headers:           preset.DefaultHeaders,
-		PingModel:         preset.PingModel,
-		RequiresAPIKey:    preset.RequiresAPIKey,
-		ZeroDataRetention: zdr,
-		Capabilities:      preset.Capabilities,
+		ProviderName:                   preset.Name,
+		Region:                         region,
+		BaseURL:                        baseURL,
+		APIKeys:                        apiKeys,
+		Headers:                        preset.DefaultHeaders,
+		PingModel:                      preset.PingModel,
+		RequiresAPIKey:                 preset.RequiresAPIKey,
+		ZeroDataRetention:              zdr,
+		MaxCompletionTokensAsMaxTokens: preset.MaxCompletionTokensAsMaxTokens,
+		Capabilities:                   preset.Capabilities,
 	})
 }
 
@@ -187,6 +191,12 @@ func (e *Endpoint) BaseURL() string {
 // ZeroDataRetention reports whether this endpoint has zero-data-retention guarantees enabled.
 func (e *Endpoint) ZeroDataRetention() bool {
 	return e.zeroDataRetention
+}
+
+// MaxCompletionTokensAsMaxTokens reports whether this endpoint rewrites outbound
+// max_completion_tokens fields to legacy max_tokens when max_tokens is unset.
+func (e *Endpoint) MaxCompletionTokensAsMaxTokens() bool {
+	return e.maxCompletionTokensAsMaxTokens
 }
 
 // Capabilities returns the declared capabilities for this endpoint.
@@ -219,11 +229,7 @@ func (e *Endpoint) GenerateChatCompletion(
 		return nil, fmt.Errorf("chat completion request is required")
 	}
 
-	reqCopy := *request
-	if reqCopy.Stream != nil && *reqCopy.Stream {
-		streamFalse := false
-		reqCopy.Stream = &streamFalse
-	}
+	reqCopy := e.prepareChatRequest(request, false)
 
 	var response openai.ChatCompletionResponse
 	if err := e.postJSON(ctx, "/chat/completions", &reqCopy, &response); err != nil {
@@ -253,9 +259,7 @@ func (e *Endpoint) GenerateChatCompletionStream(
 		return respCh, errCh
 	}
 
-	reqCopy := *request
-	streamTrue := true
-	reqCopy.Stream = &streamTrue
+	reqCopy := e.prepareChatRequest(request, true)
 
 	payload, err := json.Marshal(&reqCopy)
 	if err != nil {
@@ -290,6 +294,23 @@ func (e *Endpoint) GenerateChatCompletionStream(
 	}()
 
 	return respCh, errCh
+}
+
+func (e *Endpoint) prepareChatRequest(request *openai.ChatCompletionRequest, stream bool) openai.ChatCompletionRequest {
+	reqCopy := *request
+	if stream {
+		streamTrue := true
+		reqCopy.Stream = &streamTrue
+	} else if reqCopy.Stream != nil && *reqCopy.Stream {
+		streamFalse := false
+		reqCopy.Stream = &streamFalse
+	}
+	if e.maxCompletionTokensAsMaxTokens && reqCopy.MaxCompletionTokens != nil && reqCopy.MaxTokens == nil {
+		v := *reqCopy.MaxCompletionTokens
+		reqCopy.MaxTokens = &v
+		reqCopy.MaxCompletionTokens = nil
+	}
+	return reqCopy
 }
 
 // GenerateEmbedding executes POST /embeddings.
