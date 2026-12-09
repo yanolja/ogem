@@ -181,10 +181,13 @@ func (p *RealtimeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model := strings.TrimSpace(r.URL.Query().Get("model"))
-	if model == "" {
+	query := r.URL.Query()
+	model := strings.TrimSpace(query.Get("model"))
+	callID := strings.TrimSpace(query.Get("call_id"))
+	intent := strings.TrimSpace(query.Get("intent"))
+	if model == "" && callID == "" && !strings.EqualFold(intent, "transcription") {
 		p.errors.Add(1)
-		WriteOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "missing_model", "Query parameter 'model' is required")
+		WriteOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "missing_model", "Query parameter 'model', 'call_id', or 'intent=transcription' is required")
 		return
 	}
 
@@ -205,11 +208,19 @@ func (p *RealtimeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	upstreamURL, err := buildRealtimeUpstreamURL(upstream.URL, model)
+	upstreamURL, err := buildRealtimeUpstreamURL(upstream.URL, model, callID, intent)
 	if err != nil {
 		p.errors.Add(1)
 		WriteOpenAIError(w, http.StatusBadGateway, "server_error", "invalid_upstream_url", "Invalid realtime upstream endpoint")
 		return
+	}
+
+	wantsRealtimeSubprotocol := false
+	for _, sp := range websocket.Subprotocols(r) {
+		if sp == "realtime" {
+			wantsRealtimeSubprotocol = true
+			break
+		}
 	}
 
 	dialHeaders := buildUpstreamDialHeaders(upstream.Headers)
@@ -218,6 +229,9 @@ func (p *RealtimeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 		},
+	}
+	if wantsRealtimeSubprotocol {
+		dialer.Subprotocols = []string{"realtime"}
 	}
 
 	upstreamConn, upstreamResp, err := dialer.DialContext(r.Context(), upstreamURL, dialHeaders)
@@ -234,6 +248,9 @@ func (p *RealtimeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upgrader := websocket.Upgrader{
 		HandshakeTimeout: p.cfg.HandshakeTimeout,
 		CheckOrigin:      p.isOriginAllowed,
+	}
+	if wantsRealtimeSubprotocol {
+		upgrader.Subprotocols = []string{"realtime"}
 	}
 	clientConn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -282,7 +299,7 @@ func (p *RealtimeProxy) isOriginAllowed(r *http.Request) bool {
 	return strings.EqualFold(u.Host, r.Host)
 }
 
-func buildRealtimeUpstreamURL(rawURL, model string) (string, error) {
+func buildRealtimeUpstreamURL(rawURL, model, callID, intent string) (string, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return "", errors.New("empty upstream URL")
@@ -301,9 +318,17 @@ func buildRealtimeUpstreamURL(rawURL, model string) (string, error) {
 	u.Scheme = scheme
 
 	q := u.Query()
-	// Always enforce the authorized requested model on the upstream URL,
+	// Always enforce the authorized requested model when provided,
 	// overwriting any mismatched model query parameter already present.
-	q.Set("model", model)
+	if model != "" {
+		q.Set("model", model)
+	}
+	if callID != "" {
+		q.Set("call_id", callID)
+	}
+	if intent != "" {
+		q.Set("intent", intent)
+	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }

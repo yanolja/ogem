@@ -96,6 +96,21 @@ func cloneBoolPtr(v *bool) *bool {
 	return &cp
 }
 
+func cloneRawJSON(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	cp := make(json.RawMessage, len(trimmed))
+	copy(cp, trimmed)
+	return cp
+}
+
+func isNonEmptyJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
 func newTextPart(text string, cc *openai.CacheControl) openai.Part {
 	t := text
 	return openai.Part{

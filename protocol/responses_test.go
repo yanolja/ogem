@@ -174,7 +174,7 @@ func TestResponsesToChat_ValidConversions(t *testing.T) {
 				ResponseInputItem{
 					Type:   "function_call_output",
 					CallID: "call_lookup",
-					Output: `{"title":"Architecture"}`,
+					Output: ResponseFunctionCallTextOutput(`{"title":"Architecture"}`),
 				},
 			),
 		}
@@ -477,6 +477,7 @@ func TestResponsesStreamTranslator_TextAndToolSequence(t *testing.T) {
 		"response.created",
 		"response.in_progress",
 		"response.output_item.added",
+		"response.reasoning_summary_part.added",
 		"response.reasoning_summary_text.delta",
 		"response.output_item.added",
 		"response.content_part.added",
@@ -486,6 +487,7 @@ func TestResponsesStreamTranslator_TextAndToolSequence(t *testing.T) {
 		"response.function_call_arguments.delta",
 		"response.function_call_arguments.delta",
 		"response.reasoning_summary_text.done",
+		"response.reasoning_summary_part.done",
 		"response.output_item.done",
 		"response.output_text.done",
 		"response.content_part.done",
@@ -598,13 +600,30 @@ func TestResponsesEdgeCases_NestedToolsLegacyFnAndUnindexedStreamTool(t *testing
 	frames = append(frames, tr.FinishFrames()...)
 
 	parsed := parseSSEFrames(t, frames)
+	var sawRefusalDelta, sawRefusalDone bool
+	for _, p := range parsed {
+		if p.Event == "response.refusal.delta" {
+			sawRefusalDelta = true
+			assert.Equal(t, "refused", p.Data["delta"])
+		}
+		if p.Event == "response.refusal.done" {
+			sawRefusalDone = true
+			assert.Equal(t, "refused", p.Data["refusal"])
+		}
+	}
+	assert.True(t, sawRefusalDelta, "expected response.refusal.delta event")
+	assert.True(t, sawRefusalDone, "expected response.refusal.done event")
+
 	var completed struct {
 		Response ResponsesResponse `json:"response"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(parsed[len(parsed)-1].Raw), &completed))
 	assert.True(t, strings.HasPrefix(completed.Response.ID, "resp_"))
-	assert.Equal(t, "refused", completed.Response.OutputText)
+	assert.Equal(t, "", completed.Response.OutputText)
 	require.Len(t, completed.Response.Output, 3)
+	require.Len(t, completed.Response.Output[0].Content, 1)
+	assert.Equal(t, "refusal", completed.Response.Output[0].Content[0].Type)
+	assert.Equal(t, "refused", completed.Response.Output[0].Content[0].Refusal)
 }
 
 func TestResponsesToChatWithHistory(t *testing.T) {
@@ -881,5 +900,341 @@ func TestResponsesIncompleteDetailsAndStreamEvent(t *testing.T) {
 			require.NotNil(t, ev.Response.IncompleteDetails)
 			assert.Equal(t, tc.reason, ev.Response.IncompleteDetails.Reason)
 		}
+	})
+}
+
+func TestResponsesWaveA2_MultiTurnPolymorphicSSEAndFields(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	boolPtr := func(b bool) *bool { return &b }
+	i32Ptr := func(v int32) *int32 { return &v }
+	f32Ptr := func(v float32) *float32 { return &v }
+
+	t.Run("ResponseFunctionCallOutput JSON union and multimodal tool output", func(t *testing.T) {
+		var zeroOut ResponseFunctionCallOutput
+		assert.True(t, zeroOut.IsZero())
+		rawNull, err := json.Marshal(zeroOut)
+		require.NoError(t, err)
+		assert.Equal(t, "null", string(rawNull))
+
+		strOut := ResponseFunctionCallTextOutput(`{"ok":true}`)
+		assert.False(t, strOut.IsZero())
+		assert.Equal(t, `{"ok":true}`, strOut.Text())
+		rawStr, err := json.Marshal(strOut)
+		require.NoError(t, err)
+		assert.Equal(t, `"{\"ok\":true}"`, string(rawStr))
+
+		partsOut := ResponseFunctionCallPartsOutput(
+			ResponseInputContentPart{Type: "input_text", Text: "line 1"},
+			ResponseInputContentPart{Type: "refusal", Refusal: "cannot show"},
+			ResponseInputContentPart{Type: "input_image", ImageURL: "https://example.com/chart.png"},
+		)
+		assert.False(t, partsOut.IsZero())
+		assert.Equal(t, "line 1\ncannot show", partsOut.Text())
+		rawParts, err := json.Marshal(partsOut)
+		require.NoError(t, err)
+		var decodedParts ResponseFunctionCallOutput
+		require.NoError(t, json.Unmarshal(rawParts, &decodedParts))
+		require.Len(t, decodedParts.Parts, 3)
+
+		var nullDecoded ResponseFunctionCallOutput
+		require.NoError(t, json.Unmarshal([]byte(`null`), &nullDecoded))
+		assert.True(t, nullDecoded.IsZero())
+
+		var badDecoded ResponseFunctionCallOutput
+		require.Error(t, json.Unmarshal([]byte(`123`), &badDecoded))
+		require.Error(t, json.Unmarshal([]byte(`[{"bad":`), &badDecoded))
+
+		// Multimodal function_call_output in ResponsesToChat preserves parts on role:tool.
+		var req ResponsesRequest
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"model": "gpt-6.2-sol",
+			"input": [
+				{"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Plan step"}]},
+				{"type": "function_call", "call_id": "call_mm_1", "name": "render_chart", "arguments": "{}"},
+				{
+					"type": "function_call_output",
+					"call_id": "call_mm_1",
+					"output": [
+						{"type": "input_text", "text": "Chart rendered"},
+						{"type": "input_image", "image_url": "https://example.com/chart.png"}
+					]
+				},
+				{"type": "compaction", "id": "cmp_1", "encrypted_content": "enc_blob"},
+				{"type": "item_reference", "id": "msg_prev_1"},
+				{"type": "reasoning", "id": "rs_2", "summary": [{"type": "summary_text", "text": "Reviewing chart"}]},
+				{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Looks good"}, {"type": "refusal", "refusal": "no secrets"}]},
+				{"type": "message", "role": "user", "content": [
+					{"type": "input_file", "file_id": "file_abc", "filename": "report.pdf"},
+					{"type": "input_file", "file_data": "JVBERi0xLjQK", "filename": "inline.pdf"},
+					{"type": "input_file", "file_url": "https://example.com/spec.pdf"},
+					{"type": "input_audio", "data": "UklGRg==", "format": "wav"},
+					{"type": "input_audio", "input_audio": {"data": "SUQz", "format": "mp3"}},
+					{"type": "input_image", "file_id": "file_img_1"}
+				]}
+			]
+		}`), &req))
+
+		chatReq, err := ResponsesToChat(&req)
+		require.NoError(t, err)
+		require.Len(t, chatReq.Messages, 4) // function_call + function_call_output + assistant + user
+
+		// First reasoning summary attached to assistant function_call.
+		assert.Equal(t, "assistant", chatReq.Messages[0].Role)
+		require.NotNil(t, chatReq.Messages[0].ReasoningContent)
+		assert.Equal(t, "Plan step", *chatReq.Messages[0].ReasoningContent)
+
+		// Multimodal function_call_output preserved in Parts.
+		assert.Equal(t, "tool", chatReq.Messages[1].Role)
+		require.NotNil(t, chatReq.Messages[1].Content)
+		require.Len(t, chatReq.Messages[1].Content.Parts, 2)
+		assert.Equal(t, "image_url", chatReq.Messages[1].Content.Parts[1].Type)
+
+		// Second reasoning summary attached to assistant message with refusal part.
+		assert.Equal(t, "assistant", chatReq.Messages[2].Role)
+		require.NotNil(t, chatReq.Messages[2].ReasoningContent)
+		assert.Equal(t, "Reviewing chart", *chatReq.Messages[2].ReasoningContent)
+		require.Len(t, chatReq.Messages[2].Content.Parts, 2)
+		assert.Equal(t, "refusal", chatReq.Messages[2].Content.Parts[1].Type)
+		assert.Equal(t, "no secrets", *chatReq.Messages[2].Content.Parts[1].Refusal)
+
+		// User message contains input_file (file_id, file_data, file_url), input_audio (flat + nested), input_image (file_id).
+		userParts := chatReq.Messages[3].Content.Parts
+		require.Len(t, userParts, 6)
+		assert.Equal(t, "file", userParts[0].Type)
+		assert.Equal(t, "file_abc", userParts[0].File.FileID)
+		assert.Equal(t, "report.pdf", userParts[0].File.Filename)
+		assert.Equal(t, "file", userParts[1].Type)
+		assert.Equal(t, "JVBERi0xLjQK", userParts[1].File.FileData)
+		assert.Equal(t, "document", userParts[2].Type)
+		assert.Equal(t, "https://example.com/spec.pdf", userParts[2].Document.URL)
+		assert.Equal(t, "input_audio", userParts[3].Type)
+		assert.Equal(t, "UklGRg==", userParts[3].InputAudio.Data)
+		assert.Equal(t, "wav", userParts[3].InputAudio.Format)
+		assert.Equal(t, "input_audio", userParts[4].Type)
+		assert.Equal(t, "SUQz", userParts[4].InputAudio.Data)
+		assert.Equal(t, "mp3", userParts[4].InputAudio.Format)
+		assert.Equal(t, "file", userParts[5].Type)
+		assert.Equal(t, "file_img_1", userParts[5].File.FileID)
+
+		// Text-only function_call_output parts collapse to string for backwards compat.
+		textOnlyToolReq, err := ResponsesToChat(&ResponsesRequest{
+			Model: "gpt-6.2-sol",
+			Input: ResponsesItemsInput(ResponseInputItem{
+				Type:   "function_call_output",
+				CallID: "call_txt_1",
+				Output: ResponseFunctionCallPartsOutput(ResponseInputContentPart{Type: "input_text", Text: "plain"}),
+			}),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, textOnlyToolReq.Messages[0].Content.String)
+		assert.Equal(t, "plain", *textOnlyToolReq.Messages[0].Content.String)
+
+		// Fail-closed validation on missing input_file / input_audio fields.
+		for _, badPart := range []ResponseInputContentPart{
+			{Type: "input_file"},
+			{Type: "input_audio", Data: "AA=="},
+			{Type: "input_audio", Format: "wav"},
+		} {
+			_, err := ResponsesToChat(&ResponsesRequest{
+				Model: "gpt-6.2-sol",
+				Input: ResponsesItemsInput(ResponseInputItem{
+					Type:    "message",
+					Role:    "user",
+					Content: ResponseInputContent{Parts: []ResponseInputContentPart{badPart}},
+				}),
+			})
+			require.Error(t, err)
+		}
+	})
+
+	t.Run("ResponsesRequest extra fields, built-in tools, and ChatToResponses standard fields", func(t *testing.T) {
+		req := &ResponsesRequest{
+			Model:                "gpt-6.2-sol",
+			Instructions:         "Be helpful",
+			PreviousResponseID:   "resp_prev_9",
+			MaxOutputTokens:      i32Ptr(500),
+			Temperature:          f32Ptr(0.5),
+			TopP:                 f32Ptr(0.95),
+			ParallelToolCalls:    boolPtr(false),
+			Background:           boolPtr(true),
+			Include:              []string{"reasoning.encrypted_content"},
+			PromptCacheKey:       strPtr("cache-k"),
+			PromptCacheRetention: strPtr("24h"),
+			SafetyIdentifier:     strPtr("safe-u1"),
+			ServiceTier:          strPtr("priority"),
+			Truncation:           "auto",
+			User:                 strPtr("user-1"),
+			Reasoning:            &ResponseReasoning{Effort: "medium"},
+			Text:                 &ResponseTextConfig{Verbosity: strPtr("low")},
+			Provider:             &openai.ProviderRoutingPrefs{Order: []string{"openai"}},
+			Models:               []string{"gpt-6.2-sol", "claude-sonnet-5-5"},
+			Plugins:              []openai.OpenRouterPlugin{{ID: "web"}},
+			Transforms:           []string{"middle-out"},
+			Input:                ResponsesTextInput("Hello"),
+			Tools: []ResponseTool{
+				{Type: "web_search_preview_2025_03_11"},
+				{Type: "custom", Name: "sql_exec", Description: "Run SQL"},
+				{Type: "file_search"},
+				{Type: "code_interpreter"},
+				{Type: "computer_use_preview"},
+				{Type: "image_generation"},
+				{Type: "mcp"},
+				{Type: "shell"},
+				{Type: "local_shell"},
+				{Type: "apply_patch"},
+				{Type: "tool_search"},
+			},
+			ToolChoice: &ResponseToolChoice{Mode: "auto"},
+		}
+		chatReq, err := ResponsesToChat(req)
+		require.NoError(t, err)
+		require.NotNil(t, chatReq.ParallelToolCalls)
+		assert.False(t, *chatReq.ParallelToolCalls)
+		assert.Equal(t, "cache-k", *chatReq.PromptCacheKey)
+		assert.Equal(t, "24h", *chatReq.PromptCacheRetention)
+		assert.Equal(t, "safe-u1", *chatReq.SafetyIdentifier)
+		assert.Equal(t, "priority", *chatReq.ServiceTier)
+		assert.Equal(t, "user-1", *chatReq.User)
+		assert.Equal(t, "low", *chatReq.Verbosity)
+		require.NotNil(t, chatReq.WebSearchOptions)
+		require.NotNil(t, chatReq.Provider)
+		assert.Equal(t, []string{"openai"}, chatReq.Provider.Order)
+		assert.Equal(t, []string{"gpt-6.2-sol", "claude-sonnet-5-5"}, chatReq.Models)
+		assert.Len(t, chatReq.Plugins, 1)
+		assert.Equal(t, []string{"middle-out"}, chatReq.Transforms)
+		require.Len(t, chatReq.Tools, 1)
+		assert.Equal(t, "custom", chatReq.Tools[0].Type)
+		assert.Contains(t, string(chatReq.Tools[0].Custom), `"sql_exec"`)
+
+		// Custom tool with raw Custom JSON also passes through verbatim.
+		rawCustomReq, err := ResponsesToChat(&ResponsesRequest{
+			Model: "gpt-6.2-sol",
+			Input: ResponsesTextInput("hi"),
+			Tools: []ResponseTool{{Type: "custom", Custom: json.RawMessage(`{"name":"grammar_tool","format":{"type":"grammar"}}`)}},
+		})
+		require.NoError(t, err)
+		require.Len(t, rawCustomReq.Tools, 1)
+		assert.JSONEq(t, `{"name":"grammar_tool","format":{"type":"grammar"}}`, string(rawCustomReq.Tools[0].Custom))
+
+		// ChatToResponses converts annotations (url_citation), emits refusal content, and populates standard fields.
+		anns := []openai.Annotation{{
+			Type: "url_citation",
+			UrlCitation: &openai.UrlCitation{
+				Url:        "https://example.com/doc",
+				Title:      "Spec",
+				StartIndex: 0,
+				EndIndex:   4,
+			},
+		}}
+		outResp := ChatToResponses(&openai.ChatCompletionResponse{
+			Id:    "chatcmpl_r1",
+			Model: "gpt-6.2-sol",
+			Choices: []openai.Choice{{
+				FinishReason: "stop",
+				Message: openai.Message{
+					Role: "assistant",
+					Content: &openai.MessageContent{
+						Parts: []openai.Part{
+							{Type: "text", Text: strPtr("Spec answer")},
+							{Type: "refusal", Refusal: strPtr("Blocked part")},
+						},
+					},
+					Annotations: &anns,
+				},
+			}},
+		}, req)
+
+		assert.Equal(t, "Be helpful", *outResp.Instructions)
+		assert.Equal(t, "resp_prev_9", *outResp.PreviousResponseID)
+		assert.Equal(t, int32(500), *outResp.MaxOutputTokens)
+		assert.InDelta(t, 0.5, float64(*outResp.Temperature), 1e-6)
+		assert.InDelta(t, 0.95, float64(*outResp.TopP), 1e-6)
+		assert.False(t, outResp.ParallelToolCalls)
+		assert.Equal(t, "auto", outResp.Truncation)
+		assert.Equal(t, "medium", outResp.Reasoning.Effort)
+		assert.Len(t, outResp.Tools, len(req.Tools))
+		assert.NotNil(t, outResp.ToolChoice)
+		require.Len(t, outResp.Output, 1)
+		require.Len(t, outResp.Output[0].Content, 2)
+		assert.Equal(t, "output_text", outResp.Output[0].Content[0].Type)
+		require.Len(t, outResp.Output[0].Content[0].Annotations, 1)
+		assert.Equal(t, "refusal", outResp.Output[0].Content[1].Type)
+		assert.Equal(t, "Blocked part", outResp.Output[0].Content[1].Refusal)
+
+		// output_text MUST serialize "annotations":[] even when empty.
+		emptyAnnResp := ChatToResponses(&openai.ChatCompletionResponse{
+			Model:   "gpt-6.2-sol",
+			Choices: []openai.Choice{{Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{String: strPtr("Plain")}}}},
+		}, nil)
+		rawEmptyAnn, err := json.Marshal(emptyAnnResp)
+		require.NoError(t, err)
+		assert.Contains(t, string(rawEmptyAnn), `"annotations":[]`)
+		assert.Equal(t, true, emptyAnnResp.ParallelToolCalls)
+		assert.Equal(t, "disabled", emptyAnnResp.Truncation)
+
+		// Message with msg.Refusal only emits type:"refusal" (not output_text).
+		refusalOnly := ChatToResponses(&openai.ChatCompletionResponse{
+			Model:   "gpt-6.2-sol",
+			Choices: []openai.Choice{{Message: openai.Message{Role: "assistant", Refusal: strPtr("Cannot assist")}}},
+		}, nil)
+		require.Len(t, refusalOnly.Output, 1)
+		require.Len(t, refusalOnly.Output[0].Content, 1)
+		assert.Equal(t, "refusal", refusalOnly.Output[0].Content[0].Type)
+		assert.Equal(t, "Cannot assist", refusalOnly.Output[0].Content[0].Refusal)
+		assert.Empty(t, refusalOnly.OutputText)
+	})
+
+	t.Run("ResponsesStreamTranslator ErrorFrame, SetRequest, function_call_arguments.done name, mixed text+refusal", func(t *testing.T) {
+		tr := NewResponsesStreamTranslator("resp_err_1", "gpt-6.2-sol")
+		tr.SetRequest(&ResponsesRequest{
+			Model:             "gpt-6.2-sol",
+			Instructions:      "Stream test",
+			ParallelToolCalls: boolPtr(false),
+			Truncation:        "auto",
+		})
+		var frames [][]byte
+		frames = append(frames, tr.StartFrames()...)
+		frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+			Choices: []openai.ChoiceDelta{{
+				Delta: openai.MessageDelta{
+					Content: strPtr("Hi "),
+					Refusal: strPtr("stop"),
+					ToolCalls: []openai.ToolCallDelta{{
+						Index:    i32Ptr(0),
+						Id:       strPtr("call_s1"),
+						Function: &openai.FunctionCall{Name: "get_time", Arguments: `{"tz":"UTC"}`},
+					}},
+				},
+			}},
+		})...)
+		frames = append(frames, tr.FinishFrames()...)
+
+		parsed := parseSSEFrames(t, frames)
+		var sawArgsDoneWithName bool
+		for _, p := range parsed {
+			if p.Event == "response.function_call_arguments.done" {
+				assert.Equal(t, "get_time", p.Data["name"])
+				sawArgsDoneWithName = true
+			}
+		}
+		assert.True(t, sawArgsDoneWithName, "expected function_call_arguments.done with name")
+
+		// ErrorFrame emits flat Responses SSE error payload with sequence_number and param:null.
+		errFrame1 := tr.ErrorFrame("rate_limit_exceeded", "Too many requests")
+		parsedErr := parseSSEFrames(t, [][]byte{errFrame1})
+		require.Len(t, parsedErr, 1)
+		assert.Equal(t, "error", parsedErr[0].Event)
+		assert.Equal(t, "error", parsedErr[0].Data["type"])
+		assert.Equal(t, "rate_limit_exceeded", parsedErr[0].Data["code"])
+		assert.Equal(t, "Too many requests", parsedErr[0].Data["message"])
+		assert.Nil(t, parsedErr[0].Data["param"])
+		assert.Contains(t, parsedErr[0].Raw, `"param":null`)
+
+		// Empty code serializes as JSON null.
+		errFrame2 := tr.ErrorFrame("", "boom")
+		parsedErr2 := parseSSEFrames(t, [][]byte{errFrame2})
+		require.Len(t, parsedErr2, 1)
+		assert.Nil(t, parsedErr2[0].Data["code"])
+		assert.Contains(t, parsedErr2[0].Raw, `"code":null`)
 	})
 }

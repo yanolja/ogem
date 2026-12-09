@@ -119,8 +119,29 @@ func TestParseGeminiModelAction(t *testing.T) {
 			wantOK: false,
 		},
 		{
+			name:       "standard embedContent",
+			path:       "/v1beta/models/gemini-embedding-001:embedContent",
+			wantModel:  "gemini-embedding-001",
+			wantAction: "embedContent",
+			wantOK:     true,
+		},
+		{
+			name:       "standard batchEmbedContents",
+			path:       "/v1beta/models/gemini-embedding-001:batchEmbedContents",
+			wantModel:  "gemini-embedding-001",
+			wantAction: "batchEmbedContents",
+			wantOK:     true,
+		},
+		{
+			name:       "standard predict",
+			path:       "/v1beta/models/imagen-4.0-generate-001:predict",
+			wantModel:  "imagen-4.0-generate-001",
+			wantAction: "predict",
+			wantOK:     true,
+		},
+		{
 			name:   "unsupported action",
-			path:   "/v1beta/models/gemini-3.8-flash:embedContent",
+			path:   "/v1beta/models/gemini-3.8-flash:unknownAction",
 			wantOK: false,
 		},
 		{
@@ -255,7 +276,8 @@ func TestGeminiJSONWireCompatibility(t *testing.T) {
 	assert.Equal(t, "https://example.com/photo.webp", req.Contents[0].Parts[2].FileData.FileURI)
 	require.NotNil(t, req.GenerationConfig)
 	require.NotNil(t, req.GenerationConfig.ThinkingConfig)
-	assert.True(t, req.GenerationConfig.ThinkingConfig.IncludeThoughts)
+	require.NotNil(t, req.GenerationConfig.ThinkingConfig.IncludeThoughts)
+	assert.True(t, *req.GenerationConfig.ThinkingConfig.IncludeThoughts)
 	require.NotNil(t, req.GenerationConfig.ThinkingConfig.ThinkingBudget)
 	assert.Equal(t, int32(4096), *req.GenerationConfig.ThinkingConfig.ThinkingBudget)
 
@@ -287,6 +309,8 @@ func TestGeminiToOpenAI_ValidConversions(t *testing.T) {
 	thinkBudget := int32(8192)
 	zeroBudget := int32(0)
 	dynamicBudget := int32(-1)
+	trueVal := true
+	falseVal := false
 
 	t.Run("system instruction, multimodal images, schema normalization, thinking, tools", func(t *testing.T) {
 		req := &GeminiGenerateContentRequest{
@@ -330,7 +354,7 @@ func TestGeminiToOpenAI_ValidConversions(t *testing.T) {
 				}`),
 				ThinkingConfig: &GeminiThinkingConfig{
 					ThinkingBudget:  &thinkBudget,
-					IncludeThoughts: true,
+					IncludeThoughts: &trueVal,
 				},
 			},
 			Tools: []GeminiTool{
@@ -344,7 +368,7 @@ func TestGeminiToOpenAI_ValidConversions(t *testing.T) {
 						},
 						{
 							Name:                 "get_time",
-							ParametersJSONSchema: json.RawMessage(`{"type":"object","properties":{"tz":{"type":"string"}}}`),
+							ParametersJsonSchema: map[string]any{"type": "object", "properties": map[string]any{"tz": map[string]any{"type": "string"}}},
 						},
 					},
 				},
@@ -529,6 +553,9 @@ func TestGeminiToOpenAI_ValidConversions(t *testing.T) {
 				ResponseSchema: json.RawMessage(`{"type":"OBJECT"}`),
 				ThinkingConfig: &GeminiThinkingConfig{ThinkingBudget: &dynamicBudget},
 			},
+			Tools: []GeminiTool{{
+				FunctionDeclarations: []GeminiFunctionDeclaration{{Name: "search"}},
+			}},
 			ToolConfig: &GeminiToolConfig{
 				FunctionCallingConfig: &GeminiFunctionCallingConfig{
 					Mode:                 "ANY",
@@ -548,7 +575,7 @@ func TestGeminiToOpenAI_ValidConversions(t *testing.T) {
 			Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}},
 			GenerationConfig: &GeminiGenerationConfig{
 				ResponseMimeType: "text/plain",
-				ThinkingConfig:   &GeminiThinkingConfig{IncludeThoughts: true},
+				ThinkingConfig:   &GeminiThinkingConfig{IncludeThoughts: &trueVal},
 			},
 			Tools: []GeminiTool{{
 				FunctionDeclarations: []GeminiFunctionDeclaration{
@@ -572,18 +599,21 @@ func TestGeminiToOpenAI_ValidConversions(t *testing.T) {
 		assert.Equal(t, "alpha", got3.Tools[0].Function.Name)
 		assert.Equal(t, "gamma", got3.Tools[1].Function.Name)
 
-		// 4. IncludeThoughts false (nil budget) + ToolConfig MODE_UNSPECIFIED + ANY empty list
+		// 4. IncludeThoughts false (nil budget) does NOT disable thinking + ToolConfig MODE_UNSPECIFIED + ANY empty list
 		got4, err := GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
 			Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}},
 			GenerationConfig: &GeminiGenerationConfig{
-				ThinkingConfig: &GeminiThinkingConfig{IncludeThoughts: false},
+				ThinkingConfig: &GeminiThinkingConfig{IncludeThoughts: &falseVal},
 			},
 			ToolConfig: &GeminiToolConfig{
 				FunctionCallingConfig: &GeminiFunctionCallingConfig{Mode: "MODE_UNSPECIFIED"},
 			},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "disabled", got4.Thinking.Type)
+		require.NotNil(t, got4.Thinking)
+		assert.Empty(t, got4.Thinking.Type)
+		require.NotNil(t, got4.Thinking.IncludeThoughts)
+		assert.False(t, *got4.Thinking.IncludeThoughts)
 		assert.Nil(t, got4.ToolChoice)
 
 		got5, err := GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
@@ -833,12 +863,12 @@ func TestGeminiToOpenAI_FailClosedValidation(t *testing.T) {
 			wantErr: "functionResponse is not valid in model content",
 		},
 		{
-			name:  "media part in model content",
+			name:  "fileData media part in model content",
 			model: "gemini-3.8-flash",
 			req: &GeminiGenerateContentRequest{
 				Contents: []GeminiContent{{
 					Role:  "model",
-					Parts: []GeminiPart{{InlineData: &GeminiBlob{MimeType: "image/png", Data: "AA=="}}},
+					Parts: []GeminiPart{{FileData: &GeminiFileData{MimeType: "image/png", FileURI: "https://example.com/a.png"}}},
 				}},
 			},
 			wantErr: "unsupported media part in model content",
@@ -1748,5 +1778,573 @@ func TestGeminiSafetySettingsAndThoughtSignatures(t *testing.T) {
 		require.NotNil(t, parsed[1].Candidates[0].Content.Parts[0].FunctionCall)
 		assert.Equal(t, "lookup", parsed[1].Candidates[0].Content.Parts[0].FunctionCall.Name)
 		assert.Equal(t, "sig_stream_tool", parsed[1].Candidates[0].Content.Parts[0].ThoughtSignature)
+	})
+}
+
+func TestGeminiWaveA2_ProtoJSONThinkingEndpointsAndStreaming(t *testing.T) {
+	boolPtr := func(b bool) *bool { return &b }
+	i32Ptr := func(v int32) *int32 { return &v }
+	strPtr := func(s string) *string { return &s }
+
+	t.Run("ProtoJSON snake_case unmarshaling preserves user map keys untouched", func(t *testing.T) {
+		raw := `{
+			"system_instruction": {"parts": [{"text": "Be precise."}]},
+			"contents": [
+				{
+					"role": "user",
+					"parts": [
+						{"text": "Analyze this image"},
+						{"inline_data": {"mime_type": "image/png", "data": "iVBORw0KGgo="}},
+						{"file_data": {"mime_type": "image/jpeg", "file_uri": "https://example.com/pic.jpg"}}
+					]
+				},
+				{
+					"role": "model",
+					"parts": [
+						{"thought": true, "text": "Checking.", "thought_signature": "sig_snake_1"},
+						{"function_call": {"id": "fc_1", "name": "lookup_user", "args": {"user_id": "u_42", "snake_arg": true}}, "thought_signature": "sig_snake_2"}
+					]
+				},
+				{
+					"role": "function",
+					"parts": [
+						{"function_response": {"id": "fc_1", "name": "lookup_user", "response": {"account_status": "active", "nested_key": 1}}}
+					]
+				}
+			],
+			"generation_config": {
+				"temperature": 0.4,
+				"top_p": 0.9,
+				"top_k": 32,
+				"max_output_tokens": 512,
+				"stop_sequences": ["END"],
+				"candidate_count": 2,
+				"seed": 77,
+				"presence_penalty": 0.1,
+				"frequency_penalty": 0.2,
+				"response_modalities": ["TEXT", "IMAGE"],
+				"response_mime_type": "application/json",
+				"response_json_schema": {"type": "object", "properties": {"user_name": {"type": "string"}}},
+				"thinking_config": {
+					"thinking_level": "HIGH",
+					"include_thoughts": true
+				}
+			},
+			"safety_settings": [
+				{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_LOW_AND_ABOVE", "method": "SEVERITY"}
+			],
+			"tools": [
+				{
+					"function_declarations": [{
+						"name": "lookup_user",
+						"description": "Lookup user",
+						"parameters_json_schema": {"type": "object", "properties": {"user_id": {"type": "string"}}}
+					}],
+					"google_search": {},
+					"code_execution": {},
+					"url_context": {}
+				}
+			],
+			"tool_config": {
+				"function_calling_config": {
+					"mode": "VALIDATED",
+					"allowed_function_names": ["lookup_user"]
+				}
+			}
+		}`
+
+		var req GeminiGenerateContentRequest
+		require.NoError(t, json.Unmarshal([]byte(raw), &req))
+
+		// User keys inside args, response, and JSON schemas MUST remain snake_case.
+		require.NotNil(t, req.Contents[1].Parts[1].FunctionCall)
+		assert.JSONEq(t, `{"user_id":"u_42","snake_arg":true}`, string(req.Contents[1].Parts[1].FunctionCall.Args))
+		require.NotNil(t, req.Contents[2].Parts[0].FunctionResponse)
+		assert.JSONEq(t, `{"account_status":"active","nested_key":1}`, string(req.Contents[2].Parts[0].FunctionResponse.Response))
+		props, ok := req.GenerationConfig.ResponseJsonSchema["properties"].(map[string]any)
+		require.True(t, ok)
+		assert.Contains(t, props, "user_name")
+		toolProps, ok := req.Tools[0].FunctionDeclarations[0].ParametersJsonSchema["properties"].(map[string]any)
+		require.True(t, ok)
+		assert.Contains(t, toolProps, "user_id")
+
+		chatReq, err := GeminiToOpenAI("gemini-3.8-flash", &req)
+		require.NoError(t, err)
+		require.NotNil(t, chatReq.TopK)
+		assert.Equal(t, float32(32), *chatReq.TopK)
+		require.NotNil(t, chatReq.Seed)
+		assert.Equal(t, int32(77), *chatReq.Seed)
+		require.NotNil(t, chatReq.PresencePenalty)
+		assert.InDelta(t, 0.1, float64(*chatReq.PresencePenalty), 1e-6)
+		require.NotNil(t, chatReq.FrequencyPenalty)
+		assert.InDelta(t, 0.2, float64(*chatReq.FrequencyPenalty), 1e-6)
+		assert.Equal(t, []string{"TEXT", "IMAGE"}, chatReq.ResponseModalities)
+		require.NotNil(t, chatReq.WebSearchOptions)
+		require.Len(t, chatReq.SafetySettings, 1)
+		assert.Equal(t, "SEVERITY", chatReq.SafetySettings[0].Method)
+		require.NotNil(t, chatReq.Thinking)
+		assert.Equal(t, "enabled", chatReq.Thinking.Type)
+		assert.Equal(t, "HIGH", chatReq.Thinking.ThinkingLevel)
+		require.NotNil(t, chatReq.Thinking.IncludeThoughts)
+		assert.True(t, *chatReq.Thinking.IncludeThoughts)
+		require.NotNil(t, chatReq.ReasoningEffort)
+		assert.Equal(t, "high", *chatReq.ReasoningEffort)
+		require.NotNil(t, chatReq.ResponseFormat)
+		assert.Equal(t, "json_schema", chatReq.ResponseFormat.Type)
+		require.NotNil(t, chatReq.ToolChoice)
+		require.NotNil(t, chatReq.ToolChoice.Value)
+		assert.Equal(t, openai.ToolChoiceAuto, *chatReq.ToolChoice.Value)
+		require.Len(t, chatReq.Tools, 1)
+		assert.Equal(t, "lookup_user", chatReq.Tools[0].Function.Name)
+
+		// FunctionCall ID and FunctionResponse ID are preserved and correlated!
+		require.Len(t, chatReq.Messages, 4) // system + user + assistant + tool
+		assert.Equal(t, "fc_1", chatReq.Messages[2].ToolCalls[0].Id)
+		require.NotNil(t, chatReq.Messages[3].ToolCallId)
+		assert.Equal(t, "fc_1", *chatReq.Messages[3].ToolCallId)
+
+		// Signed thought part stays as Part{Type:"thought"} and does NOT duplicate ReasoningContent on round-trip.
+		require.NotNil(t, chatReq.Messages[2].Content)
+		require.Len(t, chatReq.Messages[2].Content.Parts, 1)
+		assert.Equal(t, "thought", chatReq.Messages[2].Content.Parts[0].Type)
+		assert.Equal(t, "Checking.", chatReq.Messages[2].Content.Parts[0].GetText())
+		assert.Equal(t, "sig_snake_1", chatReq.Messages[2].Content.Parts[0].ThoughtSignature)
+
+		roundTripped := OpenAIToGemini(&openai.ChatCompletionResponse{
+			Id:    "resp_gem_99",
+			Model: "gemini-3.8-flash",
+			Choices: []openai.Choice{{
+				Index:        0,
+				FinishReason: "tool_calls",
+				Message:      chatReq.Messages[2],
+			}},
+		}, "gemini-3.8-flash")
+		assert.Equal(t, "resp_gem_99", roundTripped.ResponseID)
+		require.Len(t, roundTripped.Candidates, 1)
+		rtParts := roundTripped.Candidates[0].Content.Parts
+		require.Len(t, rtParts, 2)
+		assert.True(t, rtParts[0].Thought)
+		assert.Equal(t, "Checking.", rtParts[0].Text)
+		assert.Equal(t, "sig_snake_1", rtParts[0].ThoughtSignature)
+		require.NotNil(t, rtParts[1].FunctionCall)
+		assert.Equal(t, "fc_1", rtParts[1].FunctionCall.ID)
+		assert.Equal(t, "sig_snake_2", rtParts[1].ThoughtSignature)
+
+		// camelCase takes precedence over snake_case when both appear, and null/invalid JSON handled.
+		var bothReq GeminiGenerateContentRequest
+		require.NoError(t, json.Unmarshal([]byte(`{"generationConfig":{"topK":10,"top_k":99},"generation_config":{"top_k":55}}`), &bothReq))
+		require.NotNil(t, bothReq.GenerationConfig)
+		require.NotNil(t, bothReq.GenerationConfig.TopK)
+		assert.Equal(t, int32(10), *bothReq.GenerationConfig.TopK)
+
+		var nullReq GeminiGenerateContentRequest
+		require.NoError(t, json.Unmarshal([]byte(`null`), &nullReq))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &nullReq))
+		require.Error(t, json.Unmarshal([]byte(`{bad`), &nullReq))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiGenerationConfig{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiThinkingConfig{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiTool{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiFunctionDeclaration{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiToolConfig{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiFunctionCallingConfig{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiPart{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiBlob{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiFileData{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiCountTokensRequest{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiEmbedContentRequest{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiPredictParameters{}))
+		require.Error(t, json.Unmarshal([]byte(`[]`), &GeminiPredictOutputOptions{}))
+	})
+
+	t.Run("thinkingConfig thinkingLevel, mutual exclusion, and includeThoughts false", func(t *testing.T) {
+		for _, tc := range []struct {
+			level      string
+			wantEffort string
+		}{
+			{"MINIMAL", "minimal"},
+			{"LOW", "low"},
+			{"MEDIUM", "medium"},
+			{"HIGH", "high"},
+			{"XHIGH", "xhigh"},
+			{"THINKING_LEVEL_UNSPECIFIED", ""},
+		} {
+			chatReq, err := GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
+				Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}},
+				GenerationConfig: &GeminiGenerationConfig{
+					ThinkingConfig: &GeminiThinkingConfig{
+						ThinkingLevel:   tc.level,
+						IncludeThoughts: boolPtr(false),
+					},
+				},
+			})
+			require.NoError(t, err, "level=%s", tc.level)
+			require.NotNil(t, chatReq.Thinking)
+			assert.NotEqual(t, "disabled", chatReq.Thinking.Type)
+			assert.Equal(t, tc.level, chatReq.Thinking.ThinkingLevel)
+			if tc.wantEffort == "" {
+				assert.Nil(t, chatReq.ReasoningEffort)
+			} else {
+				require.NotNil(t, chatReq.ReasoningEffort)
+				assert.Equal(t, tc.wantEffort, *chatReq.ReasoningEffort)
+			}
+		}
+
+		// Setting both thinkingBudget and thinkingLevel fails closed.
+		_, err := GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
+			Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}},
+			GenerationConfig: &GeminiGenerationConfig{
+				ThinkingConfig: &GeminiThinkingConfig{
+					ThinkingBudget: i32Ptr(1024),
+					ThinkingLevel:  "HIGH",
+				},
+			},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot both be set")
+
+		// Invalid thinkingLevel fails closed.
+		_, err = GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
+			Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}},
+			GenerationConfig: &GeminiGenerationConfig{
+				ThinkingConfig: &GeminiThinkingConfig{ThinkingLevel: "ULTRA"},
+			},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unsupported thinkingLevel")
+	})
+
+	t.Run("model inlineData preservation, enum mimeType, undeclared allowedFunctionNames", func(t *testing.T) {
+		chatReq, err := GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
+			Contents: []GeminiContent{
+				{Role: "user", Parts: []GeminiPart{{Text: "Draw a cat"}}},
+				{Role: "model", Parts: []GeminiPart{
+					{Thought: true, ThoughtSignature: "sig_empty_thought"},
+					{InlineData: &GeminiBlob{MimeType: "image/png", Data: "iVBORw=="}, ThoughtSignature: "sig_img"},
+				}},
+				{Role: "user", Parts: []GeminiPart{{Text: "Classify"}}},
+			},
+			GenerationConfig: &GeminiGenerationConfig{
+				ResponseMimeType: "text/x.enum",
+				ResponseSchema:   json.RawMessage(`{"type":"STRING","enum":["A","B"]}`),
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, chatReq.Messages, 3)
+		modelParts := chatReq.Messages[1].Content.Parts
+		require.Len(t, modelParts, 2)
+		assert.Equal(t, "thought", modelParts[0].Type)
+		assert.Equal(t, "sig_empty_thought", modelParts[0].ThoughtSignature)
+		assert.Equal(t, "image_url", modelParts[1].Type)
+		assert.Equal(t, "data:image/png;base64,iVBORw==", modelParts[1].ImageURL.URL)
+		assert.Equal(t, "sig_img", modelParts[1].ThoughtSignature)
+
+		// Round-trip back via OpenAIToGemini converts data URI to InlineData and HTTP URL to FileData.
+		remoteURL := "https://example.com/generated.png"
+		msgWithBoth := openai.Message{
+			Role: "assistant",
+			Content: &openai.MessageContent{
+				Parts: []openai.Part{
+					modelParts[0],
+					modelParts[1],
+					{Type: "image_url", ImageURL: &openai.ImageURL{URL: remoteURL}, ThoughtSignature: "sig_remote"},
+				},
+			},
+		}
+		gemResp := OpenAIToGemini(&openai.ChatCompletionResponse{
+			Choices: []openai.Choice{{Index: 0, Message: msgWithBoth, FinishReason: "stop"}},
+		}, "gemini-3.8-flash")
+		require.Len(t, gemResp.Candidates[0].Content.Parts, 3)
+		assert.True(t, gemResp.Candidates[0].Content.Parts[0].Thought)
+		assert.Equal(t, "sig_empty_thought", gemResp.Candidates[0].Content.Parts[0].ThoughtSignature)
+		require.NotNil(t, gemResp.Candidates[0].Content.Parts[1].InlineData)
+		assert.Equal(t, "image/png", gemResp.Candidates[0].Content.Parts[1].InlineData.MimeType)
+		assert.Equal(t, "iVBORw==", gemResp.Candidates[0].Content.Parts[1].InlineData.Data)
+		require.NotNil(t, gemResp.Candidates[0].Content.Parts[2].FileData)
+		assert.Equal(t, remoteURL, gemResp.Candidates[0].Content.Parts[2].FileData.FileURI)
+		assert.Equal(t, "sig_remote", gemResp.Candidates[0].Content.Parts[2].ThoughtSignature)
+
+		// text/x.enum without schema also succeeds.
+		_, err = GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
+			Contents:         []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}},
+			GenerationConfig: &GeminiGenerationConfig{ResponseMimeType: "text/x.enum"},
+		})
+		require.NoError(t, err)
+
+		// Model inlineData missing mimeType or data fails closed.
+		_, err = GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
+			Contents: []GeminiContent{{Role: "model", Parts: []GeminiPart{{InlineData: &GeminiBlob{Data: "AA=="}}}}},
+		})
+		require.Error(t, err)
+		_, err = GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
+			Contents: []GeminiContent{{Role: "model", Parts: []GeminiPart{{InlineData: &GeminiBlob{MimeType: "image/png"}}}}},
+		})
+		require.Error(t, err)
+
+		// Undeclared allowedFunctionNames fails closed for BOTH ANY and VALIDATED.
+		for _, mode := range []string{"ANY", "VALIDATED"} {
+			_, err = GeminiToOpenAI("gemini-3.8-flash", &GeminiGenerateContentRequest{
+				Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}},
+				Tools: []GeminiTool{{
+					FunctionDeclarations: []GeminiFunctionDeclaration{{Name: "real_fn"}},
+				}},
+				ToolConfig: &GeminiToolConfig{
+					FunctionCallingConfig: &GeminiFunctionCallingConfig{
+						Mode:                 mode,
+						AllowedFunctionNames: []string{"undeclared_fn"},
+					},
+				},
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "undeclared function")
+		}
+	})
+
+	t.Run("multi-candidate streaming with independent indices and responseId", func(t *testing.T) {
+		tr := NewGeminiStreamTranslator("gemini-3.8-flash")
+		var frames [][]byte
+
+		frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+			Id: "chatcmpl_multi_1",
+			Choices: []openai.ChoiceDelta{
+				{Index: 0, Delta: openai.MessageDelta{Content: strPtr("Cand0 ")}},
+				{Index: 1, Delta: openai.MessageDelta{Content: strPtr("Cand1 ")}},
+			},
+		})...)
+		frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+			Choices: []openai.ChoiceDelta{
+				{
+					Index: 0,
+					Delta: openai.MessageDelta{
+						ToolCalls: []openai.ToolCallDelta{{
+							Index:    i32Ptr(0),
+							Id:       strPtr("fc_c0"),
+							Function: &openai.FunctionCall{Name: "fn0", Arguments: `{"x":1}`},
+						}},
+					},
+					FinishReason: strPtr("tool_calls"),
+				},
+				{
+					Index: 1,
+					Delta: openai.MessageDelta{
+						ToolCalls: []openai.ToolCallDelta{{
+							Index:    i32Ptr(0),
+							Id:       strPtr("fc_c1"),
+							Function: &openai.FunctionCall{Name: "fn1", Arguments: `{"y":`},
+						}},
+					},
+				},
+			},
+		})...)
+		frames = append(frames, tr.FinishFrames()...)
+
+		parsed := parseGeminiSSEFrames(t, frames)
+		require.Len(t, parsed, 3)
+		assert.Equal(t, "chatcmpl_multi_1", parsed[0].ResponseID)
+		require.Len(t, parsed[0].Candidates, 2)
+		assert.Equal(t, int32(0), parsed[0].Candidates[0].Index)
+		assert.Equal(t, "Cand0 ", parsed[0].Candidates[0].Content.Parts[0].Text)
+		assert.Equal(t, int32(1), parsed[0].Candidates[1].Index)
+		assert.Equal(t, "Cand1 ", parsed[0].Candidates[1].Content.Parts[0].Text)
+
+		// Frame 1 has completed candidate 0 with ID preserved.
+		require.Len(t, parsed[1].Candidates, 1)
+		assert.Equal(t, int32(0), parsed[1].Candidates[0].Index)
+		assert.Equal(t, "fc_c0", parsed[1].Candidates[0].Content.Parts[0].FunctionCall.ID)
+
+		// Frame 2 (FinishFrames) flushes only candidate 1's pending tool call.
+		require.Len(t, parsed[2].Candidates, 1)
+		assert.Equal(t, int32(1), parsed[2].Candidates[0].Index)
+		assert.Equal(t, "fc_c1", parsed[2].Candidates[0].Content.Parts[0].FunctionCall.ID)
+		assert.Equal(t, "fn1", parsed[2].Candidates[0].Content.Parts[0].FunctionCall.Name)
+	})
+
+	t.Run("embedContent, batchEmbedContents, predict, and DefaultGeminiErrorStatus", func(t *testing.T) {
+		for _, path := range []struct {
+			raw    string
+			model  string
+			action string
+		}{
+			{"/v1beta/models/text-embedding-004:embedContent", "text-embedding-004", "embedContent"},
+			{"/v1beta/models/text-embedding-004:batchEmbedContents", "text-embedding-004", "batchEmbedContents"},
+			{"/v1beta/models/imagen-4.0-generate-001:predict", "imagen-4.0-generate-001", "predict"},
+		} {
+			m, a, ok := ParseGeminiModelAction(path.raw)
+			require.True(t, ok)
+			assert.Equal(t, path.model, m)
+			assert.Equal(t, path.action, a)
+		}
+
+		// embedContent (snake_case)
+		var embedReq GeminiEmbedContentRequest
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"model": "models/text-embedding-004",
+			"content": {"parts": [{"text": "Hello"}, {"text": "World"}]},
+			"task_type": "RETRIEVAL_DOCUMENT",
+			"output_dimensionality": 256
+		}`), &embedReq))
+		oaEmbed, err := GeminiEmbedContentToOpenAI("", &embedReq)
+		require.NoError(t, err)
+		assert.Equal(t, "text-embedding-004", oaEmbed.Model)
+		assert.Equal(t, []string{"Hello\nWorld"}, oaEmbed.Input)
+		require.NotNil(t, oaEmbed.Dimensions)
+		assert.Equal(t, int32(256), *oaEmbed.Dimensions)
+
+		gemSingle := OpenAIEmbeddingToGeminiSingle(&openai.EmbeddingResponse{
+			Data: []openai.EmbeddingObject{{Index: 0, Embedding: []float32{0.1, 0.2, 0.3}}},
+		})
+		require.NotNil(t, gemSingle.Embedding)
+		assert.Equal(t, []float32{0.1, 0.2, 0.3}, gemSingle.Embedding.Values)
+		assert.Empty(t, OpenAIEmbeddingToGeminiSingle(nil).Embedding.Values)
+
+		// embedContent fail-closed cases
+		_, err = GeminiEmbedContentToOpenAI("m", nil)
+		require.Error(t, err)
+		_, err = GeminiEmbedContentToOpenAI("", &GeminiEmbedContentRequest{Content: &GeminiContent{Parts: []GeminiPart{{Text: "a"}}}})
+		require.Error(t, err)
+		_, err = GeminiEmbedContentToOpenAI("m", &GeminiEmbedContentRequest{Content: &GeminiContent{}})
+		require.Error(t, err)
+		_, err = GeminiEmbedContentToOpenAI("m", &GeminiEmbedContentRequest{Content: &GeminiContent{Parts: []GeminiPart{{Text: ""}}}})
+		require.Error(t, err)
+		_, err = GeminiEmbedContentToOpenAI("m", &GeminiEmbedContentRequest{Content: &GeminiContent{Parts: []GeminiPart{{InlineData: &GeminiBlob{MimeType: "image/png", Data: "AA=="}}}}})
+		require.Error(t, err)
+		_, err = GeminiEmbedContentToOpenAI("m", &GeminiEmbedContentRequest{
+			Content:              &GeminiContent{Parts: []GeminiPart{{Text: "a"}}},
+			OutputDimensionality: i32Ptr(0),
+		})
+		require.Error(t, err)
+
+		// batchEmbedContents
+		batchOA, err := GeminiBatchEmbedContentsToOpenAI("models/text-embedding-004", &GeminiBatchEmbedContentsRequest{
+			Requests: []GeminiEmbedContentRequest{
+				{Content: &GeminiContent{Parts: []GeminiPart{{Text: "doc1"}}}, OutputDimensionality: i32Ptr(128)},
+				{Content: &GeminiContent{Parts: []GeminiPart{{Text: "doc2"}}}, OutputDimensionality: i32Ptr(128)},
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"doc1", "doc2"}, batchOA.Input)
+		require.NotNil(t, batchOA.Dimensions)
+		assert.Equal(t, int32(128), *batchOA.Dimensions)
+
+		// Out-of-order EmbeddingResponse sorted by Index.
+		gemBatch := OpenAIEmbeddingToGeminiBatch(&openai.EmbeddingResponse{
+			Data: []openai.EmbeddingObject{
+				{Index: 1, Embedding: []float32{2.0}},
+				{Index: 0, Embedding: []float32{1.0}},
+			},
+		})
+		require.Len(t, gemBatch.Embeddings, 2)
+		assert.Equal(t, []float32{1.0}, gemBatch.Embeddings[0].Values)
+		assert.Equal(t, []float32{2.0}, gemBatch.Embeddings[1].Values)
+		assert.Empty(t, OpenAIEmbeddingToGeminiBatch(nil).Embeddings)
+
+		// batchEmbedContents fail-closed cases
+		_, err = GeminiBatchEmbedContentsToOpenAI("m", nil)
+		require.Error(t, err)
+		_, err = GeminiBatchEmbedContentsToOpenAI("m", &GeminiBatchEmbedContentsRequest{})
+		require.Error(t, err)
+		_, err = GeminiBatchEmbedContentsToOpenAI("", &GeminiBatchEmbedContentsRequest{
+			Requests: []GeminiEmbedContentRequest{{Content: &GeminiContent{Parts: []GeminiPart{{Text: "a"}}}}},
+		})
+		require.Error(t, err)
+		_, err = GeminiBatchEmbedContentsToOpenAI("m", &GeminiBatchEmbedContentsRequest{
+			Requests: []GeminiEmbedContentRequest{{Content: &GeminiContent{Parts: []GeminiPart{{Text: "a"}}}}, {Content: nil}},
+		})
+		require.Error(t, err)
+		_, err = GeminiBatchEmbedContentsToOpenAI("m", &GeminiBatchEmbedContentsRequest{
+			Requests: []GeminiEmbedContentRequest{{Content: &GeminiContent{Parts: []GeminiPart{{Text: "a"}}}, OutputDimensionality: i32Ptr(0)}},
+		})
+		require.Error(t, err)
+		_, err = GeminiBatchEmbedContentsToOpenAI("m", &GeminiBatchEmbedContentsRequest{
+			Requests: []GeminiEmbedContentRequest{
+				{Content: &GeminiContent{Parts: []GeminiPart{{Text: "a"}}}, OutputDimensionality: i32Ptr(128)},
+				{Content: &GeminiContent{Parts: []GeminiPart{{Text: "b"}}}, OutputDimensionality: i32Ptr(256)},
+			},
+		})
+		require.Error(t, err)
+
+		// Imagen :predict (snake_case parameters)
+		var predReq GeminiPredictRequest
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"instances": [{"prompt": "A serene alpine lake"}],
+			"parameters": {
+				"sample_count": 2,
+				"aspect_ratio": "16:9",
+				"output_options": {"mime_type": "image/jpeg", "compression_quality": 85}
+			}
+		}`), &predReq))
+		imgReq, err := GeminiPredictToOpenAI("models/imagen-4.0-generate-001", &predReq)
+		require.NoError(t, err)
+		assert.Equal(t, "A serene alpine lake", imgReq.Prompt)
+		require.NotNil(t, imgReq.Model)
+		assert.Equal(t, "imagen-4.0-generate-001", *imgReq.Model)
+		require.NotNil(t, imgReq.N)
+		assert.Equal(t, int32(2), *imgReq.N)
+		require.NotNil(t, imgReq.Size)
+		assert.Equal(t, "1792x1024", *imgReq.Size)
+		require.NotNil(t, imgReq.OutputFormat)
+		assert.Equal(t, "jpeg", *imgReq.OutputFormat)
+		require.NotNil(t, imgReq.OutputCompression)
+		assert.Equal(t, int32(85), *imgReq.OutputCompression)
+
+		for _, ar := range []struct{ in, want string }{
+			{"1:1", "1024x1024"},
+			{"9:16", "1024x1792"},
+			{"4:3", "1536x1024"},
+			{"3:4", "1024x1536"},
+			{"512x512", "512x512"},
+		} {
+			assert.Equal(t, ar.want, mapGeminiAspectRatioToSize(ar.in))
+		}
+
+		// Output formats png & webp
+		for _, tc := range []struct{ mime, wantFmt, wantOutMime string }{
+			{"image/png", "png", "image/png"},
+			{"image/webp", "webp", "image/webp"},
+		} {
+			r, err := GeminiPredictToOpenAI("imagen-4", &GeminiPredictRequest{
+				Instances:  []GeminiPredictInstance{{Prompt: "sky"}},
+				Parameters: &GeminiPredictParameters{OutputOptions: &GeminiPredictOutputOptions{MimeType: tc.mime}},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantFmt, *r.OutputFormat)
+			b64 := "QUJD"
+			predResp := OpenAIImageToGeminiPredict(&openai.ImageGenerationResponse{
+				OutputFormat: tc.wantFmt,
+				Data:         []openai.ImageData{{B64JSON: &b64}},
+			})
+			require.Len(t, predResp.Predictions, 1)
+			assert.Equal(t, "QUJD", predResp.Predictions[0].BytesBase64Encoded)
+			assert.Equal(t, tc.wantOutMime, predResp.Predictions[0].MimeType)
+		}
+		assert.Equal(t, "image/jpeg", OpenAIImageToGeminiPredict(&openai.ImageGenerationResponse{
+			OutputFormat: "jpeg",
+			Data:         []openai.ImageData{{B64JSON: strPtr("AA==")}},
+		}).Predictions[0].MimeType)
+		assert.Empty(t, OpenAIImageToGeminiPredict(nil).Predictions)
+
+		// Predict fail-closed cases
+		_, err = GeminiPredictToOpenAI("m", nil)
+		require.Error(t, err)
+		_, err = GeminiPredictToOpenAI("", &GeminiPredictRequest{Instances: []GeminiPredictInstance{{Prompt: "hi"}}})
+		require.Error(t, err)
+		_, err = GeminiPredictToOpenAI("m", &GeminiPredictRequest{})
+		require.Error(t, err)
+		_, err = GeminiPredictToOpenAI("m", &GeminiPredictRequest{Instances: []GeminiPredictInstance{{Prompt: "   "}}})
+		require.Error(t, err)
+		_, err = GeminiPredictToOpenAI("m", &GeminiPredictRequest{
+			Instances:  []GeminiPredictInstance{{Prompt: "hi"}},
+			Parameters: &GeminiPredictParameters{SampleCount: i32Ptr(0)},
+		})
+		require.Error(t, err)
+		_, err = GeminiPredictToOpenAI("m", &GeminiPredictRequest{
+			Instances:  []GeminiPredictInstance{{Prompt: "hi"}},
+			Parameters: &GeminiPredictParameters{OutputOptions: &GeminiPredictOutputOptions{MimeType: "image/bmp"}},
+		})
+		require.Error(t, err)
+
+		// Exported DefaultGeminiErrorStatus
+		assert.Equal(t, "RESOURCE_EXHAUSTED", DefaultGeminiErrorStatus(http.StatusTooManyRequests))
+		assert.Equal(t, "DEADLINE_EXCEEDED", DefaultGeminiErrorStatus(http.StatusGatewayTimeout))
+		assert.Equal(t, "INTERNAL", DefaultGeminiErrorStatus(http.StatusBadGateway))
 	})
 }
