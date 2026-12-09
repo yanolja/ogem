@@ -902,6 +902,7 @@ func executeAcrossEndpoints[T any](
 			if s.circuitBreakers != nil {
 				s.circuitBreakers.RecordSuccess(prov, reg)
 			}
+			s.clearAccountCooldown(prov, reg)
 			s.recordRouterOutcome(ep, upstreamLatency, callRes.CostUSD, true, "")
 			if s.router != nil && callRes.OutputTokens > 0 && upstreamLatency > 0 {
 				s.router.RecordOutputTokens(prov, reg, int(callRes.OutputTokens), upstreamLatency)
@@ -1116,6 +1117,7 @@ func executeHedgedPair[T any](
 	if s.circuitBreakers != nil {
 		s.circuitBreakers.RecordSuccess(winnerProv, winnerReg)
 	}
+	s.clearAccountCooldown(winnerProv, winnerReg)
 	s.recordRouterOutcome(winnerEP, hedgeRes.Latency, hedgeRes.Value.CostUSD, true, "")
 	if s.router != nil && hedgeRes.Value.OutputTokens > 0 && hedgeRes.Latency > 0 {
 		s.router.RecordOutputTokens(winnerProv, winnerReg, int(hedgeRes.Value.OutputTokens), hedgeRes.Latency)

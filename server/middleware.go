@@ -13,7 +13,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	"github.com/yanolja/ogem/auth"
@@ -22,11 +26,82 @@ import (
 )
 
 const (
-	requestIDHeader    = "X-Request-ID"
-	maxRequestIDLength = 128
+	requestIDHeader         = "X-Request-ID"
+	maxRequestIDLength      = 128
+	appRefererHeader        = "HTTP-Referer"
+	appTitleHeader          = "X-Title"
+	maxAppAttributionLength = 256
 )
 
 type requestIDContextKey struct{}
+type appAttributionContextKey struct{}
+
+// AppAttribution captures sanitized OpenRouter-compatible application attribution
+// headers (HTTP-Referer, X-Title) without ever recording prompt content or secrets.
+type AppAttribution struct {
+	Referer string
+	Title   string
+}
+
+// AppAttributionFromContext returns any sanitized AppAttribution attached to ctx.
+func AppAttributionFromContext(ctx context.Context) AppAttribution {
+	if ctx == nil {
+		return AppAttribution{}
+	}
+	if attr, ok := ctx.Value(appAttributionContextKey{}).(AppAttribution); ok {
+		return attr
+	}
+	return AppAttribution{}
+}
+
+func sanitizeAppHeaderValue(raw string, maxBytes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || maxBytes <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), maxBytes))
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// AppAttributionMiddleware captures sanitized HTTP-Referer and X-Title headers
+// (bounded length, no control chars) onto the active OTel trace span as
+// ogem.app.referer / ogem.app.title and attaches them to request context.
+func AppAttributionMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		referer := sanitizeAppHeaderValue(r.Header.Get(appRefererHeader), maxAppAttributionLength)
+		title := sanitizeAppHeaderValue(r.Header.Get(appTitleHeader), maxAppAttributionLength)
+		if referer == "" && title == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx := r.Context()
+		if span := trace.SpanFromContext(ctx); span.IsRecording() {
+			attrs := make([]attribute.KeyValue, 0, 2)
+			if referer != "" {
+				attrs = append(attrs, attribute.String("ogem.app.referer", referer))
+			}
+			if title != "" {
+				attrs = append(attrs, attribute.String("ogem.app.title", title))
+			}
+			span.SetAttributes(attrs...)
+		}
+		ctx = context.WithValue(ctx, appAttributionContextKey{}, AppAttribution{
+			Referer: referer,
+			Title:   title,
+		})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
 
 var fallbackReqIDSeq atomic.Uint64
 
@@ -158,7 +233,7 @@ func RecoveryMiddleware(logger *zap.SugaredLogger) func(http.Handler) http.Handl
 					}
 					if !tw.wroteHeader {
 						switch {
-						case strings.HasPrefix(r.URL.Path, "/v1/messages"):
+						case strings.HasPrefix(r.URL.Path, "/v1/messages") || strings.HasPrefix(r.URL.Path, "/api/v1/messages"):
 							protocol.WriteAnthropicError(tw, http.StatusInternalServerError, "api_error", "Internal server error")
 						case strings.HasPrefix(r.URL.Path, "/v1beta/models"):
 							protocol.WriteGeminiError(tw, http.StatusInternalServerError, "INTERNAL", "Internal server error")
@@ -354,15 +429,17 @@ func (s *ModelProxy) RateLimitMiddleware(next http.Handler) http.Handler {
 }
 
 // WrapHTTPHandler applies the standard production middleware stack (RequestID ->
-// SecurityHeaders -> Recovery) around rootHandler.
+// AppAttribution -> SecurityHeaders -> Recovery) around rootHandler.
 func (s *ModelProxy) WrapHTTPHandler(rootHandler http.Handler) http.Handler {
 	var logger *zap.SugaredLogger
 	if s != nil {
 		logger = s.logger
 	}
 	return RequestIDMiddleware(
-		SecurityHeadersMiddleware(
-			RecoveryMiddleware(logger)(rootHandler),
+		AppAttributionMiddleware(
+			SecurityHeadersMiddleware(
+				RecoveryMiddleware(logger)(rootHandler),
+			),
 		),
 	)
 }

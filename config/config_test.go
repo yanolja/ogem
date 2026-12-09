@@ -840,3 +840,205 @@ watsonx_project_id: "yaml-proj"
 		assert.Empty(t, redacted.WatsonxApiKey)
 	})
 }
+
+func TestLoadConfig_OneClickExtensionsAndUniversalMultiAccount(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+
+	t.Run("parses auto_discover, detect_local, model_aliases, and full presets YAML", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "oneclick.yaml")
+		yamlBody := `
+auto_discover: true
+detect_local: true
+model_aliases:
+  "claude-sonnet-*": "gemini-4-carbon"
+  "gpt-4o": "gpt-6.2-sol"
+presets:
+  coder:
+    model: "gpt-6.2-sol"
+    models:
+      - "claude-sonnet-5-5"
+      - "gemini-4-carbon"
+    system_prompt: "You are a concise Go engineer."
+    temperature: 0.2
+    max_tokens: 4096
+    reasoning_effort: "high"
+    transforms:
+      - "middle-out"
+    provider:
+      order:
+        - "openai"
+        - "claude"
+      only:
+        - "openai"
+        - "claude"
+      ignore:
+        - "openrouter"
+      allow_fallbacks: false
+      sort: "throughput"
+      zdr: true
+      data_collection: "deny"
+      max_price:
+        prompt: 5.0
+        completion: 15.0
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		assert.True(t, cfg.AutoDiscover)
+		assert.True(t, cfg.DetectLocal)
+		assert.Equal(t, map[string]string{
+			"claude-sonnet-*": "gemini-4-carbon",
+			"gpt-4o":          "gpt-6.2-sol",
+		}, cfg.ModelAliases)
+
+		require.Contains(t, cfg.Presets, "coder")
+		preset := cfg.Presets["coder"]
+		require.NotNil(t, preset)
+		assert.Equal(t, "gpt-6.2-sol", preset.Model)
+		assert.Equal(t, []string{"claude-sonnet-5-5", "gemini-4-carbon"}, preset.Models)
+		assert.Equal(t, "You are a concise Go engineer.", preset.SystemPrompt)
+		require.NotNil(t, preset.Temperature)
+		assert.InDelta(t, 0.2, float64(*preset.Temperature), 1e-6)
+		require.NotNil(t, preset.MaxTokens)
+		assert.Equal(t, int32(4096), *preset.MaxTokens)
+		assert.Equal(t, "high", preset.ReasoningEffort)
+		assert.Equal(t, []string{"middle-out"}, preset.Transforms)
+
+		require.NotNil(t, preset.Provider)
+		assert.Equal(t, []string{"openai", "claude"}, preset.Provider.Order)
+		assert.Equal(t, []string{"openai", "claude"}, preset.Provider.Only)
+		assert.Equal(t, []string{"openrouter"}, preset.Provider.Ignore)
+		require.NotNil(t, preset.Provider.AllowFallbacks)
+		assert.False(t, *preset.Provider.AllowFallbacks)
+		assert.Equal(t, "throughput", preset.Provider.Sort)
+		assert.True(t, preset.Provider.ZDR)
+		assert.Equal(t, "deny", preset.Provider.DataCollection)
+		require.NotNil(t, preset.Provider.MaxPrice)
+		assert.InDelta(t, 5.0, preset.Provider.MaxPrice.Prompt, 1e-9)
+		assert.InDelta(t, 15.0, preset.Provider.MaxPrice.Completion, 1e-9)
+	})
+
+	t.Run("fails closed on malformed preset YAML", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "bad_preset.yaml")
+		require.NoError(t, os.WriteFile(configFile, []byte("presets:\n  broken:\n    temperature: not-a-float\n"), 0o600))
+
+		_, err := LoadConfig(configFile, logger)
+		require.Error(t, err)
+	})
+
+	t.Run("env AUTO_DISCOVER and DETECT_LOCAL override YAML", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "flags.yaml")
+		require.NoError(t, os.WriteFile(configFile, []byte("auto_discover: false\ndetect_local: false\n"), 0o600))
+
+		t.Setenv("AUTO_DISCOVER", "true")
+		t.Setenv("DETECT_LOCAL", "true")
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+		assert.True(t, cfg.AutoDiscover)
+		assert.True(t, cfg.DetectLocal)
+	})
+
+	t.Run("universal multi-account env parsing for ALL native API-key providers and redaction", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "multi.yaml")
+		yamlBody := `
+provider_api_keys:
+  OpenAI:
+    - "yaml-oai-1"
+    - "yaml-oai-2"
+  "  ":
+    - "ignored-empty-provider"
+  emptyvals:
+    - "  "
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
+
+		// Test <PROVIDER>_API_KEYS (with duplicates/whitespace) across native providers.
+		t.Setenv("OPENAI_API_KEYS", "sk-oai-1, sk-oai-2, sk-oai-1")
+		t.Setenv("CLAUDE_API_KEYS", "sk-ant-1,sk-ant-2")
+		t.Setenv("GENAI_STUDIO_API_KEYS", "gm-1,gm-2")
+		t.Setenv("COHERE_API_KEYS", "co-1,co-2")
+		t.Setenv("GROQ_API_KEYS", "gsk-1,gsk-2")
+		t.Setenv("MISTRAL_API_KEYS", "mis-1,mis-2")
+		t.Setenv("XAI_API_KEYS", "xai-1,xai-2")
+		// Test comma-separated <PROVIDER>_API_KEY fallback for remaining native providers.
+		t.Setenv("OPENROUTER_API_KEY", "or-1, or-2")
+		t.Setenv("HUGGINGFACE_API_KEY", "hf-1,hf-2")
+		t.Setenv("ELEVENLABS_API_KEY", "el-1,el-2")
+		t.Setenv("DEEPGRAM_API_KEY", "dg-1,dg-2")
+		t.Setenv("BFL_API_KEY", "bfl-1,bfl-2")
+		t.Setenv("AZURE_OPENAI_API_KEY", "az-1,az-2")
+		t.Setenv("WATSONX_API_KEYS", "wx-1,wx-2")
+		// Compat preset alt multi-key env (EnvAPIKey + "S") and comma-separated single env.
+		t.Setenv("CEREBRAS_API_KEY", "cb-1, cb-2")
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		assert.Equal(t, "sk-oai-1", cfg.OpenAiApiKey)
+		assert.Equal(t, []string{"sk-oai-1", "sk-oai-2"}, cfg.ProviderAPIKeys["openai"])
+		assert.Equal(t, "sk-ant-1", cfg.ClaudeApiKey)
+		assert.Equal(t, []string{"sk-ant-1", "sk-ant-2"}, cfg.ProviderAPIKeys["claude"])
+		assert.Equal(t, "gm-1", cfg.GenaiStudioApiKey)
+		assert.Equal(t, []string{"gm-1", "gm-2"}, cfg.ProviderAPIKeys["studio"])
+		assert.Equal(t, []string{"co-1", "co-2"}, cfg.ProviderAPIKeys["cohere"])
+		assert.Equal(t, []string{"gsk-1", "gsk-2"}, cfg.ProviderAPIKeys["groq"])
+		assert.Equal(t, []string{"mis-1", "mis-2"}, cfg.ProviderAPIKeys["mistral"])
+		assert.Equal(t, []string{"xai-1", "xai-2"}, cfg.ProviderAPIKeys["xai"])
+		assert.Equal(t, "or-1", cfg.OpenRouterApiKey)
+		assert.Equal(t, []string{"or-1", "or-2"}, cfg.ProviderAPIKeys["openrouter"])
+		assert.Equal(t, "hf-1", cfg.HuggingFaceApiKey)
+		assert.Equal(t, []string{"hf-1", "hf-2"}, cfg.ProviderAPIKeys["huggingface"])
+		assert.Equal(t, "el-1", cfg.ElevenLabsApiKey)
+		assert.Equal(t, []string{"el-1", "el-2"}, cfg.ProviderAPIKeys["elevenlabs"])
+		assert.Equal(t, "dg-1", cfg.DeepgramApiKey)
+		assert.Equal(t, []string{"dg-1", "dg-2"}, cfg.ProviderAPIKeys["deepgram"])
+		assert.Equal(t, "bfl-1", cfg.BflApiKey)
+		assert.Equal(t, []string{"bfl-1", "bfl-2"}, cfg.ProviderAPIKeys["bfl"])
+		assert.Equal(t, "az-1", cfg.AzureApiKey)
+		assert.Equal(t, []string{"az-1", "az-2"}, cfg.ProviderAPIKeys["azure"])
+		assert.Equal(t, "wx-1", cfg.WatsonxApiKey)
+		assert.Equal(t, []string{"wx-1", "wx-2"}, cfg.ProviderAPIKeys["watsonx"])
+		assert.Equal(t, []string{"cb-1", "cb-2"}, cfg.ProviderAPIKeys["cerebras"])
+		assert.NotContains(t, cfg.ProviderAPIKeys, "")
+		assert.NotContains(t, cfg.ProviderAPIKeys, "emptyvals")
+
+		// Verify Redacted() masks EVERY native multi-account key without mutating cfg.
+		redacted := cfg.Redacted()
+		for _, p := range []string{
+			"openai", "claude", "studio", "cohere", "groq", "mistral", "xai",
+			"openrouter", "huggingface", "elevenlabs", "deepgram", "bfl", "azure", "watsonx", "cerebras",
+		} {
+			assert.Equal(t, []string{"[REDACTED]", "[REDACTED]"}, redacted.ProviderAPIKeys[p], "provider %s must be redacted", p)
+		}
+		assert.Equal(t, "sk-oai-1", cfg.OpenAiApiKey)
+		assert.Equal(t, []string{"sk-oai-1", "sk-oai-2"}, cfg.ProviderAPIKeys["openai"])
+	})
+
+	t.Run("YAML provider_api_keys populates native single-key field when env unset", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "yaml_multi.yaml")
+		yamlBody := `
+provider_api_keys:
+  openai:
+    - "yaml-k1"
+    - "yaml-k2"
+  claude:
+    - "yaml-c1"
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+		assert.Equal(t, "yaml-k1", cfg.OpenAiApiKey)
+		assert.Equal(t, []string{"yaml-k1", "yaml-k2"}, cfg.ProviderAPIKeys["openai"])
+		assert.Equal(t, "yaml-c1", cfg.ClaudeApiKey)
+		assert.Equal(t, []string{"yaml-c1"}, cfg.ProviderAPIKeys["claude"])
+	})
+}

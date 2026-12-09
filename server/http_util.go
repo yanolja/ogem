@@ -277,6 +277,8 @@ func classifyError(err error) classifiedError {
 		return classifiedError{http.StatusForbidden, "permission_error", "access_denied", "permission_error", "Forbidden"}
 	case errors.Is(err, files.ErrNotFound):
 		return classifiedError{http.StatusNotFound, "not_found_error", "not_found", "not_found_error", "Not found"}
+	case errors.Is(err, ErrPresetNotFound):
+		return classifiedError{http.StatusNotFound, "not_found_error", "preset_not_found", "not_found_error", sanitizePublicErrorMessage(err.Error(), "Preset not found")}
 	case errors.Is(err, provider.ErrStreamIdleTimeout):
 		return classifiedError{http.StatusGatewayTimeout, "timeout_error", "stream_idle_timeout", "api_error", "Upstream stream idle timeout"}
 	case errors.Is(err, provider.ErrStreamTruncated):

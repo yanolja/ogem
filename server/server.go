@@ -74,6 +74,8 @@ type (
 	UnavailableError    struct{ error }
 )
 
+func (e NotFoundError) Unwrap() error { return e.error }
+
 // GuardrailBlockedError represents a content-policy block from the guardrails pipeline.
 type GuardrailBlockedError struct {
 	Status int
@@ -88,8 +90,10 @@ func (e GuardrailBlockedError) Error() string {
 }
 
 var (
-	_ admin.StatsProvider = (*ModelProxy)(nil)
-	_ admin.Reloader      = (*ModelProxy)(nil)
+	_ admin.StatsProvider           = (*ModelProxy)(nil)
+	_ admin.Reloader                = (*ModelProxy)(nil)
+	_ admin.ProviderCatalogProvider = (*ModelProxy)(nil)
+	_ admin.AccountStatusProvider   = (*ModelProxy)(nil)
 )
 
 type ModelProxy struct {
@@ -128,6 +132,15 @@ type ModelProxy struct {
 
 	// Ordered cross-model fallback chains cloned from config.FallbackModels.
 	fallbackModels map[string][]string
+
+	// CLIProxyAPI-style exact/glob model alias resolver and OpenRouter @preset/<slug> registry.
+	modelAliases *routing.ModelAliasResolver
+	presets      *routing.PresetRegistry
+
+	// Per-account cooldown deadlines (key: "provider/region") and round-robin index for multi-account native pools.
+	accountCooldowns map[string]time.Time
+	accountRRMu      sync.Mutex
+	accountRRIdx     int
 
 	// Logger for the proxy server.
 	logger *zap.SugaredLogger
@@ -307,13 +320,132 @@ func (a *azureDeploymentEndpoint) ModerateContent(ctx context.Context, req *open
 }
 
 // regionAliasEndpoint preserves the configured region label when an underlying provider
-// normalizes a generic region key (e.g., "bedrock") to a specific cloud region.
+// normalizes a generic region key (e.g., "bedrock") to a specific cloud region or when
+// multi-account native keys are materialized under distinct account regions (region#acct-N).
 type regionAliasEndpoint struct {
 	provider.AiEndpoint
 	region string
 }
 
 func (r *regionAliasEndpoint) Region() string { return r.region }
+
+func unwrapEndpoint(ep provider.AiEndpoint) provider.AiEndpoint {
+	for {
+		alias, ok := ep.(*regionAliasEndpoint)
+		if !ok || alias == nil || alias.AiEndpoint == nil {
+			return ep
+		}
+		ep = alias.AiEndpoint
+	}
+}
+
+func baseRegionName(region string) string {
+	if base, _, ok := strings.Cut(region, "#acct-"); ok {
+		return base
+	}
+	return region
+}
+
+func isNativeAPIKeyProvider(providerName string) bool {
+	switch providerName {
+	case "openai", "claude", "studio", "cohere", "groq", "mistral", "xai",
+		"openrouter", "huggingface", "elevenlabs", "deepgram", "bfl", "azure", "watsonx":
+		return true
+	default:
+		return false
+	}
+}
+
+func nativeMultiAccountKeys(providerName string, cfg *config.Config) []string {
+	if cfg == nil || len(cfg.ProviderAPIKeys) == 0 || !isNativeAPIKeyProvider(providerName) {
+		return nil
+	}
+	var rawKeys []string
+	if keys, ok := cfg.ProviderAPIKeys[providerName]; ok && len(keys) > 0 {
+		rawKeys = keys
+	} else {
+		for k, keys := range cfg.ProviderAPIKeys {
+			if strings.EqualFold(strings.TrimSpace(k), providerName) && len(keys) > 0 {
+				rawKeys = keys
+				break
+			}
+		}
+	}
+	if len(rawKeys) <= 1 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rawKeys))
+	out := make([]string, 0, len(rawKeys))
+	for _, k := range rawKeys {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) <= 1 {
+		return nil
+	}
+	return out
+}
+
+func cloneConfigWithNativeKey(cfg *config.Config, providerName, apiKey string) *config.Config {
+	cp := *cfg
+	switch providerName {
+	case "openai":
+		cp.OpenAiApiKey = apiKey
+	case "claude":
+		cp.ClaudeApiKey = apiKey
+	case "studio":
+		cp.GenaiStudioApiKey = apiKey
+	case "cohere":
+		cp.CohereApiKey = apiKey
+	case "groq":
+		cp.GroqApiKey = apiKey
+	case "mistral":
+		cp.MistralApiKey = apiKey
+	case "xai":
+		cp.XAIApiKey = apiKey
+	case "openrouter":
+		cp.OpenRouterApiKey = apiKey
+	case "huggingface":
+		cp.HuggingFaceApiKey = apiKey
+	case "elevenlabs":
+		cp.ElevenLabsApiKey = apiKey
+	case "deepgram":
+		cp.DeepgramApiKey = apiKey
+	case "bfl":
+		cp.BflApiKey = apiKey
+	case "azure":
+		cp.AzureApiKey = apiKey
+	case "watsonx":
+		cp.WatsonxApiKey = apiKey
+	}
+	return &cp
+}
+
+func attachImageDownloader(endpoint provider.AiEndpoint, imageDownloader *image.Downloader) {
+	if imageDownloader == nil || endpoint == nil {
+		return
+	}
+	raw := unwrapEndpoint(endpoint)
+	if claudeEndpoint, ok := raw.(*claude.Endpoint); ok {
+		claudeEndpoint.SetImageDownloader(imageDownloader)
+	}
+	if studioEndpoint, ok := raw.(*studio.Endpoint); ok {
+		studioEndpoint.SetImageDownloader(imageDownloader)
+	}
+	if vclaudeEndpoint, ok := raw.(*vclaude.Endpoint); ok {
+		vclaudeEndpoint.SetImageDownloader(imageDownloader)
+	}
+	if vertexEndpoint, ok := raw.(*vertex.Endpoint); ok {
+		vertexEndpoint.SetImageDownloader(imageDownloader)
+	}
+}
 
 func newEndpoint(providerName string, region string, cfg *config.Config) (provider.AiEndpoint, error) {
 	if cfg == nil {
@@ -618,6 +750,25 @@ func buildEndpoints(
 		_ ogem.RegionStatus,
 		_ []*ogem.SupportedModel,
 	) bool {
+		if providerData.BaseUrl == "" {
+			if multiKeys := nativeMultiAccountKeys(providerName, cfg); len(multiKeys) > 1 {
+				for idx, apiKey := range multiKeys {
+					acctRegion := fmt.Sprintf("%s#acct-%d", region, idx+1)
+					clonedCfg := cloneConfigWithNativeKey(cfg, providerName, apiKey)
+					ep, err := newEndpoint(providerName, region, clonedCfg)
+					if err != nil {
+						if logger != nil {
+							logger.Warnw("Failed to create multi-account endpoint", "provider", providerName, "region", acctRegion, "error", err)
+						}
+						continue
+					}
+					attachImageDownloader(ep, imageDownloader)
+					endpoints = append(endpoints, &regionAliasEndpoint{AiEndpoint: ep, region: acctRegion})
+				}
+				return false
+			}
+		}
+
 		var endpoint provider.AiEndpoint
 		var err error
 		if providerData.BaseUrl == "" {
@@ -638,25 +789,50 @@ func buildEndpoints(
 			return false
 		}
 
-		if imageDownloader != nil {
-			if claudeEndpoint, ok := endpoint.(*claude.Endpoint); ok {
-				claudeEndpoint.SetImageDownloader(imageDownloader)
-			}
-			if studioEndpoint, ok := endpoint.(*studio.Endpoint); ok {
-				studioEndpoint.SetImageDownloader(imageDownloader)
-			}
-			if vclaudeEndpoint, ok := endpoint.(*vclaude.Endpoint); ok {
-				vclaudeEndpoint.SetImageDownloader(imageDownloader)
-			}
-			if vertexEndpoint, ok := endpoint.(*vertex.Endpoint); ok {
-				vertexEndpoint.SetImageDownloader(imageDownloader)
-			}
-		}
-
+		attachImageDownloader(endpoint, imageDownloader)
 		endpoints = append(endpoints, endpoint)
 		return false
 	})
 	return endpoints
+}
+
+func buildPresetDefinitions(cfgPresets map[string]*config.PresetConfig) (map[string]routing.PresetDefinition, error) {
+	if len(cfgPresets) == 0 {
+		return nil, nil
+	}
+	defs := make(map[string]routing.PresetDefinition, len(cfgPresets))
+	for slug, pc := range cfgPresets {
+		if pc == nil {
+			continue
+		}
+		var prefs *routing.ProviderPreferences
+		if pc.Provider != nil {
+			parsed, err := parseProviderPreferences(pc.Provider)
+			if err != nil {
+				return nil, fmt.Errorf("invalid provider preferences in preset %q: %w", slug, err)
+			}
+			prefs = parsed
+		}
+		def := routing.PresetDefinition{
+			Name:            slug,
+			Model:           strings.TrimSpace(pc.Model),
+			Models:          append([]string(nil), pc.Models...),
+			SystemPrompt:    pc.SystemPrompt,
+			ReasoningEffort: strings.TrimSpace(pc.ReasoningEffort),
+			Provider:        prefs,
+			Transforms:      append([]string(nil), pc.Transforms...),
+		}
+		if pc.Temperature != nil {
+			v := *pc.Temperature
+			def.Temperature = &v
+		}
+		if pc.MaxTokens != nil {
+			v := *pc.MaxTokens
+			def.MaxTokens = &v
+		}
+		defs[slug] = def
+	}
+	return defs, nil
 }
 
 func parseHedgePolicy(hc *config.HedgeConfig) (routing.HedgePolicy, error) {
@@ -922,6 +1098,11 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		return nil, err
 	}
 
+	presetDefs, err := buildPresetDefinitions(cfg.Presets)
+	if err != nil {
+		return nil, err
+	}
+
 	imageDownloader, err := buildImageDownloader(stateManager, cfg)
 	if err != nil {
 		return nil, err
@@ -1112,6 +1293,9 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		requestTimeout:   requestTimeout,
 		config:           cfg,
 		fallbackModels:   cloneFallbackModels(cfg.FallbackModels),
+		modelAliases:     routing.NewModelAliasResolver(cfg.ModelAliases),
+		presets:          routing.NewPresetRegistry(presetDefs),
+		accountCooldowns: make(map[string]time.Time),
 		logger:           logger,
 		authManager:      authManager,
 		authGate:         authGate,
@@ -1157,9 +1341,19 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	adminServer := admin.NewAdminServer(authManager, dynamicMasterGuard)
 	adminServer.SetStatsProvider(proxy)
 	adminServer.SetReloader(proxy)
+	adminServer.SetProviderCatalog(proxy)
+	adminServer.SetAccountStatusProvider(proxy)
 	proxy.adminServer = adminServer
 
 	return proxy, nil
+}
+
+// AdminServer returns the proxy's attached AdminServer instance.
+func (s *ModelProxy) AdminServer() *admin.AdminServer {
+	if s == nil {
+		return nil
+	}
+	return s.adminServer
 }
 
 // SetConfigPath records the config file path/URL used by Reload() for SIGHUP and POST /admin/api/reload.
@@ -1213,6 +1407,11 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	}
 
 	newBreakerCfg, err := parseCircuitBreakerConfig(newCfg)
+	if err != nil {
+		return err
+	}
+
+	newPresetDefs, err := buildPresetDefinitions(newCfg.Presets)
 	if err != nil {
 		return err
 	}
@@ -1374,6 +1573,17 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.mcpGateway = newMCPGateway
 	s.realtimeProxy = newRealtimeProxy
 	s.pingUnhealthy = make(map[string]bool)
+	s.accountCooldowns = make(map[string]time.Time)
+	if s.modelAliases == nil {
+		s.modelAliases = routing.NewModelAliasResolver(newCfg.ModelAliases)
+	} else {
+		s.modelAliases.Update(newCfg.ModelAliases)
+	}
+	if s.presets == nil {
+		s.presets = routing.NewPresetRegistry(newPresetDefs)
+	} else {
+		s.presets.Update(newPresetDefs)
+	}
 	s.mutex.Unlock()
 
 	// Commit pricing catalog and live CacheAPI target only after atomic state swap.
@@ -1430,6 +1640,161 @@ func (s *ModelProxy) Stats() admin.StatsSnapshot {
 		TotalCostUSD:   float64(s.totalCostMicroUSD.Load()) / 1_000_000.0,
 		EndpointCount:  epCount,
 	}
+}
+
+func (s *ModelProxy) markAccountCooldown(providerName, region string, cooldown time.Duration) {
+	if s == nil || providerName == "" || region == "" || cooldown <= 0 {
+		return
+	}
+	key := providerName + "/" + region
+	until := time.Now().Add(cooldown)
+	s.mutex.Lock()
+	if s.accountCooldowns == nil {
+		s.accountCooldowns = make(map[string]time.Time)
+	}
+	s.accountCooldowns[key] = until
+	s.mutex.Unlock()
+}
+
+func (s *ModelProxy) clearAccountCooldown(providerName, region string) {
+	if s == nil || providerName == "" || region == "" {
+		return
+	}
+	key := providerName + "/" + region
+	s.mutex.Lock()
+	if s.accountCooldowns != nil {
+		delete(s.accountCooldowns, key)
+	}
+	s.mutex.Unlock()
+}
+
+// AccountStatuses implements admin.AccountStatusProvider, returning non-sensitive
+// healthy vs total key pool counts across both compat KeyPool endpoints and native
+// single/multi-account pools. Raw API keys are NEVER exposed.
+func (s *ModelProxy) AccountStatuses() []admin.AccountPoolStatus {
+	if s == nil {
+		return []admin.AccountPoolStatus{}
+	}
+
+	s.mutex.RLock()
+	activeEndpoints := make([]provider.AiEndpoint, len(s.endpoints))
+	copy(activeEndpoints, s.endpoints)
+	unhealthy := make(map[string]bool, len(s.pingUnhealthy))
+	for k, v := range s.pingUnhealthy {
+		unhealthy[k] = v
+	}
+	cooldowns := make(map[string]time.Time, len(s.accountCooldowns))
+	for k, v := range s.accountCooldowns {
+		cooldowns[k] = v
+	}
+	s.mutex.RUnlock()
+
+	var breakerSnaps map[string]routing.CircuitSnapshot
+	if s.circuitBreakers != nil {
+		breakerSnaps = s.circuitBreakers.Snapshot()
+	}
+
+	now := time.Now()
+	isEndpointHealthy := func(prov, reg string) bool {
+		if unhealthy[prov+"/"+reg] {
+			return false
+		}
+		if until, ok := cooldowns[prov+"/"+reg]; ok && now.Before(until) {
+			return false
+		}
+		cbKey := prov
+		if reg != "" {
+			cbKey = prov + ":" + reg
+		}
+		if snap, ok := breakerSnaps[cbKey]; ok && snap.State == routing.BreakerOpen {
+			if snap.OpenedUntil == nil || now.Before(*snap.OpenedUntil) {
+				return false
+			}
+		}
+		return true
+	}
+
+	type poolKey struct {
+		provider string
+		region   string
+	}
+	pools := make(map[poolKey]*admin.AccountPoolStatus)
+	getOrCreate := func(prov, reg string) *admin.AccountPoolStatus {
+		k := poolKey{provider: prov, region: reg}
+		st, ok := pools[k]
+		if !ok {
+			st = &admin.AccountPoolStatus{
+				Provider: prov,
+				Region:   reg,
+			}
+			pools[k] = st
+		}
+		return st
+	}
+
+	for _, ep := range activeEndpoints {
+		if ep == nil {
+			continue
+		}
+		prov := ep.Provider()
+		reg := ep.Region()
+		baseReg := baseRegionName(reg)
+
+		if compatEP, ok := unwrapEndpoint(ep).(*compat.Endpoint); ok {
+			snap := compatEP.KeyPoolSnapshot()
+			if len(snap) == 0 {
+				continue
+			}
+			healthy := 0
+			for _, entry := range snap {
+				if entry.Healthy {
+					healthy++
+				}
+			}
+			st := getOrCreate(prov, baseReg)
+			st.TotalKeys += len(snap)
+			st.HealthyKeys += healthy
+			continue
+		}
+
+		st := getOrCreate(prov, baseReg)
+		st.TotalKeys++
+		if isEndpointHealthy(prov, reg) {
+			st.HealthyKeys++
+		}
+	}
+
+	out := make([]admin.AccountPoolStatus, 0, len(pools))
+	for _, st := range pools {
+		out = append(out, *st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Provider != out[j].Provider {
+			return out[i].Provider < out[j].Provider
+		}
+		return out[i].Region < out[j].Region
+	})
+	return out
+}
+
+func (s *ModelProxy) getModelAliases() *routing.ModelAliasResolver {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	r := s.modelAliases
+	s.mutex.RUnlock()
+	return r
+}
+
+func (s *ModelProxy) getPresets() *routing.PresetRegistry {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	p := s.presets
+	s.mutex.RUnlock()
+	return p
 }
 
 func (s *ModelProxy) recordCompletedStats(tokens int64, costUSD float64) {

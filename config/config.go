@@ -14,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yanolja/ogem"
+	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider/compat"
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/utils/env"
@@ -74,6 +75,78 @@ type AutoRouterConfig struct {
 	FastModels     []string `yaml:"fast_models,omitempty" json:"fast_models,omitempty"`
 	BalancedModels []string `yaml:"balanced_models,omitempty" json:"balanced_models,omitempty"`
 	FrontierModels []string `yaml:"frontier_models,omitempty" json:"frontier_models,omitempty"`
+}
+
+// PresetConfig defines a reusable OpenRouter-compatible model preset referenced via "@preset/<slug>".
+type PresetConfig struct {
+	Model           string                       `yaml:"model,omitempty" json:"model,omitempty"`
+	Models          []string                     `yaml:"models,omitempty" json:"models,omitempty"`
+	SystemPrompt    string                       `yaml:"system_prompt,omitempty" json:"system_prompt,omitempty"`
+	Temperature     *float32                     `yaml:"temperature,omitempty" json:"temperature,omitempty"`
+	MaxTokens       *int32                       `yaml:"max_tokens,omitempty" json:"max_tokens,omitempty"`
+	ReasoningEffort string                       `yaml:"reasoning_effort,omitempty" json:"reasoning_effort,omitempty"`
+	Provider        *openai.ProviderRoutingPrefs `yaml:"provider,omitempty" json:"provider,omitempty"`
+	Transforms      []string                     `yaml:"transforms,omitempty" json:"transforms,omitempty"`
+}
+
+type presetProviderMaxPriceYAML struct {
+	Prompt     float64 `yaml:"prompt,omitempty"`
+	Completion float64 `yaml:"completion,omitempty"`
+}
+
+type presetProviderPrefsYAML struct {
+	Order          []string                    `yaml:"order,omitempty"`
+	Only           []string                    `yaml:"only,omitempty"`
+	Ignore         []string                    `yaml:"ignore,omitempty"`
+	AllowFallbacks *bool                       `yaml:"allow_fallbacks,omitempty"`
+	Sort           string                      `yaml:"sort,omitempty"`
+	ZDR            bool                        `yaml:"zdr,omitempty"`
+	DataCollection string                      `yaml:"data_collection,omitempty"`
+	MaxPrice       *presetProviderMaxPriceYAML `yaml:"max_price,omitempty"`
+}
+
+// UnmarshalYAML decodes PresetConfig preserving snake_case YAML tags for nested
+// openai.ProviderRoutingPrefs fields (allow_fallbacks, data_collection, max_price).
+func (p *PresetConfig) UnmarshalYAML(value *yaml.Node) error {
+	var raw struct {
+		Model           string                   `yaml:"model,omitempty"`
+		Models          []string                 `yaml:"models,omitempty"`
+		SystemPrompt    string                   `yaml:"system_prompt,omitempty"`
+		Temperature     *float32                 `yaml:"temperature,omitempty"`
+		MaxTokens       *int32                   `yaml:"max_tokens,omitempty"`
+		ReasoningEffort string                   `yaml:"reasoning_effort,omitempty"`
+		Provider        *presetProviderPrefsYAML `yaml:"provider,omitempty"`
+		Transforms      []string                 `yaml:"transforms,omitempty"`
+	}
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	p.Model = raw.Model
+	p.Models = raw.Models
+	p.SystemPrompt = raw.SystemPrompt
+	p.Temperature = raw.Temperature
+	p.MaxTokens = raw.MaxTokens
+	p.ReasoningEffort = raw.ReasoningEffort
+	p.Transforms = raw.Transforms
+	if raw.Provider != nil {
+		prefs := &openai.ProviderRoutingPrefs{
+			Order:          raw.Provider.Order,
+			Only:           raw.Provider.Only,
+			Ignore:         raw.Provider.Ignore,
+			AllowFallbacks: raw.Provider.AllowFallbacks,
+			Sort:           raw.Provider.Sort,
+			ZDR:            raw.Provider.ZDR,
+			DataCollection: raw.Provider.DataCollection,
+		}
+		if raw.Provider.MaxPrice != nil {
+			prefs.MaxPrice = &openai.ProviderMaxPrice{
+				Prompt:     raw.Provider.MaxPrice.Prompt,
+				Completion: raw.Provider.MaxPrice.Completion,
+			}
+		}
+		p.Provider = prefs
+	}
+	return nil
 }
 
 // Config represents the full application configuration.
@@ -190,6 +263,16 @@ type Config struct {
 
 	// Dynamic auto-routing model preferences (ogem/auto, openrouter/auto).
 	AutoRouter *AutoRouterConfig `yaml:"auto_router,omitempty"`
+
+	// Zero-config environment auto-discovery and local inference probing flags.
+	AutoDiscover bool `yaml:"auto_discover"`
+	DetectLocal  bool `yaml:"detect_local"`
+
+	// CLIProxyAPI-compatible exact/glob model aliases (pattern -> target model).
+	ModelAliases map[string]string `yaml:"model_aliases,omitempty"`
+
+	// OpenRouter-compatible named model presets referenced via "@preset/<slug>".
+	Presets map[string]*PresetConfig `yaml:"presets,omitempty"`
 
 	// Interval to retry when no available endpoints are found. E.g., 10m
 	RetryInterval string `yaml:"retry_interval"`
@@ -406,18 +489,15 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	config.ValkeyEndpoint = env.OptionalStringVariable("VALKEY_ENDPOINT", config.ValkeyEndpoint)
 	config.OgemApiKey = env.OptionalStringVariable("OPEN_GEMINI_API_KEY", config.OgemApiKey)
 	config.AllowUnauthenticated = env.OptionalBoolVariable("ALLOW_UNAUTHENTICATED", config.AllowUnauthenticated)
+	if strings.TrimSpace(os.Getenv("AUTO_DISCOVER")) != "" {
+		config.AutoDiscover = env.OptionalBoolVariable("AUTO_DISCOVER", config.AutoDiscover)
+	}
+	if strings.TrimSpace(os.Getenv("DETECT_LOCAL")) != "" {
+		config.DetectLocal = env.OptionalBoolVariable("DETECT_LOCAL", config.DetectLocal)
+	}
 	config.GoogleCloudProject = env.OptionalStringVariable("GOOGLE_CLOUD_PROJECT", config.GoogleCloudProject)
-	config.OpenAiApiKey = env.OptionalStringVariable("OPENAI_API_KEY", config.OpenAiApiKey)
-	config.GenaiStudioApiKey = env.OptionalStringVariable("GENAI_STUDIO_API_KEY", config.GenaiStudioApiKey)
-	config.ClaudeApiKey = env.OptionalStringVariable("CLAUDE_API_KEY", config.ClaudeApiKey)
-	config.MistralApiKey = env.OptionalStringVariable("MISTRAL_API_KEY", config.MistralApiKey)
-	config.XAIApiKey = env.OptionalStringVariable("XAI_API_KEY", config.XAIApiKey)
-	config.GroqApiKey = env.OptionalStringVariable("GROQ_API_KEY", config.GroqApiKey)
-	config.OpenRouterApiKey = env.OptionalStringVariable("OPENROUTER_API_KEY", config.OpenRouterApiKey)
-	config.CohereApiKey = env.OptionalStringVariable("COHERE_API_KEY", config.CohereApiKey)
 
-	// Azure OpenAI environment overrides.
-	config.AzureApiKey = env.OptionalStringVariable("AZURE_OPENAI_API_KEY", config.AzureApiKey)
+	// Azure OpenAI non-key environment overrides.
 	config.AzureBaseUrl = env.OptionalStringVariable("AZURE_OPENAI_ENDPOINT", config.AzureBaseUrl)
 	config.AzureApiVersion = env.OptionalStringVariable("AZURE_OPENAI_API_VERSION", config.AzureApiVersion)
 	if deploymentsEnv := env.OptionalStringVariable("AZURE_OPENAI_DEPLOYMENTS", ""); deploymentsEnv != "" {
@@ -445,28 +525,23 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	config.BedrockSecretAccessKey = env.OptionalStringVariable("AWS_SECRET_ACCESS_KEY", config.BedrockSecretAccessKey)
 	config.BedrockSessionToken = env.OptionalStringVariable("AWS_SESSION_TOKEN", config.BedrockSessionToken)
 
-	// HuggingFace environment overrides.
-	config.HuggingFaceApiKey = env.OptionalStringVariable("HUGGINGFACE_API_KEY", config.HuggingFaceApiKey)
+	// HuggingFace non-key environment overrides.
 	config.HuggingFaceBaseUrl = env.OptionalStringVariable("HUGGINGFACE_BASE_URL", config.HuggingFaceBaseUrl)
 
 	// Vertex AI Model Garden environment overrides.
 	config.ModelGardenProject = env.OptionalStringVariable("MODEL_GARDEN_PROJECT", config.ModelGardenProject)
 	config.ModelGardenRegion = env.OptionalStringVariable("MODEL_GARDEN_REGION", config.ModelGardenRegion)
 
-	// ElevenLabs environment overrides.
-	config.ElevenLabsApiKey = env.OptionalStringVariable("ELEVENLABS_API_KEY", config.ElevenLabsApiKey)
+	// ElevenLabs non-key environment overrides.
 	config.ElevenLabsBaseUrl = env.OptionalStringVariable("ELEVENLABS_BASE_URL", config.ElevenLabsBaseUrl)
 
-	// Deepgram environment overrides.
-	config.DeepgramApiKey = env.OptionalStringVariable("DEEPGRAM_API_KEY", config.DeepgramApiKey)
+	// Deepgram non-key environment overrides.
 	config.DeepgramBaseUrl = env.OptionalStringVariable("DEEPGRAM_BASE_URL", config.DeepgramBaseUrl)
 
-	// Black Forest Labs (BFL) environment overrides.
-	config.BflApiKey = env.OptionalStringVariable("BFL_API_KEY", config.BflApiKey)
+	// Black Forest Labs (BFL) non-key environment overrides.
 	config.BflBaseUrl = env.OptionalStringVariable("BFL_BASE_URL", config.BflBaseUrl)
 
-	// IBM watsonx.ai environment overrides.
-	config.WatsonxApiKey = env.OptionalStringVariable("WATSONX_API_KEY", config.WatsonxApiKey)
+	// IBM watsonx.ai non-key environment overrides.
 	config.WatsonxProjectID = env.OptionalStringVariable("WATSONX_PROJECT_ID", config.WatsonxProjectID)
 	config.WatsonxBaseUrl = env.OptionalStringVariable("WATSONX_BASE_URL", config.WatsonxBaseUrl)
 	config.WatsonxIAMUrl = env.OptionalStringVariable("WATSONX_IAM_URL", config.WatsonxIAMUrl)
@@ -475,7 +550,9 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	config.ImageTimeout = env.OptionalStringVariable("IMAGE_TIMEOUT", config.ImageTimeout)
 	config.ImageCacheTTL = env.OptionalStringVariable("IMAGE_CACHE_TTL", config.ImageCacheTTL)
 
-	// Normalize YAML provider maps and apply compat preset environment overrides.
+	// Normalize YAML provider maps and apply universal multi-account & compat env overrides.
+	normalizeProviderMaps(&config)
+	applyNativeAPIKeyEnvOverrides(&config)
 	applyCompatProviderEnvOverrides(&config)
 
 	// WebSocket Realtime API proxy environment overrides.
@@ -544,7 +621,27 @@ func splitTrimmedCSV(raw string) []string {
 	return out
 }
 
-func applyCompatProviderEnvOverrides(cfg *Config) {
+func dedupeNonEmptyKeys(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(keys))
+	out := make([]string, 0, len(keys))
+	for _, raw := range keys {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func normalizeProviderMaps(cfg *Config) {
 	if len(cfg.ProviderAPIKeys) > 0 {
 		normalized := make(map[string][]string, len(cfg.ProviderAPIKeys))
 		for k, vals := range cfg.ProviderAPIKeys {
@@ -552,12 +649,7 @@ func applyCompatProviderEnvOverrides(cfg *Config) {
 			if name == "" {
 				continue
 			}
-			cleaned := make([]string, 0, len(vals))
-			for _, v := range vals {
-				if trimmed := strings.TrimSpace(v); trimmed != "" {
-					cleaned = append(cleaned, trimmed)
-				}
-			}
+			cleaned := dedupeNonEmptyKeys(vals)
 			if len(cleaned) > 0 {
 				normalized[name] = cleaned
 			}
@@ -576,28 +668,90 @@ func applyCompatProviderEnvOverrides(cfg *Config) {
 		}
 		cfg.ProviderBaseURLs = normalized
 	}
+}
 
+type nativeAPIKeyBinding struct {
+	provider  string
+	singleEnv string
+	multiEnv  string
+	target    *string
+}
+
+// applyNativeAPIKeyEnvOverrides supports universal multi-account key parsing via
+// comma-separated <PROVIDER>_API_KEYS and comma-separated <PROVIDER>_API_KEY
+// across all native API-key providers, populating ProviderAPIKeys[provider]
+// alongside the primary single-key field.
+func applyNativeAPIKeyEnvOverrides(cfg *Config) {
+	bindings := []nativeAPIKeyBinding{
+		{provider: "openai", singleEnv: "OPENAI_API_KEY", multiEnv: "OPENAI_API_KEYS", target: &cfg.OpenAiApiKey},
+		{provider: "claude", singleEnv: "CLAUDE_API_KEY", multiEnv: "CLAUDE_API_KEYS", target: &cfg.ClaudeApiKey},
+		{provider: "studio", singleEnv: "GENAI_STUDIO_API_KEY", multiEnv: "GENAI_STUDIO_API_KEYS", target: &cfg.GenaiStudioApiKey},
+		{provider: "cohere", singleEnv: "COHERE_API_KEY", multiEnv: "COHERE_API_KEYS", target: &cfg.CohereApiKey},
+		{provider: "groq", singleEnv: "GROQ_API_KEY", multiEnv: "GROQ_API_KEYS", target: &cfg.GroqApiKey},
+		{provider: "mistral", singleEnv: "MISTRAL_API_KEY", multiEnv: "MISTRAL_API_KEYS", target: &cfg.MistralApiKey},
+		{provider: "xai", singleEnv: "XAI_API_KEY", multiEnv: "XAI_API_KEYS", target: &cfg.XAIApiKey},
+		{provider: "openrouter", singleEnv: "OPENROUTER_API_KEY", multiEnv: "OPENROUTER_API_KEYS", target: &cfg.OpenRouterApiKey},
+		{provider: "huggingface", singleEnv: "HUGGINGFACE_API_KEY", multiEnv: "HUGGINGFACE_API_KEYS", target: &cfg.HuggingFaceApiKey},
+		{provider: "elevenlabs", singleEnv: "ELEVENLABS_API_KEY", multiEnv: "ELEVENLABS_API_KEYS", target: &cfg.ElevenLabsApiKey},
+		{provider: "deepgram", singleEnv: "DEEPGRAM_API_KEY", multiEnv: "DEEPGRAM_API_KEYS", target: &cfg.DeepgramApiKey},
+		{provider: "bfl", singleEnv: "BFL_API_KEY", multiEnv: "BFL_API_KEYS", target: &cfg.BflApiKey},
+		{provider: "azure", singleEnv: "AZURE_OPENAI_API_KEY", multiEnv: "AZURE_OPENAI_API_KEYS", target: &cfg.AzureApiKey},
+		{provider: "watsonx", singleEnv: "WATSONX_API_KEY", multiEnv: "WATSONX_API_KEYS", target: &cfg.WatsonxApiKey},
+	}
+
+	for _, b := range bindings {
+		if multiRaw := strings.TrimSpace(os.Getenv(b.multiEnv)); multiRaw != "" {
+			if keys := dedupeNonEmptyKeys(splitTrimmedCSV(multiRaw)); len(keys) > 0 {
+				*b.target = keys[0]
+				setProviderAPIKeys(cfg, b.provider, keys)
+				continue
+			}
+		}
+
+		if singleRaw := strings.TrimSpace(os.Getenv(b.singleEnv)); singleRaw != "" {
+			if keys := dedupeNonEmptyKeys(splitTrimmedCSV(singleRaw)); len(keys) > 0 {
+				*b.target = keys[0]
+				setProviderAPIKeys(cfg, b.provider, keys)
+				continue
+			}
+		}
+
+		if yamlKeys := dedupeNonEmptyKeys(cfg.ProviderAPIKeys[b.provider]); len(yamlKeys) > 0 {
+			setProviderAPIKeys(cfg, b.provider, yamlKeys)
+			if strings.TrimSpace(*b.target) == "" {
+				*b.target = yamlKeys[0]
+			}
+		} else if existing := strings.TrimSpace(*b.target); existing != "" {
+			if keys := dedupeNonEmptyKeys(splitTrimmedCSV(existing)); len(keys) > 0 {
+				*b.target = keys[0]
+				setProviderAPIKeys(cfg, b.provider, keys)
+			}
+		}
+	}
+}
+
+func applyCompatProviderEnvOverrides(cfg *Config) {
 	for _, preset := range compat.AllPresets() {
 		envPrefix := strings.ToUpper(preset.Name)
-		if multiRaw := strings.TrimSpace(os.Getenv(envPrefix + "_API_KEYS")); multiRaw != "" {
-			if keys := splitTrimmedCSV(multiRaw); len(keys) > 0 {
-				if cfg.ProviderAPIKeys == nil {
-					cfg.ProviderAPIKeys = make(map[string][]string)
-				}
-				cfg.ProviderAPIKeys[preset.Name] = keys
+		multiRaw := strings.TrimSpace(os.Getenv(envPrefix + "_API_KEYS"))
+		if multiRaw == "" && strings.HasSuffix(preset.EnvAPIKey, "_API_KEY") {
+			altMulti := preset.EnvAPIKey + "S"
+			if altMulti != envPrefix+"_API_KEYS" {
+				multiRaw = strings.TrimSpace(os.Getenv(altMulti))
+			}
+		}
+		if multiRaw != "" {
+			if keys := dedupeNonEmptyKeys(splitTrimmedCSV(multiRaw)); len(keys) > 0 {
+				setProviderAPIKeys(cfg, preset.Name, keys)
 			}
 		} else if singleRaw := strings.TrimSpace(os.Getenv(preset.EnvAPIKey)); singleRaw != "" {
-			if cfg.ProviderAPIKeys == nil {
-				cfg.ProviderAPIKeys = make(map[string][]string)
+			if keys := dedupeNonEmptyKeys(splitTrimmedCSV(singleRaw)); len(keys) > 0 {
+				setProviderAPIKeys(cfg, preset.Name, keys)
 			}
-			cfg.ProviderAPIKeys[preset.Name] = []string{singleRaw}
 		}
 
 		if baseURL := strings.TrimSpace(os.Getenv(preset.EnvBaseURL)); baseURL != "" {
-			if cfg.ProviderBaseURLs == nil {
-				cfg.ProviderBaseURLs = make(map[string]string)
-			}
-			cfg.ProviderBaseURLs[preset.Name] = baseURL
+			setProviderBaseURL(cfg, preset.Name, baseURL)
 		}
 	}
 }
