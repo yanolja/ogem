@@ -77,13 +77,13 @@ eval "$(ogem env --target openrouter)"
 
 | OpenRouter Feature | Ogem Native Support |
 |---|---|
-| **Base Path** | Both `/v1/*` and `/api/v1/*` aliases (`/api/v1/chat/completions`, `/api/v1/models`, `/api/v1/generation`, `/api/v1/auth/key`, `/api/v1/credits`). |
-| **Auto Router** | `"model": "ogem/auto"` or `"openrouter/auto"` (or `"auto"`) routes across `fast`, `balanced`, and `frontier` complexity tiers. |
-| **Model Variant Suffixes** | `:nitro` (highest throughput), `:floor` (lowest USD/1M price), `:free` (`$0/$0` free/local only), `:thinking` (`reasoning_effort: "high"`), `:online` (web-search models like `sonar-pro`). Ollama tags (`qwen3.8:27b`, `llama4:scout`), Bedrock tags (`:0`), and `@batch` qualifiers are preserved verbatim. |
-| **Named Presets** | `"model": "@preset/<name>"` resolves reusable `presets:` blocks in `config.yaml` (`model`, `models`, `system_prompt`, `temperature`, `max_tokens`, `reasoning_effort`, `provider`, `transforms`). |
-| **Fallback Array & `provider` Routing** | Per-request `models: [...]` fallback list plus `provider` preferences (`order`, `only`, `ignore`, `allow_fallbacks`, `sort`, `zdr`, `data_collection`, `max_price`)—failing closed when no endpoint matches. |
+| **Base Path & Discovery** | Both `/v1/*` and `/api/v1/*` aliases (`/api/v1/chat/completions`, `/api/v1/models` with per-token decimal string pricing + `?zdr=true` / `?output_modalities=`, `/api/v1/models/count`, `/api/v1/models/{author}/{slug}/endpoints`, `/api/v1/endpoints/zdr`, `/api/v1/embeddings/models`, `/api/v1/key`, `/api/v1/auth/key`, `/api/v1/generation`, `/api/v1/credits`). |
+| **Auto & Free Meta-Routers** | `"model": "ogem/auto"` or `"openrouter/auto"` (or `"auto"`) routes across `fast`, `balanced`, and `frontier` complexity tiers; `"model": "openrouter/free"` or `"ogem/free"` routes strictly across `$0` free and local endpoints. |
+| **Model Variant Suffixes** | `:nitro` (highest throughput), `:floor` (lowest USD/1M price), `:free` (`$0/$0` free/local only), `:thinking` (`reasoning_effort: "high"`), `:online` (web-search models like `sonar-pro`), `:exacto` (`require_parameters: true` for high-reliability tool/structured-output routing). Ollama tags (`qwen3.8:27b`, `llama4:scout`), Bedrock tags (`:0`), and `@batch` qualifiers are preserved verbatim. |
+| **Named Presets** | `"model": "@preset/<name>"` (or inside `models[]`) resolves reusable `presets:` blocks in `config.yaml` (`model`, `models`, `system_prompt`, `temperature`, `max_tokens`, `reasoning_effort`, `provider`, `transforms`). |
+| **Fallback Array, `provider` Routing, `reasoning` & `plugins`** | Per-request `models: [...]` fallback list (with per-candidate variant suffixes and `@preset/<name>` support), unified `reasoning` & `plugins` extensions, plus full `provider` preferences (`order`, `only`, `ignore`, `allow_fallbacks`, `sort` string or `{"by", "partition"}`, `require_parameters`, `quantizations`, `preferred_min_throughput`, `preferred_max_latency`, `zdr`, `data_collection`, `max_price`)—failing closed when no endpoint matches. |
 | **Context Compression** | `transforms: ["middle-out"]` preserves system instructions, first user turn, and recent atomic tool-call turns. |
-| **Attribution & Credits** | `GET /v1/generation?id=...`, `GET /v1/auth/key`, `GET /v1/credits`, plus `HTTP-Referer` and `X-Title` attribution headers. |
+| **Attribution, Usage Cost & Credits** | `GET /api/v1/key`, `GET /v1/generation?id=...`, `GET /v1/auth/key`, `GET /v1/credits`, `usage.cost` on responses, plus `HTTP-Referer`, `X-Title`, `X-OpenRouter-Title`, and `X-OpenRouter-Categories` attribution headers. |
 
 ```bash
 # Example: OpenRouter client pointed directly at Ogem /api/v1 with variant, routing & attribution
@@ -91,28 +91,31 @@ curl http://localhost:8080/api/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY" \
   -H "HTTP-Referer: https://myapp.example.com" \
-  -H "X-Title: My Coding Assistant" \
+  -H "X-OpenRouter-Title: My Coding Assistant" \
+  -H "X-OpenRouter-Categories: coding-agent" \
   -d '{
-    "model": "claude-sonnet-5-5:nitro",
-    "models": ["claude-sonnet-5-5:nitro", "gpt-6.2-sol:floor", "gemini-3.8-flash"],
+    "model": "claude-sonnet-5-5:exacto",
+    "models": ["claude-sonnet-5-5:exacto", "gpt-6.2-sol:floor", "openrouter/free"],
     "provider": {
       "order": ["vertex/us-central1", "claude", "openai"],
       "ignore": ["novita"],
       "allow_fallbacks": true,
-      "sort": "throughput",
+      "require_parameters": true,
+      "sort": {"by": "throughput", "partition": "none"},
       "zdr": true,
       "data_collection": "deny",
       "max_price": {"prompt": 10.0, "completion": 40.0}
     },
+    "reasoning": {"effort": "high"},
     "transforms": ["middle-out"],
     "messages": [
       {"role": "user", "content": "Review this Go mutex pattern for lock contention."}
     ]
   }'
 
-# Inspect generation cost, caller key limits, and credit balance
+# Inspect caller key info, generation cost, and credit balance
+curl "http://localhost:8080/api/v1/key" -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
 curl "http://localhost:8080/api/v1/generation?id=chatcmpl-..." -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
-curl "http://localhost:8080/api/v1/auth/key" -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
 curl "http://localhost:8080/api/v1/credits" -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
 ```
 
@@ -148,6 +151,17 @@ chmod 600 .env
 - **`model_list` & provider prefixes**: Maps `openai/`, `anthropic/`, `gemini/`, `vertex_ai/`, `bedrock/`, `azure/`, `together_ai/`, `fireworks_ai/`, `hosted_vllm/`, `lm_studio/`, `nvidia_nim/`, `jina_ai/`, `friendliai/`, all 120 compat presets, and custom `api_base` endpoints into Ogem's `providers:` block (including `rpm`, `tpm`, Azure deployment mappings, Bedrock regions, and Vertex project/locations).
 - **Aliases & fallbacks**: Converts custom `model_name` entries into `model_aliases`, and maps `router_settings.fallbacks` and `litellm_settings.fallbacks` into `fallback_models` alongside routing strategies.
 - **Zero secret leakage**: Preserves `os.environ/VAR_NAME` and `os.getenv/VAR_NAME` references as environment hints without ever dereferencing process env vars. Any inline `api_key` or `general_settings.master_key` is stripped from `config.yaml` and written exclusively into `.env` (enforced by a post-generation secret-leak invariant).
+
+### LiteLLM Proxy Drop-In Endpoints & Auth
+
+Existing LiteLLM clients, dashboards, and Kubernetes health checks work against Ogem without rewriting URLs or headers:
+
+- **Auth Header**: Accepts LiteLLM's **`x-litellm-api-key`** header (as a fallback when `Authorization` and `x-api-key` are absent).
+- **Probes**: `GET /health/liveliness` and `GET /health/readiness`.
+- **Model, Key & Utility Routes**: `GET /model/info`, `GET /v1/model/info`, `GET /key/info`, `POST /key/generate` (master-key guarded), `POST /spend/calculate`, and `POST /utils/token_counter`.
+- **Root-Level Aliases**: `POST /rerank`, `POST /chat/completions`, `POST /completions`, `POST /embeddings`, `GET /models`, and `POST /responses`.
+
+See [LiteLLM Proxy Drop-In Routes](protocols-and-apis.md#6-litellm-proxy-drop-in-routes) for the complete route and auth table.
 
 ```bash
 # Review warnings, validate with doctor, and start Ogem
@@ -197,7 +211,7 @@ ogem env --target all --url https://ai.example.com --shell fish
 
 ### Remap Hardcoded Agent Model Names (`model_aliases`)
 
-Claude Code, Cursor, and Codex often send fixed model IDs. Use `model_aliases` (exact case-insensitive or `*` glob wildcards, single-hop cycle-safe, preserving `:nitro`/`:floor`/`:free`/`:thinking`/`:online` suffixes) to route them transparently to any cloud or local model:
+Claude Code, Cursor, and Codex often send fixed model IDs. Use `model_aliases` (exact case-insensitive or `*` glob wildcards, single-hop cycle-safe, preserving `:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto` suffixes) to route them transparently to any cloud or local model:
 
 ```yaml
 model_aliases:
@@ -477,7 +491,7 @@ Open **`http://localhost:8080/admin`** directly from the single Ogem binary—ze
 
 - [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*` OpenRouter aliases, Anthropic `/v1/messages`, Gemini `/v1beta/*`, MCP Gateway, and `/v1/credits`
 - [Providers & KeyPool](providers.md) — All 18 native/enterprise providers, 120 declarative presets, `GET /v1/providers`, and `KeyPool` rotation
-- [Routing & Reliability](routing-and-reliability.md) — `ogem/auto`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online` variants, `@preset/<name>`, `model_aliases`, hedging, and circuit breakers
+- [Routing & Reliability](routing-and-reliability.md) — `ogem/auto`, `openrouter/free`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto` variants, `@preset/<name>`, `model_aliases`, hedging, and circuit breakers
 - [Security & Operations](security-and-operations.md) — Fail-closed `auth.Gate`, guardrails, streaming PII redaction, caching, and observability
 - [Configuration & Deployment](configuration.md) — Complete `config.yaml`, environment variables, and deployment reference
 - [SDKs & Development](sdks-and-development.md) — Official Go, Python, and JS/TS SDKs and local build/test workflows

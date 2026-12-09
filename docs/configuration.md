@@ -143,15 +143,20 @@ provider_base_urls:
   ollama: "http://localhost:11434/v1"
 
 # Native enterprise provider endpoint metadata (credentials come from env vars)
+# openai_organization: "org-..."         # Optional OpenAI-Organization header (env: OPENAI_ORG_ID)
+# openai_project: "proj_..."             # Optional OpenAI-Project header (env: OPENAI_PROJECT_ID)
 # google_cloud_project: "my-gcp-project"
 # model_garden_project: "my-gcp-project"
 # model_garden_region: "global"
+# modelgarden_api_version: "v1"          # "v1" (default) or "v1beta1" for preview MaaS models
 # azure_base_url: "https://your-resource.openai.azure.com"
-# azure_api_version: "2025-04-01-preview"
+# azure_api_version: "v1"                # "v1" for Azure OpenAI v1 (/openai/v1/...) or dated version e.g. "2024-10-21"
 # azure_deployments:
 #   gpt-6.2-sol: "gpt-62-sol-prod"
 # bedrock_region: "us-east-1"
 # huggingface_base_url: "https://router.huggingface.co/v1"
+# watsonx_project_id: "your-project-id"
+# watsonx_space_id: "your-space-id"      # Deployment space alternative to watsonx_project_id
 
 # Provider model & quota catalog
 providers:
@@ -218,6 +223,8 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 | `CORS_ALLOWED_ORIGINS` | — | Comma-separated explicit origins for data-plane CORS |
 | `PRICING_FILE` | — | Path to JSON pricing override catalog (Ogem or LiteLLM format) |
 
+> **Accepted Data-Plane Auth Headers:** Requests authenticate via `Authorization: Bearer <key>`, falling back to `x-api-key: <key>` when `Authorization` is omitted, and to LiteLLM's **`x-litellm-api-key: <key>`** when both `Authorization` and `x-api-key` are absent. (Gemini routes also accept `x-goog-api-key` and `?key=`; browser Realtime WebSockets also accept `Sec-WebSocket-Protocol`.)
+
 ### Observability, Privacy, Caching & Hedging
 
 | Variable | Default | Purpose |
@@ -254,15 +261,15 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 Every API-key-authenticated provider across all **138 built-in providers** (both the 18 native/enterprise adapters and all 120 `provider/compat` presets) supports **universal comma-separated `<PROVIDER>_API_KEYS`** multi-account `KeyPool` rotation with automatic per-key `429`/`401`/`403` exponential cooldown failover:
 
 - **18 Native & Enterprise Providers**:
-  - Core & Cloud LLMs: `OPENAI_API_KEY` / `OPENAI_API_KEYS`, `CLAUDE_API_KEY` / `CLAUDE_API_KEYS`, `GENAI_STUDIO_API_KEY` / `GENAI_STUDIO_API_KEYS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`, `MODEL_GARDEN_PROJECT`, `MODEL_GARDEN_REGION`, `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_API_KEYS`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_DEPLOYMENTS`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `HUGGINGFACE_API_KEY` / `HUGGINGFACE_API_KEYS`, `HUGGINGFACE_BASE_URL`, `COHERE_API_KEY` / `COHERE_API_KEYS`, `GROQ_API_KEY` / `GROQ_API_KEYS`, `MISTRAL_API_KEY` / `MISTRAL_API_KEYS`, `OPENROUTER_API_KEY` / `OPENROUTER_API_KEYS`, `XAI_API_KEY` / `XAI_API_KEYS`.
+  - Core & Cloud LLMs: `OPENAI_API_KEY` / `OPENAI_API_KEYS`, optional **`OPENAI_ORG_ID`** (or `OPENAI_ORGANIZATION` → `openai_organization`, sends `OpenAI-Organization` header) and **`OPENAI_PROJECT_ID`** (or `OPENAI_PROJECT` → `openai_project`, sends `OpenAI-Project` header), `CLAUDE_API_KEY` / `CLAUDE_API_KEYS`, `GENAI_STUDIO_API_KEY` / `GENAI_STUDIO_API_KEYS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`, `MODEL_GARDEN_PROJECT`, `MODEL_GARDEN_REGION`, **`MODELGARDEN_API_VERSION`** (`modelgarden_api_version`, default `"v1"`, supports `"v1beta1"` for preview MaaS models), `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_API_KEYS` (prefix with `"Bearer "` for Entra ID tokens), `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION` (`"v1"` for Azure OpenAI v1 API), `AZURE_OPENAI_DEPLOYMENTS`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `HUGGINGFACE_API_KEY` / `HUGGINGFACE_API_KEYS`, `HUGGINGFACE_BASE_URL` (default `https://router.huggingface.co/v1`), `COHERE_API_KEY` / `COHERE_API_KEYS`, `GROQ_API_KEY` / `GROQ_API_KEYS`, `MISTRAL_API_KEY` / `MISTRAL_API_KEYS`, `OPENROUTER_API_KEY` / `OPENROUTER_API_KEYS`, `XAI_API_KEY` / `XAI_API_KEYS`.
   - Native Media & IBM Enterprise:
     - **ElevenLabs** (`elevenlabs`): `ELEVENLABS_API_KEY` / `ELEVENLABS_API_KEYS`, optional `ELEVENLABS_BASE_URL` (default `https://api.elevenlabs.io/v1`).
     - **Deepgram** (`deepgram`): `DEEPGRAM_API_KEY` / `DEEPGRAM_API_KEYS`, optional `DEEPGRAM_BASE_URL` (default `https://api.deepgram.com/v1`).
     - **Black Forest Labs / FLUX** (`bfl`): `BFL_API_KEY` / `BFL_API_KEYS`, optional `BFL_BASE_URL` (default `https://api.bfl.ai/v1`).
-    - **IBM watsonx.ai** (`watsonx`): `WATSONX_API_KEY` / `WATSONX_API_KEYS`, `WATSONX_PROJECT_ID`, optional `WATSONX_BASE_URL` / `WATSONX_URL` (default `https://us-south.ml.cloud.ibm.com`), `WATSONX_REGION` (default `us-south`), `WATSONX_API_VERSION` (default `2024-05-31`), `WATSONX_IAM_URL` (default `https://iam.cloud.ibm.com/identity/token`).
+    - **IBM watsonx.ai** (`watsonx`): `WATSONX_API_KEY` / `WATSONX_API_KEYS`, `WATSONX_PROJECT_ID` or **`WATSONX_SPACE_ID`** (`watsonx_space_id`), optional `WATSONX_BASE_URL` / `WATSONX_URL` (defaults per region to `https://{region}.ml.cloud.ibm.com`), `WATSONX_REGION` (default `us-south`), `WATSONX_API_VERSION` (default `2024-05-31`), `WATSONX_IAM_URL` (default `https://iam.cloud.ibm.com/identity/token`).
 - **120 Built-In Presets (`provider/compat`)**:
   - **Uniform Convention**: Every built-in preset follows `<PROVIDER>_API_KEY` (single key), `<PROVIDER>_API_KEYS` (comma-separated multi-account `KeyPool`, e.g., `DEEPSEEK_API_KEYS="sk-1,sk-2"`), and `<PROVIDER>_BASE_URL` (endpoint override).
-  - **Representative Presets & Provider-Native Env Names**: `DEEPSEEK_API_KEY`, `UPSTAGE_API_KEY`, `MINIMAX_API_KEY`, `BASETEN_API_KEY`, `SCALEWAY_API_KEY` / `SCW_SECRET_KEY`, `OVHCLOUD_API_KEY`, `DATABRICKS_API_KEY`, `SNOWFLAKE_API_KEY`, `GITHUB_TOKEN` (`GITHUB_MODELS_BASE_URL`), `VERCEL_AI_GATEWAY_API_KEY` (`VERCEL_AI_GATEWAY_BASE_URL`), `FRIENDLI_TOKEN`, `HEROKU_INFERENCE_KEY` (`HEROKU_INFERENCE_URL`), `AWS_BEARER_TOKEN_BEDROCK`, `ARK_API_KEY` (`ARK_BASE_URL`, Volcengine), `LAMBDA_API_KEY`, `HYPERBOLIC_API_KEY`, `AI21_API_KEY`, `WRITER_API_KEY`, `SILICONFLOW_API_KEY`, plus 13 self-hosted/local zero-cost engines (`OLLAMA_BASE_URL`, `VLLM_BASE_URL`, `LMSTUDIO_BASE_URL`, `SGLANG_BASE_URL`, `LLAMACPP_BASE_URL`, `DOCKER_MODEL_RUNNER_BASE_URL`, `XINFERENCE_BASE_URL`, etc.).
+  - **Representative Presets & Provider-Native Env Names**: `DEEPSEEK_API_KEY`, `UPSTAGE_API_KEY`, `MINIMAX_API_KEY`, `BASETEN_API_KEY`, `SCALEWAY_API_KEY` / `SCW_SECRET_KEY`, `OVHCLOUD_API_KEY`, `DATABRICKS_API_KEY`, `SNOWFLAKE_API_KEY`, `GITHUB_TOKEN` (`GITHUB_MODELS_BASE_URL`), `VERCEL_AI_GATEWAY_API_KEY` (`VERCEL_AI_GATEWAY_BASE_URL`), `FRIENDLI_TOKEN`, `REPLICATE_API_TOKEN`, `HEROKU_INFERENCE_KEY` (`HEROKU_INFERENCE_URL`), `AWS_BEARER_TOKEN_BEDROCK`, `ARK_API_KEY` (`ARK_BASE_URL`, Volcengine), `LAMBDA_API_KEY`, `HYPERBOLIC_API_KEY`, `AI21_API_KEY`, `WRITER_API_KEY`, `SILICONFLOW_API_KEY`, plus 13 self-hosted/local zero-cost engines (`OLLAMA_BASE_URL`, `VLLM_BASE_URL`, `LMSTUDIO_BASE_URL`, `SGLANG_BASE_URL`, `LLAMACPP_BASE_URL`, `DOCKER_MODEL_RUNNER_BASE_URL`, `XINFERENCE_BASE_URL`, etc.).
   - **Runtime Discovery**: Call `GET /v1/providers` (or run `ogem providers`, or open the 4-tab `/admin` console) to inspect exact `env_api_key`, `env_base_url`, capabilities, ZDR status, and active state for all 138 built-in providers. See [Providers & KeyPool](providers.md) for the complete 5-category catalog.
 
 ---
@@ -360,6 +367,6 @@ docker buildx build \
 - [1-Click Switch & Migration](migration.md) — Zero-config start, ephemeral `ogem run`, embeddable Go `gateway`, 1-click migration from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and 4-tab `/admin` console
 - [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*`, Anthropic, Gemini, MCP, `/v1/credits`, `/admin`, and Realtime endpoints
 - [Providers & KeyPool](providers.md) — All 138 built-in providers (18 native/enterprise + 120 presets), `GET /v1/providers`, and custom OpenAI-compat definitions
-- [Routing & Reliability](routing-and-reliability.md) — Auto-router, `:nitro`/`:floor`/`:free`/`:thinking`/`:online` variants, `@preset/<name>`, `model_aliases`, `provider` preferences, hedging, and circuit breakers
+- [Routing & Reliability](routing-and-reliability.md) — Auto-router (`ogem/auto`, `openrouter/free`), `:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto` variants, `@preset/<name>`, `model_aliases`, `provider` preferences, hedging, and circuit breakers
 - [Security & Operations](security-and-operations.md) — Auth gate, guardrails, `/readyz`, hot-reload, and graceful shutdown
 - [SDKs & Development](sdks-and-development.md) — Official SDKs and local Go 1.26+ build & test workflow

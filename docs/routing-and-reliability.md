@@ -2,7 +2,7 @@
 
 # Routing & Reliability
 
-Ogem combines OpenRouter-grade per-request routing controls—including model variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`), reusable `@preset/<name>` presets, and glob-capable `model_aliases`—with enterprise tail-latency hedging, 3-state circuit breakers, strict context compression, and deduplicated batch processing.
+Ogem combines OpenRouter-grade per-request routing controls—including model variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`), free-tier meta-routing (`openrouter/free` / `ogem/free`), per-candidate `models[]` variants/presets, reusable `@preset/<name>` presets, glob-capable `model_aliases`, and `reasoning`/`plugins` extensions—with enterprise tail-latency hedging, 3-state circuit breakers, strict context compression, and deduplicated batch processing.
 
 ---
 
@@ -20,14 +20,14 @@ Ogem resolves the `model` identifier verbatim against your configured catalog **
    `{"model": "vertex/gemini-4-carbon"}`
 4. **Provider + region + model**:
    `{"model": "vertex/us-central1/gemini-4-carbon"}`
-5. **Comma-separated or array fallback chains**:
+5. **Comma-separated or array fallback chains (with per-candidate variants & presets)**:
    `{"model": "gpt-6.2-astra,claude-sonnet-5-5,gemini-4-carbon"}`
-   or OpenRouter-style `{"models": ["gpt-6.2-astra", "claude-sonnet-5-5", "gemini-4-carbon"]}`
+   or OpenRouter-style `{"models": ["claude-sonnet-5-5:exacto", "gpt-6.2-sol:floor", "@preset/code-review"]}` — each entry in `models[]` independently resolves its own variant suffix (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`) or `@preset/<slug>` overrides when attempted.
 6. **Static fallback chains** in `config.yaml` via `fallback_models` (automatically engaged when the primary model is unavailable or rate-limited).
-7. **Dynamic complexity auto-router**:
-   `{"model": "ogem/auto"}` (aliases: `openrouter/auto`, `auto`).
+7. **Dynamic complexity & free-tier auto-routers**:
+   `{"model": "ogem/auto"}` (aliases: `openrouter/auto`, `auto`) for full 3-tier complexity routing, or `{"model": "openrouter/free"}` (alias: `ogem/free`) to route strictly across available `$0` free and local endpoints.
 8. **Model variant suffixes & named presets**:
-   `{"model": "claude-sonnet-5-5:nitro"}`, `{"model": "gpt-6.2-sol:floor"}`, `{"model": "qwen3.8:27b:free"}`, `{"model": "gpt-6.2-astra:thinking"}`, `{"model": "sonar-pro:online"}`, or `{"model": "@preset/code-review"}`.
+   `{"model": "claude-sonnet-5-5:nitro"}`, `{"model": "gpt-6.2-sol:floor"}`, `{"model": "qwen3.8:27b:free"}`, `{"model": "gpt-6.2-astra:thinking"}`, `{"model": "sonar-pro:online"}`, `{"model": "claude-sonnet-5-5:exacto"}`, or `{"model": "@preset/code-review"}`.
 9. **Glob-capable model aliases (`model_aliases`)**:
    Transparently rewrites incoming model IDs (e.g., `"claude-sonnet-*"` → `"gpt-6.2-sol"`) in a single cycle-safe hop before routing.
 
@@ -42,7 +42,7 @@ Ogem supports pluggable routing strategies (`latency`, `cost`, `round_robin`, `l
 
 ---
 
-## 2. Dynamic Complexity Auto-Router (`ogem/auto`)
+## 2. Dynamic Complexity Auto-Router (`ogem/auto` & `openrouter/free`)
 
 When a caller passes `"model": "ogem/auto"` (or `"openrouter/auto"` / `"auto"`), Ogem classifies request complexity by inspecting prompt length, reasoning parameters, code blocks, multimodal inputs, tool definitions, and analytical cues, then routes into one of three ordered tiers with automatic fallback:
 
@@ -68,13 +68,20 @@ auto_router:
     - grok-4.7
 ```
 
+### Free-Tier Meta-Router (`openrouter/free` & `ogem/free`)
+
+Passing `"model": "openrouter/free"` or `"model": "ogem/free"` engages Ogem's free-only auto-router (`routing.IsFreeAutoModel` / `routing.SelectFreeAutoModel`):
+
+- Runs the same 3-tier complexity classification (`fast` / `balanced` / `frontier`) over the caller's available `$0` free and local endpoints (matching both plain free/local model IDs and `:free`-suffixed IDs).
+- Automatically generates ordered free-tier fallback chains without spilling onto paid endpoints, failing closed with `ErrNoAvailableModels` if no free/local endpoints are available.
+
 ---
 
 ## 3. Model Variant Suffixes, `@preset/<name>` & `model_aliases`
 
 ### OpenRouter Model Variant Suffixes (`routing/variants.go`)
 
-Append any of the five canonical OpenRouter variant suffixes to a model name to dynamically augment routing preferences or reasoning directives without mutating caller preferences:
+Append any of the six canonical OpenRouter variant suffixes to a model name (or to individual entries inside `models[]`) to dynamically augment routing preferences or reasoning directives without mutating caller preferences:
 
 | Suffix | Routing Behavior |
 |---|---|
@@ -83,18 +90,19 @@ Append any of the five canonical OpenRouter variant suffixes to a model name to 
 | **`:free`** | Enforces `provider.max_price = {prompt: 0, completion: 0}`, restricting execution strictly to `$0` free or local self-hosted endpoints. |
 | **`:thinking`** | Requests elevated `"high"` reasoning effort (`VariantReasoningEffort`). |
 | **`:online`** | Hints preference for web-search-capable models (`sonar-pro`, `sonar-reasoning-pro`, `sonar`). |
+| **`:exacto`** | Sets `provider.require_parameters = true`, routing strictly to high-reliability endpoints supporting the request's required parameters (tools, structured output, vision, reasoning). |
 
-> **Safe tag preservation:** Only the five canonical suffixes above are stripped. Ollama/local parameter tags (e.g., `qwen3.8:27b`, `llama4:scout`, `gpt-oss:20b`) and AWS Bedrock version suffixes (e.g., `anthropic.claude-sonnet-5-5-v1:0`) are always preserved verbatim. `@batch` qualifiers also compose cleanly before or after a variant suffix (e.g., `gpt-6.2-sol:floor@batch`).
+> **Safe tag preservation:** Only the six canonical suffixes above are stripped. Ollama/local parameter tags (e.g., `qwen3.8:27b`, `llama4:scout`, `gpt-oss:20b`) and AWS Bedrock version suffixes (e.g., `anthropic.claude-sonnet-5-5-v1:0`) are always preserved verbatim. `@batch` qualifiers also compose cleanly before or after a variant suffix (e.g., `gpt-6.2-sol:floor@batch`).
 
 ### Reusable Named Presets (`@preset/<name>`)
 
-Register reusable model + routing bundles under `presets:` in `config.yaml` (backed by a thread-safe, hot-reloadable `PresetRegistry` that fails closed on invalid or unknown slugs) and invoke them with `"model": "@preset/<slug>"`:
+Register reusable model + routing bundles under `presets:` in `config.yaml` (backed by a thread-safe, hot-reloadable `PresetRegistry` that fails closed on invalid or unknown slugs) and invoke them with `"model": "@preset/<slug>"` (or inside `models[]`):
 
 ```yaml
 presets:
   code-review:
     model: claude-opus-5-5
-    models: ["claude-opus-5-5", "gpt-6.2-astra", "gemini-4-carbon"]
+    models: ["claude-opus-5-5:exacto", "gpt-6.2-astra", "gemini-4-carbon"]
     system_prompt: "Review code concisely for correctness, security, and concurrency."
     temperature: 0.2
     max_tokens: 4096
@@ -102,6 +110,7 @@ presets:
     transforms: ["middle-out"]
     provider:
       zdr: true
+      require_parameters: true
       sort: throughput
 ```
 
@@ -109,7 +118,7 @@ presets:
 
 `ModelAliasResolver` transparently rewrites incoming model identifiers (ideal for remapping hardcoded Claude Code, Cursor, or Codex model names onto multi-provider or local models) with hot-reload support:
 
-- **Deterministic Precedence**: (1) Exact case-insensitive match on the full model string → (2) Exact or `*` glob match on the base model while preserving any canonical variant suffix (`:nitro`/`:floor`/`:free`/`:thinking`/`:online`) → (3) `*` glob match ordered by longest literal prefix before `*`, then largest total non-wildcard length, then lexicographically.
+- **Deterministic Precedence**: (1) Exact case-insensitive match on the full model string → (2) Exact or `*` glob match on the base model while preserving any canonical variant suffix (`:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto`) → (3) `*` glob match ordered by longest literal prefix before `*`, then largest total non-wildcard length, then lexicographically.
 - **Single-Hop & Cycle-Safe**: Resolution performs strictly one hop, so swaps (`A → B`, `B → A`) and catch-all `*` fallback defaults never loop or hijack explicit targets.
 
 ```yaml
@@ -122,20 +131,29 @@ model_aliases:
 
 ---
 
-## 4. Per-Request `provider` Preferences
+## 4. Per-Request `provider` Preferences, `reasoning` & `plugins`
 
-Every `/v1/chat/completions` request accepts an OpenRouter-compatible `provider` object to filter and rank candidate endpoints dynamically. Slugs match either `provider` (e.g., `"vertex"`) or `provider/region` (e.g., `"vertex/us-central1"`). If no candidate satisfies the constraints, Ogem **fails closed** (`ErrNoMatchingProvider`).
+Every `/v1/chat/completions` (and `/v1/responses`) request accepts an OpenRouter-compatible `provider` object to filter and rank candidate endpoints dynamically, alongside unified `reasoning` and `plugins` extensions. Slugs match either `provider` (e.g., `"vertex"`) or `provider/region` (e.g., `"vertex/us-central1"`). If no candidate satisfies the hard constraints, Ogem **fails closed** (`ErrNoMatchingProvider`).
 
 | Field | Type | Behavior |
 |---|---|---|
 | `order` | `[]string` | Priority-ranked provider or `provider/region` slugs tried first. |
 | `only` | `[]string` | Strict allowlist; all other candidates are excluded. |
 | `ignore` | `[]string` | Denylist of providers or `provider/region` pairs to skip. |
-| `allow_fallbacks` | `bool` | Defaults to `true`. Setting `allow_fallbacks: false` pins execution strictly to the single top-ranked matching candidate (and rejects unlisted providers when `order` is set). |
-| `sort` | `string` | Secondary ranking within equal `order` rank: `"price"` (lowest combined USD/1M; unknown-pricing endpoints sorted last), `"latency"` (lowest observed latency), or `"throughput"` (highest real observed output tokens/sec via `ThroughputTPS`). |
+| `allow_fallbacks` | `bool` | Defaults to `true`. When `allow_fallbacks: false` is combined with a multi-provider `order` or `only` list, all matching listed providers are preserved (and unlisted providers are excluded); only when neither `order` nor `only` is set does Ogem pin strictly to the single top-ranked primary candidate. |
+| `sort` | `string \| {by, partition}` | Secondary ranking within equal `order` rank. Accepts shorthand strings (`"price"`, `"latency"`, `"throughput"`) or the object form `{"by": "price"\|"latency"\|"throughput", "partition": "model"\|"none"}` (`"price"` ranks lowest combined USD/1M with unknown-pricing endpoints last; `"latency"` ranks lowest observed latency; `"throughput"` ranks highest real output `ThroughputTPS`). |
+| `require_parameters` | `bool` | Excludes candidates that do not support the request's required capabilities (`tools`, `structured_output`, `vision`, `reasoning`). Automatically set to `true` by the `:exacto` variant. |
+| `quantizations` | `[]string` | Hard allowlist of model quantization levels (e.g., `["fp8", "bf16", "int8"]`); candidates without matching quantization metadata are excluded. |
+| `preferred_min_throughput` | `number \| {p50, p75, p90, p99}` | Soft ranking preference for minimum output throughput (tokens/sec). Candidates meeting the threshold rank ahead of slower ones without hard-failing if none qualify. Accepts a scalar number (applied to `p50`) or percentile cutoff object. |
+| `preferred_max_latency` | `number \| {p50, p75, p90, p99}` | Soft ranking preference for maximum latency (seconds). Candidates within the latency target rank ahead of slower ones without hard-failing. Accepts a scalar number or percentile cutoff object. |
 | `zdr` | `bool` | Requires origin-bound Zero Data Retention attestation (`ZeroDataRetention == true`). |
 | `data_collection` | `string` | `"allow"` or `"deny"`. Setting `"deny"` enforces the same ZDR filter as `zdr: true`. |
-| `max_price` | `{prompt, completion}` | USD ceiling per 1M tokens. Distinguishes explicit `$0` free-only ceilings from omitted (uncapped) dimensions. Candidates with unknown pricing (`!HasPricing`) are excluded whenever any ceiling is specified. |
+| `max_price` | `{prompt, completion, image, request}` | USD ceilings (per 1M tokens for `prompt`/`completion`, per image/request for `image`/`request`). Accepts both JSON numbers and numeric strings (e.g., `"0.000005"`), distinguishes explicit `$0` free-only ceilings from omitted dimensions, and excludes candidates with unknown pricing (`!HasPricing`). |
+
+### Unified `reasoning` & `plugins` Extensions
+
+- **`reasoning`** (`openai.OpenRouterReasoning`): Unified per-request reasoning controls (`{"effort": "low"|"medium"|"high", "max_tokens": 4096, "exclude": false, "enabled": true}`) translated across OpenAI, Anthropic, Gemini, Groq, Cohere, and OpenRouter backends (stripped automatically before dispatching to providers that reject the extension).
+- **`plugins`** (`[]openai.OpenRouterPlugin`): OpenRouter-compatible plugin directives such as web search (`{"id": "web", "max_results": 5, "engine": "native", "search_prompt": "..."}`) and PDF/document parsing (`{"id": "file-parser", "pdf": {"engine": "mistral-ocr"}}`), forwarded natively to OpenRouter and stripped safely for other upstream APIs.
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \
@@ -143,16 +161,22 @@ curl http://localhost:8080/v1/chat/completions \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY" \
   -d '{
     "model": "ogem/auto",
-    "models": ["claude-opus-5-5", "gpt-6.2-astra", "gemini-4-carbon"],
+    "models": ["claude-opus-5-5:exacto", "gpt-6.2-astra:nitro", "@preset/code-review"],
     "provider": {
       "order": ["vertex/us-central1", "bedrock", "openai"],
       "ignore": ["novita"],
-      "allow_fallbacks": true,
-      "sort": "throughput",
+      "allow_fallbacks": false,
+      "require_parameters": true,
+      "quantizations": ["fp8", "bf16"],
+      "sort": {"by": "throughput", "partition": "none"},
+      "preferred_min_throughput": {"p50": 80},
+      "preferred_max_latency": 2.5,
       "zdr": true,
       "data_collection": "deny",
       "max_price": {"prompt": 10.0, "completion": 40.0}
     },
+    "reasoning": {"effort": "high", "exclude": false},
+    "plugins": [{"id": "web", "max_results": 3}],
     "transforms": ["middle-out"],
     "messages": [
       {"role": "user", "content": "Perform a security audit of a distributed consensus state machine."}
