@@ -27,189 +27,378 @@ func float32Ptr(v float32) *float32 { return &v }
 
 func TestAllPresets(t *testing.T) {
 	all := AllPresets()
-	require.Len(t, all, 19)
+	require.Equal(t, 120, PresetCount())
+	require.Len(t, all, 120)
 
-	// Verify sorted order.
-	for i := 1; i < len(all); i++ {
-		assert.Less(t, all[i-1].Name, all[i].Name, "AllPresets must be sorted by Name")
+	// Verify sorted order and universal invariants across all 120 presets.
+	placeholderReplacer := strings.NewReplacer("{account_id}", "acct123", "{workspace}", "ws123")
+	seenNames := make(map[string]struct{}, len(all))
+	for i, p := range all {
+		if i > 0 {
+			assert.Less(t, all[i-1].Name, p.Name, "AllPresets must be sorted by Name")
+		}
+		assert.NotEmpty(t, p.Name)
+		assert.Equal(t, strings.ToLower(strings.TrimSpace(p.Name)), p.Name, "preset name must be canonical lowercase: %q", p.Name)
+		_, dup := seenNames[p.Name]
+		assert.False(t, dup, "duplicate preset name %q", p.Name)
+		seenNames[p.Name] = struct{}{}
+
+		assert.True(t, p.Category.Valid(), "preset %s must have valid Category", p.Name)
+		assert.NotEqual(t, "unknown", p.Category.String(), "preset %s category string must not be unknown", p.Name)
+		assert.NotEmpty(t, p.DefaultBaseURL, "preset %s default base URL", p.Name)
+		assert.NotEmpty(t, p.EnvAPIKey, "preset %s envAPIKey", p.Name)
+		assert.NotEmpty(t, p.EnvBaseURL, "preset %s envBaseURL", p.Name)
+		assert.NotEmpty(t, p.PingModel, "preset %s pingModel", p.Name)
+		assert.NotEqual(t, Capabilities{}, p.Capabilities, "preset %s must declare at least one capability", p.Name)
+
+		if p.Category == CategoryLocal {
+			assert.False(t, p.RequiresAPIKey, "local preset %s must not require API key", p.Name)
+			assert.True(t, p.ZeroDataRetention, "local preset %s must be ZDR", p.Name)
+		} else {
+			assert.True(t, p.RequiresAPIKey, "cloud preset %s must require API key", p.Name)
+		}
+
+		// Validate URL syntax (and fail-closed behavior for template placeholder URLs).
+		if strings.ContainsAny(p.DefaultBaseURL, "{}") {
+			_, err := NewPresetEndpoint(p.Name, "us", "", []string{"sk-template-test-1234"})
+			require.Error(t, err, "placeholder preset %s must fail closed without baseURLOverride", p.Name)
+			expanded := placeholderReplacer.Replace(p.DefaultBaseURL)
+			parsed, err := normalizeBaseURL(expanded)
+			require.NoError(t, err, "expanded placeholder URL for %s must normalize cleanly", p.Name)
+			assert.NotEmpty(t, parsed.Host)
+		} else {
+			parsed, err := normalizeBaseURL(p.DefaultBaseURL)
+			require.NoError(t, err, "preset %s default URL %q must normalize cleanly", p.Name, p.DefaultBaseURL)
+			assert.NotEmpty(t, parsed.Host)
+		}
+
+		lookedUp, ok := LookupPreset(p.Name)
+		require.True(t, ok, "LookupPreset(%q) must succeed", p.Name)
+		assert.Equal(t, p, lookedUp)
 	}
 
-	expected := map[string]struct {
-		baseURL string
-		envKey  string
-		ping    string
-		reqKey  bool
-		zdr     bool
-		caps    Capabilities
+	// Verify all 19 original presets retain 100% backward-compatible definitions.
+	expectedOriginal := map[string]struct {
+		cat        Category
+		baseURL    string
+		envKey     string
+		envBaseURL string
+		ping       string
+		reqKey     bool
+		zdr        bool
+		caps       Capabilities
 	}{
 		"deepseek": {
-			baseURL: "https://api.deepseek.com/v1",
-			envKey:  "DEEPSEEK_API_KEY",
-			ping:    "deepseek-chat",
-			reqKey:  true,
-			zdr:     false,
-			caps:    Capabilities{Chat: true, Stream: true, TextCompletions: true},
+			cat:        CategoryRegional,
+			baseURL:    "https://api.deepseek.com/v1",
+			envKey:     "DEEPSEEK_API_KEY",
+			envBaseURL: "DEEPSEEK_BASE_URL",
+			ping:       "deepseek-chat",
+			reqKey:     true,
+			zdr:        false,
+			caps:       Capabilities{Chat: true, Stream: true, TextCompletions: true},
 		},
 		"together": {
-			baseURL: "https://api.together.xyz/v1",
-			envKey:  "TOGETHER_API_KEY",
-			ping:    "meta-llama/Llama-4-Scout-17B-16E-Instruct",
-			reqKey:  true,
-			zdr:     false,
-			caps:    Capabilities{Chat: true, Stream: true, Embeddings: true, Rerank: true, Images: true},
+			cat:        CategoryInference,
+			baseURL:    "https://api.together.xyz/v1",
+			envKey:     "TOGETHER_API_KEY",
+			envBaseURL: "TOGETHER_BASE_URL",
+			ping:       "meta-llama/Llama-4-Scout-17B-16E-Instruct",
+			reqKey:     true,
+			zdr:        false,
+			caps:       Capabilities{Chat: true, Stream: true, Embeddings: true, Rerank: true, Images: true},
 		},
 		"fireworks": {
-			baseURL: "https://api.fireworks.ai/inference/v1",
-			envKey:  "FIREWORKS_API_KEY",
-			ping:    "accounts/fireworks/models/deepseek-v3p1",
-			reqKey:  true,
-			zdr:     true,
-			caps:    Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true, Audio: true, TextCompletions: true},
+			cat:        CategoryInference,
+			baseURL:    "https://api.fireworks.ai/inference/v1",
+			envKey:     "FIREWORKS_API_KEY",
+			envBaseURL: "FIREWORKS_BASE_URL",
+			ping:       "accounts/fireworks/models/deepseek-v3p1",
+			reqKey:     true,
+			zdr:        true,
+			caps:       Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true, Audio: true, TextCompletions: true},
 		},
 		"perplexity": {
-			baseURL: "https://api.perplexity.ai",
-			envKey:  "PERPLEXITY_API_KEY",
-			ping:    "sonar",
-			reqKey:  true,
-			zdr:     true,
-			caps:    Capabilities{Chat: true, Stream: true},
+			cat:        CategoryInference,
+			baseURL:    "https://api.perplexity.ai",
+			envKey:     "PERPLEXITY_API_KEY",
+			envBaseURL: "PERPLEXITY_BASE_URL",
+			ping:       "sonar",
+			reqKey:     true,
+			zdr:        true,
+			caps:       Capabilities{Chat: true, Stream: true},
 		},
 		"cerebras": {
-			baseURL: "https://api.cerebras.ai/v1",
-			envKey:  "CEREBRAS_API_KEY",
-			ping:    "llama-4-scout-17b-16e-instruct",
-			reqKey:  true,
-			zdr:     true,
-			caps:    Capabilities{Chat: true, Stream: true},
+			cat:        CategoryInference,
+			baseURL:    "https://api.cerebras.ai/v1",
+			envKey:     "CEREBRAS_API_KEY",
+			envBaseURL: "CEREBRAS_BASE_URL",
+			ping:       "llama-4-scout-17b-16e-instruct",
+			reqKey:     true,
+			zdr:        true,
+			caps:       Capabilities{Chat: true, Stream: true},
 		},
 		"sambanova": {
-			baseURL: "https://api.sambanova.ai/v1",
-			envKey:  "SAMBANOVA_API_KEY",
-			ping:    "Meta-Llama-4-Scout-17B-16E-Instruct",
-			reqKey:  true,
-			zdr:     true,
-			caps:    Capabilities{Chat: true, Stream: true},
+			cat:        CategoryInference,
+			baseURL:    "https://api.sambanova.ai/v1",
+			envKey:     "SAMBANOVA_API_KEY",
+			envBaseURL: "SAMBANOVA_BASE_URL",
+			ping:       "Meta-Llama-4-Scout-17B-16E-Instruct",
+			reqKey:     true,
+			zdr:        true,
+			caps:       Capabilities{Chat: true, Stream: true},
 		},
 		"deepinfra": {
-			baseURL: "https://api.deepinfra.com/v1/openai",
-			envKey:  "DEEPINFRA_API_KEY",
-			ping:    "meta-llama/Llama-4-Scout-17B-16E-Instruct",
-			reqKey:  true,
-			zdr:     true,
-			caps:    Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true},
+			cat:        CategoryInference,
+			baseURL:    "https://api.deepinfra.com/v1/openai",
+			envKey:     "DEEPINFRA_API_KEY",
+			envBaseURL: "DEEPINFRA_BASE_URL",
+			ping:       "meta-llama/Llama-4-Scout-17B-16E-Instruct",
+			reqKey:     true,
+			zdr:        true,
+			caps:       Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true},
 		},
 		"nebius": {
-			baseURL: "https://api.studio.nebius.com/v1",
-			envKey:  "NEBIUS_API_KEY",
-			ping:    "Qwen/Qwen3.8-27B",
-			reqKey:  true,
-			zdr:     true,
-			caps:    Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true},
+			cat:        CategoryInference,
+			baseURL:    "https://api.studio.nebius.com/v1",
+			envKey:     "NEBIUS_API_KEY",
+			envBaseURL: "NEBIUS_BASE_URL",
+			ping:       "Qwen/Qwen3.8-27B",
+			reqKey:     true,
+			zdr:        true,
+			caps:       Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true},
 		},
 		"novita": {
-			baseURL: "https://api.novita.ai/v3/openai",
-			envKey:  "NOVITA_API_KEY",
-			ping:    "deepseek/deepseek-v3",
-			reqKey:  true,
-			zdr:     false,
-			caps:    Capabilities{Chat: true, Stream: true, TextCompletions: true},
+			cat:        CategoryInference,
+			baseURL:    "https://api.novita.ai/v3/openai",
+			envKey:     "NOVITA_API_KEY",
+			envBaseURL: "NOVITA_BASE_URL",
+			ping:       "deepseek/deepseek-v3",
+			reqKey:     true,
+			zdr:        false,
+			caps:       Capabilities{Chat: true, Stream: true, TextCompletions: true},
 		},
 		"nvidia": {
-			baseURL: "https://integrate.api.nvidia.com/v1",
-			envKey:  "NVIDIA_API_KEY",
-			ping:    "meta/llama-4-scout-17b-16e-instruct",
-			reqKey:  true,
-			zdr:     false,
-			caps:    Capabilities{Chat: true, Stream: true, Embeddings: true},
+			cat:        CategoryEnterprise,
+			baseURL:    "https://integrate.api.nvidia.com/v1",
+			envKey:     "NVIDIA_API_KEY",
+			envBaseURL: "NVIDIA_BASE_URL",
+			ping:       "meta/llama-4-scout-17b-16e-instruct",
+			reqKey:     true,
+			zdr:        false,
+			caps:       Capabilities{Chat: true, Stream: true, Embeddings: true},
 		},
 		"cloudflare": {
-			baseURL: "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
-			envKey:  "CLOUDFLARE_API_KEY",
-			ping:    "@cf/meta/llama-4-scout-17b-16e-instruct",
-			reqKey:  true,
-			zdr:     false,
-			caps:    Capabilities{Chat: true, Stream: true, Embeddings: true},
+			cat:        CategoryEnterprise,
+			baseURL:    "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+			envKey:     "CLOUDFLARE_API_KEY",
+			envBaseURL: "CLOUDFLARE_BASE_URL",
+			ping:       "@cf/meta/llama-4-scout-17b-16e-instruct",
+			reqKey:     true,
+			zdr:        false,
+			caps:       Capabilities{Chat: true, Stream: true, Embeddings: true},
 		},
 		"dashscope": {
-			baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-			envKey:  "DASHSCOPE_API_KEY",
-			ping:    "qwen3.8-27b",
-			reqKey:  true,
-			zdr:     false,
-			caps:    Capabilities{Chat: true, Stream: true, Embeddings: true},
+			cat:        CategoryRegional,
+			baseURL:    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+			envKey:     "DASHSCOPE_API_KEY",
+			envBaseURL: "DASHSCOPE_BASE_URL",
+			ping:       "qwen3.8-27b",
+			reqKey:     true,
+			zdr:        false,
+			caps:       Capabilities{Chat: true, Stream: true, Embeddings: true},
 		},
 		"moonshot": {
-			baseURL: "https://api.moonshot.ai/v1",
-			envKey:  "MOONSHOT_API_KEY",
-			ping:    "kimi-k2.5",
-			reqKey:  true,
-			zdr:     false,
-			caps:    Capabilities{Chat: true, Stream: true},
+			cat:        CategoryRegional,
+			baseURL:    "https://api.moonshot.ai/v1",
+			envKey:     "MOONSHOT_API_KEY",
+			envBaseURL: "MOONSHOT_BASE_URL",
+			ping:       "kimi-k2.5",
+			reqKey:     true,
+			zdr:        false,
+			caps:       Capabilities{Chat: true, Stream: true},
 		},
 		"zhipu": {
-			baseURL: "https://open.bigmodel.cn/api/paas/v4",
-			envKey:  "ZHIPU_API_KEY",
-			ping:    "glm-5",
-			reqKey:  true,
-			zdr:     false,
-			caps:    Capabilities{Chat: true, Stream: true, Embeddings: true},
+			cat:        CategoryRegional,
+			baseURL:    "https://open.bigmodel.cn/api/paas/v4",
+			envKey:     "ZHIPU_API_KEY",
+			envBaseURL: "ZHIPU_BASE_URL",
+			ping:       "glm-5",
+			reqKey:     true,
+			zdr:        false,
+			caps:       Capabilities{Chat: true, Stream: true, Embeddings: true},
 		},
 		"ollama": {
-			baseURL: "http://localhost:11434/v1",
-			envKey:  "OLLAMA_API_KEY",
-			ping:    "qwen3.8:27b",
-			reqKey:  false,
-			zdr:     true,
-			caps:    Capabilities{Chat: true, Stream: true, Embeddings: true},
+			cat:        CategoryLocal,
+			baseURL:    "http://localhost:11434/v1",
+			envKey:     "OLLAMA_API_KEY",
+			envBaseURL: "OLLAMA_BASE_URL",
+			ping:       "qwen3.8:27b",
+			reqKey:     false,
+			zdr:        true,
+			caps:       Capabilities{Chat: true, Stream: true, Embeddings: true},
 		},
 		"vllm": {
-			baseURL: "http://localhost:8000/v1",
-			envKey:  "VLLM_API_KEY",
-			ping:    "default",
-			reqKey:  false,
-			zdr:     true,
-			caps:    Capabilities{Chat: true, Stream: true, Embeddings: true, TextCompletions: true},
+			cat:        CategoryLocal,
+			baseURL:    "http://localhost:8000/v1",
+			envKey:     "VLLM_API_KEY",
+			envBaseURL: "VLLM_BASE_URL",
+			ping:       "default",
+			reqKey:     false,
+			zdr:        true,
+			caps:       Capabilities{Chat: true, Stream: true, Embeddings: true, TextCompletions: true},
 		},
 		"lmstudio": {
-			baseURL: "http://localhost:1234/v1",
-			envKey:  "LMSTUDIO_API_KEY",
-			ping:    "default",
-			reqKey:  false,
-			zdr:     true,
-			caps:    Capabilities{Chat: true, Stream: true, Embeddings: true},
+			cat:        CategoryLocal,
+			baseURL:    "http://localhost:1234/v1",
+			envKey:     "LMSTUDIO_API_KEY",
+			envBaseURL: "LMSTUDIO_BASE_URL",
+			ping:       "default",
+			reqKey:     false,
+			zdr:        true,
+			caps:       Capabilities{Chat: true, Stream: true, Embeddings: true},
 		},
 		"voyage": {
-			baseURL: "https://api.voyageai.com/v1",
-			envKey:  "VOYAGE_API_KEY",
-			ping:    "voyage-4-lite",
-			reqKey:  true,
-			zdr:     true,
-			caps:    Capabilities{Embeddings: true, Rerank: true},
+			cat:        CategoryInference,
+			baseURL:    "https://api.voyageai.com/v1",
+			envKey:     "VOYAGE_API_KEY",
+			envBaseURL: "VOYAGE_BASE_URL",
+			ping:       "voyage-4-lite",
+			reqKey:     true,
+			zdr:        true,
+			caps:       Capabilities{Embeddings: true, Rerank: true},
 		},
 		"jina": {
-			baseURL: "https://api.jina.ai/v1",
-			envKey:  "JINA_API_KEY",
-			ping:    "jina-embeddings-v4",
-			reqKey:  true,
-			zdr:     true,
-			caps:    Capabilities{Embeddings: true, Rerank: true},
+			cat:        CategoryInference,
+			baseURL:    "https://api.jina.ai/v1",
+			envKey:     "JINA_API_KEY",
+			envBaseURL: "JINA_BASE_URL",
+			ping:       "jina-embeddings-v4",
+			reqKey:     true,
+			zdr:        true,
+			caps:       Capabilities{Embeddings: true, Rerank: true},
 		},
 	}
 
-	require.Len(t, expected, 19)
+	require.Len(t, expectedOriginal, 19)
 
-	for name, exp := range expected {
+	for name, exp := range expectedOriginal {
 		p, ok := LookupPreset(name)
-		require.True(t, ok, "missing preset %s", name)
+		require.True(t, ok, "missing original preset %s", name)
 		assert.Equal(t, name, p.Name)
+		assert.Equal(t, exp.cat, p.Category, "preset %s category", name)
 		assert.Equal(t, exp.baseURL, p.DefaultBaseURL, "preset %s baseURL", name)
 		assert.Equal(t, exp.envKey, p.EnvAPIKey, "preset %s envKey", name)
-		assert.NotEmpty(t, p.EnvBaseURL, "preset %s envBaseURL", name)
+		assert.Equal(t, exp.envBaseURL, p.EnvBaseURL, "preset %s envBaseURL", name)
 		assert.Equal(t, exp.ping, p.PingModel, "preset %s pingModel", name)
 		assert.Equal(t, exp.reqKey, p.RequiresAPIKey, "preset %s requiresAPIKey", name)
 		assert.Equal(t, exp.zdr, p.ZeroDataRetention, "preset %s zdr", name)
 		assert.Equal(t, exp.caps, p.Capabilities, "preset %s capabilities", name)
 	}
+
+	// Spot-check custom env vars, ZDR, and MaxCompletionTokensAsMaxTokens flags across the 101 new presets.
+	customEnvChecks := map[string][2]string{
+		"github":         {"GITHUB_TOKEN", "GITHUB_MODELS_BASE_URL"},
+		"vercel":         {"VERCEL_AI_GATEWAY_API_KEY", "VERCEL_AI_GATEWAY_BASE_URL"},
+		"scaleway":       {"SCW_SECRET_KEY", "SCALEWAY_BASE_URL"},
+		"heroku":         {"HEROKU_INFERENCE_KEY", "HEROKU_INFERENCE_URL"},
+		"bedrock_mantle": {"AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_MANTLE_BASE_URL"},
+		"datarobot":      {"DATAROBOT_API_TOKEN", "DATAROBOT_BASE_URL"},
+		"friendli":       {"FRIENDLI_TOKEN", "FRIENDLI_BASE_URL"},
+		"veniceai":       {"VENICE_AI_API_KEY", "VENICE_AI_BASE_URL"},
+		"tensormesh":     {"TENSORMESH_INFERENCE_API_KEY", "TENSORMESH_SERVERLESS_BASE_URL"},
+		"scx_ai":         {"SCX_API_KEY", "SCX_BASE_URL"},
+		"apertis":        {"STIMA_API_KEY", "APERTIS_BASE_URL"},
+		"volcengine":     {"ARK_API_KEY", "ARK_BASE_URL"},
+		"vispark":        {"VISPARK_LAB_API_KEY", "VISPARK_LAB_BASE_URL"},
+		"docker":         {"DOCKER_MODEL_RUNNER_API_KEY", "DOCKER_MODEL_RUNNER_BASE_URL"},
+	}
+	for name, envs := range customEnvChecks {
+		p, ok := LookupPreset(name)
+		require.True(t, ok, "missing preset %s", name)
+		assert.Equal(t, envs[0], p.EnvAPIKey, "preset %s EnvAPIKey", name)
+		assert.Equal(t, envs[1], p.EnvBaseURL, "preset %s EnvBaseURL", name)
+	}
+
+	maxTokensCompatPresets := []string{
+		"crusoe", "chutes", "synthetic", "tensormesh", "publicai", "libertai",
+		"darkbloom", "pinstripes", "scx_ai", "resetdata", "empiriolabs", "llamagate",
+		"poe", "nanogpt", "apertis", "charity_engine",
+		"xiaomi_mimo", "sarvam", "neosantara", "vispark",
+	}
+	for _, name := range maxTokensCompatPresets {
+		p, ok := LookupPreset(name)
+		require.True(t, ok, "missing max-tokens-compat preset %s", name)
+		assert.True(t, p.MaxCompletionTokensAsMaxTokens, "preset %s must set MaxCompletionTokensAsMaxTokens", name)
+	}
+	maxTokensCount := 0
+	for _, p := range all {
+		if p.MaxCompletionTokensAsMaxTokens {
+			maxTokensCount++
+		}
+	}
+	assert.Equal(t, len(maxTokensCompatPresets), maxTokensCount)
+}
+
+func TestCategoryAndPresetsByCategory(t *testing.T) {
+	categories := []struct {
+		cat   Category
+		label string
+		count int
+	}{
+		{CategoryEnterprise, "enterprise", 20},
+		{CategoryInference, "inference", 54},
+		{CategoryAggregator, "aggregator", 14},
+		{CategoryRegional, "regional", 19},
+		{CategoryLocal, "local", 13},
+	}
+
+	total := 0
+	for _, tc := range categories {
+		assert.True(t, tc.cat.Valid())
+		assert.Equal(t, tc.label, tc.cat.String())
+
+		encoded, err := json.Marshal(tc.cat)
+		require.NoError(t, err)
+		assert.Equal(t, `"`+tc.label+`"`, string(encoded))
+
+		presets := PresetsByCategory(tc.cat)
+		assert.Len(t, presets, tc.count, "unexpected preset count for category %s", tc.label)
+		total += len(presets)
+		for i, p := range presets {
+			assert.Equal(t, tc.cat, p.Category)
+			if i > 0 {
+				assert.Less(t, presets[i-1].Name, p.Name)
+			}
+		}
+	}
+	assert.Equal(t, PresetCount(), total)
+
+	// Invalid categories fail closed cleanly.
+	for _, invalid := range []Category{Category(0), Category(99)} {
+		assert.False(t, invalid.Valid())
+		assert.Equal(t, "unknown", invalid.String())
+		encoded, err := json.Marshal(invalid)
+		require.NoError(t, err)
+		assert.Equal(t, `"unknown"`, string(encoded))
+		assert.Empty(t, PresetsByCategory(invalid))
+	}
+
+	// Preset JSON serialization includes canonical category string and omitempty flag.
+	crusoe, ok := LookupPreset("crusoe")
+	require.True(t, ok)
+	rawJSON, err := json.Marshal(crusoe)
+	require.NoError(t, err)
+	assert.Contains(t, string(rawJSON), `"category":"enterprise"`)
+	assert.Contains(t, string(rawJSON), `"max_completion_tokens_as_max_tokens":true`)
+
+	// Duplicate preset registration panics fail-closed.
+	assert.Panics(t, func() {
+		indexPresets([]Preset{
+			{Name: "dup"},
+			{Name: "dup"},
+		})
+	})
 }
 
 func TestLookupPresetNormalizationAndImmutability(t *testing.T) {
@@ -1464,4 +1653,120 @@ func TestEndpointExhaustedKeyPoolReturnsTyped429RetryAfter(t *testing.T) {
 	assert.Equal(t, 12*time.Second, statusErr.RetryAfter)
 
 	assert.Zero(t, upstreamCalls.Load(), "endpoint must never call upstream with credentials known to be in cooldown")
+}
+
+func TestMaxCompletionTokensAsMaxTokensWireTranslation(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		payloads []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(body, &raw))
+		mu.Lock()
+		payloads = append(payloads, raw)
+		mu.Unlock()
+
+		if streamFlag, ok := raw["stream"].(bool); ok && streamFlag {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"cmpl-s\",\"object\":\"chat.completion.chunk\",\"created\":1733673600,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cmpl-1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	// Preset with MaxCompletionTokensAsMaxTokens enabled propagates cleanly through NewPresetEndpoint.
+	compatEp, err := NewPresetEndpoint("crusoe", "us", srv.URL+"/v1", []string{"sk-crusoe-test-1234"})
+	require.NoError(t, err)
+	defer func() { _ = compatEp.Shutdown() }()
+	assert.True(t, compatEp.MaxCompletionTokensAsMaxTokens())
+	assert.False(t, compatEp.ZeroDataRetention(), "origin override must still clear ZDR")
+
+	// Regular preset leaves MaxCompletionTokensAsMaxTokens disabled.
+	regularEp, err := NewPresetEndpoint("deepseek", "us", srv.URL+"/v1", []string{"sk-deepseek-test-1234"})
+	require.NoError(t, err)
+	defer func() { _ = regularEp.Shutdown() }()
+	assert.False(t, regularEp.MaxCompletionTokensAsMaxTokens())
+
+	prompt := "hello"
+
+	// 1. Sync chat request translates max_completion_tokens -> max_tokens without mutating caller's request.
+	syncReq := &openai.ChatCompletionRequest{
+		Model:               "meta-llama/Llama-4-Scout-17B-16E-Instruct",
+		Messages:            []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &prompt}}},
+		MaxCompletionTokens: int32Ptr(256),
+	}
+	_, err = compatEp.GenerateChatCompletion(context.Background(), syncReq)
+	require.NoError(t, err)
+	require.NotNil(t, syncReq.MaxCompletionTokens, "caller request MaxCompletionTokens must not be mutated")
+	assert.Equal(t, int32(256), *syncReq.MaxCompletionTokens)
+	assert.Nil(t, syncReq.MaxTokens, "caller request MaxTokens must remain nil")
+
+	// 2. Streaming chat request also translates max_completion_tokens -> max_tokens without mutating caller's request.
+	streamReq := &openai.ChatCompletionRequest{
+		Model:               "meta-llama/Llama-4-Scout-17B-16E-Instruct",
+		Messages:            []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &prompt}}},
+		MaxCompletionTokens: int32Ptr(128),
+	}
+	respCh, errCh := compatEp.GenerateChatCompletionStream(context.Background(), streamReq)
+	chunks := 0
+	for range respCh {
+		chunks++
+	}
+	for sErr := range errCh {
+		require.NoError(t, sErr)
+	}
+	assert.Equal(t, 1, chunks)
+	require.NotNil(t, streamReq.MaxCompletionTokens, "caller streaming request MaxCompletionTokens must not be mutated")
+	assert.Equal(t, int32(128), *streamReq.MaxCompletionTokens)
+	assert.Nil(t, streamReq.MaxTokens, "caller streaming request MaxTokens must remain nil")
+
+	// 3. Explicit MaxTokens is NOT overwritten when both MaxTokens and MaxCompletionTokens are provided.
+	bothReq := &openai.ChatCompletionRequest{
+		Model:               "meta-llama/Llama-4-Scout-17B-16E-Instruct",
+		Messages:            []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &prompt}}},
+		MaxTokens:           int32Ptr(64),
+		MaxCompletionTokens: int32Ptr(512),
+	}
+	_, err = compatEp.GenerateChatCompletion(context.Background(), bothReq)
+	require.NoError(t, err)
+
+	// 4. Regular endpoint preserves max_completion_tokens unchanged.
+	regularReq := &openai.ChatCompletionRequest{
+		Model:               "deepseek-chat",
+		Messages:            []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &prompt}}},
+		MaxCompletionTokens: int32Ptr(300),
+	}
+	_, err = regularEp.GenerateChatCompletion(context.Background(), regularReq)
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, payloads, 4)
+
+	// Payload 0: sync translated
+	assert.Equal(t, float64(256), payloads[0]["max_tokens"])
+	_, hasMCT := payloads[0]["max_completion_tokens"]
+	assert.False(t, hasMCT, "sync wire payload must omit max_completion_tokens after translation")
+
+	// Payload 1: stream translated
+	assert.Equal(t, true, payloads[1]["stream"])
+	assert.Equal(t, float64(128), payloads[1]["max_tokens"])
+	_, hasMCT = payloads[1]["max_completion_tokens"]
+	assert.False(t, hasMCT, "streaming wire payload must omit max_completion_tokens after translation")
+
+	// Payload 2: both set -> MaxTokens preserved
+	assert.Equal(t, float64(64), payloads[2]["max_tokens"])
+	assert.Equal(t, float64(512), payloads[2]["max_completion_tokens"])
+
+	// Payload 3: regular endpoint -> max_completion_tokens untouched
+	_, hasMT := payloads[3]["max_tokens"]
+	assert.False(t, hasMT)
+	assert.Equal(t, float64(300), payloads[3]["max_completion_tokens"])
 }
