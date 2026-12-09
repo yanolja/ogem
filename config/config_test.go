@@ -718,3 +718,125 @@ realtime_headers:
 		assert.True(t, cfg2.PrometheusIncludeUserLabel)
 	})
 }
+
+func TestLoadConfig_NewNativeProvidersAndRedaction(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+
+	t.Run("loads native provider settings from YAML and redacts all 4 secret keys", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "native.yaml")
+		yamlBody := `
+elevenlabs_api_key: "yaml-el-secret"
+elevenlabs_base_url: "https://el.internal.example/v1"
+deepgram_api_key: "yaml-dg-secret"
+deepgram_base_url: "https://dg.internal.example/v1"
+bfl_api_key: "yaml-bfl-secret"
+bfl_base_url: "https://bfl.internal.example/v1"
+watsonx_api_key: "yaml-wx-secret"
+watsonx_project_id: "proj-yaml-123"
+watsonx_base_url: "https://eu-de.ml.cloud.ibm.com"
+watsonx_iam_url: "https://iam.cloud.ibm.com/identity/token"
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		assert.Equal(t, "yaml-el-secret", cfg.ElevenLabsApiKey)
+		assert.Equal(t, "https://el.internal.example/v1", cfg.ElevenLabsBaseUrl)
+		assert.Equal(t, "yaml-dg-secret", cfg.DeepgramApiKey)
+		assert.Equal(t, "https://dg.internal.example/v1", cfg.DeepgramBaseUrl)
+		assert.Equal(t, "yaml-bfl-secret", cfg.BflApiKey)
+		assert.Equal(t, "https://bfl.internal.example/v1", cfg.BflBaseUrl)
+		assert.Equal(t, "yaml-wx-secret", cfg.WatsonxApiKey)
+		assert.Equal(t, "proj-yaml-123", cfg.WatsonxProjectID)
+		assert.Equal(t, "https://eu-de.ml.cloud.ibm.com", cfg.WatsonxBaseUrl)
+		assert.Equal(t, "https://iam.cloud.ibm.com/identity/token", cfg.WatsonxIAMUrl)
+
+		redacted := cfg.Redacted()
+		assert.Equal(t, "[REDACTED]", redacted.ElevenLabsApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.DeepgramApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.BflApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.WatsonxApiKey)
+		// Non-secret endpoints and project IDs remain intact
+		assert.Equal(t, "https://el.internal.example/v1", redacted.ElevenLabsBaseUrl)
+		assert.Equal(t, "https://dg.internal.example/v1", redacted.DeepgramBaseUrl)
+		assert.Equal(t, "https://bfl.internal.example/v1", redacted.BflBaseUrl)
+		assert.Equal(t, "proj-yaml-123", redacted.WatsonxProjectID)
+		assert.Equal(t, "https://eu-de.ml.cloud.ibm.com", redacted.WatsonxBaseUrl)
+		assert.Equal(t, "https://iam.cloud.ibm.com/identity/token", redacted.WatsonxIAMUrl)
+
+		// Original live config must remain unmutated
+		assert.Equal(t, "yaml-el-secret", cfg.ElevenLabsApiKey)
+		assert.Equal(t, "yaml-dg-secret", cfg.DeepgramApiKey)
+		assert.Equal(t, "yaml-bfl-secret", cfg.BflApiKey)
+		assert.Equal(t, "yaml-wx-secret", cfg.WatsonxApiKey)
+	})
+
+	t.Run("env vars override YAML for all 4 new native providers and compat presets across categories", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "override.yaml")
+		yamlBody := `
+elevenlabs_api_key: "yaml-el"
+deepgram_api_key: "yaml-dg"
+bfl_api_key: "yaml-bfl"
+watsonx_api_key: "yaml-wx"
+watsonx_project_id: "yaml-proj"
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
+
+		t.Setenv("ELEVENLABS_API_KEY", "env-el-secret")
+		t.Setenv("ELEVENLABS_BASE_URL", "https://api.elevenlabs.io/v1")
+		t.Setenv("DEEPGRAM_API_KEY", "env-dg-secret")
+		t.Setenv("DEEPGRAM_BASE_URL", "https://api.deepgram.com/v1")
+		t.Setenv("BFL_API_KEY", "env-bfl-secret")
+		t.Setenv("BFL_BASE_URL", "https://api.bfl.ai/v1")
+		t.Setenv("WATSONX_API_KEY", "env-wx-secret")
+		t.Setenv("WATSONX_PROJECT_ID", "env-wx-project")
+		t.Setenv("WATSONX_BASE_URL", "https://us-south.ml.cloud.ibm.com")
+		t.Setenv("WATSONX_IAM_URL", "https://iam.test.example/identity/token")
+
+		// Also verify compat preset env auto-wiring across categories (including custom env key names).
+		t.Setenv("SCW_SECRET_KEY", "scw-secret-token")
+		t.Setenv("UPSTAGE_API_KEY", "upstage-secret-token")
+		t.Setenv("AIML_API_KEY", "aiml-secret-token")
+		t.Setenv("SGLANG_BASE_URL", "http://127.0.0.1:30000/v1")
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		assert.Equal(t, "env-el-secret", cfg.ElevenLabsApiKey)
+		assert.Equal(t, "https://api.elevenlabs.io/v1", cfg.ElevenLabsBaseUrl)
+		assert.Equal(t, "env-dg-secret", cfg.DeepgramApiKey)
+		assert.Equal(t, "https://api.deepgram.com/v1", cfg.DeepgramBaseUrl)
+		assert.Equal(t, "env-bfl-secret", cfg.BflApiKey)
+		assert.Equal(t, "https://api.bfl.ai/v1", cfg.BflBaseUrl)
+		assert.Equal(t, "env-wx-secret", cfg.WatsonxApiKey)
+		assert.Equal(t, "env-wx-project", cfg.WatsonxProjectID)
+		assert.Equal(t, "https://us-south.ml.cloud.ibm.com", cfg.WatsonxBaseUrl)
+		assert.Equal(t, "https://iam.test.example/identity/token", cfg.WatsonxIAMUrl)
+
+		assert.Equal(t, []string{"scw-secret-token"}, cfg.ProviderAPIKeys["scaleway"])
+		assert.Equal(t, []string{"upstage-secret-token"}, cfg.ProviderAPIKeys["upstage"])
+		assert.Equal(t, []string{"aiml-secret-token"}, cfg.ProviderAPIKeys["aiml"])
+		assert.Equal(t, "http://127.0.0.1:30000/v1", cfg.ProviderBaseURLs["sglang"])
+
+		redacted := cfg.Redacted()
+		assert.Equal(t, "[REDACTED]", redacted.ElevenLabsApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.DeepgramApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.BflApiKey)
+		assert.Equal(t, "[REDACTED]", redacted.WatsonxApiKey)
+		assert.Equal(t, []string{"[REDACTED]"}, redacted.ProviderAPIKeys["scaleway"])
+		assert.Equal(t, []string{"[REDACTED]"}, redacted.ProviderAPIKeys["upstage"])
+		assert.Equal(t, []string{"[REDACTED]"}, redacted.ProviderAPIKeys["aiml"])
+	})
+
+	t.Run("unset native secret keys remain empty after Redacted", func(t *testing.T) {
+		cfg := &Config{}
+		redacted := cfg.Redacted()
+		assert.Empty(t, redacted.ElevenLabsApiKey)
+		assert.Empty(t, redacted.DeepgramApiKey)
+		assert.Empty(t, redacted.BflApiKey)
+		assert.Empty(t, redacted.WatsonxApiKey)
+	})
+}

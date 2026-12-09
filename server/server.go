@@ -35,9 +35,12 @@ import (
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/provider/azure"
 	"github.com/yanolja/ogem/provider/bedrock"
+	"github.com/yanolja/ogem/provider/bfl"
 	"github.com/yanolja/ogem/provider/claude"
 	"github.com/yanolja/ogem/provider/cohere"
 	"github.com/yanolja/ogem/provider/compat"
+	"github.com/yanolja/ogem/provider/deepgram"
+	"github.com/yanolja/ogem/provider/elevenlabs"
 	"github.com/yanolja/ogem/provider/groq"
 	"github.com/yanolja/ogem/provider/huggingface"
 	"github.com/yanolja/ogem/provider/mistral"
@@ -47,6 +50,7 @@ import (
 	"github.com/yanolja/ogem/provider/studio"
 	"github.com/yanolja/ogem/provider/vclaude"
 	"github.com/yanolja/ogem/provider/vertex"
+	"github.com/yanolja/ogem/provider/watsonx"
 	"github.com/yanolja/ogem/provider/xai"
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/security"
@@ -312,6 +316,9 @@ type regionAliasEndpoint struct {
 func (r *regionAliasEndpoint) Region() string { return r.region }
 
 func newEndpoint(providerName string, region string, cfg *config.Config) (provider.AiEndpoint, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("config is required")
+	}
 	switch providerName {
 	case "claude":
 		if region != "claude" {
@@ -408,6 +415,20 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 			return &regionAliasEndpoint{AiEndpoint: ep, region: region}, nil
 		}
 		return ep, nil
+	case "elevenlabs":
+		return elevenlabs.NewEndpoint(region, cfg.ElevenLabsBaseUrl, cfg.ElevenLabsApiKey)
+	case "deepgram":
+		return deepgram.NewEndpoint(region, cfg.DeepgramBaseUrl, cfg.DeepgramApiKey)
+	case "bfl":
+		return bfl.NewEndpoint(region, cfg.BflBaseUrl, cfg.BflApiKey)
+	case "watsonx":
+		return watsonx.NewEndpointWithConfig(watsonx.Config{
+			Region:    region,
+			BaseURL:   cfg.WatsonxBaseUrl,
+			IAMURL:    cfg.WatsonxIAMUrl,
+			APIKey:    cfg.WatsonxApiKey,
+			ProjectID: cfg.WatsonxProjectID,
+		})
 	default:
 		if preset, ok := compat.LookupPreset(providerName); ok {
 			apiKeys := lookupCompatAPIKeys(cfg, preset)

@@ -126,7 +126,7 @@ func TestBuildHandler_CORSPolicy(t *testing.T) {
 	t.Run("default empty AllowedOrigins emits no CORS headers anywhere", func(t *testing.T) {
 		handler := newTestHandler(t, nil)
 
-		for _, path := range []string{"/v1/cost/estimate", "/v1/files", "/v1/models", "/admin/api/keys", "/v1/routing/stats"} {
+		for _, path := range []string{"/v1/cost/estimate", "/v1/files", "/v1/models", "/v1/providers", "/admin/api/keys", "/v1/routing/stats"} {
 			req := httptest.NewRequest(http.MethodOptions, path, nil)
 			req.Header.Set("Origin", "https://evil.example")
 			req.Header.Set("Access-Control-Request-Method", "GET")
@@ -194,6 +194,42 @@ func TestBuildHandler_LiteLLMParityAndOperationalRoutes(t *testing.T) {
 	handler.ServeHTTP(wModels, reqModels)
 	require.Equal(t, http.StatusOK, wModels.Code)
 	assert.Contains(t, wModels.Body.String(), "gpt-6.2-sol")
+
+	// GET /v1/providers requires auth, returns full 138-provider catalog, supports filters, rejects POST with 405
+	reqProvidersNoAuth := httptest.NewRequest(http.MethodGet, "/v1/providers", nil)
+	wProvidersNoAuth := httptest.NewRecorder()
+	handler.ServeHTTP(wProvidersNoAuth, reqProvidersNoAuth)
+	assert.Equal(t, http.StatusUnauthorized, wProvidersNoAuth.Code)
+
+	reqProviders := httptest.NewRequest(http.MethodGet, "/v1/providers", nil)
+	reqProviders.Header.Set("Authorization", "Bearer api-secret")
+	wProviders := httptest.NewRecorder()
+	handler.ServeHTTP(wProviders, reqProviders)
+	require.Equal(t, http.StatusOK, wProviders.Code)
+	var provResp server.ProviderListResponse
+	require.NoError(t, json.Unmarshal(wProviders.Body.Bytes(), &provResp))
+	assert.Equal(t, "list", provResp.Object)
+	assert.Equal(t, 138, provResp.Total)
+	assert.Equal(t, 18, provResp.NativeCount)
+	assert.Equal(t, 120, provResp.PresetCount)
+	assert.NotContains(t, wProviders.Body.String(), "api-secret")
+
+	reqProvidersCfg := httptest.NewRequest(http.MethodGet, "/v1/providers?configured=true", nil)
+	reqProvidersCfg.Header.Set("Authorization", "Bearer api-secret")
+	wProvidersCfg := httptest.NewRecorder()
+	handler.ServeHTTP(wProvidersCfg, reqProvidersCfg)
+	require.Equal(t, http.StatusOK, wProvidersCfg.Code)
+	var provCfgResp server.ProviderListResponse
+	require.NoError(t, json.Unmarshal(wProvidersCfg.Body.Bytes(), &provCfgResp))
+	require.Len(t, provCfgResp.Data, 1)
+	assert.Equal(t, "openai", provCfgResp.Data[0].Name)
+	assert.True(t, provCfgResp.Data[0].Configured)
+
+	reqProvidersPost := httptest.NewRequest(http.MethodPost, "/v1/providers", nil)
+	reqProvidersPost.Header.Set("Authorization", "Bearer api-secret")
+	wProvidersPost := httptest.NewRecorder()
+	handler.ServeHTTP(wProvidersPost, reqProvidersPost)
+	assert.Equal(t, http.StatusMethodNotAllowed, wProvidersPost.Code)
 
 	// POST /v1/tokens/count
 	reqCount := httptest.NewRequest(http.MethodPost, "/v1/tokens/count", strings.NewReader(`{"model":"gpt-6.2-sol","text":"hello world"}`))

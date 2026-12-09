@@ -276,9 +276,10 @@ func writeMethodNotAllowed(w http.ResponseWriter) {
 func buildHandler(proxy *server.ModelProxy, cfg *config.Config) http.Handler {
 	apiMux := http.NewServeMux()
 
-	// Model discovery & caller key self-inspection (tenant-filtered)
+	// Model & provider discovery and caller key self-inspection (tenant-filtered)
 	apiMux.HandleFunc("/v1/models", proxy.HandleAuthentication(proxy.HandleListModels))
 	apiMux.HandleFunc("/v1/models/", proxy.HandleAuthentication(proxy.HandleGetModel))
+	apiMux.HandleFunc("/v1/providers", proxy.HandleAuthentication(proxy.HandleListProviders))
 	apiMux.HandleFunc("/v1/auth/key", proxy.HandleAuthentication(proxy.HandleAuthKeyInfo))
 	apiMux.HandleFunc("/v1/generation", proxy.HandleAuthentication(proxy.HandleGetGeneration))
 
