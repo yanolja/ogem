@@ -1,0 +1,35 @@
+app = "ogem-gateway"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  AUTO_DISCOVER = "true"
+  ENABLE_METRICS = "true"
+  KEY_STORE_PATH = "/app/data/keys/keys.json"
+  FILE_STORAGE_DIR = "/app/data/files"
+
+[[mounts]]
+  source = "ogem_data"
+  destination = "/app/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "5s"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

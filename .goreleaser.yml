@@ -1,10 +1,15 @@
+version: 2
+
+project_name: ogem
+
 before:
   hooks:
     - go mod tidy
     - go mod verify
 
 builds:
-  - main: ./cmd/
+  - id: ogem
+    main: ./cmd/
     binary: ogem
     env:
       - CGO_ENABLED=0
@@ -15,11 +20,15 @@ builds:
     goarch:
       - amd64
       - arm64
+    flags:
+      - -trimpath
     ldflags:
-      - -s -w
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}}
 
 archives:
-  - format: tar.gz
+  - id: default
+    formats:
+      - tar.gz
     name_template: >-
       {{ .ProjectName }}_
       {{- title .Os }}_
@@ -27,7 +36,11 @@ archives:
       {{- else }}{{ .Arch }}{{ end }}
     format_overrides:
       - goos: windows
-        format: zip
+        formats:
+          - zip
+
+checksum:
+  name_template: 'checksums.txt'
 
 changelog:
   sort: asc
@@ -38,6 +51,3 @@ changelog:
       - '^ci:'
       - Merge pull request
       - Merge branch
-
-checksum:
-  name_template: 'checksums.txt'

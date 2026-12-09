@@ -1,0 +1,11 @@
+{{- if .Values.configYaml }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ogem.fullname" . }}-config
+  labels:
+    {{- include "ogem.labels" . | nindent 4 }}
+data:
+  config.yaml: |-
+    {{- .Values.configYaml | nindent 4 }}
+{{- end }}
