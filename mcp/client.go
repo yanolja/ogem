@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -25,6 +26,9 @@ const (
 	maxSSEScanBytes           = 4 << 20
 
 	defaultMaxCachedSessions = 1024
+	maxPaginationPages       = 20
+	upstreamDeleteTimeout    = 2 * time.Second
+	maxDeleteConcurrency     = 8
 
 	headerMCPProtocolVersion = "MCP-Protocol-Version"
 	headerMCPSessionID       = "Mcp-Session-Id"
@@ -32,26 +36,35 @@ const (
 )
 
 type mcpSessionEntry struct {
-	ownerKey  string
-	sessionID string
-	elem      *list.Element
+	ownerKey        string
+	sessionID       string
+	protocolVersion string
+	elem            *list.Element
+}
+
+type evictedSession struct {
+	sessionID       string
+	protocolVersion string
 }
 
 type sessionInitFlight struct {
-	done      chan struct{}
-	sessionID string
-	err       error
+	done            chan struct{}
+	sessionID       string
+	protocolVersion string
+	err             error
 }
 
 // Client communicates with a single upstream Streamable-HTTP MCP server
-// implementing the MCP 2025-06-18 session lifecycle, per-caller isolated
-// session caching, SSE response ID matching, and strict same-origin redirects.
+// implementing the MCP 2025-06-18 / 2025-11-25 session lifecycle, per-caller
+// isolated session caching, negotiated protocol version propagation, incremental
+// ID-matched SSE response scanning, and strict same-origin redirects.
 // Custom headers and raw tool arguments are never logged.
 type Client struct {
 	name             string
 	endpoint         string
 	headers          map[string]string
 	timeout          time.Duration
+	deleteTimeout    time.Duration
 	allowPrivate     bool
 	maxResponseBytes int64
 	transport        *http.Transport
@@ -162,6 +175,7 @@ func NewClient(cfg ServerConfig) (*Client, error) {
 		endpoint:         parsedURL.String(),
 		headers:          headers,
 		timeout:          timeout,
+		deleteTimeout:    upstreamDeleteTimeout,
 		allowPrivate:     allowPrivate,
 		maxResponseBytes: MaxUpstreamResponseBytes,
 		transport:        transport,
@@ -181,16 +195,46 @@ func (c *Client) Name() string {
 	return c.name
 }
 
-// ListTools fetches the tool catalog from the upstream MCP server via tools/list.
+func fetchPaginated[T any, R any](
+	c *Client,
+	ctx context.Context,
+	method string,
+	extract func(*R) ([]T, string),
+) ([]T, error) {
+	all := make([]T, 0)
+	seenCursors := make(map[string]struct{})
+	var cursor string
+
+	for page := 0; page < maxPaginationPages; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		var result R
+		if err := c.call(ctx, method, params, &result); err != nil {
+			return nil, err
+		}
+		items, nextCursor := extract(&result)
+		all = append(all, items...)
+		next := strings.TrimSpace(nextCursor)
+		if next == "" {
+			break
+		}
+		if _, seen := seenCursors[next]; seen {
+			break
+		}
+		seenCursors[next] = struct{}{}
+		cursor = next
+	}
+	return all, nil
+}
+
+// ListTools fetches the tool catalog from the upstream MCP server via tools/list,
+// following nextCursor pagination up to maxPaginationPages.
 func (c *Client) ListTools(ctx context.Context) ([]ToolDefinition, error) {
-	var result ToolsListResult
-	if err := c.call(ctx, "tools/list", map[string]any{}, &result); err != nil {
-		return nil, err
-	}
-	if result.Tools == nil {
-		return []ToolDefinition{}, nil
-	}
-	return result.Tools, nil
+	return fetchPaginated(c, ctx, "tools/list", func(r *ToolsListResult) ([]ToolDefinition, string) {
+		return r.Tools, r.NextCursor
+	})
 }
 
 // CallTool invokes toolName with JSON arguments on the upstream MCP server via tools/call.
@@ -220,48 +264,170 @@ func (c *Client) CallTool(ctx context.Context, toolName string, args json.RawMes
 	return &result, nil
 }
 
-// ListResources fetches readable resources from the upstream MCP server via resources/list.
+// ListResources fetches readable resources from the upstream MCP server via resources/list,
+// following nextCursor pagination up to maxPaginationPages.
 func (c *Client) ListResources(ctx context.Context) ([]ResourceDefinition, error) {
-	var result ResourcesListResult
-	if err := c.call(ctx, "resources/list", map[string]any{}, &result); err != nil {
-		return nil, err
-	}
-	if result.Resources == nil {
-		return []ResourceDefinition{}, nil
-	}
-	return result.Resources, nil
+	return fetchPaginated(c, ctx, "resources/list", func(r *ResourcesListResult) ([]ResourceDefinition, string) {
+		return r.Resources, r.NextCursor
+	})
 }
 
-// ListPrompts fetches prompt templates from the upstream MCP server via prompts/list.
+// ReadResource fetches a single resource's contents from the upstream MCP server via resources/read.
+func (c *Client) ReadResource(ctx context.Context, uri string) (*ResourceReadResult, error) {
+	trimmedURI := strings.TrimSpace(uri)
+	if trimmedURI == "" {
+		return nil, fmt.Errorf("%w: resource URI is required", ErrResourceNotFound)
+	}
+	var result ResourceReadResult
+	if err := c.call(ctx, "resources/read", ResourceReadParams{URI: trimmedURI}, &result); err != nil {
+		return nil, err
+	}
+	if result.Contents == nil {
+		result.Contents = []ResourceContent{}
+	}
+	return &result, nil
+}
+
+// ListResourceTemplates fetches resource URI templates from the upstream MCP server via
+// resources/templates/list, following nextCursor pagination up to maxPaginationPages.
+func (c *Client) ListResourceTemplates(ctx context.Context) ([]ResourceTemplate, error) {
+	return fetchPaginated(c, ctx, "resources/templates/list", func(r *ResourceTemplatesListResult) ([]ResourceTemplate, string) {
+		return r.ResourceTemplates, r.NextCursor
+	})
+}
+
+// ListPrompts fetches prompt templates from the upstream MCP server via prompts/list,
+// following nextCursor pagination up to maxPaginationPages.
 func (c *Client) ListPrompts(ctx context.Context) ([]PromptDefinition, error) {
-	var result PromptsListResult
-	if err := c.call(ctx, "prompts/list", map[string]any{}, &result); err != nil {
-		return nil, err
-	}
-	if result.Prompts == nil {
-		return []PromptDefinition{}, nil
-	}
-	return result.Prompts, nil
+	return fetchPaginated(c, ctx, "prompts/list", func(r *PromptsListResult) ([]PromptDefinition, string) {
+		return r.Prompts, r.NextCursor
+	})
 }
 
-// Close clears all cached per-caller MCP session state and releases idle HTTP
+// GetPrompt fetches a rendered prompt from the upstream MCP server via prompts/get.
+func (c *Client) GetPrompt(ctx context.Context, name string, args map[string]string) (*PromptGetResult, error) {
+	trimmedName := strings.TrimSpace(name)
+	if trimmedName == "" {
+		return nil, fmt.Errorf("%w: prompt name is required", ErrPromptNotFound)
+	}
+	var result PromptGetResult
+	if err := c.call(ctx, "prompts/get", PromptGetParams{Name: trimmedName, Arguments: args}, &result); err != nil {
+		return nil, err
+	}
+	if result.Messages == nil {
+		result.Messages = []PromptMessage{}
+	}
+	return &result, nil
+}
+
+// Close clears all cached per-caller MCP session state, issues bounded best-effort
+// HTTP DELETE notifications for active upstream sessions, and releases idle HTTP
 // connections held by the upstream client.
 func (c *Client) Close() error {
 	if c == nil {
 		return nil
 	}
 	c.sessionMu.Lock()
+	if c.closed {
+		c.sessionMu.Unlock()
+		return nil
+	}
 	c.closed = true
+	toDelete := make([]evictedSession, 0, len(c.sessions))
+	for _, entry := range c.sessions {
+		if entry != nil && entry.sessionID != "" {
+			toDelete = append(toDelete, evictedSession{
+				sessionID:       entry.sessionID,
+				protocolVersion: entry.protocolVersion,
+			})
+		}
+	}
 	clear(c.sessions)
 	if c.sessionOrder != nil {
 		c.sessionOrder.Init()
 	}
 	c.sessionMu.Unlock()
 
+	if len(toDelete) > 0 {
+		c.sendUpstreamDeletes(toDelete)
+	}
+
 	if c.transport != nil {
 		c.transport.CloseIdleConnections()
 	}
 	return nil
+}
+
+func (c *Client) effectiveDeleteTimeout() time.Duration {
+	if c.deleteTimeout > 0 {
+		return c.deleteTimeout
+	}
+	return upstreamDeleteTimeout
+}
+
+func (c *Client) sendUpstreamDeletes(sessions []evictedSession) {
+	if len(sessions) == 0 || c.httpClient == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), c.effectiveDeleteTimeout())
+	defer cancel()
+
+	sem := make(chan struct{}, maxDeleteConcurrency)
+	var wg sync.WaitGroup
+	for _, sess := range sessions {
+		if sess.sessionID == "" {
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		}
+		wg.Add(1)
+		go func(s evictedSession) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			c.sendUpstreamDeleteWithContext(ctx, s.sessionID, s.protocolVersion)
+		}(sess)
+	}
+	wg.Wait()
+}
+
+func (c *Client) sendUpstreamDeleteAsync(s evictedSession) {
+	if s.sessionID == "" || c.httpClient == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), c.effectiveDeleteTimeout())
+		defer cancel()
+		c.sendUpstreamDeleteWithContext(ctx, s.sessionID, s.protocolVersion)
+	}()
+}
+
+func (c *Client) sendUpstreamDeleteWithContext(ctx context.Context, sessionID, protocolVersion string) {
+	if sessionID == "" || c.httpClient == nil {
+		return
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.endpoint, nil)
+	if err != nil {
+		return
+	}
+	for k, v := range c.headers {
+		httpReq.Header.Set(k, v)
+	}
+	if strings.TrimSpace(protocolVersion) == "" {
+		protocolVersion = ProtocolVersion
+	}
+	httpReq.Header.Set(headerMCPProtocolVersion, protocolVersion)
+	httpReq.Header.Set(headerMCPSessionID, sessionID)
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+	_ = resp.Body.Close()
 }
 
 func callerSessionKey(ctx context.Context) string {
@@ -279,25 +445,29 @@ func callerSessionKey(ctx context.Context) string {
 	}
 }
 
-func (c *Client) ensureSession(ctx context.Context, ownerKey string) (string, error) {
+func (c *Client) ensureSession(ctx context.Context, ownerKey string) (string, string, error) {
 	c.sessionMu.Lock()
 	if c.closed {
 		c.sessionMu.Unlock()
-		return "", ErrGatewayClosed
+		return "", "", ErrGatewayClosed
 	}
 	if entry, ok := c.sessions[ownerKey]; ok {
 		c.sessionOrder.MoveToFront(entry.elem)
 		sid := entry.sessionID
+		pv := entry.protocolVersion
+		if pv == "" {
+			pv = ProtocolVersion
+		}
 		c.sessionMu.Unlock()
-		return sid, nil
+		return sid, pv, nil
 	}
 	if flight, ok := c.initInflight[ownerKey]; ok {
 		c.sessionMu.Unlock()
 		select {
 		case <-flight.done:
-			return flight.sessionID, flight.err
+			return flight.sessionID, flight.protocolVersion, flight.err
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", "", ctx.Err()
 		}
 	}
 
@@ -305,31 +475,42 @@ func (c *Client) ensureSession(ctx context.Context, ownerKey string) (string, er
 	c.initInflight[ownerKey] = flight
 	c.sessionMu.Unlock()
 
-	sid, err := c.negotiateSession(ctx)
+	sid, pv, err := c.negotiateSession(ctx)
 
+	var evicted []evictedSession
 	c.sessionMu.Lock()
 	delete(c.initInflight, ownerKey)
 	if err == nil && !c.closed {
-		c.putSessionLocked(ownerKey, sid)
+		evicted = c.putSessionLocked(ownerKey, sid, pv)
 	}
 	flight.sessionID = sid
+	flight.protocolVersion = pv
 	flight.err = err
 	close(flight.done)
 	c.sessionMu.Unlock()
 
-	return sid, err
+	for _, ev := range evicted {
+		c.sendUpstreamDeleteAsync(ev)
+	}
+
+	return sid, pv, err
 }
 
-func (c *Client) putSessionLocked(ownerKey, sessionID string) {
+func (c *Client) putSessionLocked(ownerKey, sessionID, protocolVersion string) []evictedSession {
+	if strings.TrimSpace(protocolVersion) == "" {
+		protocolVersion = ProtocolVersion
+	}
 	if existing, ok := c.sessions[ownerKey]; ok {
 		existing.sessionID = sessionID
+		existing.protocolVersion = protocolVersion
 		c.sessionOrder.MoveToFront(existing.elem)
-		return
+		return nil
 	}
 	maxSess := c.maxSessions
 	if maxSess <= 0 {
 		maxSess = defaultMaxCachedSessions
 	}
+	var evicted []evictedSession
 	for len(c.sessions) >= maxSess {
 		back := c.sessionOrder.Back()
 		if back == nil {
@@ -337,14 +518,24 @@ func (c *Client) putSessionLocked(ownerKey, sessionID string) {
 		}
 		evictKey, _ := back.Value.(string)
 		c.sessionOrder.Remove(back)
-		delete(c.sessions, evictKey)
+		if old, ok := c.sessions[evictKey]; ok {
+			if old.sessionID != "" {
+				evicted = append(evicted, evictedSession{
+					sessionID:       old.sessionID,
+					protocolVersion: old.protocolVersion,
+				})
+			}
+			delete(c.sessions, evictKey)
+		}
 	}
 	elem := c.sessionOrder.PushFront(ownerKey)
 	c.sessions[ownerKey] = &mcpSessionEntry{
-		ownerKey:  ownerKey,
-		sessionID: sessionID,
-		elem:      elem,
+		ownerKey:        ownerKey,
+		sessionID:       sessionID,
+		protocolVersion: protocolVersion,
+		elem:            elem,
 	}
+	return evicted
 }
 
 func (c *Client) invalidateSession(ownerKey, failedSessionID string) {
@@ -360,11 +551,12 @@ type rpcHTTPResult struct {
 	statusCode    int
 	respSessionID string
 	rawBody       []byte
+	wire          *rpcWireResponse
 	contentType   string
 	expectedID    json.RawMessage
 }
 
-func (c *Client) negotiateSession(ctx context.Context) (string, error) {
+func (c *Client) negotiateSession(ctx context.Context) (string, string, error) {
 	params := InitializeParams{
 		ProtocolVersion: ProtocolVersion,
 		Capabilities:    map[string]any{},
@@ -374,42 +566,56 @@ func (c *Client) negotiateSession(ctx context.Context) (string, error) {
 		},
 	}
 
-	res, err := c.postJSONRPC(ctx, "initialize", params, "", true)
+	res, err := c.postJSONRPC(ctx, "initialize", params, "", ProtocolVersion, true)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if res.statusCode < http.StatusOK || res.statusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("mcp upstream %q returned HTTP %d during initialize", c.name, res.statusCode)
+		return "", "", fmt.Errorf("mcp upstream %q returned HTTP %d during initialize", c.name, res.statusCode)
 	}
 
-	trimmed := bytes.TrimSpace(res.rawBody)
-	if len(trimmed) == 0 && res.respSessionID == "" {
-		// Stateless/legacy upstream returned empty 2xx to initialize; proceed without a session ID.
-		return "", nil
+	wire := res.wire
+	if wire == nil {
+		trimmed := bytes.TrimSpace(res.rawBody)
+		if len(trimmed) == 0 && res.respSessionID == "" {
+			// Stateless/legacy upstream returned empty 2xx to initialize; proceed without a session ID.
+			return "", ProtocolVersion, nil
+		}
+
+		wire, err = decodeRPCResponse(res.contentType, res.rawBody, res.expectedID)
+		if err != nil {
+			return "", "", fmt.Errorf("mcp upstream %q returned invalid initialize response: %w", c.name, err)
+		}
 	}
 
-	wire, err := decodeRPCResponse(res.contentType, res.rawBody, res.expectedID)
-	if err != nil {
-		return "", fmt.Errorf("mcp upstream %q returned invalid initialize response: %w", c.name, err)
-	}
 	if wire.Error != nil {
 		if wire.Error.Code == ErrCodeMethodNotFound && res.respSessionID == "" {
 			// Stateless/legacy upstream does not implement initialize; proceed without a session ID.
-			return "", nil
+			return "", ProtocolVersion, nil
 		}
-		return "", wire.Error
+		return "", "", wire.Error
+	}
+
+	negotiatedVersion := ProtocolVersion
+	if len(bytes.TrimSpace(wire.Result)) > 0 {
+		var initRes InitializeResult
+		if err := json.Unmarshal(wire.Result, &initRes); err == nil {
+			if v := strings.TrimSpace(initRes.ProtocolVersion); v != "" {
+				negotiatedVersion = v
+			}
+		}
 	}
 
 	// Send Streamable HTTP notifications/initialized notification (no JSON-RPC id).
-	notifRes, err := c.postJSONRPC(ctx, "notifications/initialized", nil, res.respSessionID, false)
+	notifRes, err := c.postJSONRPC(ctx, "notifications/initialized", nil, res.respSessionID, negotiatedVersion, false)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if notifRes.statusCode < http.StatusOK || notifRes.statusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("mcp upstream %q returned HTTP %d during notifications/initialized", c.name, notifRes.statusCode)
+		return "", "", fmt.Errorf("mcp upstream %q returned HTTP %d during notifications/initialized", c.name, notifRes.statusCode)
 	}
 
-	return res.respSessionID, nil
+	return res.respSessionID, negotiatedVersion, nil
 }
 
 func (c *Client) call(ctx context.Context, method string, params any, out any) error {
@@ -424,25 +630,25 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 	defer cancel()
 
 	ownerKey := callerSessionKey(callCtx)
-	sessionID, err := c.ensureSession(callCtx, ownerKey)
+	sessionID, protoVersion, err := c.ensureSession(callCtx, ownerKey)
 	if err != nil {
 		return err
 	}
 
-	statusCode, wire, err := c.executeRPC(callCtx, method, params, sessionID)
+	statusCode, wire, err := c.executeRPC(callCtx, method, params, sessionID, protoVersion)
 	if err != nil {
 		return err
 	}
 
-	// Per MCP 2025-06-18 Streamable HTTP spec, HTTP 404 signals an expired or
-	// unknown session; re-negotiate initialize once and retry the call once.
+	// Per MCP Streamable HTTP spec, HTTP 404 signals an expired or unknown
+	// session; re-negotiate initialize once and retry the call once.
 	if statusCode == http.StatusNotFound {
 		c.invalidateSession(ownerKey, sessionID)
-		newSessionID, initErr := c.ensureSession(callCtx, ownerKey)
+		newSessionID, newProtoVersion, initErr := c.ensureSession(callCtx, ownerKey)
 		if initErr != nil {
 			return initErr
 		}
-		statusCode, wire, err = c.executeRPC(callCtx, method, params, newSessionID)
+		statusCode, wire, err = c.executeRPC(callCtx, method, params, newSessionID, newProtoVersion)
 		if err != nil {
 			return err
 		}
@@ -463,13 +669,16 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 	return nil
 }
 
-func (c *Client) executeRPC(ctx context.Context, method string, params any, sessionID string) (int, *rpcWireResponse, error) {
-	res, err := c.postJSONRPC(ctx, method, params, sessionID, true)
+func (c *Client) executeRPC(ctx context.Context, method string, params any, sessionID, protocolVersion string) (int, *rpcWireResponse, error) {
+	res, err := c.postJSONRPC(ctx, method, params, sessionID, protocolVersion, true)
 	if err != nil {
 		return 0, nil, err
 	}
 	if res.statusCode < http.StatusOK || res.statusCode >= http.StatusMultipleChoices {
 		return res.statusCode, nil, nil
+	}
+	if res.wire != nil {
+		return res.statusCode, res.wire, nil
 	}
 	wire, err := decodeRPCResponse(res.contentType, res.rawBody, res.expectedID)
 	if err != nil {
@@ -483,6 +692,7 @@ func (c *Client) postJSONRPC(
 	method string,
 	params any,
 	sessionID string,
+	protocolVersion string,
 	withID bool,
 ) (rpcHTTPResult, error) {
 	var paramsRaw json.RawMessage
@@ -516,9 +726,12 @@ func (c *Client) postJSONRPC(
 	for k, v := range c.headers {
 		httpReq.Header.Set(k, v)
 	}
+	if strings.TrimSpace(protocolVersion) == "" {
+		protocolVersion = ProtocolVersion
+	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", acceptStreamableHTTP)
-	httpReq.Header.Set(headerMCPProtocolVersion, ProtocolVersion)
+	httpReq.Header.Set(headerMCPProtocolVersion, protocolVersion)
 	if sessionID != "" {
 		httpReq.Header.Set(headerMCPSessionID, sessionID)
 	}
@@ -529,8 +742,11 @@ func (c *Client) postJSONRPC(
 	if err != nil {
 		return rpcHTTPResult{}, fmt.Errorf("mcp upstream request failed for %q: %w", c.name, err)
 	}
+	drainOnClose := true
 	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+		if drainOnClose {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+		}
 		_ = resp.Body.Close()
 	}()
 
@@ -545,12 +761,36 @@ func (c *Client) postJSONRPC(
 		return res, nil
 	}
 
+	if isEventStream(res.contentType) {
+		drainOnClose = false
+		if !withID {
+			return res, nil
+		}
+		wire, scanErr := scanSSERPCResponse(resp.Body, c.maxResponseBytes, idRaw)
+		if scanErr != nil {
+			return res, scanErr
+		}
+		res.wire = wire
+		return res, nil
+	}
+
 	rawBody, err := readBoundedBody(resp.Body, c.maxResponseBytes)
 	if err != nil {
 		return res, err
 	}
 	res.rawBody = rawBody
 	return res, nil
+}
+
+func isEventStream(contentType string) bool {
+	trimmed := strings.TrimSpace(contentType)
+	if trimmed == "" {
+		return false
+	}
+	if mediaType, _, err := mime.ParseMediaType(trimmed); err == nil {
+		return strings.EqualFold(mediaType, "text/event-stream")
+	}
+	return strings.HasPrefix(strings.ToLower(trimmed), "text/event-stream")
 }
 
 func jsonRPCIDEqual(expected, got json.RawMessage) bool {
@@ -573,8 +813,8 @@ func jsonRPCIDEqual(expected, got json.RawMessage) bool {
 }
 
 func decodeRPCResponse(contentType string, raw []byte, expectedID json.RawMessage) (*rpcWireResponse, error) {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "text/event-stream") {
-		return decodeSSERPCResponse(raw, expectedID)
+	if isEventStream(contentType) {
+		return scanSSERPCResponse(bytes.NewReader(raw), int64(len(raw))+1, expectedID)
 	}
 	var wire rpcWireResponse
 	if err := json.Unmarshal(raw, &wire); err != nil {
@@ -589,12 +829,21 @@ func decodeRPCResponse(contentType string, raw []byte, expectedID json.RawMessag
 	return &wire, nil
 }
 
-// decodeSSERPCResponse scans all SSE events in an MCP Streamable HTTP stream,
-// skipping server notifications (nil/omitted id or non-empty method) and
-// responses with mismatched IDs, until a JSON-RPC response whose id matches
-// expectedID arrives. Fails closed if the stream ends without a match.
-func decodeSSERPCResponse(raw []byte, expectedID json.RawMessage) (*rpcWireResponse, error) {
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
+// scanSSERPCResponse incrementally scans an MCP Streamable HTTP SSE stream
+// up to maxBytes, skipping server notifications (nil/omitted id or non-empty method)
+// and responses with mismatched IDs, returning immediately as soon as the JSON-RPC
+// response whose id matches expectedID arrives. Fails closed if the stream ends or
+// exceeds maxBytes without a match.
+func scanSSERPCResponse(r io.Reader, maxBytes int64, expectedID json.RawMessage) (*rpcWireResponse, error) {
+	if r == nil {
+		return nil, fmt.Errorf("response body is nil")
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxUpstreamResponseBytes
+	}
+
+	lr := &io.LimitedReader{R: r, N: maxBytes + 1}
+	scanner := bufio.NewScanner(lr)
 	scanner.Buffer(make([]byte, initialSSEScanBytes), maxSSEScanBytes)
 
 	var dataLines []string
@@ -638,6 +887,9 @@ func decodeSSERPCResponse(raw []byte, expectedID json.RawMessage) (*rpcWireRespo
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("failed to read event stream: %w", err)
+	}
+	if lr.N <= 0 {
+		return nil, fmt.Errorf("%w: limit is %d bytes", ErrResponseTooLarge, maxBytes)
 	}
 	if wire, ok := flush(); ok {
 		return wire, nil
