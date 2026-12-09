@@ -33,12 +33,38 @@ func TestIsAutoModel(t *testing.T) {
 		{model: "AUTO", want: true},
 		{model: "gpt-6.2-sol", want: false},
 		{model: "openai/auto", want: false},
+		{model: "openrouter/free", want: false},
+		{model: "ogem/free", want: false},
 		{model: "", want: false},
 	}
 
 	for _, tc := range tests {
 		if got := IsAutoModel(tc.model); got != tc.want {
 			t.Errorf("IsAutoModel(%q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+}
+
+func TestIsFreeAutoModel(t *testing.T) {
+	tests := []struct {
+		model string
+		want  bool
+	}{
+		{model: "openrouter/free", want: true},
+		{model: "ogem/free", want: true},
+		{model: "  OPENROUTER/FREE  ", want: true},
+		{model: "Ogem/Free", want: true},
+		{model: "openrouter/auto", want: false},
+		{model: "ogem/auto", want: false},
+		{model: "auto", want: false},
+		{model: "free", want: false},
+		{model: "meta-llama/llama-4-scout:free", want: false},
+		{model: "", want: false},
+	}
+
+	for _, tc := range tests {
+		if got := IsFreeAutoModel(tc.model); got != tc.want {
+			t.Errorf("IsFreeAutoModel(%q) = %v, want %v", tc.model, got, tc.want)
 		}
 	}
 }
@@ -446,7 +472,109 @@ func TestSelectAutoModelFailClosed(t *testing.T) {
 	if _, err := SelectAutoModel(req, nil, AutoRouterConfig{}); !errors.Is(err, ErrNoAvailableModels) {
 		t.Fatalf("empty available models error = %v, want ErrNoAvailableModels", err)
 	}
-	if _, err := SelectAutoModel(req, []string{"ogem/auto", "openrouter/auto", "auto", "  "}, AutoRouterConfig{}); !errors.Is(err, ErrNoAvailableModels) {
+	if _, err := SelectAutoModel(req, []string{"ogem/auto", "openrouter/auto", "auto", "openrouter/free", "ogem/free", "  "}, AutoRouterConfig{}); !errors.Is(err, ErrNoAvailableModels) {
 		t.Fatalf("only auto aliases error = %v, want ErrNoAvailableModels", err)
 	}
+}
+
+func TestSelectFreeAutoModel(t *testing.T) {
+	freePool := []string{
+		"openrouter/free",
+		"ogem/free",
+		"mistral-small-2603:free",
+		"claude-sonnet-5-5:free",
+		"gpt-6.2-astra:free",
+		"ollama/qwen3.8:27b",
+	}
+
+	t.Run("selects matching :free fast tier model for simple query", func(t *testing.T) {
+		poolCopy := append([]string(nil), freePool...)
+		req := &openai.ChatCompletionRequest{
+			Model:    "openrouter/free",
+			Messages: []openai.Message{textMsg("user", "Say hi")},
+		}
+		decision, err := SelectFreeAutoModel(req, freePool)
+		if err != nil {
+			t.Fatalf("SelectFreeAutoModel unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(freePool, poolCopy) {
+			t.Fatal("SelectFreeAutoModel mutated input slice")
+		}
+		if decision.Tier != TierFast {
+			t.Fatalf("Tier = %v, want fast", decision.Tier)
+		}
+		if decision.SelectedModel != "mistral-small-2603:free" {
+			t.Fatalf("SelectedModel = %q, want mistral-small-2603:free", decision.SelectedModel)
+		}
+		if !strings.HasPrefix(decision.Reason, "free auto-router:") {
+			t.Fatalf("Reason = %q, want prefix 'free auto-router:'", decision.Reason)
+		}
+		// Meta-router aliases must be stripped from fallbacks.
+		wantFallbacks := []string{"claude-sonnet-5-5:free", "gpt-6.2-astra:free", "ollama/qwen3.8:27b"}
+		if !reflect.DeepEqual(decision.Fallbacks, wantFallbacks) {
+			t.Fatalf("Fallbacks = %v, want %v", decision.Fallbacks, wantFallbacks)
+		}
+	})
+
+	t.Run("selects frontier :free model for complex reasoning query", func(t *testing.T) {
+		req := &openai.ChatCompletionRequest{
+			Model:           "ogem/free",
+			ReasoningEffort: strPtr("high"),
+			Messages:        []openai.Message{textMsg("user", "Prove this theorem")},
+		}
+		decision, err := SelectFreeAutoModel(req, freePool)
+		if err != nil {
+			t.Fatalf("SelectFreeAutoModel unexpected error: %v", err)
+		}
+		if decision.Tier != TierFrontier || decision.SelectedModel != "gpt-6.2-astra:free" {
+			t.Fatalf("got tier=%v model=%q, want frontier/gpt-6.2-astra:free", decision.Tier, decision.SelectedModel)
+		}
+	})
+
+	t.Run("matches unprefixed :free model against prefixed default", func(t *testing.T) {
+		req := &openai.ChatCompletionRequest{
+			Model:    "openrouter/free",
+			Messages: []openai.Message{textMsg("user", "hello")},
+		}
+		decision, err := SelectFreeAutoModel(req, []string{"custom/free", "gpt-oss-20b:free"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if decision.SelectedModel != "gpt-oss-20b:free" {
+			t.Fatalf("SelectedModel = %q, want gpt-oss-20b:free", decision.SelectedModel)
+		}
+	})
+
+	t.Run("falls back deterministically for custom local free models", func(t *testing.T) {
+		req := &openai.ChatCompletionRequest{
+			Model:    "ogem/free",
+			Messages: []openai.Message{textMsg("user", "hello")},
+		}
+		decision, err := SelectFreeAutoModel(req, []string{"ollama/qwen3.8:27b", "ollama/llama4:scout"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if decision.SelectedModel != "ollama/qwen3.8:27b" {
+			t.Fatalf("SelectedModel = %q, want ollama/qwen3.8:27b", decision.SelectedModel)
+		}
+		if !reflect.DeepEqual(decision.Fallbacks, []string{"ollama/llama4:scout"}) {
+			t.Fatalf("Fallbacks = %v, want [ollama/llama4:scout]", decision.Fallbacks)
+		}
+	})
+
+	t.Run("fails closed on nil request or no routable free models", func(t *testing.T) {
+		req := &openai.ChatCompletionRequest{
+			Model:    "openrouter/free",
+			Messages: []openai.Message{textMsg("user", "hi")},
+		}
+		if _, err := SelectFreeAutoModel(nil, []string{"ollama/qwen3.8:27b"}); err == nil {
+			t.Fatal("nil request expected error")
+		}
+		if _, err := SelectFreeAutoModel(req, nil); !errors.Is(err, ErrNoAvailableModels) {
+			t.Fatalf("nil pool error = %v, want ErrNoAvailableModels", err)
+		}
+		if _, err := SelectFreeAutoModel(req, []string{"openrouter/free", "ogem/free", "ogem/auto", "  "}); !errors.Is(err, ErrNoAvailableModels) {
+			t.Fatalf("meta-only pool error = %v, want ErrNoAvailableModels", err)
+		}
+	})
 }

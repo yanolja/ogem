@@ -122,6 +122,12 @@ func TestModelAliasResolverPrecedenceAndVariants(t *testing.T) {
 			wantMatched: true,
 		},
 		{
+			name:        "preserves :exacto variant suffix when target has none",
+			input:       "claude-sonnet-4-5-20250929:exacto",
+			wantModel:   "gemini-4-carbon:exacto",
+			wantMatched: true,
+		},
+		{
 			name:        "preserves :floor variant suffix on wildcard match",
 			input:       "claude-sonnet-4-6:floor",
 			wantModel:   "gpt-6.2-sol:floor",
