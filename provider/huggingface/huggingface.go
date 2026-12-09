@@ -6,10 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,7 +19,7 @@ import (
 
 const (
 	REGION            = "huggingface"
-	defaultBaseURL    = "https://router.huggingface.co/hf-inference"
+	defaultBaseURL    = "https://router.huggingface.co/v1"
 	defaultImageModel = "black-forest-labs/FLUX.1-dev"
 	defaultAudioModel = "openai/whisper-large-v3-turbo"
 	defaultTTSModel   = "suno/bark"
@@ -36,17 +36,26 @@ type Endpoint struct {
 }
 
 func NewEndpoint(region string, baseUrl string, apiKey string) (*Endpoint, error) {
-	if baseUrl == "" {
-		baseUrl = defaultBaseURL
+	trimmedURL := strings.TrimSpace(baseUrl)
+	if trimmedURL == "" {
+		trimmedURL = defaultBaseURL
 	}
 
-	parsedBaseUrl, err := url.Parse(baseUrl)
+	parsedBaseUrl, err := url.Parse(trimmedURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid endpoint: %w", err)
 	}
-	if parsedBaseUrl.Scheme != "http" && parsedBaseUrl.Scheme != "https" {
+	scheme := strings.ToLower(parsedBaseUrl.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return nil, fmt.Errorf("invalid endpoint: URL must use http or https scheme, got: %s", baseUrl)
 	}
+	if parsedBaseUrl.Hostname() == "" {
+		return nil, fmt.Errorf("invalid endpoint: URL host is required")
+	}
+	parsedBaseUrl.Scheme = scheme
+	parsedBaseUrl.Path = strings.TrimRight(parsedBaseUrl.Path, "/")
+	parsedBaseUrl.RawPath = ""
+	parsedBaseUrl.Fragment = ""
 
 	return &Endpoint{
 		region:       region,
@@ -76,24 +85,57 @@ func escapeModelPath(model string) (string, error) {
 	return strings.Join(escaped, "/"), nil
 }
 
-func (p *Endpoint) modelURL(model string, suffix ...string) (string, error) {
+// endpointURL builds an OpenAI-compatible Inference Providers Router URL (e.g. /v1/chat/completions).
+// Legacy /hf-inference base URLs are automatically mapped to the sibling /v1 router path.
+func (p *Endpoint) endpointURL(relPath string) string {
+	u := *p.baseUrl
+	cleanPath := strings.TrimRight(u.Path, "/")
+	if strings.HasSuffix(cleanPath, "/hf-inference") {
+		cleanPath = strings.TrimSuffix(cleanPath, "/hf-inference") + "/v1"
+	}
+	u.Path = cleanPath + relPath
+	u.RawPath = ""
+	return u.String()
+}
+
+// hfInferenceModelURL derives the router root's /hf-inference/models/{model} URL for
+// binary image and TTS tasks that remain on the HF Inference pipeline surface.
+func (p *Endpoint) hfInferenceModelURL(model string) (string, error) {
 	escapedModel, err := escapeModelPath(model)
 	if err != nil {
 		return "", err
 	}
-	base := strings.TrimRight(p.baseUrl.String(), "/")
-	if len(suffix) == 0 {
-		return fmt.Sprintf("%s/models/%s", base, escapedModel), nil
+	u := *p.baseUrl
+	cleanPath := strings.TrimRight(u.Path, "/")
+	switch {
+	case strings.HasSuffix(cleanPath, "/hf-inference"):
+		// Already pointing at the hf-inference prefix.
+	case strings.HasSuffix(cleanPath, "/v1"):
+		cleanPath = strings.TrimSuffix(cleanPath, "/v1") + "/hf-inference"
+	default:
+		cleanPath += "/hf-inference"
 	}
-	return fmt.Sprintf("%s/models/%s/%s", base, escapedModel, strings.Join(suffix, "/")), nil
+	query := u.RawQuery
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.Path = cleanPath
+	u.RawPath = ""
+	full := strings.TrimRight(u.String(), "/") + "/models/" + escapedModel
+	if query != "" {
+		full += "?" + query
+	}
+	return full, nil
 }
 
 func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 	if openaiRequest == nil {
 		return nil, fmt.Errorf("request is required")
 	}
+	if strings.TrimSpace(openaiRequest.Model) == "" {
+		return nil, fmt.Errorf("model is required")
+	}
 
-	reqCopy := *openaiRequest
+	reqCopy := *openaiRequest.StripGatewayExtensions()
 	streamingDisabled := false
 	reqCopy.Stream = &streamingDisabled
 
@@ -102,11 +144,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	endpointPath, err := p.modelURL(openaiRequest.Model, "v1", "chat", "completions")
-	if err != nil {
-		return nil, err
-	}
-
+	endpointPath := p.endpointURL("/chat/completions")
 	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -114,6 +152,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
+	// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host).
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
@@ -151,8 +190,12 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 			errorCh <- fmt.Errorf("request is required")
 			return
 		}
+		if strings.TrimSpace(openaiRequest.Model) == "" {
+			errorCh <- fmt.Errorf("model is required")
+			return
+		}
 
-		streamRequest := *openaiRequest
+		streamRequest := *openaiRequest.StripGatewayExtensions()
 		streamingEnabled := true
 		streamRequest.Stream = &streamingEnabled
 
@@ -162,12 +205,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 			return
 		}
 
-		endpointPath, err := p.modelURL(openaiRequest.Model, "v1", "chat", "completions")
-		if err != nil {
-			errorCh <- err
-			return
-		}
-
+		endpointPath := p.endpointURL("/chat/completions")
 		httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
 		if err != nil {
 			errorCh <- fmt.Errorf("failed to create request: %w", err)
@@ -177,6 +215,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 		httpRequest.Header.Set("Accept", "text/event-stream")
 		httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
+		// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host).
 		httpResponse, err := p.streamClient.Do(httpRequest)
 		if err != nil {
 			errorCh <- fmt.Errorf("failed to send request: %w", err)
@@ -200,21 +239,16 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 	if embeddingRequest == nil {
 		return nil, fmt.Errorf("request is required")
 	}
-
-	payload := map[string]any{
-		"inputs": embeddingRequest.Input,
+	if strings.TrimSpace(embeddingRequest.Model) == "" {
+		return nil, fmt.Errorf("model is required")
 	}
-	jsonData, err := json.Marshal(payload)
+
+	jsonData, err := json.Marshal(embeddingRequest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	escapedModel, err := escapeModelPath(embeddingRequest.Model)
-	if err != nil {
-		return nil, err
-	}
-	endpointPath := fmt.Sprintf("%s/pipeline/feature-extraction/%s", strings.TrimRight(p.baseUrl.String(), "/"), escapedModel)
-
+	endpointPath := p.endpointURL("/embeddings")
 	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -222,6 +256,7 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
+	// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host).
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
@@ -240,54 +275,68 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	var hfEmbeddings [][]float32
-	if err := json.Unmarshal(body, &hfEmbeddings); err != nil {
+	var openaiResponse openai.EmbeddingResponse
+	if err := json.Unmarshal(body, &openaiResponse); err != nil {
 		return nil, fmt.Errorf("failed to decode embeddings: %w", err)
 	}
-
-	embeddingObjects := make([]openai.EmbeddingObject, len(hfEmbeddings))
-	for i, embedding := range hfEmbeddings {
-		embeddingObjects[i] = openai.EmbeddingObject{
-			Object:    "embedding",
-			Embedding: embedding,
-			Index:     int32(i),
-		}
+	if openaiResponse.Object == "" {
+		openaiResponse.Object = "list"
+	}
+	if openaiResponse.Model == "" {
+		openaiResponse.Model = embeddingRequest.Model
+	}
+	if embeddingRequest.EncodingFormat != nil && strings.TrimSpace(*embeddingRequest.EncodingFormat) != "" {
+		openaiResponse.ApplyEncodingFormat(*embeddingRequest.EncodingFormat)
 	}
 
-	estimatedTokens := clampEstimatedTokens(len(embeddingRequest.Input))
-
-	return &openai.EmbeddingResponse{
-		Object: "list",
-		Data:   embeddingObjects,
-		Model:  embeddingRequest.Model,
-		Usage: openai.EmbeddingUsage{
-			PromptTokens: estimatedTokens,
-			TotalTokens:  estimatedTokens,
-		},
-	}, nil
+	return &openaiResponse, nil
 }
 
-func clampEstimatedTokens(inputLen int) int32 {
-	if inputLen <= 0 {
-		return 0
+func parseImageSize(size string) (int, int, error) {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(size)), "x")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("invalid image size %q: expected WxH", size)
 	}
-	if inputLen > math.MaxInt32/10 {
-		return math.MaxInt32
+	w, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil || w <= 0 {
+		return 0, 0, fmt.Errorf("invalid image width in size %q", size)
 	}
-	return int32(inputLen * 10)
+	h, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil || h <= 0 {
+		return 0, 0, fmt.Errorf("invalid image height in size %q", size)
+	}
+	return w, h, nil
 }
 
 func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.ImageGenerationRequest) (*openai.ImageGenerationResponse, error) {
 	if imageRequest == nil {
 		return nil, fmt.Errorf("request is required")
 	}
+	if strings.TrimSpace(imageRequest.Prompt) == "" {
+		return nil, fmt.Errorf("prompt is required")
+	}
 
 	payload := map[string]any{
 		"inputs": imageRequest.Prompt,
 	}
-	if imageRequest.N != nil && *imageRequest.N > 1 {
-		payload["num_inference_steps"] = 50
-		payload["guidance_scale"] = 7.5
+	params := make(map[string]any)
+	if imageRequest.Quality != nil {
+		switch strings.ToLower(strings.TrimSpace(*imageRequest.Quality)) {
+		case "hd", "high":
+			params["num_inference_steps"] = 50
+			params["guidance_scale"] = 7.5
+		}
+	}
+	if imageRequest.Size != nil && strings.TrimSpace(*imageRequest.Size) != "" {
+		w, h, err := parseImageSize(*imageRequest.Size)
+		if err != nil {
+			return nil, err
+		}
+		params["width"] = w
+		params["height"] = h
+	}
+	if len(params) > 0 {
+		payload["parameters"] = params
 	}
 
 	jsonData, err := json.Marshal(payload)
@@ -299,7 +348,7 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 	if imageRequest.Model != nil && strings.TrimSpace(*imageRequest.Model) != "" {
 		modelName = *imageRequest.Model
 	}
-	endpointPath, err := p.modelURL(modelName)
+	endpointPath, err := p.hfInferenceModelURL(modelName)
 	if err != nil {
 		return nil, err
 	}
@@ -311,6 +360,7 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
+	// #nosec G704 -- Base URL is validated at endpoint construction and model segments are escaped by escapeModelPath.
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
@@ -341,6 +391,78 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 	}, nil
 }
 
+func buildAudioMultipartBody(
+	filename string,
+	fallbackFile string,
+	contentType string,
+	audioData []byte,
+	model string,
+	language *string,
+	prompt *string,
+	responseFormat *string,
+	temperature *float32,
+) ([]byte, string, error) {
+	var payload bytes.Buffer
+	writer := multipart.NewWriter(&payload)
+
+	if err := provider.WriteAudioFormFile(writer, "file", filename, fallbackFile, contentType, audioData); err != nil {
+		return nil, "", err
+	}
+	if err := writer.WriteField("model", model); err != nil {
+		return nil, "", fmt.Errorf("failed to write model field: %w", err)
+	}
+	if language != nil && strings.TrimSpace(*language) != "" {
+		if err := writer.WriteField("language", strings.TrimSpace(*language)); err != nil {
+			return nil, "", fmt.Errorf("failed to write language field: %w", err)
+		}
+	}
+	if prompt != nil && strings.TrimSpace(*prompt) != "" {
+		if err := writer.WriteField("prompt", *prompt); err != nil {
+			return nil, "", fmt.Errorf("failed to write prompt field: %w", err)
+		}
+	}
+	if responseFormat != nil && strings.TrimSpace(*responseFormat) != "" {
+		if err := writer.WriteField("response_format", strings.TrimSpace(*responseFormat)); err != nil {
+			return nil, "", fmt.Errorf("failed to write response_format field: %w", err)
+		}
+	}
+	if temperature != nil {
+		if err := writer.WriteField("temperature", strconv.FormatFloat(float64(*temperature), 'f', -1, 32)); err != nil {
+			return nil, "", fmt.Errorf("failed to write temperature field: %w", err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, "", fmt.Errorf("failed to close multipart writer: %w", err)
+	}
+	return payload.Bytes(), writer.FormDataContentType(), nil
+}
+
+func decodeAudioTextResponse(raw []byte, respContentType string, requestedFormat *string) (string, error) {
+	if isPlainTextAudioFormat(respContentType, requestedFormat) {
+		return string(raw), nil
+	}
+	var parsed struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("failed to decode audio response: %w", err)
+	}
+	return parsed.Text, nil
+}
+
+func isPlainTextAudioFormat(respContentType string, requestedFormat *string) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(respContentType)), "text/") {
+		return true
+	}
+	if requestedFormat != nil {
+		switch strings.ToLower(strings.TrimSpace(*requestedFormat)) {
+		case "text", "srt", "vtt":
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {
 	if request == nil {
 		return nil, fmt.Errorf("request is required")
@@ -348,31 +470,33 @@ func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 
 	modelName := defaultAudioModel
 	if strings.TrimSpace(request.Model) != "" {
-		modelName = request.Model
+		modelName = strings.TrimSpace(request.Model)
 	}
 
-	var payload bytes.Buffer
-	writer := multipart.NewWriter(&payload)
-
-	if err := provider.WriteAudioFormFile(writer, "inputs", request.Filename, request.File, request.ContentType, request.AudioData); err != nil {
-		return nil, err
-	}
-	if err := writer.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close multipart writer: %w", err)
-	}
-
-	endpointPath, err := p.modelURL(modelName)
+	bodyBytes, contentType, err := buildAudioMultipartBody(
+		request.Filename,
+		request.File,
+		request.ContentType,
+		request.AudioData,
+		modelName,
+		request.Language,
+		request.Prompt,
+		request.ResponseFormat,
+		request.Temperature,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, &payload)
+	endpointPath := p.endpointURL("/audio/transcriptions")
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-	httpRequest.Header.Set("Content-Type", writer.FormDataContentType())
+	httpRequest.Header.Set("Content-Type", contentType)
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
+	// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host).
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
@@ -391,15 +515,13 @@ func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	var hfResponse struct {
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(body, &hfResponse); err != nil {
-		hfResponse.Text = string(body)
+	text, err := decodeAudioTextResponse(body, httpResponse.Header.Get("Content-Type"), request.ResponseFormat)
+	if err != nil {
+		return nil, err
 	}
 
 	return &openai.AudioTranscriptionResponse{
-		Text: hfResponse.Text,
+		Text: text,
 	}, nil
 }
 
@@ -410,34 +532,33 @@ func (p *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTran
 
 	modelName := defaultAudioModel
 	if strings.TrimSpace(request.Model) != "" {
-		modelName = request.Model
+		modelName = strings.TrimSpace(request.Model)
 	}
 
-	var payload bytes.Buffer
-	writer := multipart.NewWriter(&payload)
-
-	if err := provider.WriteAudioFormFile(writer, "inputs", request.Filename, request.File, request.ContentType, request.AudioData); err != nil {
-		return nil, err
-	}
-	if err := writer.WriteField("task", "translate"); err != nil {
-		return nil, fmt.Errorf("failed to write task field: %w", err)
-	}
-	if err := writer.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close multipart writer: %w", err)
-	}
-
-	endpointPath, err := p.modelURL(modelName)
+	bodyBytes, contentType, err := buildAudioMultipartBody(
+		request.Filename,
+		request.File,
+		request.ContentType,
+		request.AudioData,
+		modelName,
+		nil,
+		request.Prompt,
+		request.ResponseFormat,
+		request.Temperature,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, &payload)
+	endpointPath := p.endpointURL("/audio/translations")
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-	httpRequest.Header.Set("Content-Type", writer.FormDataContentType())
+	httpRequest.Header.Set("Content-Type", contentType)
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
+	// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host).
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
@@ -456,15 +577,13 @@ func (p *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTran
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	var hfResponse struct {
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(body, &hfResponse); err != nil {
-		hfResponse.Text = string(body)
+	text, err := decodeAudioTextResponse(body, httpResponse.Header.Get("Content-Type"), request.ResponseFormat)
+	if err != nil {
+		return nil, err
 	}
 
 	return &openai.AudioTranslationResponse{
-		Text: hfResponse.Text,
+		Text: text,
 	}, nil
 }
 
@@ -490,7 +609,7 @@ func (p *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpe
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	endpointPath, err := p.modelURL(modelName)
+	endpointPath, err := p.hfInferenceModelURL(modelName)
 	if err != nil {
 		return nil, err
 	}
@@ -502,6 +621,7 @@ func (p *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpe
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
+	// #nosec G704 -- Base URL is validated at endpoint construction and model segments are escaped by escapeModelPath.
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
@@ -555,12 +675,13 @@ func (p *Endpoint) Region() string {
 
 func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseUrl.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.endpointURL("/models"), nil)
 	if err != nil {
 		return 0, fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+p.apiKey)
 
+	// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host).
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("failed to send request: %w", err)

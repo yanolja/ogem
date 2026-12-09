@@ -31,7 +31,13 @@ func TestAllPresets(t *testing.T) {
 	require.Len(t, all, 120)
 
 	// Verify sorted order and universal invariants across all 120 presets.
-	placeholderReplacer := strings.NewReplacer("{account_id}", "acct123", "{workspace}", "ws123")
+	placeholderReplacer := strings.NewReplacer(
+		"{account_id}", "acct123",
+		"{workspace}", "ws123",
+		"{resource}", "my-azure-ai",
+		"{tenant_id}", "tenant123",
+		"{model}", "llama-4-scout",
+	)
 	seenNames := make(map[string]struct{}, len(all))
 	for i, p := range all {
 		if i > 0 {
@@ -160,7 +166,7 @@ func TestAllPresets(t *testing.T) {
 		},
 		"nebius": {
 			cat:        CategoryInference,
-			baseURL:    "https://api.studio.nebius.com/v1",
+			baseURL:    "https://api.tokenfactory.nebius.com/v1",
 			envKey:     "NEBIUS_API_KEY",
 			envBaseURL: "NEBIUS_BASE_URL",
 			ping:       "Qwen/Qwen3.8-27B",
@@ -308,7 +314,8 @@ func TestAllPresets(t *testing.T) {
 		"veniceai":       {"VENICE_AI_API_KEY", "VENICE_AI_BASE_URL"},
 		"tensormesh":     {"TENSORMESH_INFERENCE_API_KEY", "TENSORMESH_SERVERLESS_BASE_URL"},
 		"scx_ai":         {"SCX_API_KEY", "SCX_BASE_URL"},
-		"apertis":        {"STIMA_API_KEY", "APERTIS_BASE_URL"},
+		"apertis":        {"APERTIS_API_KEY", "APERTIS_BASE_URL"},
+		"replicate":      {"REPLICATE_API_TOKEN", "REPLICATE_BASE_URL"},
 		"volcengine":     {"ARK_API_KEY", "ARK_BASE_URL"},
 		"vispark":        {"VISPARK_LAB_API_KEY", "VISPARK_LAB_BASE_URL"},
 		"docker":         {"DOCKER_MODEL_RUNNER_API_KEY", "DOCKER_MODEL_RUNNER_BASE_URL"},
@@ -320,8 +327,48 @@ func TestAllPresets(t *testing.T) {
 		assert.Equal(t, envs[1], p.EnvBaseURL, "preset %s EnvBaseURL", name)
 	}
 
+	// Verify corrected preset URLs and specialized flags.
+	urlChecks := map[string]string{
+		"azure_ai":  "https://{resource}.services.ai.azure.com/models",
+		"predibase": "https://serving.app.predibase.com/{tenant_id}/deployments/v2/llms/{model}/v1",
+		"arcee":     "https://models.arcee.ai/v1",
+		"nebius":    "https://api.tokenfactory.nebius.com/v1",
+		"apertis":   "https://api.apertis.ai/v1",
+		"lemonade":  "http://localhost:13305/api/v1",
+		"llamacpp":  "http://localhost:8080/v1",
+		"replicate": "https://openai-proxy.replicate.com/v1",
+	}
+	for name, wantURL := range urlChecks {
+		p, ok := LookupPreset(name)
+		require.True(t, ok, "missing preset %s", name)
+		assert.Equal(t, wantURL, p.DefaultBaseURL, "preset %s DefaultBaseURL", name)
+	}
+	_, hasCognition := LookupPreset("cognition")
+	assert.False(t, hasCognition, "non-OpenAI-chat cognition preset must be replaced")
+
+	writerPreset, ok := LookupPreset("writer")
+	require.True(t, ok)
+	assert.Equal(t, "/chat", writerPreset.ChatPath)
+
+	aaiPreset, ok := LookupPreset("assemblyai")
+	require.True(t, ok)
+	assert.True(t, aaiPreset.NoAuthPrefix)
+
+	voyagePreset, ok := LookupPreset("voyage")
+	require.True(t, ok)
+	assert.True(t, voyagePreset.RerankTopKField)
+
+	pplxPreset, ok := LookupPreset("perplexity")
+	require.True(t, ok)
+	assert.True(t, pplxPreset.SupportsWebSearchOptions)
+
+	// Verify withHeader option helper populates DefaultHeaders cleanly.
+	withHdrPreset := cloudPreset("hdrtest", CategoryInference, "https://api.example.com/v1", "m", capsChat, withHeader("X-Api-Version", "2026"))
+	assert.Equal(t, map[string]string{"X-Api-Version": "2026"}, withHdrPreset.DefaultHeaders)
+
 	maxTokensCompatPresets := []string{
-		"crusoe", "chutes", "synthetic", "tensormesh", "publicai", "libertai",
+		"crusoe", "perplexity", "ai21", "codestral",
+		"chutes", "synthetic", "tensormesh", "publicai", "libertai",
 		"darkbloom", "pinstripes", "scx_ai", "resetdata", "empiriolabs", "llamagate",
 		"poe", "nanogpt", "apertis", "charity_engine",
 		"xiaomi_mimo", "sarvam", "neosantara", "vispark",
@@ -1769,4 +1816,310 @@ func TestMaxCompletionTokensAsMaxTokensWireTranslation(t *testing.T) {
 	_, hasMT := payloads[3]["max_tokens"]
 	assert.False(t, hasMT)
 	assert.Equal(t, float64(300), payloads[3]["max_completion_tokens"])
+}
+
+func TestWriterChatPathAssemblyAIAuthVoyageRerankTopKAndPingFixes(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		requests []struct {
+			method string
+			path   string
+			auth   string
+			xKey   string
+			body   map[string]any
+		}
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var bodyMap map[string]any
+		if r.Body != nil {
+			raw, _ := io.ReadAll(r.Body)
+			if len(raw) > 0 {
+				_ = json.Unmarshal(raw, &bodyMap)
+			}
+		}
+		mu.Lock()
+		requests = append(requests, struct {
+			method string
+			path   string
+			auth   string
+			xKey   string
+			body   map[string]any
+		}{
+			method: r.Method,
+			path:   r.URL.Path,
+			auth:   r.Header.Get("Authorization"),
+			xKey:   r.Header.Get("X-Api-Key"),
+			body:   bodyMap,
+		})
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/v1/chat":
+			if streamFlag, ok := bodyMap["stream"].(bool); ok && streamFlag {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: {\"id\":\"wr-s\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"palmyra-x5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi writer\"},\"finish_reason\":\"stop\"}]}\n\n"))
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"wr-1","object":"chat.completion","model":"palmyra-x5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"c-1","object":"chat.completion","model":"sonar","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"m1"}]}`))
+		case "/v1/rerank":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","model":"rerank-2.5","data":[{"index":0,"relevance_score":0.9}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Writer uses custom /chat path for sync chat, streaming chat, and Ping.
+	writerEP, err := NewPresetEndpoint("writer", "us", srv.URL+"/v1", []string{"wr-key-1234"})
+	require.NoError(t, err)
+	defer func() { _ = writerEP.Shutdown() }()
+
+	prompt := "hello writer"
+	_, err = writerEP.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "palmyra-x5",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &prompt}}},
+	})
+	require.NoError(t, err)
+
+	respCh, errCh := writerEP.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "palmyra-x5",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &prompt}}},
+	})
+	for range respCh {
+	}
+	require.NoError(t, <-errCh)
+
+	_, err = writerEP.Ping(context.Background())
+	require.NoError(t, err)
+
+	// 2. AssemblyAI sends raw Authorization header (no "Bearer ") AND pings via GET /models because PingModel=="default".
+	aaiEP, err := NewPresetEndpoint("assemblyai", "us", srv.URL+"/v1", []string{"aai-raw-token-9999"})
+	require.NoError(t, err)
+	defer func() { _ = aaiEP.Shutdown() }()
+
+	_, err = aaiEP.Ping(context.Background())
+	require.NoError(t, err)
+
+	// 3. Voyage sends "top_k" instead of "top_n" on /rerank.
+	voyageEP, err := NewPresetEndpoint("voyage", "us", srv.URL+"/v1", []string{"pa-voyage-1234"})
+	require.NoError(t, err)
+	defer func() { _ = voyageEP.Shutdown() }()
+
+	_, err = voyageEP.Rerank(context.Background(), &openai.RerankRequest{
+		Model:     "rerank-2.5",
+		Query:     "go gateway",
+		Documents: []openai.RerankDocument{{Text: "ogem"}},
+		TopN:      int32Ptr(3),
+	})
+	require.NoError(t, err)
+
+	// 4. Perplexity (MaxCompletionTokensAsMaxTokens) chat Ping converts max_completion_tokens -> max_tokens.
+	pplxEP, err := NewPresetEndpoint("perplexity", "us", srv.URL+"/v1", []string{"pplx-key-1234"})
+	require.NoError(t, err)
+	defer func() { _ = pplxEP.Shutdown() }()
+
+	_, err = pplxEP.Ping(context.Background())
+	require.NoError(t, err)
+
+	// 5. Custom AuthHeader + AuthPrefix propagates cleanly.
+	customAuthEP, err := NewEndpoint(Config{
+		ProviderName:   "custom-auth",
+		BaseURL:        srv.URL + "/v1",
+		APIKeys:        []string{"tok-42"},
+		AuthHeader:     "X-Api-Key",
+		AuthPrefix:     "Token ",
+		RequiresAPIKey: true,
+		HTTPClient:     srv.Client(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = customAuthEP.Shutdown() }()
+
+	_, err = customAuthEP.Ping(context.Background())
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, requests, 7)
+
+	// Writer sync, stream, and chat ping all hit /v1/chat; chat ping uses max_completion_tokens=1.
+	assert.Equal(t, "/v1/chat", requests[0].path)
+	assert.Equal(t, "/v1/chat", requests[1].path)
+	assert.Equal(t, "/v1/chat", requests[2].path)
+	assert.Equal(t, float64(1), requests[2].body["max_completion_tokens"])
+	_, hasLegacyMT := requests[2].body["max_tokens"]
+	assert.False(t, hasLegacyMT)
+
+	// AssemblyAI ping hits GET /v1/models with raw key (no "Bearer ").
+	assert.Equal(t, http.MethodGet, requests[3].method)
+	assert.Equal(t, "/v1/models", requests[3].path)
+	assert.Equal(t, "aai-raw-token-9999", requests[3].auth)
+
+	// Voyage rerank sends top_k and omits top_n.
+	assert.Equal(t, "/v1/rerank", requests[4].path)
+	assert.Equal(t, float64(3), requests[4].body["top_k"])
+	_, hasTopN := requests[4].body["top_n"]
+	assert.False(t, hasTopN)
+
+	// Perplexity ping uses max_tokens=1 (translated from max_completion_tokens).
+	assert.Equal(t, "/v1/chat/completions", requests[5].path)
+	assert.Equal(t, float64(1), requests[5].body["max_tokens"])
+	_, hasMCT := requests[5].body["max_completion_tokens"]
+	assert.False(t, hasMCT)
+
+	// Custom auth header + prefix.
+	assert.Equal(t, "Token tok-42", requests[6].xKey)
+	assert.Empty(t, requests[6].auth)
+}
+
+func TestPlaceholderPresetZDRAndExtensionStripping(t *testing.T) {
+	t.Run("databricks, snowflake, and predibase preserve ZDR on valid HTTPS tenant URLs and fail closed otherwise", func(t *testing.T) {
+		validCases := []struct {
+			preset string
+			url    string
+		}{
+			{"databricks", "https://dbc-1234-5678.cloud.databricks.com/serving-endpoints"},
+			{"snowflake", "https://org-acct.us-east-1.snowflakecomputing.com/api/v2/cortex/v1"},
+			{"predibase", "https://serving.app.predibase.com/tenant-1/deployments/v2/llms/llama-4/v1"},
+		}
+		for _, tc := range validCases {
+			ep, err := NewPresetEndpoint(tc.preset, "us", tc.url, []string{"token-12345678"})
+			require.NoError(t, err, "preset=%s", tc.preset)
+			assert.True(t, ep.ZeroDataRetention(), "preset %s with %s must preserve ZDR", tc.preset, tc.url)
+			require.NoError(t, ep.Shutdown())
+		}
+
+		invalidCases := []struct {
+			name   string
+			preset string
+			url    string
+		}{
+			{"databricks wrong domain", "databricks", "https://evil.example.com/serving-endpoints"},
+			{"databricks http downgrade", "databricks", "http://myws.cloud.databricks.com/serving-endpoints"},
+			{"databricks non-443 port", "databricks", "https://myws.cloud.databricks.com:8443/serving-endpoints"},
+			{"databricks missing prefix", "databricks", "https://cloud.databricks.com/serving-endpoints"},
+			{"databricks spoofed suffix", "databricks", "https://evilcloud.databricks.com/serving-endpoints"},
+			{"databricks userinfo", "databricks", "https://user:pass@myws.cloud.databricks.com/serving-endpoints"},
+			{"snowflake wrong domain", "snowflake", "https://snowflakecomputing.com.evil.io/api/v2/cortex/v1"},
+			{"snowflake ip literal", "snowflake", "https://127.0.0.1/api/v2/cortex/v1"},
+			{"predibase wrong host", "predibase", "https://proxy.evil.com/t1/deployments/v2/llms/m1/v1"},
+		}
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				ep, err := NewPresetEndpoint(tc.preset, "us", tc.url, []string{"token-12345678"})
+				require.NoError(t, err)
+				assert.False(t, ep.ZeroDataRetention(), "case %s must clear ZDR fail-closed", tc.name)
+				require.NoError(t, ep.Shutdown())
+			})
+		}
+
+		// Unit-test helper edge cases directly.
+		assert.False(t, matchesPresetZDROrigin("http://{ws}.example.com/v1", "https://a.example.com/v1"))
+		assert.False(t, matchesPresetZDROrigin("https://{ws}.com/v1", "https://a.com/v1"))
+		assert.False(t, matchesPresetZDROrigin("://bad", "https://a.example.com/v1"))
+		assert.False(t, matchesPresetZDROrigin("https://api.example.com/v1", "://bad"))
+		assert.False(t, matchesPresetZDROrigin("https://{ws}:8443.example.com/v1", "https://a.example.com/v1"))
+		assert.False(t, isValidHostPrefix(""))
+		assert.False(t, isValidHostPrefix(".lead"))
+		assert.False(t, isValidHostPrefix("a..b"))
+		assert.False(t, isValidHostPrefix("bad_char"))
+	})
+
+	t.Run("prepareChatRequest strips non-OpenAI extensions without mutating caller request", func(t *testing.T) {
+		var (
+			mu       sync.Mutex
+			payloads []map[string]any
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var m map[string]any
+			require.NoError(t, json.Unmarshal(raw, &m))
+			mu.Lock()
+			payloads = append(payloads, m)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"ok","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`))
+		}))
+		defer srv.Close()
+
+		strictEP, err := NewPresetEndpoint("deepseek", "us", srv.URL+"/v1", []string{"sk-strict-1234"})
+		require.NoError(t, err)
+		defer func() { _ = strictEP.Shutdown() }()
+
+		pplxEP, err := NewPresetEndpoint("perplexity", "us", srv.URL+"/v1", []string{"sk-pplx-1234"})
+		require.NoError(t, err)
+		defer func() { _ = pplxEP.Shutdown() }()
+
+		text := "hello"
+		size := "medium"
+		req := &openai.ChatCompletionRequest{
+			Model: "deepseek-chat",
+			Messages: []openai.Message{
+				{
+					Role: "user",
+					Content: &openai.MessageContent{
+						Parts: []openai.Part{
+							{
+								Type:             "text",
+								Text:             &text,
+								CacheControl:     &openai.CacheControl{Type: "ephemeral"},
+								ThoughtSignature: "sig-abc",
+							},
+						},
+					},
+				},
+			},
+			Thinking:         &openai.ThinkingConfig{Type: "enabled", BudgetTokens: int32Ptr(1024)},
+			CacheControl:     &openai.CacheControl{Type: "ephemeral"},
+			WebSearchOptions: &openai.WebSearchOptions{SearchContextSize: &size},
+			Models:           []string{"fallback-model"},
+			Transforms:       []string{"middle-out"},
+		}
+
+		_, err = strictEP.GenerateChatCompletion(context.Background(), req)
+		require.NoError(t, err)
+
+		// Caller's original request and parts remain untouched.
+		require.NotNil(t, req.Thinking)
+		require.NotNil(t, req.CacheControl)
+		require.NotNil(t, req.WebSearchOptions)
+		require.NotNil(t, req.Messages[0].Content.Parts[0].CacheControl)
+		assert.Equal(t, "sig-abc", req.Messages[0].Content.Parts[0].ThoughtSignature)
+
+		_, err = pplxEP.GenerateChatCompletion(context.Background(), req)
+		require.NoError(t, err)
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Len(t, payloads, 2)
+
+		// Strict compat endpoint strips Thinking, CacheControl, WebSearchOptions, Models, Transforms, and part extensions.
+		for _, forbidden := range []string{"thinking", "cache_control", "web_search_options", "models", "transforms"} {
+			_, exists := payloads[0][forbidden]
+			assert.False(t, exists, "strict compat payload must strip %q", forbidden)
+		}
+		msgs0 := payloads[0]["messages"].([]any)
+		content0 := msgs0[0].(map[string]any)["content"].([]any)
+		part0 := content0[0].(map[string]any)
+		_, hasPartCC := part0["cache_control"]
+		_, hasPartSig := part0["thought_signature"]
+		assert.False(t, hasPartCC)
+		assert.False(t, hasPartSig)
+
+		// Perplexity preserves web_search_options while still stripping Thinking & CacheControl.
+		_, pplxHasWSO := payloads[1]["web_search_options"]
+		assert.True(t, pplxHasWSO, "perplexity must preserve web_search_options")
+		_, pplxHasThinking := payloads[1]["thinking"]
+		_, pplxHasCC := payloads[1]["cache_control"]
+		assert.False(t, pplxHasThinking)
+		assert.False(t, pplxHasCC)
+	})
 }

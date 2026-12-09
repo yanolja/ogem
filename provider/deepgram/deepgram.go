@@ -22,6 +22,10 @@ const (
 	defaultBaseURL  = "https://api.deepgram.com/v1"
 	defaultSTTModel = "nova-3"
 	defaultTTSModel = "aura-2-thalia-en"
+
+	maxKeytermCount      = 50
+	maxKeytermLength     = 100
+	maxKeytermTotalChars = 500
 )
 
 var _ provider.AiEndpoint = (*Endpoint)(nil)
@@ -192,6 +196,49 @@ func resolveSpeakFormat(format *string) (encoding, container, accept string, err
 	}
 }
 
+func resolveSTTModel(model string) string {
+	trimmed := strings.TrimSpace(model)
+	switch strings.ToLower(trimmed) {
+	case "", "whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe":
+		return defaultSTTModel
+	default:
+		return trimmed
+	}
+}
+
+func extractKeyterms(prompt string) []string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' {
+			return ','
+		}
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, prompt)
+
+	parts := strings.Split(cleaned, ",")
+	terms := make([]string, 0, len(parts))
+	totalChars := 0
+	for _, raw := range parts {
+		term := strings.Join(strings.Fields(raw), " ")
+		if term == "" {
+			continue
+		}
+		runes := []rune(term)
+		if len(runes) > maxKeytermLength {
+			term = string(runes[:maxKeytermLength])
+			runes = runes[:maxKeytermLength]
+		}
+		if len(terms) >= maxKeytermCount || totalChars+len(runes) > maxKeytermTotalChars {
+			break
+		}
+		terms = append(terms, term)
+		totalChars += len(runes)
+	}
+	return terms
+}
+
 // TranscribeAudio sends raw audio bytes to POST /listen and extracts the top transcript.
 func (e *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {
 	if request == nil {
@@ -201,16 +248,33 @@ func (e *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 		return nil, fmt.Errorf("audio data is required")
 	}
 
-	model := strings.TrimSpace(request.Model)
-	if model == "" {
-		model = defaultSTTModel
+	responseFormat := ""
+	if request.ResponseFormat != nil && strings.TrimSpace(*request.ResponseFormat) != "" {
+		responseFormat = strings.ToLower(strings.TrimSpace(*request.ResponseFormat))
+		switch responseFormat {
+		case "json", "text", "verbose_json":
+			// Supported via Deepgram JSON transcript extraction.
+		default:
+			return nil, &provider.HTTPStatusError{
+				StatusCode: http.StatusBadRequest,
+				Code:       "invalid_request_error",
+				Message:    fmt.Sprintf("unsupported transcription response_format %q for deepgram", strings.TrimSpace(*request.ResponseFormat)),
+			}
+		}
 	}
+
+	model := resolveSTTModel(request.Model)
 
 	query := url.Values{}
 	query.Set("model", model)
 	query.Set("smart_format", "true")
 	if request.Language != nil && strings.TrimSpace(*request.Language) != "" {
 		query.Set("language", strings.TrimSpace(*request.Language))
+	}
+	if request.Prompt != nil && strings.HasPrefix(strings.ToLower(model), "nova-3") {
+		for _, term := range extractKeyterms(*request.Prompt) {
+			query.Add("keyterm", term)
+		}
 	}
 
 	targetURL := e.buildURL("/listen", query)
@@ -249,6 +313,9 @@ func (e *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 	transcript := ""
 	if len(parsed.Results.Channels) > 0 && len(parsed.Results.Channels[0].Alternatives) > 0 {
 		transcript = parsed.Results.Channels[0].Alternatives[0].Transcript
+	}
+	if responseFormat == "text" {
+		transcript = strings.TrimSpace(transcript)
 	}
 	return &openai.AudioTranscriptionResponse{Text: transcript}, nil
 }
@@ -313,6 +380,8 @@ func (e *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpe
 }
 
 // Ping checks upstream Deepgram connectivity via GET /projects.
+// A 403 Forbidden response indicates a valid key with usage:write-only scope (not 401 Unauthorized)
+// and is treated as reachable; 401, 429, and 5xx fail closed.
 func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 	targetURL := e.buildURL("/projects", nil)
@@ -334,6 +403,9 @@ func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 		_ = resp.Body.Close()
 	}()
 
+	if resp.StatusCode == http.StatusForbidden {
+		return time.Since(start), nil
+	}
 	if err := provider.CheckHTTPStatus(resp); err != nil {
 		return 0, err
 	}

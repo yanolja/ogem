@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -53,6 +54,7 @@ func TestTranscribeAudio(t *testing.T) {
 		gotModel       string
 		gotSmartFormat string
 		gotLanguage    string
+		gotKeyterms    []string
 		gotAuth        string
 		gotContentType string
 		gotBody        []byte
@@ -65,6 +67,7 @@ func TestTranscribeAudio(t *testing.T) {
 		gotModel = r.URL.Query().Get("model")
 		gotSmartFormat = r.URL.Query().Get("smart_format")
 		gotLanguage = r.URL.Query().Get("language")
+		gotKeyterms = append([]string(nil), r.URL.Query()["keyterm"]...)
 		gotAuth = r.Header.Get("Authorization")
 		gotContentType = r.Header.Get("Content-Type")
 		gotBody, _ = io.ReadAll(r.Body)
@@ -93,6 +96,61 @@ func TestTranscribeAudio(t *testing.T) {
 		assert.Equal(t, "Token dg-secret-token", gotAuth)
 		assert.Equal(t, "audio/wav", gotContentType)
 		assert.Equal(t, rawAudio, gotBody)
+		assert.Empty(t, gotKeyterms)
+	})
+
+	t.Run("maps OpenAI STT aliases to nova-3, forwards keyterms, and honors response_format", func(t *testing.T) {
+		for _, alias := range []string{"whisper-1", "gpt-4o-transcribe", "GPT-4O-MINI-TRANSCRIBE"} {
+			respPayload = `{"results":{"channels":[{"alternatives":[{"transcript":"  aliased transcript  "}]}]}}`
+			resp, err := ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+				AudioData:      []byte("wav"),
+				Model:          alias,
+				Prompt:         strPtr("Ogem,\nDeepgram\x00Nova-3,  , " + strings.Repeat("x", 150)),
+				ResponseFormat: strPtr("text"),
+			})
+			require.NoError(t, err, "alias=%q", alias)
+			assert.Equal(t, "nova-3", gotModel)
+			assert.Equal(t, "aliased transcript", resp.Text)
+			require.Len(t, gotKeyterms, 3)
+			assert.Equal(t, "Ogem", gotKeyterms[0])
+			assert.Equal(t, "Deepgram Nova-3", gotKeyterms[1])
+			assert.Len(t, gotKeyterms[2], maxKeytermLength)
+		}
+
+		// Non-nova-3 models do not receive keyterm query params.
+		respPayload = `{"results":{"channels":[{"alternatives":[{"transcript":"nova-2 ok"}]}]}}`
+		_, err := ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+			AudioData:      []byte("wav"),
+			Model:          "nova-2",
+			Prompt:         strPtr("Ogem, Deepgram"),
+			ResponseFormat: strPtr("verbose_json"),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "nova-2", gotModel)
+		assert.Empty(t, gotKeyterms)
+
+		// Bounding many keyterms caps total count and total characters cleanly.
+		many := make([]string, 100)
+		for i := range many {
+			many[i] = "term1234567890"
+		}
+		terms := extractKeyterms(strings.Join(many, ", "))
+		assert.LessOrEqual(t, len(terms), maxKeytermCount)
+		total := 0
+		for _, term := range terms {
+			total += len([]rune(term))
+		}
+		assert.LessOrEqual(t, total, maxKeytermTotalChars)
+
+		// Unsupported transcription response_format fails closed with 400.
+		_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+			AudioData:      []byte("wav"),
+			ResponseFormat: strPtr("srt"),
+		})
+		require.Error(t, err)
+		var statusErr *provider.HTTPStatusError
+		require.ErrorAs(t, err, &statusErr)
+		assert.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
 	})
 
 	t.Run("infers content type across extensions and explicit override", func(t *testing.T) {
@@ -338,12 +396,20 @@ func TestPing(t *testing.T) {
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, lat, int64(0))
 
+	// 403 Forbidden from a usage:write-scoped key indicates valid auth/reachability.
 	statusCode = http.StatusForbidden
-	_, err = ep.Ping(context.Background())
-	require.Error(t, err)
-	var statusErr *provider.HTTPStatusError
-	require.ErrorAs(t, err, &statusErr)
-	assert.Equal(t, http.StatusForbidden, statusErr.StatusCode)
+	lat, err = ep.Ping(context.Background())
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, lat, int64(0))
+
+	for _, failStatus := range []int{http.StatusUnauthorized, http.StatusInternalServerError} {
+		statusCode = failStatus
+		_, err = ep.Ping(context.Background())
+		require.Error(t, err)
+		var statusErr *provider.HTTPStatusError
+		require.ErrorAs(t, err, &statusErr)
+		assert.Equal(t, failStatus, statusErr.StatusCode)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

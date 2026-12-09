@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -36,10 +37,16 @@ type Config struct {
 	APIKeys                        []string
 	KeyPool                        *KeyPool
 	Headers                        map[string]string
+	AuthHeader                     string
+	AuthPrefix                     string
+	NoAuthPrefix                   bool
+	ChatPath                       string
 	PingModel                      string
 	RequiresAPIKey                 bool
 	ZeroDataRetention              bool
 	MaxCompletionTokensAsMaxTokens bool
+	RerankTopKField                bool
+	SupportsWebSearchOptions       bool
 	Capabilities                   Capabilities
 	HTTPClient                     *http.Client
 	StreamHTTPClient               *http.Client
@@ -54,10 +61,16 @@ type Endpoint struct {
 	baseURL                        *url.URL
 	keyPool                        *KeyPool
 	headers                        map[string]string
+	authHeader                     string
+	authPrefix                     string
+	noAuthPrefix                   bool
+	chatPath                       string
 	pingModel                      string
 	requiresAPIKey                 bool
 	zeroDataRetention              bool
 	maxCompletionTokensAsMaxTokens bool
+	rerankTopKField                bool
+	supportsWebSearchOptions       bool
 	capabilities                   Capabilities
 	hasExplicitCapabilities        bool
 	httpClient                     *http.Client
@@ -120,10 +133,16 @@ func NewEndpoint(cfg Config) (*Endpoint, error) {
 		baseURL:                        parsedBase,
 		keyPool:                        pool,
 		headers:                        headers,
+		authHeader:                     strings.TrimSpace(cfg.AuthHeader),
+		authPrefix:                     cfg.AuthPrefix,
+		noAuthPrefix:                   cfg.NoAuthPrefix,
+		chatPath:                       strings.TrimSpace(cfg.ChatPath),
 		pingModel:                      strings.TrimSpace(cfg.PingModel),
 		requiresAPIKey:                 cfg.RequiresAPIKey,
 		zeroDataRetention:              cfg.ZeroDataRetention,
 		maxCompletionTokensAsMaxTokens: cfg.MaxCompletionTokensAsMaxTokens,
+		rerankTopKField:                cfg.RerankTopKField,
+		supportsWebSearchOptions:       cfg.SupportsWebSearchOptions,
 		capabilities:                   cfg.Capabilities,
 		hasExplicitCapabilities:        cfg.Capabilities != (Capabilities{}),
 		httpClient:                     httpClient,
@@ -135,9 +154,10 @@ func NewEndpoint(cfg Config) (*Endpoint, error) {
 
 // NewPresetEndpoint constructs an Endpoint from a built-in preset name.
 // If baseURLOverride is non-empty it overrides the preset's DefaultBaseURL.
-// If baseURLOverride changes the normalized origin (scheme, lowercase host, effective port)
-// relative to preset.DefaultBaseURL, ZeroDataRetention is cleared to false (fail-closed);
-// custom origins must opt in via explicit Config.ZeroDataRetention in NewEndpoint.
+// If baseURLOverride changes the normalized origin (or fails to match the HTTPS host suffix
+// of a {placeholder} template preset) relative to preset.DefaultBaseURL, ZeroDataRetention
+// is cleared to false (fail-closed); custom origins must opt in via explicit
+// Config.ZeroDataRetention in NewEndpoint.
 func NewPresetEndpoint(presetName, region, baseURLOverride string, apiKeys []string) (*Endpoint, error) {
 	preset, ok := LookupPreset(presetName)
 	if !ok {
@@ -148,12 +168,8 @@ func NewPresetEndpoint(presetName, region, baseURLOverride string, apiKeys []str
 	zdr := preset.ZeroDataRetention
 	if baseURL == "" {
 		baseURL = preset.DefaultBaseURL
-	} else if zdr {
-		defaultParsed, defaultErr := url.Parse(preset.DefaultBaseURL)
-		overrideParsed, overrideErr := url.Parse(baseURL)
-		if defaultErr != nil || overrideErr != nil || !provider.SameOrigin(defaultParsed, overrideParsed) {
-			zdr = false
-		}
+	} else if zdr && !matchesPresetZDROrigin(preset.DefaultBaseURL, baseURL) {
+		zdr = false
 	}
 
 	return NewEndpoint(Config{
@@ -162,12 +178,91 @@ func NewPresetEndpoint(presetName, region, baseURLOverride string, apiKeys []str
 		BaseURL:                        baseURL,
 		APIKeys:                        apiKeys,
 		Headers:                        preset.DefaultHeaders,
+		AuthHeader:                     preset.AuthHeader,
+		AuthPrefix:                     preset.AuthPrefix,
+		NoAuthPrefix:                   preset.NoAuthPrefix,
+		ChatPath:                       preset.ChatPath,
 		PingModel:                      preset.PingModel,
 		RequiresAPIKey:                 preset.RequiresAPIKey,
 		ZeroDataRetention:              zdr,
 		MaxCompletionTokensAsMaxTokens: preset.MaxCompletionTokensAsMaxTokens,
+		RerankTopKField:                preset.RerankTopKField,
+		SupportsWebSearchOptions:       preset.SupportsWebSearchOptions,
 		Capabilities:                   preset.Capabilities,
 	})
+}
+
+func matchesPresetZDROrigin(defaultBaseURL, overrideBaseURL string) bool {
+	overrideParsed, overrideErr := url.Parse(overrideBaseURL)
+	if overrideErr != nil || overrideParsed.User != nil {
+		return false
+	}
+
+	if !strings.ContainsAny(defaultBaseURL, "{}") {
+		defaultParsed, defaultErr := url.Parse(defaultBaseURL)
+		if defaultErr != nil {
+			return false
+		}
+		return provider.SameOrigin(defaultParsed, overrideParsed)
+	}
+
+	// Template preset URLs (e.g. https://{workspace}.cloud.databricks.com/serving-endpoints
+	// or https://serving.app.predibase.com/{tenant_id}/...) require HTTPS on default port 443
+	// and a host matching the template's static host or host suffix.
+	if strings.ToLower(strings.TrimSpace(overrideParsed.Scheme)) != "https" {
+		return false
+	}
+	if port := overrideParsed.Port(); port != "" && port != "443" {
+		return false
+	}
+	overrideHost := strings.ToLower(strings.TrimSpace(overrideParsed.Hostname()))
+	if overrideHost == "" || net.ParseIP(overrideHost) != nil {
+		return false
+	}
+
+	lowerDefault := strings.ToLower(strings.TrimSpace(defaultBaseURL))
+	if !strings.HasPrefix(lowerDefault, "https://") {
+		return false
+	}
+	rest := strings.TrimPrefix(lowerDefault, "https://")
+	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	templateHost := strings.TrimSpace(rest)
+	if templateHost == "" || strings.ContainsAny(templateHost, "@:") {
+		return false
+	}
+
+	// Path-only placeholder preset (static host): require exact hostname match.
+	if !strings.ContainsAny(templateHost, "{}") {
+		return overrideHost == templateHost
+	}
+
+	// Host-placeholder preset: extract static suffix after the final '}' (e.g. ".cloud.databricks.com").
+	lastBrace := strings.LastIndex(templateHost, "}")
+	hostSuffix := templateHost[lastBrace+1:]
+	if !strings.HasPrefix(hostSuffix, ".") || strings.Count(hostSuffix, ".") < 2 || strings.ContainsAny(hostSuffix, "{}") {
+		return false
+	}
+	if !strings.HasSuffix(overrideHost, hostSuffix) {
+		return false
+	}
+	prefix := strings.TrimSuffix(overrideHost, hostSuffix)
+	return isValidHostPrefix(prefix)
+}
+
+func isValidHostPrefix(prefix string) bool {
+	if prefix == "" || strings.HasPrefix(prefix, ".") || strings.HasSuffix(prefix, ".") || strings.Contains(prefix, "..") {
+		return false
+	}
+	for _, r := range prefix {
+		isAlpha := r >= 'a' && r <= 'z'
+		isDigit := r >= '0' && r <= '9'
+		if !isAlpha && !isDigit && r != '-' && r != '.' {
+			return false
+		}
+	}
+	return true
 }
 
 // Provider returns the endpoint's provider name.
@@ -220,7 +315,14 @@ func (e *Endpoint) Shutdown() error {
 	return nil
 }
 
-// GenerateChatCompletion executes POST /chat/completions with automatic KeyPool rotation.
+func (e *Endpoint) resolvedChatPath() string {
+	if e.chatPath != "" {
+		return e.chatPath
+	}
+	return "/chat/completions"
+}
+
+// GenerateChatCompletion executes POST /chat/completions (or configured ChatPath) with automatic KeyPool rotation.
 func (e *Endpoint) GenerateChatCompletion(
 	ctx context.Context,
 	request *openai.ChatCompletionRequest,
@@ -232,7 +334,7 @@ func (e *Endpoint) GenerateChatCompletion(
 	reqCopy := e.prepareChatRequest(request, false)
 
 	var response openai.ChatCompletionResponse
-	if err := e.postJSON(ctx, "/chat/completions", &reqCopy, &response); err != nil {
+	if err := e.postJSON(ctx, e.resolvedChatPath(), &reqCopy, &response); err != nil {
 		return nil, err
 	}
 	if response.Object == "" {
@@ -244,7 +346,7 @@ func (e *Endpoint) GenerateChatCompletion(
 	return &response, nil
 }
 
-// GenerateChatCompletionStream executes streaming POST /chat/completions over SSE.
+// GenerateChatCompletionStream executes streaming POST /chat/completions (or configured ChatPath) over SSE.
 func (e *Endpoint) GenerateChatCompletionStream(
 	ctx context.Context,
 	request *openai.ChatCompletionRequest,
@@ -269,7 +371,7 @@ func (e *Endpoint) GenerateChatCompletionStream(
 		return respCh, errCh
 	}
 
-	targetURL := e.endpointURL("/chat/completions", nil)
+	targetURL := e.endpointURL(e.resolvedChatPath(), nil)
 
 	go func() {
 		defer close(respCh)
@@ -297,7 +399,14 @@ func (e *Endpoint) GenerateChatCompletionStream(
 }
 
 func (e *Endpoint) prepareChatRequest(request *openai.ChatCompletionRequest, stream bool) openai.ChatCompletionRequest {
-	reqCopy := *request
+	reqCopy := *request.StripGatewayExtensions()
+	reqCopy.Thinking = nil
+	reqCopy.CacheControl = nil
+	if !e.supportsWebSearchOptions {
+		reqCopy.WebSearchOptions = nil
+	}
+	reqCopy.Messages = stripNonOpenAIMessagePartExtensions(reqCopy.Messages)
+
 	if stream {
 		streamTrue := true
 		reqCopy.Stream = &streamTrue
@@ -311,6 +420,45 @@ func (e *Endpoint) prepareChatRequest(request *openai.ChatCompletionRequest, str
 		reqCopy.MaxCompletionTokens = nil
 	}
 	return reqCopy
+}
+
+func stripNonOpenAIMessagePartExtensions(messages []openai.Message) []openai.Message {
+	needsCopy := false
+	for i := range messages {
+		if messages[i].Content == nil || len(messages[i].Content.Parts) == 0 {
+			continue
+		}
+		for j := range messages[i].Content.Parts {
+			p := &messages[i].Content.Parts[j]
+			if p.CacheControl != nil || p.ThoughtSignature != "" {
+				needsCopy = true
+				break
+			}
+		}
+		if needsCopy {
+			break
+		}
+	}
+	if !needsCopy {
+		return messages
+	}
+	out := make([]openai.Message, len(messages))
+	for i, msg := range messages {
+		out[i] = msg
+		if msg.Content == nil || len(msg.Content.Parts) == 0 {
+			continue
+		}
+		contentCopy := *msg.Content
+		partsCopy := make([]openai.Part, len(msg.Content.Parts))
+		for j, part := range msg.Content.Parts {
+			part.CacheControl = nil
+			part.ThoughtSignature = ""
+			partsCopy[j] = part
+		}
+		contentCopy.Parts = partsCopy
+		out[i].Content = &contentCopy
+	}
+	return out
 }
 
 // GenerateEmbedding executes POST /embeddings.
@@ -348,15 +496,20 @@ func (e *Endpoint) Rerank(
 		Query           string   `json:"query"`
 		Documents       []string `json:"documents"`
 		TopN            *int32   `json:"top_n,omitempty"`
+		TopK            *int32   `json:"top_k,omitempty"`
 		ReturnDocuments *bool    `json:"return_documents,omitempty"`
 		MaxChunksPerDoc *int32   `json:"max_chunks_per_doc,omitempty"`
 	}{
 		Model:           request.Model,
 		Query:           request.Query,
 		Documents:       docs,
-		TopN:            request.TopN,
 		ReturnDocuments: request.ReturnDocuments,
 		MaxChunksPerDoc: request.MaxChunksPerDoc,
+	}
+	if e.rerankTopKField {
+		wireReq.TopK = request.TopN
+	} else {
+		wireReq.TopN = request.TopN
 	}
 
 	var wireResp struct {
@@ -637,7 +790,7 @@ func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	} else {
 		pingText := "ping"
 		maxTokens := int32(1)
-		pingReq := &openai.ChatCompletionRequest{
+		pingReq := e.prepareChatRequest(&openai.ChatCompletionRequest{
 			Model: e.pingModel,
 			Messages: []openai.Message{
 				{
@@ -647,13 +800,13 @@ func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 					},
 				},
 			},
-			MaxTokens: &maxTokens,
-		}
-		payload, err := json.Marshal(pingReq)
+			MaxCompletionTokens: &maxTokens,
+		}, false)
+		payload, err := json.Marshal(&pingReq)
 		if err != nil {
 			return 0, fmt.Errorf("failed to marshal ping request: %w", err)
 		}
-		targetURL := e.endpointURL("/chat/completions", nil)
+		targetURL := e.endpointURL(e.resolvedChatPath(), nil)
 		buildReq = func(reqCtx context.Context) (*http.Request, error) {
 			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
 			if reqErr != nil {
@@ -674,7 +827,7 @@ func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 }
 
 func (e *Endpoint) usesModelsPing() bool {
-	if !e.requiresAPIKey || e.pingModel == "" {
+	if !e.requiresAPIKey || e.pingModel == "" || strings.EqualFold(e.pingModel, "default") {
 		return true
 	}
 	if e.hasExplicitCapabilities && !e.capabilities.Chat {
@@ -873,7 +1026,19 @@ func (e *Endpoint) applyHeaders(req *http.Request, apiKey string, hasKey bool) {
 		req.Header.Set(k, v)
 	}
 	if hasKey {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+		headerName := e.authHeader
+		if headerName == "" {
+			headerName = "Authorization"
+		}
+		if e.noAuthPrefix {
+			req.Header.Set(headerName, apiKey)
+		} else {
+			prefix := e.authPrefix
+			if prefix == "" {
+				prefix = "Bearer "
+			}
+			req.Header.Set(headerName, prefix+apiKey)
+		}
 	}
 }
 
