@@ -1360,8 +1360,17 @@ func TestCalculateChatCostWithAnthropicCacheReadAndWrite(t *testing.T) {
 		gotClaude := CalculateChatCostForProvider("claude", "claude-sonnet-5-5", usage)
 		assert.InDelta(t, 0.0112, gotClaude, 1e-12)
 
+		gotVertex := CalculateChatCostForProvider("vertex", "claude-sonnet-5-5", usage)
+		assert.InDelta(t, 0.0112, gotVertex, 1e-12)
+
+		gotVertexPublisher := CalculateChatCostForProvider("vertex", "publishers/anthropic/models/claude-sonnet-5-5", usage)
+		assert.InDelta(t, 0.0112, gotVertexPublisher, 1e-12)
+
 		gotVClaude := CalculateChatCostForProvider("vclaude", "claude-sonnet-5-5", usage)
 		assert.InDelta(t, 0.0112, gotVClaude, 1e-12)
+
+		gotVClaudePrefixed := CalculateChatCost("vclaude/claude-sonnet-5-5", usage)
+		assert.InDelta(t, 0.0112, gotVClaudePrefixed, 1e-12)
 	})
 
 	t.Run("explicit CacheCreationTokenCost override is honored by CalculateChatCostForProvider", func(t *testing.T) {

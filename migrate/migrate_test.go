@@ -1160,7 +1160,28 @@ func TestGenerateStarterFiles(t *testing.T) {
 		assert.Equal(t, "us-east-1", cfg.BedrockRegion)
 		assert.Equal(t, "global", cfg.ModelGardenRegion)
 		assert.Equal(t, defaultAzureAPIVersion, cfg.AzureApiVersion)
-		assert.Len(t, cfg.Providers, len(providers))
+		// "vclaude" aliases cleanly into unified "vertex", deduplicating alongside "vertex".
+		assert.Len(t, cfg.Providers, len(providers)-1)
+		assert.Contains(t, cfg.Providers, "vertex")
+		assert.NotContains(t, cfg.Providers, "vclaude")
+
+		// Legacy "vclaude" alone is still accepted and canonicalizes cleanly to "vertex" with Gemini + Claude models.
+		vclaudeYAML, vclaudeEnv, err := GenerateStarterFiles([]string{"vclaude"}, 8080, clientKey, masterKey)
+		require.NoError(t, err)
+		assert.Contains(t, vclaudeEnv, "GOOGLE_CLOUD_PROJECT=")
+		vclaudeCfg := parseGeneratedConfig(t, vclaudeYAML)
+		assert.Contains(t, vclaudeCfg.Providers, "vertex")
+		assert.NotContains(t, vclaudeCfg.Providers, "vclaude")
+		assert.True(t, isKnownProvider("vclaude"))
+		assert.Equal(t, lookupProviderEnvSpec("vertex"), lookupProviderEnvSpec("vclaude"))
+
+		// LiteLLM vclaude/<model> entries also migrate cleanly to unified vertex.
+		ltRes, err := FromLiteLLM([]byte("model_list:\n  - model_name: vc-sonnet\n    litellm_params:\n      model: vclaude/claude-sonnet-5-5\n      vertex_project: my-gcp-proj\n      vertex_location: us-east5\n"))
+		require.NoError(t, err)
+		ltCfg := parseGeneratedConfig(t, ltRes.ConfigYAML)
+		assert.Contains(t, ltCfg.Providers, "vertex")
+		assert.NotContains(t, ltCfg.Providers, "vclaude")
+		assert.Contains(t, ltCfg.Providers["vertex"].Regions, "us-east5")
 	})
 
 	t.Run("fail-closed validation", func(t *testing.T) {

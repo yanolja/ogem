@@ -2196,3 +2196,250 @@ func TestVertexParallelToolsThinkingStructuredMultimodalAndSafety(t *testing.T) 
 	assert.Equal(t, "[Code execution: OUTCOME_OK]", formatCodeExecutionResult(&genai.CodeExecutionResult{Outcome: genai.OutcomeOK}))
 	assert.Equal(t, "", inlineDataToDataURI(nil))
 }
+
+type mockVertexClaudeBackend struct {
+	chatFunc         func(ctx context.Context, req *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error)
+	streamFunc       func(ctx context.Context, req *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error)
+	gotDownloader    *image.Downloader
+	shutdownCalled   bool
+	shutdownErr      error
+	chatCallCount    int
+	streamCallCount  int
+	lastRequestModel string
+}
+
+func (m *mockVertexClaudeBackend) GenerateChatCompletion(ctx context.Context, req *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+	m.chatCallCount++
+	if req != nil {
+		m.lastRequestModel = req.Model
+	}
+	if m.chatFunc != nil {
+		return m.chatFunc(ctx, req)
+	}
+	content := "claude-reply"
+	return &openai.ChatCompletionResponse{
+		Id:    "msg_vertex_claude_1",
+		Model: req.Model,
+		Choices: []openai.Choice{
+			{
+				Index:        0,
+				Message:      openai.Message{Role: "assistant", Content: &openai.MessageContent{String: &content}},
+				FinishReason: "stop",
+			},
+		},
+	}, nil
+}
+
+func (m *mockVertexClaudeBackend) GenerateChatCompletionStream(ctx context.Context, req *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
+	m.streamCallCount++
+	if req != nil {
+		m.lastRequestModel = req.Model
+	}
+	if m.streamFunc != nil {
+		return m.streamFunc(ctx, req)
+	}
+	respCh := make(chan *openai.ChatCompletionStreamResponse, 1)
+	errCh := make(chan error, 1)
+	chunkText := "claude-stream-chunk"
+	respCh <- &openai.ChatCompletionStreamResponse{
+		Id:    "msg_vertex_claude_stream_1",
+		Model: req.Model,
+		Choices: []openai.ChoiceDelta{
+			{
+				Index: 0,
+				Delta: openai.MessageDelta{Content: &chunkText},
+			},
+		},
+	}
+	close(respCh)
+	close(errCh)
+	return respCh, errCh
+}
+
+func (m *mockVertexClaudeBackend) SetImageDownloader(downloader *image.Downloader) {
+	m.gotDownloader = downloader
+}
+
+func (m *mockVertexClaudeBackend) Shutdown() error {
+	m.shutdownCalled = true
+	return m.shutdownErr
+}
+
+func TestIsVertexClaudeModel(t *testing.T) {
+	cases := []struct {
+		model string
+		want  bool
+	}{
+		{"claude-opus-5-5", true},
+		{"claude-sonnet-5-5", true},
+		{"  CLAUDE-HAIKU-5-5  ", true},
+		{"anthropic/claude-haiku-5-5", true},
+		{"publishers/anthropic/models/claude-sonnet-4-6", true},
+		{"PUBLISHERS/ANTHROPIC/MODELS/CLAUDE-OPUS-4-6", true},
+		{"claude_3_5_sonnet", true},
+		{"claude", true},
+		{"gemini-3.8-pro", false},
+		{"gemini-4-carbon", false},
+		{"imagen-4.0-generate-001", false},
+		{"text-embedding-005", false},
+		{"", false},
+		{"   ", false},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, isVertexClaudeModel(tc.model), "model=%q", tc.model)
+	}
+}
+
+func TestVertexUnifiedClaudeAndGeminiDelegation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("GenerateChatCompletion routes claude-* to claudeEndpoint and gemini-* to genai models", func(t *testing.T) {
+		geminiCalls := 0
+		claudeMock := &mockVertexClaudeBackend{}
+		ep := &Endpoint{
+			region: "us-east5",
+			models: &mockVertexModels{
+				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
+					geminiCalls++
+					return &genai.GenerateContentResponse{
+						Candidates: []*genai.Candidate{{
+							Index:        0,
+							FinishReason: genai.FinishReasonStop,
+							Content:      &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "gemini-reply"}}},
+						}},
+					}, nil
+				},
+			},
+			claudeEndpoint: claudeMock,
+		}
+		assert.Equal(t, "vertex", ep.Provider())
+
+		// Claude model delegates to claudeEndpoint
+		claudeResp, err := ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+			Model:    "claude-sonnet-5-5",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi claude")}}},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, claudeResp)
+		assert.Equal(t, "claude-reply", *claudeResp.Choices[0].Message.Content.String)
+		assert.Equal(t, 1, claudeMock.chatCallCount)
+		assert.Equal(t, "claude-sonnet-5-5", claudeMock.lastRequestModel)
+		assert.Equal(t, 0, geminiCalls)
+
+		// Publisher-prefixed Claude model also delegates to claudeEndpoint
+		_, err = ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+			Model:    "publishers/anthropic/models/claude-sonnet-4-6",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi claude")}}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2, claudeMock.chatCallCount)
+		assert.Equal(t, 0, geminiCalls)
+
+		// Gemini model routes to genai models
+		geminiResp, err := ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+			Model:    "gemini-3.8-pro",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi gemini")}}},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, geminiResp)
+		assert.Equal(t, "gemini-reply", *geminiResp.Choices[0].Message.Content.String)
+		assert.Equal(t, 1, geminiCalls)
+		assert.Equal(t, 2, claudeMock.chatCallCount)
+	})
+
+	t.Run("GenerateChatCompletionStream routes claude-* to claudeEndpoint and gemini-* to genai models", func(t *testing.T) {
+		geminiStreamCalls := 0
+		claudeMock := &mockVertexClaudeBackend{}
+		ep := &Endpoint{
+			region: "us-east5",
+			models: &mockVertexModels{
+				streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
+					geminiStreamCalls++
+					return func(yield func(*genai.GenerateContentResponse, error) bool) {
+						yield(&genai.GenerateContentResponse{
+							Candidates: []*genai.Candidate{{
+								Index:        0,
+								FinishReason: genai.FinishReasonStop,
+								Content:      &genai.Content{Parts: []*genai.Part{{Text: "gemini-stream"}}},
+							}},
+						}, nil)
+					}
+				},
+			},
+			claudeEndpoint: claudeMock,
+		}
+
+		// Claude stream
+		respCh, errCh := ep.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
+			Model:    "anthropic/claude-haiku-5-5",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("stream claude")}}},
+		})
+		var claudeOut strings.Builder
+		for chunk := range respCh {
+			for _, c := range chunk.Choices {
+				if c.Delta.Content != nil {
+					claudeOut.WriteString(*c.Delta.Content)
+				}
+			}
+		}
+		require.NoError(t, <-errCh)
+		assert.Equal(t, "claude-stream-chunk", claudeOut.String())
+		assert.Equal(t, 1, claudeMock.streamCallCount)
+		assert.Equal(t, 0, geminiStreamCalls)
+
+		// Gemini stream
+		gCh, gErrCh := ep.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
+			Model:    "gemini-3.8-flash",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("stream gemini")}}},
+		})
+		var geminiOut strings.Builder
+		for chunk := range gCh {
+			for _, c := range chunk.Choices {
+				if c.Delta.Content != nil {
+					geminiOut.WriteString(*c.Delta.Content)
+				}
+			}
+		}
+		require.NoError(t, <-gErrCh)
+		assert.Equal(t, "gemini-stream", geminiOut.String())
+		assert.Equal(t, 1, geminiStreamCalls)
+		assert.Equal(t, 1, claudeMock.streamCallCount)
+	})
+
+	t.Run("SetImageDownloader and Shutdown forward to claudeEndpoint", func(t *testing.T) {
+		claudeMock := &mockVertexClaudeBackend{}
+		ep := &Endpoint{
+			region:         "us-east5",
+			claudeEndpoint: claudeMock,
+		}
+		dl := &image.Downloader{}
+		ep.SetImageDownloader(dl)
+		assert.Same(t, dl, ep.imageDownloader)
+		assert.Same(t, dl, claudeMock.gotDownloader)
+
+		require.NoError(t, ep.Shutdown())
+		assert.True(t, claudeMock.shutdownCalled)
+
+		claudeMock.shutdownErr = errors.New("claude shutdown failure")
+		require.ErrorContains(t, ep.Shutdown(), "claude shutdown failure")
+	})
+
+	t.Run("clean error when claudeEndpoint is nil", func(t *testing.T) {
+		ep := &Endpoint{region: "us-east5"}
+
+		_, err := ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
+			Model:    "claude-opus-5-5",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hello")}}},
+		})
+		require.ErrorContains(t, err, "vertex claude backend is not initialized")
+
+		respCh, errCh := ep.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
+			Model:    "claude-opus-5-5",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hello")}}},
+		})
+		for range respCh {
+			t.Fatal("expected no stream chunks when claudeEndpoint is nil")
+		}
+		require.ErrorContains(t, <-errCh, "vertex claude backend is not initialized")
+	})
+}

@@ -1,3 +1,6 @@
+// Package vclaude provides a Google Vertex AI endpoint for Anthropic Claude models.
+//
+// Deprecated: Use provider/vertex ("vertex"), which natively routes claude-* models on Vertex AI.
 package vclaude
 
 import (

@@ -106,7 +106,7 @@ func isAutoProbedLocalName(name string) bool {
 	return false
 }
 
-// DiscoverConfig scans environment variables across all 18 native providers and
+// DiscoverConfig scans environment variables across all 17 native providers and
 // all 120 built-in OpenAI-compatible presets (and optionally probes local
 // inference servers), synthesizing a complete fail-closed *Config with Dec 2026
 // flagship models, RPM/TPM limits, AutoRouter tiers, and cross-provider
@@ -138,12 +138,25 @@ func DiscoverConfig(ctx context.Context, opts AutoDiscoverOptions) (*Config, []D
 		if len(models) == 0 {
 			return
 		}
-		cfg.Providers[name] = &ogem.ProviderStatus{
-			Regions: map[string]*ogem.RegionStatus{
-				region: {
+		if existing, ok := cfg.Providers[name]; ok && existing != nil {
+			if existing.Regions == nil {
+				existing.Regions = make(map[string]*ogem.RegionStatus)
+			}
+			if regStatus, exists := existing.Regions[region]; exists && regStatus != nil {
+				regStatus.Models = append(regStatus.Models, models...)
+			} else {
+				existing.Regions[region] = &ogem.RegionStatus{
 					Models: models,
+				}
+			}
+		} else {
+			cfg.Providers[name] = &ogem.ProviderStatus{
+				Regions: map[string]*ogem.RegionStatus{
+					region: {
+						Models: models,
+					},
 				},
-			},
+			}
 		}
 		modelNames := make([]string, len(models))
 		chatModels := make([]string, 0, len(models))
@@ -153,23 +166,43 @@ func DiscoverConfig(ctx context.Context, opts AutoDiscoverOptions) (*Config, []D
 				chatModels = append(chatModels, m.Name)
 			}
 		}
-		detected = append(detected, DetectedProvider{
-			Name:         name,
-			Type:         provType,
-			Region:       region,
-			AccountCount: accountCount,
-			Models:       modelNames,
-			EnvVar:       envVar,
-		})
-		if len(chatModels) > 0 {
-			chatProviders = append(chatProviders, providerChatEntry{
-				name:   name,
-				models: chatModels,
+		mergedDetected := false
+		for i := range detected {
+			if detected[i].Name == name {
+				detected[i].Models = append(detected[i].Models, modelNames...)
+				mergedDetected = true
+				break
+			}
+		}
+		if !mergedDetected {
+			detected = append(detected, DetectedProvider{
+				Name:         name,
+				Type:         provType,
+				Region:       region,
+				AccountCount: accountCount,
+				Models:       modelNames,
+				EnvVar:       envVar,
 			})
+		}
+		if len(chatModels) > 0 {
+			mergedChat := false
+			for i := range chatProviders {
+				if chatProviders[i].name == name {
+					chatProviders[i].models = append(chatProviders[i].models, chatModels...)
+					mergedChat = true
+					break
+				}
+			}
+			if !mergedChat {
+				chatProviders = append(chatProviders, providerChatEntry{
+					name:   name,
+					models: chatModels,
+				})
+			}
 		}
 	}
 
-	// 1. Scan all 18 native providers in deterministic order.
+	// 1. Scan all 17 native providers in deterministic order.
 	detectNativeProviders(cfg, lookup, registerProvider)
 
 	// 2. Scan all 120 compat presets in deterministic alphabetical order.
@@ -397,20 +430,25 @@ func detectNativeProviders(cfg *Config, lookup func(string) string, register reg
 		register("studio", "native", "studio", len(keys), envVar, buildSupportedModels(nativeGeminiModels), true)
 	}
 
-	// 4 & 5. Google Vertex AI & Vertex Claude (vclaude)
+	// 4. Google Vertex AI (unified Gemini + Claude)
 	if gcpProject := strings.TrimSpace(lookup("GOOGLE_CLOUD_PROJECT")); gcpProject != "" {
 		cfg.GoogleCloudProject = gcpProject
-		vertexRegion := strings.TrimSpace(lookup("GOOGLE_CLOUD_REGION"))
+		vertexRegion := strings.TrimSpace(lookup("VERTEX_REGION"))
+		if vertexRegion == "" {
+			vertexRegion = strings.TrimSpace(lookup("GOOGLE_CLOUD_REGION"))
+		}
 		if vertexRegion == "" {
 			vertexRegion = "us-central1"
 		}
-		register("vertex", "native", vertexRegion, 1, "GOOGLE_CLOUD_PROJECT", buildSupportedModels(nativeGeminiModels), true)
-
-		vclaudeRegion := strings.TrimSpace(lookup("VCLAUDE_REGION"))
-		if vclaudeRegion == "" {
-			vclaudeRegion = "us-east5"
+		claudeRegion := strings.TrimSpace(lookup("VERTEX_CLAUDE_REGION"))
+		if claudeRegion == "" {
+			claudeRegion = strings.TrimSpace(lookup("VCLAUDE_REGION"))
 		}
-		register("vclaude", "native", vclaudeRegion, 1, "GOOGLE_CLOUD_PROJECT", buildSupportedModels(nativeClaudeModels), true)
+		if claudeRegion == "" {
+			claudeRegion = vertexRegion
+		}
+		register("vertex", "native", vertexRegion, 1, "GOOGLE_CLOUD_PROJECT", buildSupportedModels(nativeGeminiModels), true)
+		register("vertex", "native", claudeRegion, 1, "GOOGLE_CLOUD_PROJECT", buildSupportedModels(nativeClaudeModels), true)
 	}
 
 	// 6. Vertex AI Model Garden MaaS

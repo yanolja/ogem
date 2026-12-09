@@ -48,7 +48,7 @@ import (
 	openaiProvider "github.com/yanolja/ogem/provider/openai"
 	"github.com/yanolja/ogem/provider/openrouter"
 	"github.com/yanolja/ogem/provider/studio"
-	"github.com/yanolja/ogem/provider/vclaude"
+	"github.com/yanolja/ogem/provider/vclaude" //nolint:staticcheck // SA1019: retained for backwards-compatible legacy vclaude configs.
 	"github.com/yanolja/ogem/provider/vertex"
 	"github.com/yanolja/ogem/provider/watsonx"
 	"github.com/yanolja/ogem/provider/xai"
@@ -807,6 +807,7 @@ func buildEndpoints(
 	logger *zap.SugaredLogger,
 ) []provider.AiEndpoint {
 	endpoints := make([]provider.AiEndpoint, 0)
+	warnedVClaude := false
 	endpointStatus.ForEach(func(
 		providerName string,
 		providerData ogem.ProviderStatus,
@@ -814,6 +815,10 @@ func buildEndpoints(
 		_ ogem.RegionStatus,
 		_ []*ogem.SupportedModel,
 	) bool {
+		if providerName == "vclaude" && !warnedVClaude && logger != nil {
+			warnedVClaude = true
+			logger.Warnw("Provider 'vclaude' is deprecated; configure claude-* models under 'vertex' instead")
+		}
 		if providerData.BaseUrl == "" {
 			if multiKeys := nativeMultiAccountKeys(providerName, cfg); len(multiKeys) > 1 {
 				for idx, apiKey := range multiKeys {

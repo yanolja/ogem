@@ -846,7 +846,7 @@ func TestA3_CoreExecutionStreamingAndErrors(t *testing.T) {
 		require.Equal(t, http.StatusOK, rec.Code)
 		var nativeList ProviderListResponse
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &nativeList))
-		assert.Equal(t, 18, nativeList.NativeCount)
+		assert.Equal(t, 17, nativeList.NativeCount)
 		bySlug := map[string]ProviderCatalogEntry{}
 		for _, e := range nativeList.Data {
 			assert.Equal(t, e.Name, e.Slug)

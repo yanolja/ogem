@@ -400,6 +400,7 @@ var starterProviderAliases = map[string]string{
 	"gemini":       "studio",
 	"google":       "studio",
 	"vertex_ai":    "vertex",
+	"vclaude":      "vertex",
 	"together_ai":  "together",
 	"fireworks_ai": "fireworks",
 	"hosted_vllm":  "vllm",

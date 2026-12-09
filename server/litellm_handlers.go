@@ -247,6 +247,7 @@ func (s *ModelProxy) HandleGetModel(httpResponse http.ResponseWriter, httpReques
 type ProviderCatalogEntry struct {
 	Name         string              `json:"name"`
 	Slug         string              `json:"slug"`
+	Description  string              `json:"description,omitempty"`
 	Type         string              `json:"type"`
 	Category     string              `json:"category"`
 	Configured   bool                `json:"configured"`
@@ -265,12 +266,13 @@ type ProviderListResponse struct {
 
 type nativeProviderDef struct {
 	name         string
+	description  string
 	category     compat.Category
 	zdr          bool
 	capabilities compat.Capabilities
 }
 
-// nativeProviderCatalog enumerates all 18 first-party native providers wired in newEndpoint.
+// nativeProviderCatalog enumerates all 17 first-party native providers wired in newEndpoint.
 var nativeProviderCatalog = []nativeProviderDef{
 	{
 		name:         "openai",
@@ -288,17 +290,13 @@ var nativeProviderCatalog = []nativeProviderDef{
 		capabilities: compat.Capabilities{Chat: true, Stream: true},
 	},
 	{
-		name:         "vclaude",
-		category:     compat.CategoryEnterprise,
-		capabilities: compat.Capabilities{Chat: true, Stream: true},
-	},
-	{
 		name:         "studio",
 		category:     compat.CategoryEnterprise,
 		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true},
 	},
 	{
 		name:         "vertex",
+		description:  "Google Vertex AI (Gemini & Claude)",
 		category:     compat.CategoryEnterprise,
 		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true},
 	},
@@ -439,8 +437,8 @@ func (s *ModelProxy) snapshotActiveProviders() map[string]activeProviderState {
 	return active
 }
 
-// CatalogProviderSummaries returns sorted non-sensitive summaries for all 138
-// built-in providers (18 native + 120 OpenAI-compatible presets) annotated with
+// CatalogProviderSummaries returns sorted non-sensitive summaries for all 137
+// built-in providers (17 native + 120 OpenAI-compatible presets) annotated with
 // optional per-provider account counts (counts > 0 mark Configured = true).
 func CatalogProviderSummaries(accountCounts map[string]int) []admin.ProviderSummary {
 	presets := compat.AllPresets()
@@ -474,8 +472,8 @@ func CatalogProviderSummaries(accountCounts map[string]int) []admin.ProviderSumm
 	return out
 }
 
-// ProviderSummaries implements admin.ProviderCatalogProvider returning all 138
-// built-in providers (18 native + 120 compat presets) with live Configured, ZDR,
+// ProviderSummaries implements admin.ProviderCatalogProvider returning all 137
+// built-in providers (17 native + 120 compat presets) with live Configured, ZDR,
 // and Accounts counts. Never exposes raw API keys or base URLs.
 func (s *ModelProxy) ProviderSummaries() []admin.ProviderSummary {
 	active := s.snapshotActiveProviders()
@@ -519,7 +517,7 @@ func (s *ModelProxy) ProviderSummaries() []admin.ProviderSummary {
 }
 
 // HandleListProviders implements GET /v1/providers returning the sorted catalog
-// of all 18 built-in native providers and 120 OpenAI-compatible presets.
+// of all 17 built-in native providers and 120 OpenAI-compatible presets.
 // Never exposes API keys, custom headers, or internal base URLs.
 func (s *ModelProxy) HandleListProviders(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Method != http.MethodGet {
@@ -585,6 +583,7 @@ func (s *ModelProxy) HandleListProviders(httpResponse http.ResponseWriter, httpR
 		appendIfMatched(ProviderCatalogEntry{
 			Name:         def.name,
 			Slug:         def.name,
+			Description:  def.description,
 			Type:         "native",
 			Category:     def.category.String(),
 			Configured:   st.configured,
