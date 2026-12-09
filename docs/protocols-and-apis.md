@@ -2,19 +2,19 @@
 
 # Protocols & APIs
 
-Ogem exposes a **3-way universal inbound API**—OpenAI, native Anthropic Messages, and native Google Gemini v1beta—alongside a Streamable-HTTP **MCP Gateway** and **OpenRouter-compatible attribution**. Any client, SDK, or coding agent can call Ogem in its native protocol and route transparently to any configured backend provider.
+Ogem exposes a **3-way universal inbound API**—OpenAI (plus native `/api/v1/*` OpenRouter drop-in aliases), native Anthropic Messages, and native Google Gemini v1beta—alongside a Streamable-HTTP **MCP Gateway**, **OpenRouter-compatible attribution & credits** (`GET /v1/generation`, `GET /v1/auth/key`, `GET /v1/credits`), and an embedded 4-tab **`/admin`** console. Any client, SDK, or coding agent can call Ogem in its native protocol and route transparently to any configured backend provider.
 
 ---
 
 ## 1. OpenAI API Surface
 
-All data-plane OpenAI endpoints accept `Authorization: Bearer <key>` (or `x-api-key: <key>` when `Authorization` is omitted) and return OpenAI-standard JSON error envelopes (`{"error": {"message", "type", "param", "code"}}`).
+All data-plane OpenAI endpoints accept `Authorization: Bearer <key>` (or `x-api-key: <key>` when `Authorization` is omitted) and return OpenAI-standard JSON error envelopes (`{"error": {"message", "type", "param", "code"}}`). Every `/v1/*` data-plane endpoint is also natively aliased under **`/api/v1/*`** so OpenRouter clients can switch to Ogem by changing only the base host (`https://openrouter.ai/api/v1` → `http://localhost:8080/api/v1`).
 
 ### Endpoint Matrix
 
 | Endpoint | Methods | Capabilities & Notes |
 |---|---|---|
-| `/v1/chat/completions` | `POST` | Sync & real SSE streaming, multimodal `image_url` (with shared `image.Budget` & SSRF dial-control), extended thinking/reasoning, prompt caching (`cached_tokens` & `cache_creation_tokens`), tool/function calling, and OpenRouter `models` / `provider` / `transforms` extensions (automatically stripped before upstream dispatch via `StripGatewayExtensions`). |
+| `/v1/chat/completions` | `POST` | Sync & real SSE streaming, multimodal `image_url` (with shared `image.Budget` & SSRF dial-control), extended thinking/reasoning, prompt caching (`cached_tokens` & `cache_creation_tokens`), tool/function calling, glob `model_aliases`, OpenRouter variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`), `@preset/<name>` presets, `HTTP-Referer` / `X-Title` attribution headers, and `models` / `provider` / `transforms` extensions (automatically stripped before upstream dispatch via `StripGatewayExtensions`). Also served at `/api/v1/chat/completions`. |
 | `/v1/responses` | `POST` | Stateful OpenAI Responses API supporting polymorphic `input` (`string` or item array), `instructions` kept separate from durable history, `text.format` (`text`, `json_object`, `json_schema`), flat & nested `tool_choice`, reasoning config, `response.incomplete` SSE emission with `incomplete_details`, and O(N) delta `previous_response_id` chaining. |
 | `/v1/responses/{id}` | `GET`, `DELETE` | Retrieve or delete stored responses from the bounded, tenant-isolated `ResponseStore` (in-memory FIFO + TTL with per-owner/global byte memory caps, or multi-replica Valkey `StateResponseStore` with cycle/depth/tenant enforcement). |
 | `/v1/completions` | `POST` | Legacy text completions. |
@@ -193,27 +193,52 @@ curl http://localhost:8080/v1/mcp \
 
 ---
 
-## 5. OpenRouter Attribution & Key Introspection
+## 5. OpenRouter Drop-In Aliases, Attribution & Credits
 
-- **`GET /v1/generation?id=<gen_id>`**: Tenant-isolated lookup returning the OpenRouter-compatible `{"data": {...}}` envelope with provider, region, model, prompt/completion/cached/reasoning token breakdown, total latency, proxy overhead, cache status, and exact USD cost.
-- **`GET /v1/auth/key`**: Returns the caller's key metadata, rate/budget limits, and spend summary.
+Every `/v1/*` OpenAI & OpenRouter route is also mounted at **`/api/v1/*`** so existing OpenRouter apps, SDKs, and CLIs work by changing only the base host (`https://openrouter.ai/api/v1` → `http://localhost:8080/api/v1`):
+
+- **`GET /v1/generation?id=<gen_id>`** (and `/api/v1/generation?id=<gen_id>`): Tenant-isolated lookup returning the OpenRouter-compatible `{"data": {...}}` envelope with provider, region, model, prompt/completion/cached/reasoning token breakdown, total latency, proxy overhead, cache status, and exact USD cost.
+- **`GET /v1/auth/key`** (and `/api/v1/auth/key`): Returns the caller's non-secret key metadata, role, allowed models, rate/budget limits, remaining budget, and spend summary.
+- **`GET /v1/credits`** (and `/api/v1/credits`): Returns the caller's credit/budget totals and cumulative USD spend in OpenRouter's `{"data": {"total_credits": ..., "total_usage": ...}}` format.
+- **`HTTP-Referer` & `X-Title` Headers**: Accepted on inference requests for OpenRouter-compatible app attribution and recorded cleanly alongside generation telemetry.
+- **Model Variants & Presets**: Supports `:nitro`, `:floor`, `:free`, `:thinking`, `:online`, and `@preset/<name>` (see [Routing & Reliability](routing-and-reliability.md) and [1-Click Switch & Migration](migration.md)).
 
 ```bash
-# Look up generation attribution (OpenRouter {"data": {...}} envelope)
-curl "http://localhost:8080/v1/generation?id=chatcmpl-..." \
+# Look up generation attribution (OpenRouter {"data": {...}} envelope via /v1 or /api/v1)
+curl "http://localhost:8080/api/v1/generation?id=chatcmpl-..." \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
 
 # Inspect caller API key metadata & limits
-curl http://localhost:8080/v1/auth/key \
+curl http://localhost:8080/api/v1/auth/key \
+  -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
+
+# Inspect caller credit balance & cumulative usage
+curl http://localhost:8080/api/v1/credits \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
 ```
 
 ---
 
+## 6. Built-In 4-Tab Admin Console (`/admin`)
+
+Ogem embeds a zero-dependency 4-tab Admin Console at **`GET /admin`** (strict CSP, master-key held strictly in browser memory and never stored in URLs, cookies, or `localStorage`), backed by master-key guarded JSON endpoints (zero CORS):
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/admin` | `GET` | Embedded 4-tab UI: **Overview** (KPIs, reload, Account Pool Health), **Virtual Keys & Quick Connect** (key CRUD + copy-paste snippets for Claude Code, Codex/OpenAI/Cursor, Gemini CLI, OpenRouter `/api/v1`, MCP), **138 Providers Explorer**, and **API Playground** (live OpenAI/Anthropic/Gemini requests with `X-Ogem-*` headers). |
+| `/admin/api/stats` | `GET` | Live runtime KPIs (requests, active requests, tokens, USD cost, active keys, endpoint count, uptime, memory, goroutines). |
+| `/admin/api/keys`, `/admin/api/keys/create`, `/admin/api/keys/delete` | `GET`, `POST`, `DELETE` | List masked virtual keys, issue scoped keys (models, budget, max requests), or revoke keys immediately. |
+| `/admin/api/providers` | `GET` | Non-sensitive catalog of all 138 built-in providers with category, configured state, ZDR flag, and multi-account counts. |
+| `/admin/api/accounts` | `GET` | Live healthy vs. cooling key counts per provider region (`KeyPool` health). |
+| `/admin/api/reload` | `POST` | Trigger atomic zero-downtime configuration hot-reload. |
+
+---
+
 ## Related Guides
 
+- [1-Click Switch & Migration](migration.md) — Zero-config start, 1-click switch from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and `/admin` walkthrough
 - [Providers & KeyPool](providers.md) — All 18 native/enterprise providers, 120 presets across 5 categories, `GET /v1/providers`, and `KeyPool` rotation
-- [Routing & Reliability](routing-and-reliability.md) — `ogem/auto`, `provider` preferences, `middle-out`, hedging, and circuit breakers
+- [Routing & Reliability](routing-and-reliability.md) — `ogem/auto`, variants & `@preset/<name>`, `model_aliases`, `provider` preferences, `middle-out`, hedging, and circuit breakers
 - [Security & Operations](security-and-operations.md) — Auth gate, guardrails, streaming PII redaction, caching, and control-plane endpoints
 - [Configuration & Deployment](configuration.md) — Complete `config.yaml` and environment variable reference
 - [SDKs & Development](sdks-and-development.md) — Official Go, Python, and JS/TS SDKs

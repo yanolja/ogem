@@ -2,7 +2,7 @@
 
 # Routing & Reliability
 
-Ogem combines OpenRouter-grade per-request routing controls with enterprise tail-latency hedging, 3-state circuit breakers, strict context compression, and deduplicated batch processing.
+Ogem combines OpenRouter-grade per-request routing controls—including model variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`), reusable `@preset/<name>` presets, and glob-capable `model_aliases`—with enterprise tail-latency hedging, 3-state circuit breakers, strict context compression, and deduplicated batch processing.
 
 ---
 
@@ -26,6 +26,10 @@ Ogem resolves the `model` identifier verbatim against your configured catalog **
 6. **Static fallback chains** in `config.yaml` via `fallback_models` (automatically engaged when the primary model is unavailable or rate-limited).
 7. **Dynamic complexity auto-router**:
    `{"model": "ogem/auto"}` (aliases: `openrouter/auto`, `auto`).
+8. **Model variant suffixes & named presets**:
+   `{"model": "claude-sonnet-5-5:nitro"}`, `{"model": "gpt-6.2-sol:floor"}`, `{"model": "qwen3.8:27b:free"}`, `{"model": "gpt-6.2-astra:thinking"}`, `{"model": "sonar-pro:online"}`, or `{"model": "@preset/code-review"}`.
+9. **Glob-capable model aliases (`model_aliases`)**:
+   Transparently rewrites incoming model IDs (e.g., `"claude-sonnet-*"` → `"gpt-6.2-sol"`) in a single cycle-safe hop before routing.
 
 ### Router Strategies & Control API
 
@@ -66,7 +70,59 @@ auto_router:
 
 ---
 
-## 3. Per-Request `provider` Preferences
+## 3. Model Variant Suffixes, `@preset/<name>` & `model_aliases`
+
+### OpenRouter Model Variant Suffixes (`routing/variants.go`)
+
+Append any of the five canonical OpenRouter variant suffixes to a model name to dynamically augment routing preferences or reasoning directives without mutating caller preferences:
+
+| Suffix | Routing Behavior |
+|---|---|
+| **`:nitro`** | Sets `provider.sort = "throughput"` (when `sort` is unset) to prioritize the highest observed output tokens/sec (`ThroughputTPS`). |
+| **`:floor`** | Sets `provider.sort = "price"` (when `sort` is unset) to prioritize the lowest combined USD/1M token price. |
+| **`:free`** | Enforces `provider.max_price = {prompt: 0, completion: 0}`, restricting execution strictly to `$0` free or local self-hosted endpoints. |
+| **`:thinking`** | Requests elevated `"high"` reasoning effort (`VariantReasoningEffort`). |
+| **`:online`** | Hints preference for web-search-capable models (`sonar-pro`, `sonar-reasoning-pro`, `sonar`). |
+
+> **Safe tag preservation:** Only the five canonical suffixes above are stripped. Ollama/local parameter tags (e.g., `qwen3.8:27b`, `llama4:scout`, `gpt-oss:20b`) and AWS Bedrock version suffixes (e.g., `anthropic.claude-sonnet-5-5-v1:0`) are always preserved verbatim. `@batch` qualifiers also compose cleanly before or after a variant suffix (e.g., `gpt-6.2-sol:floor@batch`).
+
+### Reusable Named Presets (`@preset/<name>`)
+
+Register reusable model + routing bundles under `presets:` in `config.yaml` (backed by a thread-safe, hot-reloadable `PresetRegistry` that fails closed on invalid or unknown slugs) and invoke them with `"model": "@preset/<slug>"`:
+
+```yaml
+presets:
+  code-review:
+    model: claude-opus-5-5
+    models: ["claude-opus-5-5", "gpt-6.2-astra", "gemini-4-carbon"]
+    system_prompt: "Review code concisely for correctness, security, and concurrency."
+    temperature: 0.2
+    max_tokens: 4096
+    reasoning_effort: high
+    transforms: ["middle-out"]
+    provider:
+      zdr: true
+      sort: throughput
+```
+
+### Glob-Capable Model Aliases (`model_aliases`)
+
+`ModelAliasResolver` transparently rewrites incoming model identifiers (ideal for remapping hardcoded Claude Code, Cursor, or Codex model names onto multi-provider or local models) with hot-reload support:
+
+- **Deterministic Precedence**: (1) Exact case-insensitive match on the full model string → (2) Exact or `*` glob match on the base model while preserving any canonical variant suffix (`:nitro`/`:floor`/`:free`/`:thinking`/`:online`) → (3) `*` glob match ordered by longest literal prefix before `*`, then largest total non-wildcard length, then lexicographically.
+- **Single-Hop & Cycle-Safe**: Resolution performs strictly one hop, so swaps (`A → B`, `B → A`) and catch-all `*` fallback defaults never loop or hijack explicit targets.
+
+```yaml
+model_aliases:
+  "claude-opus-*": "gpt-6.2-astra"
+  "claude-sonnet-*": "qwen3.8:27b"
+  "claude-haiku-*": "gemini-3.5-flash-lite"
+  "fast": "gpt-6-luna:nitro"
+```
+
+---
+
+## 4. Per-Request `provider` Preferences
 
 Every `/v1/chat/completions` request accepts an OpenRouter-compatible `provider` object to filter and rank candidate endpoints dynamically. Slugs match either `provider` (e.g., `"vertex"`) or `provider/region` (e.g., `"vertex/us-central1"`). If no candidate satisfies the constraints, Ogem **fails closed** (`ErrNoMatchingProvider`).
 
@@ -106,7 +162,7 @@ curl http://localhost:8080/v1/chat/completions \
 
 ---
 
-## 4. Strict Context Compression (`transforms: ["middle-out"]`)
+## 5. Strict Context Compression (`transforms: ["middle-out"]`)
 
 Include `"transforms": ["middle-out"]` to automatically compress over-budget conversations before upstream dispatch without mutating the caller's request:
 
@@ -116,7 +172,7 @@ Include `"transforms": ["middle-out"]` to automatically compress over-budget con
 
 ---
 
-## 5. Speculative Multi-Region Hedging (`routing.HedgeExecutor`)
+## 6. Speculative Multi-Region Hedging (`routing.HedgeExecutor`)
 
 Reduce P99 tail latency across multi-region or multi-provider pools without risking 2× traffic amplification during widespread outages:
 
@@ -135,7 +191,7 @@ hedge:
 
 ---
 
-## 6. 3-State Per-Endpoint Circuit Breakers
+## 7. 3-State Per-Endpoint Circuit Breakers
 
 Each `(provider, region)` endpoint maintains an independent 3-state circuit breaker (`CircuitBreakerRegistry`):
 
@@ -157,7 +213,7 @@ circuit_breaker:
 
 ---
 
-## 7. Batch Processing (`@batch` & `/v1/batches`)
+## 8. Batch Processing (`@batch` & `/v1/batches`)
 
 - **Inline `@batch` Routing**: Append `@batch` to supported OpenAI models (e.g., `"model": "gpt-5.4@batch"`) for transparent batch queueing (up to 50% cost reduction) with payload-based deduplication via deterministic `request_id`.
 - **Complete Dual-File Settlement**: Batch polling reads **both** `output_file_id` and `error_file_id`, settling every queued waiter once by matching `custom_id`—cleanly handling partial outputs, per-row errors, expired batches, and missing rows without leaking waiter maps.
@@ -167,8 +223,9 @@ circuit_breaker:
 
 ## Related Guides
 
-- [Protocols & APIs](protocols-and-apis.md) — OpenAI, Anthropic, Gemini, MCP, and OpenRouter attribution
-- [Providers & KeyPool](providers.md) — 14 native/enterprise providers, 19 presets, and `KeyPool` rotation
+- [1-Click Switch & Migration](migration.md) — Zero-config start, OpenRouter/LiteLLM/CLIProxyAPI migration, and client `ogem env` setup
+- [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*`, Anthropic, Gemini, MCP, and OpenRouter attribution & credits
+- [Providers & KeyPool](providers.md) — All 18 native/enterprise providers, 120 presets, `GET /v1/providers`, and universal `KeyPool` rotation
 - [Security & Operations](security-and-operations.md) — Zero-trust auth, guardrails, `/readyz`, hot-reload, and observability
 - [Configuration & Deployment](configuration.md) — Complete `config.yaml` and environment variable reference
 - [SDKs & Development](sdks-and-development.md) — Official Go, Python, and JS/TS SDKs
