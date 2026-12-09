@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -37,14 +39,44 @@ type Reloader interface {
 	Reload(ctx context.Context) error
 }
 
+// ProviderSummary describes non-sensitive catalog metadata for a supported provider.
+type ProviderSummary struct {
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	Category   string `json:"category"`
+	Configured bool   `json:"configured"`
+	ZDR        bool   `json:"zdr"`
+	Accounts   int    `json:"accounts,omitempty"`
+}
+
+// ProviderCatalogProvider supplies non-sensitive provider summaries to AdminServer.
+type ProviderCatalogProvider interface {
+	ProviderSummaries() []ProviderSummary
+}
+
+// AccountPoolStatus describes non-sensitive key health counts for a provider account pool.
+type AccountPoolStatus struct {
+	Provider    string `json:"provider"`
+	Region      string `json:"region"`
+	TotalKeys   int    `json:"total_keys"`
+	HealthyKeys int    `json:"healthy_keys"`
+}
+
+// AccountStatusProvider supplies live account pool health snapshots to AdminServer.
+type AccountStatusProvider interface {
+	AccountStatuses() []AccountPoolStatus
+}
+
 type AdminServer struct {
 	virtualKeyManager auth.Manager
 	guard             auth.Guard
 	startTime         time.Time
 
-	mu            sync.RWMutex
-	statsProvider StatsProvider
-	reloader      Reloader
+	mu              sync.RWMutex
+	statsProvider   StatsProvider
+	reloader        Reloader
+	providerCatalog ProviderCatalogProvider
+	accountStatus   AccountStatusProvider
 }
 
 type DashboardData struct {
@@ -97,6 +129,26 @@ func (a *AdminServer) SetReloader(r Reloader) {
 	a.mu.Unlock()
 }
 
+// SetProviderCatalog attaches an optional ProviderCatalogProvider for GET /admin/api/providers.
+func (a *AdminServer) SetProviderCatalog(p ProviderCatalogProvider) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.providerCatalog = p
+	a.mu.Unlock()
+}
+
+// SetAccountStatusProvider attaches an optional AccountStatusProvider for GET /admin/api/accounts.
+func (a *AdminServer) SetAccountStatusProvider(p AccountStatusProvider) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.accountStatus = p
+	a.mu.Unlock()
+}
+
 func (a *AdminServer) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin", auth.Protect(a.guard, a.handleDashboard))
 	mux.HandleFunc("/admin/", auth.Protect(a.guard, a.handleDashboard))
@@ -105,9 +157,18 @@ func (a *AdminServer) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/api/keys/create", auth.Protect(a.guard, a.handleCreateKey))
 	mux.HandleFunc("/admin/api/keys/delete", auth.Protect(a.guard, a.handleDeleteKey))
 	mux.HandleFunc("/admin/api/reload", auth.Protect(a.guard, a.handleReload))
+	mux.HandleFunc("/admin/api/providers", auth.Protect(a.guard, a.handleAPIProviders))
+	mux.HandleFunc("/admin/api/accounts", auth.Protect(a.guard, a.handleAPIAccounts))
+}
+
+func setAdminSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 }
 
 func writeAdminJSONError(w http.ResponseWriter, status int, message, errType string) {
+	setAdminSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -137,6 +198,8 @@ func (a *AdminServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	setAdminSecurityHeaders(w)
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := parsedDashboardTemplate.Execute(w, data); err != nil {
 		http.Error(w, "Template execution failed", http.StatusInternalServerError)
@@ -158,6 +221,7 @@ func (a *AdminServer) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	setAdminSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(data); err != nil {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -184,34 +248,46 @@ func (a *AdminServer) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type KeyInfo struct {
-		ID         string     `json:"id"`
-		VirtualKey string     `json:"virtual_key"`
-		Budget     *float64   `json:"budget"`
-		Used       float64    `json:"used"`
-		Models     []string   `json:"models,omitempty"`
-		CreatedAt  time.Time  `json:"created_at"`
-		LastUsed   *time.Time `json:"last_used"`
+		ID          string     `json:"id"`
+		Name        string     `json:"name,omitempty"`
+		VirtualKey  string     `json:"virtual_key"`
+		Budget      *float64   `json:"budget"`
+		MaxRequests *int64     `json:"max_requests,omitempty"`
+		Used        float64    `json:"used"`
+		Requests    int64      `json:"requests,omitempty"`
+		Models      []string   `json:"models,omitempty"`
+		CreatedAt   time.Time  `json:"created_at"`
+		LastUsed    *time.Time `json:"last_used"`
 	}
 
 	keyInfos := make([]KeyInfo, 0, len(keys))
 	for _, key := range keys {
 		var used float64
+		var requests int64
 		var lastUsed *time.Time
 		if key.UsageStats != nil {
 			used = key.UsageStats.TotalCost
+			requests = key.UsageStats.TotalRequests
 			lastUsed = key.UsageStats.LastUsed
 		}
 		keyInfos = append(keyInfos, KeyInfo{
-			ID:         key.ID,
-			VirtualKey: auth.MaskKey(key.Key),
-			Budget:     key.Budget,
-			Used:       used,
-			Models:     key.Models,
-			CreatedAt:  key.CreatedAt,
-			LastUsed:   lastUsed,
+			ID:          key.ID,
+			Name:        key.Name,
+			VirtualKey:  auth.MaskKey(key.Key),
+			Budget:      key.Budget,
+			MaxRequests: key.MaxRequests,
+			Used:        used,
+			Requests:    requests,
+			Models:      key.Models,
+			CreatedAt:   key.CreatedAt,
+			LastUsed:    lastUsed,
 		})
 	}
+	slices.SortFunc(keyInfos, func(a, b KeyInfo) int {
+		return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), cmp.Compare(a.ID, b.ID))
+	})
 
+	setAdminSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(keyInfos); err != nil {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -236,6 +312,7 @@ func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		Name        string   `json:"name"`
 		Description string   `json:"description"`
 		Budget      *float64 `json:"budget"`
+		MaxRequests *int64   `json:"max_requests"`
 		Models      []string `json:"models"`
 		Permissions []string `json:"permissions"`
 	}
@@ -247,6 +324,10 @@ func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 
 	if req.Budget != nil && (math.IsNaN(*req.Budget) || math.IsInf(*req.Budget, 0) || *req.Budget < 0) {
 		http.Error(w, "Budget must be non-negative", http.StatusBadRequest)
+		return
+	}
+	if req.MaxRequests != nil && *req.MaxRequests < 0 {
+		http.Error(w, "Max requests must be non-negative", http.StatusBadRequest)
 		return
 	}
 
@@ -270,6 +351,7 @@ func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		Name:        name,
 		Description: description,
 		Models:      allowedModels,
+		MaxRequests: req.MaxRequests,
 		Budget:      req.Budget,
 	}
 
@@ -279,13 +361,16 @@ func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	setAdminSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(map[string]interface{}{
-		"id":          virtualKey.ID,
-		"virtual_key": virtualKey.Key,
-		"budget":      virtualKey.Budget,
-		"models":      virtualKey.Models,
-		"created_at":  virtualKey.CreatedAt,
+		"id":           virtualKey.ID,
+		"name":         virtualKey.Name,
+		"virtual_key":  virtualKey.Key,
+		"budget":       virtualKey.Budget,
+		"max_requests": virtualKey.MaxRequests,
+		"models":       virtualKey.Models,
+		"created_at":   virtualKey.CreatedAt,
 	}); err != nil {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 	}
@@ -315,6 +400,7 @@ func (a *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	setAdminSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(map[string]string{"status": "deleted"}); err != nil {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -344,10 +430,86 @@ func (a *AdminServer) handleReload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	setAdminSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(map[string]interface{}{
 		"status":    "reloaded",
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+	}
+}
+
+func (a *AdminServer) handleAPIProviders(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(a.guard, w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeAdminJSONError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error")
+		return
+	}
+
+	a.mu.RLock()
+	catalog := a.providerCatalog
+	a.mu.RUnlock()
+
+	providers := make([]ProviderSummary, 0)
+	if catalog != nil {
+		providers = append(providers, catalog.ProviderSummaries()...)
+	}
+	slices.SortFunc(providers, func(x, y ProviderSummary) int {
+		return cmp.Or(cmp.Compare(x.Name, y.Name), cmp.Compare(x.Type, y.Type))
+	})
+
+	configured := 0
+	for _, p := range providers {
+		if p.Configured {
+			configured++
+		}
+	}
+
+	setAdminSecurityHeaders(w)
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(struct {
+		Total      int               `json:"total"`
+		Configured int               `json:"configured"`
+		Providers  []ProviderSummary `json:"providers"`
+	}{
+		Total:      len(providers),
+		Configured: configured,
+		Providers:  providers,
+	}); err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+	}
+}
+
+func (a *AdminServer) handleAPIAccounts(w http.ResponseWriter, r *http.Request) {
+	if !auth.Enforce(a.guard, w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeAdminJSONError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error")
+		return
+	}
+
+	a.mu.RLock()
+	provider := a.accountStatus
+	a.mu.RUnlock()
+
+	accounts := make([]AccountPoolStatus, 0)
+	if provider != nil {
+		accounts = append(accounts, provider.AccountStatuses()...)
+	}
+	slices.SortFunc(accounts, func(x, y AccountPoolStatus) int {
+		return cmp.Or(cmp.Compare(x.Provider, y.Provider), cmp.Compare(x.Region, y.Region))
+	})
+
+	setAdminSecurityHeaders(w)
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(struct {
+		Accounts []AccountPoolStatus `json:"accounts"`
+	}{
+		Accounts: accounts,
 	}); err != nil {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 	}
@@ -425,88 +587,3 @@ func (a *AdminServer) getDashboardData(ctx context.Context) (*DashboardData, err
 		},
 	}, nil
 }
-
-const dashboardTemplate = `<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Ogem Admin Dashboard</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0a0a0a; color: #ffffff; line-height: 1.6; }
-        .dashboard { padding: 20px; max-width: 1400px; margin: 0 auto; }
-        header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 30px; padding-bottom: 20px; border-bottom: 1px solid #333; }
-        header h1 { color: #ff6b35; font-size: 2.5rem; font-weight: 700; }
-        .status { display: flex; align-items: center; gap: 8px; color: #10b981; }
-        .status-indicator { width: 10px; height: 10px; border-radius: 50%; background: #10b981; animation: pulse 2s infinite; }
-        @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
-        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px; margin-bottom: 30px; }
-        .stat-card { background: linear-gradient(135deg, #1f2937 0%, #111827 100%); padding: 25px; border-radius: 12px; border: 1px solid #374151; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3); }
-        .stat-card h3 { color: #9ca3af; font-size: 0.9rem; font-weight: 500; margin-bottom: 10px; }
-        .stat-value { font-size: 2.5rem; font-weight: 700; color: #ff6b35; }
-        .panel { background: #1f2937; padding: 25px; border-radius: 12px; border: 1px solid #374151; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3); margin-bottom: 20px; }
-        .panel h2 { color: #f9fafb; font-size: 1.25rem; margin-bottom: 20px; padding-bottom: 10px; border-bottom: 1px solid #374151; }
-        .info-item { display: flex; justify-content: space-between; margin-bottom: 10px; }
-        .label { color: #9ca3af; }
-        .value { color: #f9fafb; font-weight: 500; }
-    </style>
-</head>
-<body>
-    <div class="dashboard">
-        <header>
-            <h1>🔥 Ogem Admin Dashboard</h1>
-            <div class="status">
-                <span class="status-indicator"></span>
-                System Active
-            </div>
-        </header>
-
-        <div class="stats-grid">
-            <div class="stat-card">
-                <h3>Total Requests</h3>
-                <div class="stat-value">{{.TotalRequests}}</div>
-            </div>
-            <div class="stat-card">
-                <h3>Total Cost</h3>
-                <div class="stat-value">${{printf "%.2f" .TotalCost}}</div>
-            </div>
-            <div class="stat-card">
-                <h3>Active Keys</h3>
-                <div class="stat-value">{{.ActiveKeys}}</div>
-            </div>
-            <div class="stat-card">
-                <h3>Uptime</h3>
-                <div class="stat-value">{{.SystemStatus.Uptime}}</div>
-            </div>
-        </div>
-
-        <div class="panel">
-            <h2>System Status</h2>
-            <div class="info-item">
-                <span class="label">Memory Usage:</span>
-                <span class="value">{{.SystemStatus.Memory}}</span>
-            </div>
-            <div class="info-item">
-                <span class="label">Goroutines:</span>
-                <span class="value">{{.SystemStatus.Goroutines}}</span>
-            </div>
-            <div class="info-item">
-                <span class="label">Version:</span>
-                <span class="value">{{.SystemStatus.Version}}</span>
-            </div>
-        </div>
-
-        <div class="panel">
-            <h2>Virtual Keys Management</h2>
-            <p style="color: #9ca3af;">Use the API endpoints to manage virtual keys and runtime config:</p>
-            <ul style="margin: 10px 0; color: #d1d5db;">
-                <li>GET /admin/api/keys - List all keys</li>
-                <li>POST /admin/api/keys/create - Create new key</li>
-                <li>DELETE /admin/api/keys/delete?key=... - Delete key</li>
-                <li>POST /admin/api/reload - Hot-reload configuration</li>
-            </ul>
-        </div>
-    </div>
-</body>
-</html>`
