@@ -113,8 +113,8 @@ mcp_servers:
     enabled: false
     allow_private_networks: false
 
-# Optional multi-account KeyPools & base URL overrides for compat presets
-# (prefer <PROVIDER>_API_KEYS / <PROVIDER>_BASE_URL env vars in production)
+# Optional multi-account KeyPools & base URL overrides for all 120 compat presets
+# (prefer <PROVIDER>_API_KEY / <PROVIDER>_API_KEYS / <PROVIDER>_BASE_URL env vars in production)
 provider_api_keys:
   deepseek: ["sk-deepseek-acct-1", "sk-deepseek-acct-2"]
 provider_base_urls:
@@ -227,8 +227,17 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 
 ### Provider Credentials & Multi-Account KeyPools
 
-- **14 Native & Enterprise Providers**: `OPENAI_API_KEY`, `CLAUDE_API_KEY`, `GENAI_STUDIO_API_KEY`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`, `MODEL_GARDEN_PROJECT`, `MODEL_GARDEN_REGION`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_DEPLOYMENTS`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `HUGGINGFACE_API_KEY`, `HUGGINGFACE_BASE_URL`, `COHERE_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `OPENROUTER_API_KEY`, `XAI_API_KEY`.
-- **19 Built-In Presets**: `<PROVIDER>_API_KEY` (single key), `<PROVIDER>_API_KEYS` (comma-separated multi-account `KeyPool` keys, e.g., `DEEPSEEK_API_KEYS="sk-1,sk-2"`), and `<PROVIDER>_BASE_URL` (endpoint override). See [Providers & KeyPool](providers.md) for the complete table.
+- **18 Native & Enterprise Providers**:
+  - Core & Cloud LLMs: `OPENAI_API_KEY`, `CLAUDE_API_KEY`, `GENAI_STUDIO_API_KEY`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`, `MODEL_GARDEN_PROJECT`, `MODEL_GARDEN_REGION`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION`, `AZURE_OPENAI_DEPLOYMENTS`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `HUGGINGFACE_API_KEY`, `HUGGINGFACE_BASE_URL`, `COHERE_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `OPENROUTER_API_KEY`, `XAI_API_KEY`.
+  - Native Media & IBM Enterprise:
+    - **ElevenLabs** (`elevenlabs`): `ELEVENLABS_API_KEY`, optional `ELEVENLABS_BASE_URL` (default `https://api.elevenlabs.io/v1`).
+    - **Deepgram** (`deepgram`): `DEEPGRAM_API_KEY`, optional `DEEPGRAM_BASE_URL` (default `https://api.deepgram.com/v1`).
+    - **Black Forest Labs / FLUX** (`bfl`): `BFL_API_KEY`, optional `BFL_BASE_URL` (default `https://api.bfl.ai/v1`).
+    - **IBM watsonx.ai** (`watsonx`): `WATSONX_API_KEY`, `WATSONX_PROJECT_ID`, optional `WATSONX_BASE_URL` / `WATSONX_URL` (default `https://us-south.ml.cloud.ibm.com`), `WATSONX_REGION` (default `us-south`), `WATSONX_API_VERSION` (default `2024-05-31`), `WATSONX_IAM_URL` (default `https://iam.cloud.ibm.com/identity/token`).
+- **120 Built-In Presets (`provider/compat`)**:
+  - **Uniform Convention**: Every built-in preset follows `<PROVIDER>_API_KEY` (single key), `<PROVIDER>_API_KEYS` (comma-separated multi-account `KeyPool`, e.g., `DEEPSEEK_API_KEYS="sk-1,sk-2"`), and `<PROVIDER>_BASE_URL` (endpoint override).
+  - **Representative Presets & Provider-Native Env Names**: `DEEPSEEK_API_KEY`, `UPSTAGE_API_KEY`, `MINIMAX_API_KEY`, `BASETEN_API_KEY`, `SCALEWAY_API_KEY` / `SCW_SECRET_KEY`, `OVHCLOUD_API_KEY`, `DATABRICKS_API_KEY`, `SNOWFLAKE_API_KEY`, `GITHUB_TOKEN` (`GITHUB_MODELS_BASE_URL`), `VERCEL_AI_GATEWAY_API_KEY` (`VERCEL_AI_GATEWAY_BASE_URL`), `FRIENDLI_TOKEN`, `HEROKU_INFERENCE_KEY` (`HEROKU_INFERENCE_URL`), `AWS_BEARER_TOKEN_BEDROCK`, `ARK_API_KEY` (`ARK_BASE_URL`, Volcengine), `LAMBDA_API_KEY`, `HYPERBOLIC_API_KEY`, `AI21_API_KEY`, `WRITER_API_KEY`, `SILICONFLOW_API_KEY`, plus 13 self-hosted/local zero-cost engines (`OLLAMA_BASE_URL`, `VLLM_BASE_URL`, `LMSTUDIO_BASE_URL`, `SGLANG_BASE_URL`, `LLAMACPP_BASE_URL`, `DOCKER_MODEL_RUNNER_BASE_URL`, `XINFERENCE_BASE_URL`, etc.).
+  - **Runtime Discovery**: Call `GET /v1/providers` (with optional `?category=<native|enterprise|inference|aggregator|regional|local|custom>` and `?configured=true`) to inspect the exact `env_api_key`, `env_base_url`, capabilities, ZDR status, and active state for all 138 built-in providers. See [Providers & KeyPool](providers.md) for the complete 5-category catalog.
 
 ---
 
@@ -290,7 +299,7 @@ docker buildx build \
 ## Related Guides
 
 - [Protocols & APIs](protocols-and-apis.md) — OpenAI, Anthropic, Gemini, MCP, and Realtime endpoints
-- [Providers & KeyPool](providers.md) — All 33+ built-in providers and custom OpenAI-compat definitions
+- [Providers & KeyPool](providers.md) — All 138 built-in providers (18 native/enterprise + 120 presets), `GET /v1/providers`, and custom OpenAI-compat definitions
 - [Routing & Reliability](routing-and-reliability.md) — Auto-router, `provider` preferences, hedging, and circuit breakers
 - [Security & Operations](security-and-operations.md) — Auth gate, guardrails, `/readyz`, hot-reload, and graceful shutdown
 - [SDKs & Development](sdks-and-development.md) — Official SDKs and local Go 1.26+ build & test workflow

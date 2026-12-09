@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Ogem is a production-ready AI gateway written in **Go 1.26+** that compiles to a single static binary (~25 MB RAM, <20 ms startup, zero Python/Postgres/Prisma overhead). It provides a **3-way universal inbound API**—the full OpenAI API suite (including stateful `/v1/responses` and `/v1/realtime` WebSockets), native **Anthropic Messages API** (`/v1/messages`, `/v1/messages/count_tokens`), and native **Google Gemini v1beta API** (`/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, `GET /v1beta/models`)—plus a Streamable-HTTP **MCP Gateway** (`/v1/mcp`, `/v1/mcp/tools`) and OpenRouter-compatible attribution (`GET /v1/generation?id=...`, `GET /v1/auth/key`).
 
-It routes across **33+ built-in first-class providers** (14 native/enterprise providers + 19 declarative OpenAI-compatible presets with CLIProxyAPI-style multi-account `KeyPool` rotation + arbitrary custom endpoints). All security, routing, guardrail, MCP, caching, observability, and multi-tenancy capabilities are **100% Apache 2.0 and never paywalled**.
+It routes across **138 built-in first-class providers** (18 native/enterprise providers + 120 declarative OpenAI-compatible presets with CLIProxyAPI-style multi-account `KeyPool` rotation + arbitrary custom endpoints), surpassing LiteLLM's ~110 distinct real providers, with runtime discovery via `GET /v1/providers`. All security, routing, guardrail, MCP, caching, observability, and multi-tenancy capabilities are **100% Apache 2.0 and never paywalled**.
 
 ## Development Commands
 
@@ -40,7 +40,7 @@ docker run -p 8080:8080 -e OPEN_GEMINI_API_KEY="your-key" ogem:latest
 go test -race ./...
 
 # Run tests for core packages
-go test -race ./server ./auth ./routing ./protocol ./mcp ./guardrails ./provider/compat ./provider/modelgarden ./security ./cache ./cost ./config ./sdk/go/...
+go test -race ./server ./auth ./routing ./protocol ./mcp ./guardrails ./provider/compat ./provider/modelgarden ./provider/elevenlabs ./provider/deepgram ./provider/bfl ./provider/watsonx ./security ./cache ./cost ./config ./sdk/go/...
 
 # Run comprehensive test coverage analysis
 ./scripts/test-coverage.sh
@@ -74,13 +74,13 @@ go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 ./...
 6. **MCP Gateway (`mcp/`)**: Aggregates upstream Streamable-HTTP MCP servers behind `/v1/mcp` (JSON-RPC 2.0) and `/v1/mcp/tools` (REST) with `<server>.<tool>` namespacing, fail-closed per-caller `ToolAuthorizer`/`ToolPolicy`, and socket-level SSRF protection.
 7. **Cache Layer (`cache/`)**: Exact, real embedding-backed semantic, token, hybrid, and adaptive caching with gzip compression and cache warming (in-memory or Valkey HA), plus optional `/cache/api/*`.
 8. **Router, Preferences, Auto-Router, Circuit Breakers & Hedging (`routing/`)**: Resolves `ogem/auto` (`openrouter/auto`, `auto`) complexity tiers, filters/ranks candidates via OpenRouter `ProviderPreferences`, enforces per-endpoint 3-state circuit breakers (`CircuitBreakerRegistry`), and executes optional speculative multi-region hedging (`HedgeExecutor` + `HedgeBudget` capped at `max_hedge_rate` with instant loser cancellation).
-9. **Provider Execution (`provider/`)**: Dispatches requests to 14 native/enterprise endpoints, 19 declarative `provider/compat` presets with multi-account `KeyPool` rotation & per-key 429 cooldown failover, Vertex AI Model Garden (`provider/modelgarden`), or custom OpenAI-compatible endpoints.
+9. **Provider Execution (`provider/`)**: Dispatches requests to 18 native/enterprise endpoints (incl. ElevenLabs, Deepgram, Black Forest Labs FLUX, IBM watsonx.ai), 120 declarative `provider/compat` presets across 5 categories with multi-account `KeyPool` rotation, per-key 429 cooldown failover, `max_completion_tokens → max_tokens` mapping, and origin-bound ZDR attestation, Vertex AI Model Garden (`provider/modelgarden`), or custom OpenAI-compatible endpoints.
 10. **Attribution, Cost & Telemetry (`cost/`, `monitoring/`)**: Calculates real-time request cost across Dec 2026 catalogs, records `GenerationRecord` entries for `GET /v1/generation?id=...`, emits OpenTelemetry `gen_ai.*` distributed traces (`monitoring/tracing.go`), Prometheus `/metrics`, Datadog telemetry, and response headers (`X-Request-ID`, `X-Ogem-Provider`, `X-Ogem-Region`, `X-Ogem-Model`, `X-Ogem-Latency-Ms`, `X-Ogem-Overhead-Us`, `X-Ogem-Cost-USD`, `X-Ogem-Cache`, `X-Ogem-Hedged`).
 
 ### Core Packages
 
 - **`server/`**: Decomposed HTTP handlers and middleware covering:
-  - OpenAI APIs: `/v1/chat/completions`, `/v1/responses` (`POST`, `GET/DELETE /v1/responses/{id}`), `/v1/completions`, `/v1/embeddings`, `/v1/images/generations`, `/v1/images/edits`, `/v1/audio/{transcriptions,translations,speech}`, `/v1/moderations`, `/v1/files`, `/v1/fine_tuning/jobs`, `/v1/batches`, `/v1/models`, `/v1/rerank`, `/v1/tokens/count`, `/v1/realtime`
+  - OpenAI APIs: `/v1/chat/completions`, `/v1/responses` (`POST`, `GET/DELETE /v1/responses/{id}`), `/v1/completions`, `/v1/embeddings`, `/v1/images/generations`, `/v1/images/edits`, `/v1/audio/{transcriptions,translations,speech}`, `/v1/moderations`, `/v1/files`, `/v1/fine_tuning/jobs`, `/v1/batches`, `/v1/models`, `/v1/providers` (`?category=...`, `?configured=true`), `/v1/rerank`, `/v1/tokens/count`, `/v1/realtime`
   - Native Anthropic APIs: `/v1/messages`, `/v1/messages/count_tokens`
   - Native Google Gemini v1beta APIs: `/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, `GET /v1beta/models`
   - MCP Gateway & OpenRouter Attribution: `/v1/mcp`, `/v1/mcp/tools`, `/v1/generation`, `/v1/auth/key`
@@ -101,15 +101,15 @@ go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 ./...
   - `hedge.go`: Speculative multi-region `HedgeExecutor` and fractional token-bucket `HedgeBudget` enforcing `max_hedge_rate` cap and instant loser cancellation.
   - `preferences.go`: OpenRouter-grade `ProviderPreferences` (`order`, `only`, `ignore`, `allow_fallbacks`, `sort`, `zdr`, `data_collection`, `max_price`) with fail-closed `ErrNoMatchingProvider`.
   - `autorouter.go`: Dynamic 3-tier complexity classifier (`TierFast`, `TierBalanced`, `TierFrontier`) for `ogem/auto`, `openrouter/auto`, and `auto` with verified Dec 2026 default rankings.
-- **`provider/`**:
-  - 14 native/enterprise `AiEndpoint` implementations: `openai/`, `azure/`, `claude/`, `vclaude/`, `studio/`, `vertex/`, `bedrock/`, `modelgarden/` (`modelgarden.go`: Vertex AI Model Garden MaaS global/regional OpenAI-compat with GCP ADC OAuth2), `cohere/`, `groq/`, `mistral/`, `xai/`, `openrouter/`, `huggingface/`.
-  - **`provider/compat/`**: Unified OpenAI-compatible runtime (`compat.go`), 19 declarative presets (`presets.go`: `deepseek`, `together`, `fireworks`, `perplexity`, `cerebras`, `sambanova`, `deepinfra`, `nebius`, `novita`, `nvidia`, `cloudflare`, `dashscope`, `moonshot`, `zhipu`, `ollama`, `vllm`, `lmstudio`, `voyage`, `jina`), and thread-safe multi-account `KeyPool` (`keypool.go`) with per-key 429 exponential cooldowns & automatic failover.
+- **`provider/`** (`18 native + 120 compat presets = 138 built-in providers`):
+  - 18 native/enterprise `AiEndpoint` implementations: `openai/`, `azure/`, `claude/`, `vclaude/`, `studio/`, `vertex/`, `bedrock/`, `modelgarden/` (`modelgarden.go`: Vertex AI Model Garden MaaS global/regional OpenAI-compat with GCP ADC OAuth2), `cohere/`, `groq/`, `mistral/`, `xai/`, `openrouter/`, `huggingface/`, `elevenlabs/` (`elevenlabs.go`: native TTS/STT with `xi-api-key` auth & OpenAI voice/model alias mapping), `deepgram/` (`deepgram.go`: native Nova-3 STT & Aura-2 TTS with `Token` auth), `bfl/` (`bfl.go`: native async Black Forest Labs FLUX image generation with `x-key` auth & same-origin polling), `watsonx/` (`watsonx.go`: native IBM watsonx.ai chat/stream/embeddings with cached IBM Cloud IAM OAuth tokens).
+  - **`provider/compat/`**: Unified OpenAI-compatible runtime (`compat.go`), **120 declarative presets** (`presets.go`) organized into 5 closed `Category` groups (`CategoryEnterprise` 20, `CategoryInference` 54, `CategoryAggregator` 14, `CategoryRegional` 19, `CategoryLocal` 13) with automatic `max_completion_tokens → max_tokens` mapping (`MaxCompletionTokensAsMaxTokens`) and origin-bound ZDR attestation, plus thread-safe multi-account `KeyPool` (`keypool.go`) with per-key 429 exponential cooldowns & automatic failover.
 - **`auth/`**: `auth.Gate` fail-closed zero-trust gate, constant-time secret verification, master key, virtual keys with budgets/model scopes, atomic disk persistence (`KEY_STORE_PATH`), RSA PEM JWT loading, `UserRoleResolver`, and OAuth2.
 - **`files/`**: `files.Scope` enforces tenant-scoped isolation on uploaded files and fine-tuning jobs.
 - **`image/`**: `image.Policy` enforces socket-level SSRF dial-control (blocking private, loopback, link-local, and cloud metadata IPs at connect time), configurable `Timeout` (`IMAGE_TIMEOUT`, default `30s`) and `CacheTTL` (`IMAGE_CACHE_TTL`, default `1h`), and 20 MiB download limits.
 - **`security/`**: Multi-level rate limiting, audit logging, and sync + streaming SSE PII redaction (boundary-safe lookahead buffer).
 - **`cache/`**: `StrategyExact`, `StrategySemantic` (real embedding similarity), `StrategyToken`, `StrategyHybrid`, `StrategyAdaptive`, gzip payload compression, cache warming, backed by memory or Valkey, plus optional `/cache/api/*`.
-- **`cost/`**: Per-model December 2026 frontier pricing across native and compat providers (input, output, cached, reasoning, image, audio, rerank tokens), JSON catalog overrides (`PRICING_FILE`), real-time attribution, and budget enforcement.
+- **`cost/`**: Per-model December 2026 frontier pricing across all 138 built-in providers (input, output, cached, reasoning, image incl. BFL FLUX, audio per-minute/per-1K-char incl. ElevenLabs & Deepgram, rerank tokens), 13 self-hosted/local zero-cost engines (`ollama`, `vllm`, `lmstudio`, `sglang`, `llamacpp`, `llamafile`, `docker`, `xinference`, `infinity`, `localai`, `triton`, `oobabooga`, `lemonade`), JSON catalog overrides (`PRICING_FILE`), real-time attribution, and budget enforcement.
 - **`monitoring/`**: Prometheus `/metrics` (`prometheus.go`), OpenTelemetry metrics/tracing (`opentelemetry.go`), OTel `gen_ai.*` distributed span instrumentation (`monitoring/tracing.go`), Datadog (`datadog.go`), and latency/overhead tracking.
 - **`state/`**: In-memory (single instance) and Valkey (multi-instance HA) state stores.
 - **`sdk/`**: Official client SDKs in Go (`sdk/go/`), Python (`sdk/python/`), and JavaScript/TypeScript (`sdk/javascript/`).
@@ -124,7 +124,7 @@ go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 ./...
 
 Top-level YAML keys in `config.yaml` (all overrideable via environment variables):
 - Core & Auth: `port`, `retry_interval`, `ping_interval`, `shutdown_timeout`, `request_timeout`, `allow_unauthenticated` (`ALLOW_UNAUTHENTICATED`), `enable_virtual_keys`, `key_store_path` (`KEY_STORE_PATH`), `valkey_endpoint` (`VALKEY_ENDPOINT`), `allowed_origins` (`CORS_ALLOWED_ORIGINS`), `pricing_file` (`PRICING_FILE`), `file_storage_dir` (`FILE_STORAGE_DIR`)
-- Multimodal & Providers: `image_timeout` (`IMAGE_TIMEOUT`), `image_cache_ttl` (`IMAGE_CACHE_TTL`), `model_garden_project` (`MODEL_GARDEN_PROJECT`), `model_garden_region` (`MODEL_GARDEN_REGION`), `provider_api_keys`, `provider_base_urls`, `providers`, `fallback_models`
+- Multimodal & Providers: `image_timeout` (`IMAGE_TIMEOUT`), `image_cache_ttl` (`IMAGE_CACHE_TTL`), `model_garden_project` (`MODEL_GARDEN_PROJECT`), `model_garden_region` (`MODEL_GARDEN_REGION`), native media/enterprise env vars (`ELEVENLABS_*`, `DEEPGRAM_*`, `BFL_*`, `WATSONX_*`), 120-preset `<PROVIDER>_API_KEY`/`<PROVIDER>_API_KEYS`/`<PROVIDER>_BASE_URL` env convention, `provider_api_keys`, `provider_base_urls`, `providers`, `fallback_models`
 - Routing & Resilience: `hedge` (`enabled`, `delay`, `max_hedge_rate`, `adaptive`), `circuit_breaker` (`enabled`, `failure_threshold`, `success_threshold`, `open_timeout`, `half_open_max_in_flight`), `auto_router` (`fast_models`, `balanced_models`, `frontier_models`)
 - Guardrails & MCP: `guardrails` (`enabled`, `block_prompt_injection`, `blocked_keywords`, `max_input_chars`, `max_output_chars`, `webhook_url`, `webhook_timeout`, `failure_mode`), `mcp_servers` (`name`, `url`, `headers`, `timeout`, `enabled`, `allow_private_networks`)
 - Realtime, OTel & APIs: `enable_realtime` (`ENABLE_REALTIME`), `realtime_upstream_url` (`REALTIME_UPSTREAM_URL`), `realtime_allowed_origins` (`REALTIME_ALLOWED_ORIGINS`), `enable_otel_tracing` (`ENABLE_OTEL_TRACING`), `otel_endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`), `otel_service_name` (`OTEL_SERVICE_NAME`), `otel_insecure` (`OTEL_INSECURE`), `enable_tenancy_api` (`ENABLE_TENANCY_API`), `enable_cache_api` (`ENABLE_CACHE_API`)
@@ -139,7 +139,8 @@ Reload configuration atomically without downtime via `SIGHUP` or `POST /admin/ap
 - **xAI**: `grok-4.7`, `grok-4.6`, `grok-4.20-reasoning`, `grok-4.20-non-reasoning`, `grok-code-fast`
 - **Mistral**: `mistral-large-4-0`, `mistral-medium-3-5`, `mistral-small-2603`, `codestral-latest`
 - **Cohere**: `command-a-plus-05-2026`, `command-a-03-2025`, `command-a-reasoning-08-2025`, `embed-v4.0`, `rerank-v4.0-pro`, `rerank-v4.0-fast`
-- **Groq & Open-Weight / Compat Presets**: `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`, `whisper-large-v3-turbo`, `deepseek-chat`, `deepseek-reasoner`, `sonar-pro`, `sonar-reasoning-pro`, `kimi-k2.5`, `glm-5`, `voyage-4-lite`, `jina-embeddings-v4`, `llama4:scout`
+- **Groq & Open-Weight / Compat Presets**: `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`, `whisper-large-v3-turbo`, `deepseek-chat`, `deepseek-reasoner`, `sonar-pro`, `sonar-reasoning-pro`, `kimi-k2.5`, `glm-5`, `solar-pro2`, `MiniMax-M1`, `palmyra-x5`, `jamba-large`, `mercury-coder-small`, `nova-2-lite-v1`, `doubao-1.5-pro-32k`, `hunyuan-turbo`, `voyage-4-lite`, `jina-embeddings-v4`, `llama4:scout`
+- **Native Media & IBM Enterprise**: `eleven_multilingual_v2`, `eleven_flash_v2_5`, `scribe_v1` (ElevenLabs), `nova-3`, `aura-2-thalia-en` (Deepgram), `flux-pro-1.1`, `flux-pro-1.1-ultra`, `flux-kontext-pro`, `flux-dev` (Black Forest Labs), `ibm/granite-4-h-small`, `ibm/granite-3-8b-instruct` (IBM watsonx.ai)
 
 ### Batch Processing
 

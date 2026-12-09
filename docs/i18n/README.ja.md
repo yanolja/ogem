@@ -5,7 +5,7 @@
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](../../LICENSE)
 
-Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリの AI ゲートウェイです（RAM 約 25 MB、コールドスタート 20 ms 未満）。**3系統の統合インバウンドプロトコル**（OpenAI + Anthropic Messages + Google Gemini v1beta）、内蔵 **MCP ゲートウェイ**、**33 以上の組み込みプロバイダー**、複数アカウント **`KeyPool`** ローテーション、OpenRouter 相当のリクエスト単位ルーティングを、Python・Postgres・Prisma のオーバーヘッドなしで 1 つのバイナリに集約しています。
+Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリの AI ゲートウェイです（RAM 約 25 MB、コールドスタート 20 ms 未満）。**3系統の統合インバウンドプロトコル**（OpenAI + Anthropic Messages + Google Gemini v1beta）、内蔵 **MCP ゲートウェイ**、**138 の組み込みプロバイダー**（ネイティブ・エンタープライズ 18 + 宣言的プリセット 120 + 任意 OpenAI 互換）、複数アカウント **`KeyPool`** ローテーション、OpenRouter 相当のリクエスト単位ルーティングを、Python・Postgres・Prisma のオーバーヘッドなしで 1 つのバイナリに集約しています。
 
 セキュリティ、ルーティング、ガードレール、MCP、セマンティックキャッシュ、オブザーバビリティ、マルチテナンシーまで、**すべてのエンタープライズ機能を 100% Apache 2.0 ライセンスで完全無料（ペイウォールなし）**で提供します。
 
@@ -17,7 +17,7 @@ Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリの 
 |---|---|---|---|---|
 | **デプロイ・フットプリント** | 単一静的バイナリ（約 25 MB RAM・<20 ms 起動）+ Docker Compose | Python ランタイム + Postgres + Prisma | ホスト型 SaaS（セルフホスト不可） | 軽量 Go バイナリ |
 | **3系統インバウンド API** | **OpenAI**（`/v1/chat/completions`, `/v1/responses`, `/v1/realtime` WS）+ **Anthropic** `/v1/messages` + **Gemini** `/v1beta/models/*` | OpenAI + 一部 Anthropic/Gemini アダプター | OpenAI + Anthropic ベータ | OpenAI + Claude + Gemini CLI 特化 |
-| **プロバイダーと `KeyPool`** | **33 以上の標準プロバイダー**（ネイティブ 14 + プリセット 19）+ 任意 OpenAI 互換 + 複数アカウント **`KeyPool`** 429 クールダウン自動切替 | 100+ Python SDK ラッパー / 手動ルーター設定 | ホスト型カタログ | 個人向け CLI / OAuth ローテーション |
+| **プロバイダーと `KeyPool`** | **138 の標準プロバイダー**（ネイティブ 18 + プリセット 120 + 任意互換、LiteLLM の約 110 を上回る）+ **`KeyPool`** 429 クールダウン切替 + `GET /v1/providers` | 約 110 の Python SDK ラッパー / 手動ルーター設定 | ホスト型カタログ | 個人向け CLI / OAuth ローテーション |
 | **スマートルーティング・ヘッジ** | **`ogem/auto`** 複雑度ルーター、`models`、`provider`（ZDR・価格上限・ソート）、`transforms: ["middle-out"]`、マルチリージョン投機的ヘッジング | 基本的なフォールバック・タグ | ネイティブ（`openrouter/auto`, `provider`）、ヘッジング非対応 | アカウント切替のみ |
 | **MCP と信頼性制御** | 内蔵 **MCP ゲートウェイ**（`/v1/mcp`、キー別ツール許可リスト）+ **3状態サーキットブレーカー** + ガードレール + SSE ストリーミング PII 秘匿 | ガードレール・PII・MCP の多くが有償 | 基本モデレーション | 非対応 |
 | **キャッシュ・監視・ホットリロード** | ベクトルセマンティックキャッシュ + Valkey HA + OTel `gen_ai.*`・Prometheus `/metrics`・`/v1/generation` + 無停止 `SIGHUP` リロード | 外部 Redis + 再起動 / DB 同期 | プロバイダーキャッシュ + ホスト型ダッシュボード | 基本ログ |
@@ -29,7 +29,7 @@ Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリの 
 
 - **3系統の統合インバウンドプロトコル**: SDK コードを書き換えることなく、OpenAI（`/v1/chat/completions`、ステートフル `/v1/responses`、`/v1/realtime` WS）、Anthropic（`/v1/messages`）、Google Gemini（`/v1beta/models/*`）のリクエストを任意のバックエンドへ透過的にルーティングします。
 - **内蔵 MCP ゲートウェイ**: JSON-RPC 2.0 Streamable HTTP（`/v1/mcp`）と REST ツール一覧（`/v1/mcp/tools`）で上流 MCP サーバーを統合し、キー別ツール許可リストとソケットレベルの SSRF 対策を適用します。
-- **33 以上のプロバイダー & 複数アカウント `KeyPool`**: ネイティブ 14 種・宣言的プリセット 19 種・任意の OpenAI 互換エンドポイントに対応し、カンマ区切りの複数キーでラウンドロビン分散および HTTP 429/401/403 時の自動クールダウン切替を行います。
+- **138 の組み込みプロバイダー & 複数アカウント `KeyPool`**: ネイティブ・エンタープライズ 18 種（ElevenLabs、Deepgram、Black Forest Labs FLUX、IBM watsonx.ai を含む）・宣言的プリセット 120 種・任意の OpenAI 互換エンドポイントに対応し（`/v1/models` とともに `GET /v1/providers` で検出可能）、複数キーでのラウンドロビン分散および HTTP 429/401/403 自動クールダウン切替を行います。
 - **OpenRouter 級ルーティング & 高信頼性**: `ogem/auto` 複雑度ルーター、`zdr`・`max_price`・`sort` 制約、`transforms: ["middle-out"]` コンテキスト圧縮、マルチリージョン投機的ヘッジング、エンドポイント単位の 3状態サーキットブレーカーを標準搭載しています。
 - **セマンティックキャッシュ・監視・無停止リロード**: ベクトル埋め込みセマンティックキャッシュ（インメモリまたは Valkey HA）、OpenTelemetry `gen_ai.*`、Prometheus `/metrics`、`/v1/generation` コスト照会、`SIGHUP` / `POST /admin/api/reload` による無停止ホットリロードを備えています。
 - **ゼロトラスト設計（完全無料）**: フェイルクローズド `auth.Gate`、永続化対応の仮想キー、JWT/OAuth2、プロンプトインジェクション対策ガードレール、SSE ストリーミング PII 秘匿、ソケットレベル SSRF 対策をすべて無料で利用できます。
@@ -98,8 +98,8 @@ export GEMINI_API_KEY="$OPEN_GEMINI_API_KEY"
 
 | ガイド（英語） | 内容 |
 |---|---|
-| [Protocols & APIs](../protocols-and-apis.md) | OpenAI 全エンドポイント（`/v1/chat/completions`, `/v1/responses`, `/v1/realtime`）、Anthropic `/v1/messages`（Claude Code）、Gemini `/v1beta/models/*`（Gemini CLI）、MCP `/v1/mcp`、`/v1/generation` |
-| [Supported Providers](../providers.md) | ネイティブ・エンタープライズプロバイダー 14 種、OpenAI 互換プリセット 19 種、複数アカウント `KeyPool` ローテーション、カスタムプロバイダー設定 |
+| [Protocols & APIs](../protocols-and-apis.md) | OpenAI 全エンドポイント（`/v1/chat/completions`, `/v1/responses`, `/v1/realtime`, `/v1/models`, `GET /v1/providers`）、Anthropic `/v1/messages`（Claude Code）、Gemini `/v1beta/models/*`（Gemini CLI）、MCP `/v1/mcp`、`/v1/generation` |
+| [Supported Providers](../providers.md) | ネイティブ・エンタープライズプロバイダー 18 種、5 カテゴリ宣言的プリセット 120 種、`GET /v1/providers` 検出、複数アカウント `KeyPool` ローテーション、カスタムプロバイダー設定 |
 | [Routing & Reliability](../routing-and-reliability.md) | `ogem/auto` 複雑度ルーター、`provider` 制約（ZDR・価格・ソート）、`middle-out` 圧縮、マルチリージョン投機的ヘッジング、3状態サーキットブレーカー、`@batch` |
 | [Security & Operations](../security-and-operations.md) | `auth.Gate`・仮想キー・JWT/OAuth2、ガードレール・SSE PII 秘匿、SSRF 対策、セマンティックキャッシュ・Valkey HA、OTel・Prometheus・`SIGHUP` ホットリロード |
 | [Configuration Reference](../configuration.md) | YAML 設定スキーマ全体、環境変数の優先順位、ホットリロードおよび本番運用チューニング |
@@ -107,7 +107,7 @@ export GEMINI_API_KEY="$OPEN_GEMINI_API_KEY"
 
 **主要な設定・デプロイファイル:**
 - [`config.yaml`](../../config.yaml) — プロバイダー、ルーティング、ヘッジング、サーキットブレーカー、ガードレール、MCP の設定例
-- [`.env.template`](../../.env.template) — 認証・セキュリティ・監視および 33 以上のプロバイダー向け環境変数テンプレート
+- [`.env.template`](../../.env.template) — 認証・セキュリティ・監視および 138 の組み込みプロバイダー向け環境変数テンプレート
 - [`docker-compose.yml`](../../docker-compose.yml) — Ogem + Valkey + Prometheus の構成定義
 
 ---
