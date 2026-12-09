@@ -782,7 +782,7 @@ const dashboardTemplate = `<!DOCTYPE html>
                 <span class="tab-pill" id="tab-pill-keys">{{.ActiveKeys}}</span>
             </button>
             <button type="button" class="tab-btn" role="tab" id="tab-providers" aria-controls="panel-providers" aria-selected="false" data-tab="providers">
-                138 Providers Explorer
+                137 Providers Explorer
                 <span class="tab-pill" id="tab-pill-providers">0</span>
             </button>
             <button type="button" class="tab-btn" role="tab" id="tab-playground" aria-controls="panel-playground" aria-selected="false" data-tab="playground">
@@ -986,12 +986,12 @@ const dashboardTemplate = `<!DOCTYPE html>
             </div>
         </section>
 
-        <!-- TAB 3: 138 PROVIDERS EXPLORER -->
+        <!-- TAB 3: 137 PROVIDERS EXPLORER -->
         <section id="panel-providers" class="tab-panel" role="tabpanel" aria-labelledby="tab-providers">
             <div class="panel">
                 <div class="panel-header">
                     <div>
-                        <h2 class="panel-title">138 Providers Explorer</h2>
+                        <h2 class="panel-title">137 Providers Explorer</h2>
                         <div class="panel-subtitle">Search and filter supported upstream providers, Zero Data Retention (ZDR) status, and multi-account pools.</div>
                     </div>
                     <div class="panel-actions">

@@ -1213,9 +1213,9 @@ func TestAdminServer_DashboardConsole(t *testing.T) {
 	assert.Contains(t, html, "/api/v1")
 	assert.Contains(t, html, "/v1/mcp")
 
-	// Tab 3: 138 Providers Explorer
+	// Tab 3: 137 Providers Explorer
 	assert.Contains(t, html, `id="panel-providers"`)
-	assert.Contains(t, html, "138 Providers Explorer")
+	assert.Contains(t, html, "137 Providers Explorer")
 	assert.Contains(t, html, "/admin/api/providers")
 
 	// Tab 4: API Playground & all 6 attribution headers
