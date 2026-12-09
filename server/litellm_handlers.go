@@ -20,6 +20,7 @@ import (
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/provider/compat"
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/security"
 )
@@ -82,6 +83,281 @@ func (s *ModelProxy) HandleGetModel(httpResponse http.ResponseWriter, httpReques
 
 	if err := writeJSON(httpResponse, modelObj); err != nil {
 		s.logger.Errorw("Failed to encode model object response", "error", err)
+	}
+}
+
+// ProviderCatalogEntry describes a built-in native or OpenAI-compatible provider
+// returned by GET /v1/providers without exposing secrets, custom headers, or internal base URLs.
+type ProviderCatalogEntry struct {
+	Name         string              `json:"name"`
+	Type         string              `json:"type"`
+	Category     string              `json:"category"`
+	Configured   bool                `json:"configured"`
+	ZDR          bool                `json:"zdr"`
+	Capabilities compat.Capabilities `json:"capabilities"`
+}
+
+// ProviderListResponse is the JSON envelope returned by GET /v1/providers.
+type ProviderListResponse struct {
+	Object      string                 `json:"object"`
+	Total       int                    `json:"total"`
+	NativeCount int                    `json:"native_count"`
+	PresetCount int                    `json:"preset_count"`
+	Data        []ProviderCatalogEntry `json:"data"`
+}
+
+type nativeProviderDef struct {
+	name         string
+	category     compat.Category
+	zdr          bool
+	capabilities compat.Capabilities
+}
+
+// nativeProviderCatalog enumerates all 18 first-party native providers wired in newEndpoint.
+var nativeProviderCatalog = []nativeProviderDef{
+	{
+		name:         "openai",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true, Audio: true, TextCompletions: true},
+	},
+	{
+		name:         "azure",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true, Audio: true},
+	},
+	{
+		name:         "claude",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true},
+	},
+	{
+		name:         "vclaude",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true},
+	},
+	{
+		name:         "studio",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true},
+	},
+	{
+		name:         "vertex",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true},
+	},
+	{
+		name:         "modelgarden",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true},
+	},
+	{
+		name:         "bedrock",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true},
+	},
+	{
+		name:         "cohere",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Rerank: true},
+	},
+	{
+		name:         "groq",
+		category:     compat.CategoryInference,
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Audio: true},
+	},
+	{
+		name:         "mistral",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true},
+	},
+	{
+		name:         "xai",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true},
+	},
+	{
+		name:         "openrouter",
+		category:     compat.CategoryAggregator,
+		capabilities: compat.Capabilities{Chat: true, Stream: true},
+	},
+	{
+		name:         "huggingface",
+		category:     compat.CategoryInference,
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true, Audio: true},
+	},
+	{
+		name:         "elevenlabs",
+		category:     compat.CategoryInference,
+		capabilities: compat.Capabilities{Audio: true},
+	},
+	{
+		name:         "deepgram",
+		category:     compat.CategoryInference,
+		capabilities: compat.Capabilities{Audio: true},
+	},
+	{
+		name:         "bfl",
+		category:     compat.CategoryInference,
+		capabilities: compat.Capabilities{Images: true},
+	},
+	{
+		name:         "watsonx",
+		category:     compat.CategoryEnterprise,
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true},
+	},
+}
+
+func parseProviderCategoryFilter(raw string) (string, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "", true
+	}
+	switch trimmed {
+	case compat.CategoryEnterprise.String(),
+		compat.CategoryInference.String(),
+		compat.CategoryAggregator.String(),
+		compat.CategoryRegional.String(),
+		compat.CategoryLocal.String():
+		return trimmed, true
+	default:
+		return "", false
+	}
+}
+
+func parseProviderConfiguredFilter(raw string) (wantConfigured bool, active bool, ok bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return false, false, true
+	}
+	switch trimmed {
+	case "true":
+		return true, true, true
+	case "false":
+		return false, true, true
+	default:
+		return false, false, false
+	}
+}
+
+type activeProviderState struct {
+	configured bool
+	zdr        bool
+}
+
+func (s *ModelProxy) snapshotActiveProviders() map[string]activeProviderState {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+
+	active := make(map[string]activeProviderState, len(s.endpoints))
+	for _, ep := range s.endpoints {
+		if ep == nil {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(ep.Provider()))
+		if name == "" {
+			continue
+		}
+		epZDR := isEndpointZDR(ep)
+		if prev, exists := active[name]; exists {
+			prev.zdr = prev.zdr && epZDR
+			active[name] = prev
+		} else {
+			active[name] = activeProviderState{
+				configured: true,
+				zdr:        epZDR,
+			}
+		}
+	}
+	return active
+}
+
+// HandleListProviders implements GET /v1/providers returning the sorted catalog
+// of all 18 built-in native providers and 120 OpenAI-compatible presets.
+// Never exposes API keys, custom headers, or internal base URLs.
+func (s *ModelProxy) HandleListProviders(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if httpRequest.Method != http.MethodGet {
+		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+
+	q := httpRequest.URL.Query()
+	categoryFilter, validCat := parseProviderCategoryFilter(q.Get("category"))
+	if !validCat {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_category", "Invalid category filter; expected enterprise, inference, aggregator, regional, or local")
+		return
+	}
+	wantConfigured, filterConfigured, validCfg := parseProviderConfiguredFilter(q.Get("configured"))
+	if !validCfg {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_configured_filter", "Invalid configured filter; expected true or false")
+		return
+	}
+
+	active := s.snapshotActiveProviders()
+	presets := compat.AllPresets()
+	entries := make([]ProviderCatalogEntry, 0, len(nativeProviderCatalog)+len(presets))
+	nativeCount := 0
+	presetCount := 0
+
+	appendIfMatched := func(entry ProviderCatalogEntry) {
+		if categoryFilter != "" && entry.Category != categoryFilter {
+			return
+		}
+		if filterConfigured && entry.Configured != wantConfigured {
+			return
+		}
+		entries = append(entries, entry)
+		if entry.Type == "native" {
+			nativeCount++
+		} else {
+			presetCount++
+		}
+	}
+
+	for _, def := range nativeProviderCatalog {
+		st := active[def.name]
+		zdr := def.zdr
+		if st.configured {
+			zdr = st.zdr
+		}
+		appendIfMatched(ProviderCatalogEntry{
+			Name:         def.name,
+			Type:         "native",
+			Category:     def.category.String(),
+			Configured:   st.configured,
+			ZDR:          zdr,
+			Capabilities: def.capabilities,
+		})
+	}
+
+	for _, preset := range presets {
+		st := active[preset.Name]
+		zdr := preset.ZeroDataRetention
+		if st.configured {
+			zdr = st.zdr
+		}
+		appendIfMatched(ProviderCatalogEntry{
+			Name:         preset.Name,
+			Type:         "preset",
+			Category:     preset.Category.String(),
+			Configured:   st.configured,
+			ZDR:          zdr,
+			Capabilities: preset.Capabilities,
+		})
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name < entries[j].Name
+	})
+
+	resp := ProviderListResponse{
+		Object:      "list",
+		Total:       len(entries),
+		NativeCount: nativeCount,
+		PresetCount: presetCount,
+		Data:        entries,
+	}
+	if err := writeJSON(httpResponse, resp); err != nil && s.logger != nil {
+		s.logger.Errorw("Failed to encode provider list response", "error", err)
 	}
 }
 

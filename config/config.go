@@ -137,6 +137,24 @@ type Config struct {
 	ModelGardenProject string `yaml:"model_garden_project"`
 	ModelGardenRegion  string `yaml:"model_garden_region"`
 
+	// ElevenLabs Audio (TTS & STT) configuration.
+	ElevenLabsApiKey  string `yaml:"elevenlabs_api_key"`
+	ElevenLabsBaseUrl string `yaml:"elevenlabs_base_url"`
+
+	// Deepgram Audio (STT & TTS) configuration.
+	DeepgramApiKey  string `yaml:"deepgram_api_key"`
+	DeepgramBaseUrl string `yaml:"deepgram_base_url"`
+
+	// Black Forest Labs (FLUX image generation) configuration.
+	BflApiKey  string `yaml:"bfl_api_key"`
+	BflBaseUrl string `yaml:"bfl_base_url"`
+
+	// IBM watsonx.ai configuration.
+	WatsonxApiKey    string `yaml:"watsonx_api_key"`
+	WatsonxProjectID string `yaml:"watsonx_project_id"`
+	WatsonxBaseUrl   string `yaml:"watsonx_base_url"`
+	WatsonxIAMUrl    string `yaml:"watsonx_iam_url"`
+
 	// Image downloader policy settings.
 	ImageTimeout  string `yaml:"image_timeout"`
 	ImageCacheTTL string `yaml:"image_cache_ttl"`
@@ -260,6 +278,10 @@ func (c *Config) Redacted() Config {
 	cp.BedrockSecretAccessKey = redact(cp.BedrockSecretAccessKey)
 	cp.BedrockSessionToken = redact(cp.BedrockSessionToken)
 	cp.HuggingFaceApiKey = redact(cp.HuggingFaceApiKey)
+	cp.ElevenLabsApiKey = redact(cp.ElevenLabsApiKey)
+	cp.DeepgramApiKey = redact(cp.DeepgramApiKey)
+	cp.BflApiKey = redact(cp.BflApiKey)
+	cp.WatsonxApiKey = redact(cp.WatsonxApiKey)
 
 	if c.ProviderAPIKeys != nil {
 		redactedKeys := make(map[string][]string, len(c.ProviderAPIKeys))
@@ -430,6 +452,24 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	// Vertex AI Model Garden environment overrides.
 	config.ModelGardenProject = env.OptionalStringVariable("MODEL_GARDEN_PROJECT", config.ModelGardenProject)
 	config.ModelGardenRegion = env.OptionalStringVariable("MODEL_GARDEN_REGION", config.ModelGardenRegion)
+
+	// ElevenLabs environment overrides.
+	config.ElevenLabsApiKey = env.OptionalStringVariable("ELEVENLABS_API_KEY", config.ElevenLabsApiKey)
+	config.ElevenLabsBaseUrl = env.OptionalStringVariable("ELEVENLABS_BASE_URL", config.ElevenLabsBaseUrl)
+
+	// Deepgram environment overrides.
+	config.DeepgramApiKey = env.OptionalStringVariable("DEEPGRAM_API_KEY", config.DeepgramApiKey)
+	config.DeepgramBaseUrl = env.OptionalStringVariable("DEEPGRAM_BASE_URL", config.DeepgramBaseUrl)
+
+	// Black Forest Labs (BFL) environment overrides.
+	config.BflApiKey = env.OptionalStringVariable("BFL_API_KEY", config.BflApiKey)
+	config.BflBaseUrl = env.OptionalStringVariable("BFL_BASE_URL", config.BflBaseUrl)
+
+	// IBM watsonx.ai environment overrides.
+	config.WatsonxApiKey = env.OptionalStringVariable("WATSONX_API_KEY", config.WatsonxApiKey)
+	config.WatsonxProjectID = env.OptionalStringVariable("WATSONX_PROJECT_ID", config.WatsonxProjectID)
+	config.WatsonxBaseUrl = env.OptionalStringVariable("WATSONX_BASE_URL", config.WatsonxBaseUrl)
+	config.WatsonxIAMUrl = env.OptionalStringVariable("WATSONX_IAM_URL", config.WatsonxIAMUrl)
 
 	// Image downloader policy environment overrides.
 	config.ImageTimeout = env.OptionalStringVariable("IMAGE_TIMEOUT", config.ImageTimeout)

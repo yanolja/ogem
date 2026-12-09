@@ -204,6 +204,8 @@ func normalizeRouteTemplate(rawPath string) string {
 		return "/v1/responses/{id}"
 	case strings.HasPrefix(path, "/v1/models/"):
 		return "/v1/models/{id}"
+	case strings.HasPrefix(path, "/v1/providers/"):
+		return "/v1/providers/{id}"
 	case strings.HasPrefix(path, "/v1beta/models/"):
 		return "/v1beta/models/{model}"
 	case strings.HasPrefix(path, "/v1/keys/"):
