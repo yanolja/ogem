@@ -1,0 +1,16 @@
+apiVersion: v2
+name: ogem
+description: Open Gemini (OGEM) multi-provider AI gateway Helm chart
+type: application
+version: 0.1.0
+appVersion: "latest"
+home: https://github.com/yanolja/ogem
+sources:
+  - https://github.com/yanolja/ogem
+keywords:
+  - llm
+  - ai-gateway
+  - openai
+  - claude
+  - gemini
+  - proxy

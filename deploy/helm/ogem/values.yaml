@@ -1,0 +1,94 @@
+replicaCount: 1
+
+image:
+  repository: ynext/ogem
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+service:
+  type: ClusterIP
+  port: 8080
+  targetPort: 8080
+
+# Enable zero-config provider auto-discovery from environment API keys.
+autoDiscover: true
+
+# Expose Prometheus scrape annotations on pods and enable /metrics endpoint.
+prometheusScrape: true
+
+# Name of an existing Kubernetes Secret providing sensitive env vars
+# (e.g., OPEN_GEMINI_API_KEY, MASTER_API_KEY, OPENAI_API_KEY, CLAUDE_API_KEY).
+# When set, the chart does not create a Secret resource.
+existingSecret: ""
+
+# Sensitive environment variables placed into a chart-managed Secret
+# (ignored when existingSecret is non-empty).
+secrets: {}
+
+# Non-sensitive environment variables injected into the container.
+# Keys set here override built-in defaults (PORT, AUTO_DISCOVER, ENABLE_METRICS,
+# KEY_STORE_PATH, FILE_STORAGE_DIR).
+env: {}
+
+# Optional custom config.yaml content. When non-empty, mounted via ConfigMap
+# at /app/config.yaml (read-only).
+configYaml: ""
+
+persistence:
+  enabled: false
+  existingClaim: ""
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 1Gi
+
+podAnnotations: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 1000m
+    memory: 512Mi
+
+livenessProbe:
+  path: /healthz
+  initialDelaySeconds: 10
+  periodSeconds: 30
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  path: /readyz
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

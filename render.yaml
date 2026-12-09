@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: ogem
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    disk:
+      name: ogem-data
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: AUTO_DISCOVER
+        value: "true"
+      - key: ENABLE_METRICS
+        value: "true"
+      - key: KEY_STORE_PATH
+        value: /app/data/keys/keys.json
+      - key: FILE_STORAGE_DIR
+        value: /app/data/files
+      - key: OPEN_GEMINI_API_KEY
+        generateValue: true
+      - key: MASTER_API_KEY
+        generateValue: true
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: CLAUDE_API_KEY
+        sync: false
+      - key: GENAI_STUDIO_API_KEY
+        sync: false
+      - key: DEEPSEEK_API_KEY
+        sync: false
