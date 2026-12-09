@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Ogem is a production-ready AI gateway written in **Go 1.26+** that compiles to a single static binary (~25 MB RAM, <20 ms startup, zero Python/Postgres/Prisma overhead). It provides a **3-way universal inbound API**—the full OpenAI API suite (including `/api/v1/*` OpenRouter drop-in aliases, stateful `/v1/responses`, and `/v1/realtime` WebSockets), native **Anthropic Messages API** (`/v1/messages`, `/v1/messages/count_tokens`), and native **Google Gemini v1beta API** (`/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, `GET /v1beta/models`)—plus a Streamable-HTTP **MCP Gateway** (`/v1/mcp`, `/v1/mcp/tools`), OpenRouter-compatible routing & attribution (`:nitro`/`:floor`/`:free`/`:thinking`/`:online`, `@preset/<name>`, glob `model_aliases`, `GET /v1/generation?id=...`, `GET /v1/auth/key`, `GET /v1/credits`, `HTTP-Referer` / `X-Title`), and an embedded zero-dependency 4-tab **`/admin`** console.
 
-It routes across **138 built-in first-class providers** (18 native/enterprise providers + 120 declarative OpenAI-compatible presets + arbitrary custom endpoints) with **zero-config auto-discovery** (`AUTO_DISCOVER=true`, `--detect-local` for Ollama/LM Studio/vLLM/SGLang), universal multi-account `<PROVIDER>_API_KEYS` `KeyPool` rotation across all 138 providers, runtime discovery via `GET /v1/providers`, and 1-click CLI tooling (`ogem init`, `migrate`, `env`, `doctor`, `providers`, `version`). All security, routing, guardrail, MCP, caching, observability, and multi-tenancy capabilities are **100% Apache 2.0 and never paywalled**.
+It routes across **138 built-in first-class providers** (18 native/enterprise providers + 120 declarative OpenAI-compatible presets + arbitrary custom endpoints) with **zero-config auto-discovery** (`AUTO_DISCOVER=true`, `--detect-local` for Ollama/LM Studio/vLLM/SGLang), universal multi-account `<PROVIDER>_API_KEYS` `KeyPool` rotation across all 138 providers, runtime discovery via `GET /v1/providers`, an embeddable in-process Go proxy (`github.com/yanolja/ogem/gateway`), and 1-click CLI tooling (`ogem init`, `run`, `migrate`, `env`, `doctor`, `providers`, `version`). All security, routing, guardrail, MCP, caching, observability, and multi-tenancy capabilities are **100% Apache 2.0 and never paywalled**.
 
 ## Development Commands
 
@@ -23,6 +23,7 @@ OPEN_GEMINI_API_KEY="dev-secret" CONFIG_SOURCE="path/to/config.yaml" go run ./cm
 
 # Built-in 1-click CLI subcommands
 ./ogem init                                                           # Generate starter config.yaml + .env
+OPENAI_API_KEY="sk-..." CLAUDE_API_KEY="sk-ant-..." ./ogem run -- claude  # Ephemeral in-process CLI proxy (--config, --auto, --detect-local, --target, --listen)
 ./ogem migrate --from litellm litellm_config.yaml --output config.yaml --env .env
 ./ogem migrate --from cliproxyapi config.yaml --output ogem.yaml --env .env
 eval "$(./ogem env --target claude-code)"                             # claude-code|codex|gemini-cli|openrouter|cursor|openai|all
@@ -49,7 +50,7 @@ docker run -p 8080:8080 -e OPEN_GEMINI_API_KEY="your-key" ogem:latest
 go test -race ./...
 
 # Run tests for core packages
-go test -race ./cmd ./server ./admin ./auth ./routing ./protocol ./mcp ./guardrails ./migrate ./provider/compat ./provider/modelgarden ./provider/elevenlabs ./provider/deepgram ./provider/bfl ./provider/watsonx ./security ./cache ./cost ./config ./sdk/go/...
+go test -race ./cmd ./gateway ./server ./admin ./auth ./routing ./protocol ./mcp ./guardrails ./migrate ./provider/compat ./provider/modelgarden ./provider/elevenlabs ./provider/deepgram ./provider/bfl ./provider/watsonx ./security ./cache ./cost ./config ./sdk/go/...
 
 # Run comprehensive test coverage analysis
 ./scripts/test-coverage.sh
@@ -88,11 +89,16 @@ go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 ./...
 
 ### Core Packages
 
-- **`cmd/`**: Single-binary entrypoint and CLI subcommand dispatcher supporting default server mode (`--config`, `--detect-local`), `init`, `migrate`, `env`, `doctor`, `providers`, and `version`.
+- **`cmd/`**: Single-binary entrypoint and CLI subcommand dispatcher supporting default server mode (`--config`, `--auto`, `--detect-local`, `--port`), one-shot ephemeral proxy `run` (`--config`, `--auto`, `--detect-local`, `--target`, `--listen` default `127.0.0.1:0`, isolated 256-bit session token, TUI-safe quiet logs, signal forwarding & exit-code propagation), `init`, `migrate`, `env`, `doctor`, `providers`, and `version`.
+- **`gateway/`**: Embeddable in-process Go proxy facade (`github.com/yanolja/ogem/gateway`) supporting 3 modes (zero-socket direct Go calls, zero-socket in-process HTTP with SSE streaming, and embedded loopback/network serving):
+  - `builder.go`: Immutable fluent `NewBuilder()` (`WithConfig`, `WithConfigPath`, `WithAutoDiscover`, `WithDetectLocal`, `WithListenAddr`, `WithPort`, `WithLogger`, `WithStateManager`, `WithEndpoint`, `WithMiddleware`, `WithDisablePingLoop`, `WithDisableTracing`, `.Build(ctx)`).
+  - `service.go`: `Service` 3-state lifecycle machine exposing `ChatCompletion`, `ChatCompletionStream`, `RegisterEndpoint`, `Reload`, `Handler`, `RoundTripper`, `HTTPClient`, `Start`, `Run`, `URL`, `Addr`, and idempotent `Close`.
+  - `handler.go`: Canonical `BuildHTTPHandler` (separating data-plane `/v1/*` + `/api/v1/*`, master-guarded control-plane, and operational probes with user middleware wrapping), `SetupStateManager`, and hardened `NewHTTPServer`.
+  - `roundtripper.go`: Streaming-safe, zero-socket `NewInProcessRoundTripper` backed by `io.Pipe` with snapshotted headers and automatic request context cancellation on `Body.Close()`.
 - **`migrate/`**: Pure, secret-safe 1-click migration & onboarding package:
   - `litellm.go` (`FromLiteLLM`): Translates LiteLLM `model_list`, `router_settings`/`litellm_settings` fallbacks, strategies, quotas, Azure deployments, and `os.environ/VAR` hints into Ogem `config.yaml` + secret-isolated `.env` draft with post-generation leak verification.
   - `cliproxyapi.go` (`FromCLIProxyAPI`): Translates CLIProxyAPI multi-account key sections into universal `<PROVIDER>_API_KEYS` pools and converts `oauth-model-alias` to `model_aliases` (deliberately refusing to import ToS-violating consumer OAuth credentials).
-  - `envgen.go` (`GenerateClientEnv`, `GenerateStarterFiles`, `GenerateSecretToken`): Emits strictly single-quoted, shell-injection-safe client exports (`sh`, `fish`, `powershell`) for `claude-code`, `codex`, `gemini-cli`, `openai`, `openrouter`, `cursor`, and `all`, plus 256-bit starter tokens for `ogem init`.
+  - `envgen.go` (`GenerateClientEnv`, `ClientEnvVars`, `GenerateStarterFiles`, `GenerateSecretToken`): Emits strictly single-quoted, shell-injection-safe client exports (`sh`, `fish`, `powershell`) and raw `os/exec` env vars (used by `ogem run`) for `claude-code`, `codex`, `gemini-cli`, `openai`, `openrouter`, `cursor`, and `all`, plus 256-bit starter tokens for `ogem init`.
 - **`admin/`**: Zero-dependency embedded 4-tab Admin Console (`admin.go`, `dashboard.go`) served at `/admin` (**Overview** + Account Pool Health, **Virtual Keys & Quick Connect**, **138 Providers Explorer**, **API Playground**) with strict CSP, memory-only master key handling, and master-key guarded JSON APIs (`/admin/api/stats`, `/admin/api/keys*`, `/admin/api/reload`, `/admin/api/providers`, `/admin/api/accounts`).
 - **`config/`**:
   - `config.go`: YAML loader (`CONFIG_SOURCE` local or remote HTTPS up to `10 MiB`), env overlay, and `Config.Redacted()` secret masking.
@@ -103,6 +109,7 @@ go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 ./...
   - Native Google Gemini v1beta APIs: `/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, `GET /v1beta/models`
   - MCP Gateway & OpenRouter Attribution: `/v1/mcp`, `/v1/mcp/tools`, `/v1/generation`, `/v1/auth/key`, `/v1/credits` (plus `/api/v1/*` aliases and `HTTP-Referer` / `X-Title` headers)
   - Operational & Control-Plane APIs: `/healthz`, `/readyz`, `/health`, `/metrics`, `/admin`, `/admin/api/*` (incl. `/admin/api/reload`, `/admin/api/providers`, `/admin/api/accounts`), `/v1/routing/*`, optional `/tenants*`, `/cache/*`
+  - In-Process Embedding Hooks (`server/embed.go`): `RegisterEndpoint` (preserved across `Reload(ctx)`), direct zero-socket `ChatCompletion`, and typed channel-based `ChatCompletionStream` on `ModelProxy`
 - **`protocol/`**:
   - `anthropic.go`: Bidirectional Anthropic Messages API ↔ OpenAI translation, SSE stream conversion, thinking/tool mapping, and token counting.
   - `responses.go`: OpenAI `/v1/responses` polymorphic input (`string` or item array), tool calling, reasoning config, and streaming translation.

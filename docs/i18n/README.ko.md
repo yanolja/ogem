@@ -13,7 +13,7 @@ Ogem은 **Go 1.26+**으로 작성된 초경량 단일 정적 바이너리 AI 게
 
 | 항목 | **Ogem (Go 1.26+)** | LiteLLM Proxy | OpenRouter | CLIProxyAPI |
 |---|---|---|---|---|
-| **배포 및 리소스** | 단일 정적 바이너리 (~25 MB RAM, <20 ms 시작) + 무설정 자동 시작 | Python + Postgres + Prisma | 호스팅 SaaS 전용 | 경량 Go 바이너리 |
+| **배포 및 리소스** | 단일 정적 바이너리 (~25 MB RAM, <20 ms 시작) + 무설정 시작 + `ogem run` + 임베디드 Go `gateway` | Python + Postgres + Prisma | 호스팅 SaaS 전용 | 경량 Go 바이너리 + `sdk/cliproxy` |
 | **3방향 인바운드 프로토콜** | **OpenAI** (`/v1/*`, `/api/v1/*`, `/v1/responses`, `/v1/realtime` WS) + **Anthropic** `/v1/messages` + **Gemini** `/v1beta/models/*` | OpenAI + 일부 어댑터 | OpenAI + Anthropic 베타 | OpenAI + Claude/Gemini CLI |
 | **프로바이더 및 `KeyPool`** | **138개 기본 제공**(네이티브 18 + 프리셋 120 + 커스텀) + 전 프로바이더 `<PROVIDER>_API_KEYS` 429 페일오버 + `GET /v1/providers` | 약 110개 Python SDK 래퍼 / 수동 라우터 | 호스팅 카탈로그 | 소비자 CLI / OAuth 풀 |
 | **스마트 라우팅 및 헤징** | `ogem/auto`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online`, `@preset/*`, `model_aliases`, `provider`, `middle-out`, 헤징, 3단계 서킷 브레이커 | 기본 폴백 및 태그 | 네이티브 (`openrouter/auto`, 변형 접미사, `provider`) | 계정 페일오버 + 별칭 |
@@ -26,6 +26,7 @@ Ogem은 **Go 1.26+**으로 작성된 초경량 단일 정적 바이너리 AI 게
 ## 핵심 기능 한눈에 보기
 
 - **무설정 시작 & 원클릭 전환**: `config.yaml` 없이 환경 변수만으로 즉시 실행하고(`--detect-local`로 Ollama/LM Studio/vLLM/SGLang 자동 탐지), `ogem migrate`로 LiteLLM/CLIProxyAPI 설정을 변환하며, `ogem env` 한 줄로 코딩 에이전트를 연결하고, 내장 4탭 `/admin` 콘솔에서 키·프로바이더·플레이그라운드를 관리합니다.
+- **인프로세스 Go 프록시 & 일회성 CLI (`ogem run`)**: `github.com/yanolja/ogem/gateway` 패키지로 Go 앱에 직접 임베딩하거나(소켓 없는 `ChatCompletion`/`ChatCompletionStream`, 인메모리 `Handler()`/`RoundTripper()`/`HTTPClient()`, 임베디드 `Start(ctx)`/`Run(ctx)`), `ogem run -- claude`로 백그라운드 데몬 없이 코딩 에이전트를 즉시 실행합니다.
 - **3방향 통합 인바운드 프로토콜**: SDK 코드 수정 없이 OpenAI(`/v1/*`, OpenRouter 드롭인 `/api/v1/*`, `/v1/responses`, `/v1/realtime` WS), Anthropic(`/v1/messages`), Google Gemini(`/v1beta/models/*`) 요청을 모든 백엔드로 라우팅합니다.
 - **138개 기본 프로바이더 & 범용 `KeyPool`**: 네이티브·엔터프라이즈 18종(ElevenLabs, Deepgram, BFL FLUX, IBM watsonx.ai 포함)과 선언형 프리셋 120종, 커스텀 엔드포인트(`GET /v1/providers` 조회)를 지원하며 429/401/403 쿨다운 페일오버와 ZDR 검증을 제공합니다.
 - **OpenRouter 수준 라우팅 & 제로 트러스트 운영**: `ogem/auto`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online`, `@preset/<name>`, 와일드카드 `model_aliases`, `provider` 제약, `middle-out` 압축, 멀티 리전 헤징, 3단계 서킷 브레이커, Fail-Closed `auth.Gate`, 가드레일, SSE PII 마스킹, SSRF 방어, 시맨틱 캐시, `SIGHUP` 무중단 리로드를 모두 무료로 제공합니다.
@@ -54,6 +55,9 @@ ogem migrate --from cliproxyapi config.yaml --output ogem.yaml --env .env
 
 # Claude Code, Codex, Gemini CLI, OpenRouter 클라이언트 한 줄 연결
 eval "$(ogem env --target claude-code)"   # codex | gemini-cli | openrouter | cursor | all 지원
+
+# 또는 데몬 없이 일회성 인프로세스 프록시로 즉시 실행 (127.0.0.1:0, 256비트 세션 토큰 격리)
+OPENAI_API_KEY="sk-..." CLAUDE_API_KEY="sk-ant-..." ogem run -- claude
 ```
 
 ### 3. 첫 요청 전송 & `/admin` 콘솔 열기
@@ -86,7 +90,7 @@ curl http://localhost:8080/v1/chat/completions \
 
 | 가이드 (영문) | 다루는 내용 |
 |---|---|
-| **[1-Click Switch & Migration](../migration.md)** | 무설정 시작(`scripts/install.sh`, `--detect-local`, `ogem init`/`doctor`/`providers`), OpenRouter(`/api/v1/*`)·LiteLLM·CLIProxyAPI 원클릭 전환(`ogem migrate`, `ogem env`), 클라우드/K8s 배포, 4탭 `/admin` 콘솔 |
+| **[1-Click Switch & Migration](../migration.md)** | 무설정 시작(`scripts/install.sh`, `--detect-local`, `ogem init`/`doctor`/`providers`), 일회성 `ogem run`, 임베디드 Go `gateway`, OpenRouter(`/api/v1/*`)·LiteLLM·CLIProxyAPI 원클릭 전환(`ogem migrate`, `ogem env`), 클라우드/K8s 배포, 4탭 `/admin` 콘솔 |
 | [Protocols & APIs](../protocols-and-apis.md) | OpenAI 전체 API(`/v1/*`, `/api/v1/*`, `/v1/responses`, `/v1/realtime`, `/v1/credits`, `GET /v1/providers`), Anthropic `/v1/messages`, Gemini `/v1beta/*`, MCP `/v1/mcp`, `/v1/generation` |
 | [Supported Providers](../providers.md) | 네이티브·엔터프라이즈 프로바이더 18종, 5개 카테고리 선언형 프리셋 120종, `GET /v1/providers` 조회, 범용 다중 계정 `KeyPool` 로테이션, 커스텀 엔드포인트 |
 | [Routing & Reliability](../routing-and-reliability.md) | `ogem/auto`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online` 변형, `@preset/<name>`, `model_aliases`, `provider` 제약, `middle-out` 압축, 헤징, 3단계 서킷 브레이커, `@batch` |
