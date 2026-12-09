@@ -2,47 +2,53 @@
 
 # Protocols & APIs
 
-Ogem exposes a **3-way universal inbound API**—OpenAI (plus native `/api/v1/*` OpenRouter drop-in aliases), native Anthropic Messages, and native Google Gemini v1beta—alongside a Streamable-HTTP **MCP Gateway**, **OpenRouter-compatible attribution & credits** (`GET /v1/generation`, `GET /v1/auth/key`, `GET /v1/credits`), and an embedded 4-tab **`/admin`** console. Any client, SDK, or coding agent can call Ogem in its native protocol and route transparently to any configured backend provider.
+Ogem exposes a **3-way universal inbound API**—OpenAI (plus native `/api/v1/*` OpenRouter drop-in routes and LiteLLM Proxy drop-in endpoints), native Anthropic Messages, and native Google Gemini `v1beta`/`v1`—alongside a Streamable-HTTP **MCP Gateway** (`2025-06-18` & `2025-11-25`), **OpenRouter-compatible discovery, attribution & credits** (`GET /api/v1/key`, `GET /v1/generation`, `GET /v1/auth/key`, `GET /v1/credits`), and an embedded 4-tab **`/admin`** console. Any client, SDK, or coding agent can call Ogem in its native protocol and route transparently to any configured backend provider.
 
 ---
 
 ## 1. OpenAI API Surface
 
-All data-plane OpenAI endpoints accept `Authorization: Bearer <key>` (or `x-api-key: <key>` when `Authorization` is omitted) and return OpenAI-standard JSON error envelopes (`{"error": {"message", "type", "param", "code"}}`). Every `/v1/*` data-plane endpoint is also natively aliased under **`/api/v1/*`** so OpenRouter clients can switch to Ogem by changing only the base host (`https://openrouter.ai/api/v1` → `http://localhost:8080/api/v1`).
+All data-plane OpenAI endpoints accept `Authorization: Bearer <key>`, falling back to `x-api-key: <key>` when `Authorization` is omitted, and to LiteLLM's `x-litellm-api-key: <key>` when both `Authorization` and `x-api-key` are absent. Every endpoint returns OpenAI-standard JSON error envelopes (`{"error": {"message", "type", "param", "code"}}`). Every `/v1/*` data-plane endpoint is also natively aliased under **`/api/v1/*`** so OpenRouter clients can switch to Ogem by changing only the base host (`https://openrouter.ai/api/v1` → `http://localhost:8080/api/v1`).
 
 ### Endpoint Matrix
 
 | Endpoint | Methods | Capabilities & Notes |
 |---|---|---|
-| `/v1/chat/completions` | `POST` | Sync & real SSE streaming, multimodal `image_url` (with shared `image.Budget` & SSRF dial-control), extended thinking/reasoning, prompt caching (`cached_tokens` & `cache_creation_tokens`), tool/function calling, glob `model_aliases`, OpenRouter variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`), `@preset/<name>` presets, `HTTP-Referer` / `X-Title` attribution headers, and `models` / `provider` / `transforms` extensions (automatically stripped before upstream dispatch via `StripGatewayExtensions`). Also served at `/api/v1/chat/completions`. |
-| `/v1/responses` | `POST` | Stateful OpenAI Responses API supporting polymorphic `input` (`string` or item array), `instructions` kept separate from durable history, `text.format` (`text`, `json_object`, `json_schema`), flat & nested `tool_choice`, reasoning config, `response.incomplete` SSE emission with `incomplete_details`, and O(N) delta `previous_response_id` chaining. |
+| `/v1/chat/completions` | `POST` | Sync & real SSE streaming, multimodal `image_url` (with shared `image.Budget` & SSRF dial-control), extended thinking/reasoning, prompt caching (`cached_tokens`, `cache_creation_tokens`, `5m`/`1h` TTLs), tool/function calling, glob `model_aliases`, OpenRouter variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`), `openrouter/free` / `ogem/free` free meta-router, `@preset/<name>` presets, `HTTP-Referer` / `X-Title` / `X-OpenRouter-Title` / `X-OpenRouter-Categories` attribution headers, OpenRouter `reasoning`, `plugins`, `models` / `provider` / `transforms` extensions (automatically stripped before upstream dispatch via `StripGatewayExtensions`), and `usage.cost` / `usage.cost_details` reporting. Also served at `/api/v1/chat/completions` and root alias `/chat/completions`. |
+| `/v1/responses` | `POST` | Stateful OpenAI Responses API supporting polymorphic `input` (`string` or item array), `instructions` kept separate from durable history, `text.format` (`text`, `json_object`, `json_schema`), flat & nested `tool_choice`, reasoning config, `response.incomplete` SSE emission with `incomplete_details`, native OpenAI passthrough, and O(N) delta `previous_response_id` chaining. Also served at root alias `/responses`. |
 | `/v1/responses/{id}` | `GET`, `DELETE` | Retrieve or delete stored responses from the bounded, tenant-isolated `ResponseStore` (in-memory FIFO + TTL with per-owner/global byte memory caps, or multi-replica Valkey `StateResponseStore` with cycle/depth/tenant enforcement). |
-| `/v1/completions` | `POST` | Legacy text completions. |
-| `/v1/embeddings` | `POST` | Full OpenAI wire unions: scalar string, `[]string`, or token-ID array (`[]int` / `[][]int`) inputs, and `float` or IEEE-754 little-endian `base64` output vectors across OpenAI, Gemini (`gemini-embedding-2`), Cohere (`embed-v4.0`), IBM watsonx.ai, Voyage (`voyage-4-lite`), Jina (`jina-embeddings-v4`), and local engines. |
-| `/v1/images/generations` | `POST` | Image generation (`gpt-image-1.5`, Black Forest Labs FLUX `flux-pro-1.1` / `flux-pro-1.1-ultra` / `flux-kontext-pro` / `flux-dev`, `gemini-nano-banana-2.1`, `imagen-4.0-generate-001`, Bedrock Nova Canvas). |
-| `/v1/images/edits` | `POST` | Multipart image editing (`gpt-image-1.5`). |
-| `/v1/audio/transcriptions` | `POST` | Speech-to-text transcription (`gpt-4o-transcribe`, Deepgram `nova-3`, ElevenLabs `scribe_v1`, `whisper-large-v3-turbo`). |
-| `/v1/audio/translations` | `POST` | Audio translation to English text. |
-| `/v1/audio/speech` | `POST` | Text-to-speech synthesis (`gpt-4o-mini-tts`, ElevenLabs `eleven_multilingual_v2` / `eleven_flash_v2_5`, Deepgram `aura-2-thalia-en`, `gemini-3.8-flash-tts`). |
-| `/v1/moderations` | `POST` | Content safety moderation. |
-| `/v1/files` & `/v1/files/{id}[/content]` | `POST`, `GET`, `DELETE` | Tenant-isolated file upload, listing, metadata retrieval, content download, and deletion enforced by `files.Scope`. |
-| `/v1/fine_tuning/jobs` & `/v1/fine_tuning/jobs/{id}[/cancel]` | `POST`, `GET` | Tenant-scoped fine-tuning job creation, listing, retrieval, and cancellation. |
-| `/v1/batches` & `/v1/batches/{id}[/cancel]` | `POST`, `GET` | Async batch lifecycle with durable upstream file staging (`output_file_id` and `error_file_id` staged back into the caller's tenant-scoped local file namespace). Also see inline `@batch` routing in [Routing & Reliability](routing-and-reliability.md). |
-| `/v1/rerank` | `POST` | Cross-encoder document reranking (Cohere `rerank-v4.0-pro` / `rerank-v4.0-fast`, Together, Voyage, Jina). |
-| `/v1/models` & `/v1/models/{id}` | `GET` | Tenant-filtered catalog of configured models and context metadata. |
-| `/v1/providers` | `GET` | Discovery catalog of all 138 built-in providers (18 native/enterprise + 120 `provider/compat` presets) and custom endpoints, with category, capabilities, env var hints, ZDR attestation, and live configured state. Supports `?category=<native\|enterprise\|inference\|aggregator\|regional\|local\|custom>` and `?configured=true` filters. |
+| `/v1/responses/{id}/cancel` | `POST` | Cancel an in-progress or background Responses API execution (tenant-scoped). |
+| `/v1/responses/{id}/input_items` | `GET` | List stored input items for a previous response (`limit`, `order`, `after`, `before` pagination; tenant-scoped). |
+| `/v1/responses/input_tokens` | `POST` | Count input tokens for a Responses API payload (`model`, `input`, `instructions`, `tools`, `previous_response_id`). |
+| `/v1/responses/compact` | `POST` | Compact a long Responses conversation history into an encrypted/summarized compacted context window (native OpenAI passthrough or gateway compaction). |
+| `/v1/completions` | `POST` | Legacy text completions with both synchronous JSON responses and native SSE streaming (`stream: true`, `text_completion` chunks). Also served at root alias `/completions`. |
+| `/v1/embeddings` | `POST` | Full OpenAI wire unions: scalar string, `[]string`, or token-ID array (`[]int` / `[][]int`) inputs, and `float` or IEEE-754 little-endian `base64` output vectors across OpenAI, Azure OpenAI, Gemini (`gemini-embedding-2`), Cohere (`embed-v4.0`), AWS Bedrock (Titan v1/v2 & Cohere), xAI, Mistral (`output_dimension`), OpenRouter, HuggingFace, IBM watsonx.ai, Voyage (`voyage-4-lite`), Jina (`jina-embeddings-v4`), and local engines. Also served at root alias `/embeddings`. |
+| `/v1/images/generations` | `POST` | Image generation (`gpt-image-1.5`, Azure OpenAI, Black Forest Labs FLUX `flux-2-pro` / `flux-pro-1.1` / `flux-pro-1.1-ultra` / `flux-kontext-pro` / `flux-dev`, xAI `grok-imagine-image`, `gemini-nano-banana-2.1`, `imagen-4.0-generate-001`, Bedrock Nova Canvas & Stability SD3.5, OpenRouter, HuggingFace). |
+| `/v1/images/edits` | `POST` | Multipart image editing supporting `gpt-image-1.5` and multi-image `image[]` arrays (plus `mask`, `background`, `quality`, `input_fidelity`, `output_format`, `output_compression`) across OpenAI, Azure OpenAI, xAI (`grok-imagine-image`), and Black Forest Labs FLUX.2 / Kontext / Pro Fill. |
+| `/v1/audio/transcriptions` | `POST` | Speech-to-text transcription (`gpt-4o-transcribe`, Azure OpenAI, Deepgram `nova-3`, ElevenLabs `scribe_v2`, Mistral Voxtral `voxtral-mini-latest`, Groq `whisper-large-v3-turbo`, OpenRouter, HuggingFace) supporting `json`, `verbose_json`, `diarized_json`, and plain-text `text` / `srt` / `vtt` response formats, plus `timestamp_granularities[]`, `include[]`, and `chunking_strategy`. |
+| `/v1/audio/translations` | `POST` | Audio translation to English text (`json`, `verbose_json`, `text`, `srt`, `vtt`). |
+| `/v1/audio/speech` | `POST` | Text-to-speech synthesis across OpenAI (`gpt-4o-mini-tts` with `instructions` and `stream_format`), Azure OpenAI, ElevenLabs (`eleven_multilingual_v2` / `eleven_flash_v2_5`), Deepgram (`aura-2-thalia-en`), Groq Orpheus (`canopylabs/orpheus-v1-english`), OpenRouter, and HuggingFace. |
+| `/v1/moderations` | `POST` | Content safety moderation supporting text and multimodal inputs (`omni-moderation-latest` text + `image_url` parts) on OpenAI, Azure OpenAI v1, and Mistral (`mistral-moderation-latest`). |
+| `/v1/files` & `/v1/files/{id}[/content]` | `POST`, `GET`, `DELETE` | Tenant-isolated file upload, listing with query parameters (`purpose`, `limit`, `order`, `after` cursor pagination), metadata retrieval, content download, and deletion enforced by `files.Scope`. Accepted purposes: `fine-tune`, `assistants`, `batch`, `vision`, `user_data`, `evals`, `assistants_output`, `fine-tune-results`. |
+| `/v1/fine_tuning/jobs` & `/v1/fine_tuning/jobs/{id}[/{cancel,events,checkpoints,pause,resume}]` | `POST`, `GET` | Tenant-scoped fine-tuning job creation, listing, retrieval, cancellation (`POST .../cancel`), event listing (`GET .../events`), checkpoint listing (`GET .../checkpoints`), and job pausing/resuming (`POST .../pause`, `POST .../resume`). |
+| `/v1/batches` & `/v1/batches/{id}[/cancel]` | `POST`, `GET` | Async batch lifecycle with durable upstream file staging (`output_file_id` and `error_file_id` staged back into the caller's tenant-scoped local file namespace) on OpenAI and Azure OpenAI. Also see inline `@batch` routing in [Routing & Reliability](routing-and-reliability.md). |
+| `/v1/rerank` | `POST` | Cross-encoder document reranking (Cohere `rerank-v4.0-pro` / `rerank-v4.0-fast`, Together, Voyage with `top_k`, Jina). Also served at LiteLLM root alias `POST /rerank`. |
+| `/v1/models` & `/v1/models/{id}` | `GET`, `DELETE` | Tenant-filtered catalog of configured models and context/pricing metadata (returns Anthropic-native model format when `anthropic-version` header is present), plus `DELETE /v1/models/{id}` to remove fine-tuned/custom models on supporting providers. Also served at root alias `GET /models`. |
+| `/v1/providers` | `GET` | Discovery catalog of all 138 built-in providers (18 native/enterprise + 120 `provider/compat` presets) and custom endpoints, with category, capabilities, env var hints, ZDR attestation, and live configured state. Supports `?category=<native\|enterprise\|inference\|aggregator\|regional\|local\|custom>` and `?configured=true\|false` filters. |
 | `/v1/tokens/count` | `POST` | Deterministic multi-script BPE token counting with `context_window`, `remaining_tokens`, and `exceeds_window` reporting (zero external vocabulary downloads). |
 | `/v1/cost/estimate` | `POST` | Unauthenticated, rate-limited pre-flight USD cost estimation. |
-| `/v1/realtime` | `GET` (WebSocket) | Fail-closed GA bidirectional WebSocket proxy for voice/realtime agents (`ENABLE_REALTIME=true`). |
+| `/v1/realtime` | `GET` (WebSocket) | Fail-closed GA bidirectional WebSocket proxy for voice/realtime agents (`ENABLE_REALTIME=true`), accepting `model`, `call_id`, or `intent=transcription` and browser `Sec-WebSocket-Protocol` authentication. |
+| `/v1/realtime/{client_secrets,sessions,transcription_sessions,calls}` | `POST` | OpenAI Realtime REST endpoints for minting ephemeral client secrets (`client_secrets`), creating Realtime/transcription sessions (`sessions`, `transcription_sessions`), and establishing WebRTC/SIP calls (`calls`). |
 
-### GA WebSocket Realtime Proxy (`/v1/realtime`)
+### GA WebSocket Realtime Proxy (`/v1/realtime`) & REST Endpoints
 
-Ogem's `RealtimeProxy` implements the GA Realtime WebSocket handshake by default (without requiring a client `OpenAI-Beta` header):
+Ogem's `RealtimeProxy` implements the GA Realtime WebSocket handshake by default (without requiring a client `OpenAI-Beta` header), alongside OpenAI Realtime REST endpoints:
 
-- **Pre-Upgrade Authorization**: Virtual-key and tenant model allowlists are validated before dialing upstream or upgrading the socket, and the upstream `model` query parameter is unconditionally bound to the authorized model.
+- **Pre-Upgrade Authorization & Browser Auth**: Supports `Authorization: Bearer <key>`, `x-api-key`, `x-litellm-api-key`, and browser `Sec-WebSocket-Protocol` authentication (`realtime` subprotocol negotiation with `openai-insecure-api-key.<token>`). Virtual-key and tenant model allowlists are validated before dialing upstream or upgrading the socket, and the upstream `model` query parameter is unconditionally bound to the authorized model (also forwarding `call_id` and `intent=transcription` when specified).
+- **Realtime REST Surfaces**: Proxies `POST /v1/realtime/client_secrets`, `POST /v1/realtime/sessions`, `POST /v1/realtime/transcription_sessions`, and `POST /v1/realtime/calls` to supporting upstream Realtime endpoints (`provider.RealtimeRESTEndpoint`) while keeping upstream API keys isolated on the gateway.
 - **Origin & Header Hardening**: Browser origins are checked against `realtime_allowed_origins` (`REALTIME_ALLOWED_ORIGINS`); custom upstream headers can be injected via `realtime_headers` in `config.yaml` (redacted from startup logs).
 - **Frame Bounds & Keepalives**: Enforces bounded frame sizes (default 4 MiB) and periodic ping/pong keepalives, clearing HTTP read/write deadlines before hijacking the connection.
-- **Usage Settlement (`UsageHook`)**: Inspects `response.done` events and fires a non-blocking `UsageHook` to settle real input/output tokens, USD cost, and tenant/key quotas asynchronously.
+- **Usage Settlement (`UsageHook`)**: Inspects `response.done` events and fires a non-blocking `UsageHook` to settle real input/output/cached/audio tokens, USD cost, and tenant/key quotas asynchronously.
 
 ### OpenAI Chat Completions & Stateful Responses Examples
 
@@ -96,9 +102,16 @@ curl "http://localhost:8080/v1/providers?configured=true" \
 
 Ogem natively speaks the Anthropic Messages protocol as a drop-in replacement for **Claude Code** and official Anthropic SDKs via `ANTHROPIC_BASE_URL`:
 
-- `POST /v1/messages` — sync and streaming SSE (`message_start`, `content_block_delta`, `message_delta`, `message_stop`), extended thinking blocks, system prompts, and tool calling.
-- `POST /v1/messages/count_tokens` — deterministic token counting in Anthropic wire format.
-- **Authentication**: Accepts `x-api-key` or `Authorization: Bearer`.
+- **`POST /v1/messages`** — Sync and SSE streaming (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`) with full extended thinking, system prompts, and tool calling.
+- **`POST /v1/messages/count_tokens`** — Native Anthropic upstream token counting (`provider.AnthropicTokenCounter` on `claude` and `vclaude`, forwarding `anthropic-beta`) with deterministic local BPE fallback across other providers.
+- **`/v1/messages/batches*`** — Full Anthropic Message Batches CRUD and streaming results: `POST /v1/messages/batches`, `GET /v1/messages/batches`, `GET /v1/messages/batches/{id}`, `POST /v1/messages/batches/{id}/cancel`, `DELETE /v1/messages/batches/{id}`, and `GET /v1/messages/batches/{id}/results` (JSONL stream).
+- **Anthropic-Native `GET /v1/models` & `GET /v1/models/{id}`** — When the `anthropic-version` header is present, Ogem serves Anthropic's native model listing/object format (`type: "model"`, `display_name`, `created_at`, `first_id`/`last_id`/`has_more`).
+- **Headers & Authentication**: Accepts `x-api-key`, `Authorization: Bearer`, or `x-litellm-api-key`. Forwards client `anthropic-beta` and `anthropic-version` headers to upstream Claude/Vertex Claude endpoints and returns Anthropic's `request-id` response header.
+- **Extended Thinking, Structured Output & Content Blocks**:
+  - Supports `thinking.type: "adaptive"` (with optional `display`) alongside `"enabled"` (`budget_tokens`) and `"disabled"`, preserving `thinking` `signature` and `redacted_thinking` (`data`) blocks faithfully across multi-turn conversations.
+  - Supports `output_config` (`effort` and structured output `format` JSON Schema).
+  - Supports `document` content blocks (base64 PDF, plain text, URL, and Files API `file_id`) and `tool_result` blocks with `is_error` and multimodal nested content (text, images, documents).
+  - Supports `5m` and `1h` ephemeral prompt caching (`cache_control: {"type": "ephemeral", "ttl": "5m"|"1h"}`) on messages, system blocks, tool definitions, and top-level `cache_control`, with granular `ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` usage reporting.
 - **Cross-Provider Routing**: Routes transparently to **any** configured backend (Anthropic `claude`, Vertex `vclaude`, AWS `bedrock`, OpenAI, Gemini, DeepSeek, xAI, Mistral, Groq, etc.).
 
 ```bash
@@ -109,9 +122,13 @@ curl http://localhost:8080/v1/messages \
   -H "Content-Type: application/json" \
   -H "x-api-key: $OPEN_GEMINI_API_KEY" \
   -H "anthropic-version: 2023-06-01" \
+  -H "anthropic-beta: prompt-caching-2024-07-31" \
   -d '{
     "model": "claude-sonnet-5-5",
-    "max_tokens": 512,
+    "max_tokens": 1024,
+    "thinking": {"type": "adaptive"},
+    "output_config": {"effort": "medium"},
+    "cache_control": {"type": "ephemeral", "ttl": "1h"},
     "messages": [
       {"role": "user", "content": "Hello from the native Anthropic Messages API!"}
     ]
@@ -120,25 +137,28 @@ curl http://localhost:8080/v1/messages \
 
 ---
 
-## 3. Native Google Gemini v1beta API
+## 3. Native Google Gemini API (`v1beta` & `v1`)
 
-Ogem natively implements the Google Generative Language `v1beta` protocol as a drop-in replacement for **Gemini CLI** and Google GenAI SDKs via `GOOGLE_GEMINI_BASE_URL`:
+Ogem natively implements the Google Generative Language `v1beta` and `v1` protocols as a drop-in replacement for **Gemini CLI** and Google GenAI SDKs via `GOOGLE_GEMINI_BASE_URL`:
 
-- `POST /v1beta/models/{model}:generateContent`
-- `POST /v1beta/models/{model}:streamGenerateContent` (SSE streaming via `?alt=sse`)
-- `POST /v1beta/models/{model}:countTokens`
-- `GET /v1beta/models` (tenant-filtered catalog)
+- `POST /v1beta/models/{model}:generateContent` (and `POST /v1/models/{model}:generateContent`)
+- `POST /v1beta/models/{model}:streamGenerateContent` (and `POST /v1/models/{model}:streamGenerateContent`) — emits SSE `data:` frames when `?alt=sse` is set, or Gemini's default streaming JSON array (`[ {...}, {...} ]`) when `?alt=sse` is omitted
+- `POST /v1beta/models/{model}:countTokens` (and `POST /v1/models/{model}:countTokens`)
+- `POST /v1beta/models/{model}:embedContent` & `POST /v1beta/models/{model}:batchEmbedContents` (and `/v1/models/{model}:{action}`)
+- `POST /v1beta/models/{model}:predict` (and `POST /v1/models/{model}:predict`) — Imagen image generation returning `predictions[].bytesBase64Encoded`
+- `GET /v1beta/models` (tenant-filtered catalog with `pageSize` / `pageToken` / `nextPageToken` pagination) and `GET /v1beta/models/{model}` (single-model metadata)
 
 **Protocol Fidelity & Auth**:
-- Accepts `x-goog-api-key`, `?key=<api_key>` query parameter, or `Authorization: Bearer`.
-- Preserves native `contents`, `systemInstruction`, `generationConfig`, `thinkingConfig`, function declarations/calls, explicit `safetySettings` forwarding (never silently overridden to `BLOCK_NONE`), and base64 `thoughtSignature` round-trips across both sync and streaming responses.
+- Accepts `x-goog-api-key`, `?key=<api_key>` query parameter, `Authorization: Bearer`, or `x-litellm-api-key`.
+- **ProtoJSON Dual-Case Parsing**: Accepts both `camelCase` and `snake_case` keys (`systemInstruction`/`system_instruction`, `generationConfig`/`generation_config`, `thinkingConfig`/`thinking_config`, `responseJsonSchema`/`response_json_schema`, etc.) without mutating nested user payloads (`functionCall.args`, `functionResponse.response`, or JSON Schemas).
+- **Thinking, Structured Output & Built-In Tools**: Preserves native `contents`, `systemInstruction`, `generationConfig`, `thinkingConfig` (`thinkingBudget`, `thinkingLevel`, `includeThoughts`), `responseJsonSchema` alongside `responseSchema`/`responseMimeType`, built-in `googleSearch` / `codeExecution` / `urlContext` tools alongside `functionDeclarations` (`parameters` & `parametersJsonSchema`), explicit `safetySettings` forwarding (never silently overridden to `BLOCK_NONE`), and base64 `thoughtSignature` preservation across both sync and streaming turns.
 - Supports cross-provider routing—for example, `/v1beta/models/claude-sonnet-5-5:generateContent` routes a Gemini client directly to Claude through the full guardrails, circuit-breaker, and hedging pipeline.
 
 ```bash
 export GOOGLE_GEMINI_BASE_URL="http://localhost:8080"
 export GEMINI_API_KEY="$OPEN_GEMINI_API_KEY"
 
-# Synchronous generateContent
+# Synchronous generateContent (supports both camelCase and snake_case ProtoJSON)
 curl "http://localhost:8080/v1beta/models/gemini-3.8-flash:generateContent" \
   -H "Content-Type: application/json" \
   -H "x-goog-api-key: $OPEN_GEMINI_API_KEY" \
@@ -146,10 +166,13 @@ curl "http://localhost:8080/v1beta/models/gemini-3.8-flash:generateContent" \
     "contents": [
       {"role": "user", "parts": [{"text": "Summarize Gemini v1beta routing in Ogem."}]}
     ],
-    "generationConfig": {"maxOutputTokens": 256}
+    "generationConfig": {
+      "maxOutputTokens": 256,
+      "thinkingConfig": {"thinkingLevel": "low", "includeThoughts": true}
+    }
   }'
 
-# Streaming SSE (:streamGenerateContent)
+# Streaming SSE (:streamGenerateContent?alt=sse; omit ?alt=sse for JSON array streaming)
 curl -N "http://localhost:8080/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY" \
@@ -164,11 +187,19 @@ curl -N "http://localhost:8080/v1beta/models/gemini-4-carbon:streamGenerateConte
 
 ## 4. MCP Gateway (`/v1/mcp` & `/v1/mcp/tools`)
 
-Ogem aggregates upstream Streamable-HTTP Model Context Protocol (MCP) servers behind a single authenticated gateway with `<server>.<tool>` namespacing:
+Ogem aggregates upstream Streamable-HTTP Model Context Protocol (MCP) servers behind a single authenticated gateway compliant with the **`2025-06-18`** and **`2025-11-25`** Streamable HTTP specifications (plus backwards-compatible `2025-03-26`), with `<server>.<name>` namespacing for tools and prompts:
 
-- `POST /v1/mcp` — JSON-RPC 2.0 Streamable HTTP implementing the **`2025-06-18`** MCP session lifecycle (`initialize`, `ping`, `tools/list`, `tools/call`), per-caller isolated `Mcp-Session-Id` caching (with automatic `404` session re-initialization retry), and ID-matched SSE response parsing (`Accept: application/json, text/event-stream`).
-- `GET /v1/mcp/tools` — REST tool catalog filtered by caller identity.
-- **Fail-Closed Access Control**: Enforced by `mcp.ToolPolicy`. Master keys have access to configured tools; virtual keys are denied by default unless `metadata.allowed_tools` explicitly permits the tool or server pattern.
+- **Streamable HTTP Transport (`/v1/mcp`)**:
+  - `POST /v1/mcp` — JSON-RPC 2.0 requests, notifications, and client responses. Enforces `Content-Type: application/json` (**`415 Unsupported Media Type`** otherwise) and `Accept` header compatibility with `application/json` or `text/event-stream` (**`406 Not Acceptable`** otherwise). Returns **`202 Accepted`** (empty body) for JSON-RPC notifications (no `id`) and client responses.
+  - `GET /v1/mcp` — Server-initiated SSE stream requiring `Accept: text/event-stream` (**`406 Not Acceptable`** otherwise), sending periodic keepalives and closing automatically on session termination or shutdown.
+  - `DELETE /v1/mcp` — Explicit inbound session termination using `Mcp-Session-Id` (`204 No Content`, or `400`/`404` for missing/unknown sessions).
+  - **Protocol & Origin Validation**: Validates `Origin` headers against configured allowed origins (or same-host/loopback equivalence when unset), returning **`403 Forbidden`** to prevent DNS rebinding. Negotiates `MCP-Protocol-Version` on `initialize` (defaulting to `2025-11-25`) and rejects unsupported or duplicate `MCP-Protocol-Version` headers with **`400 Bad Request`**. Issues per-caller isolated **`Mcp-Session-Id`** tokens (LRU + TTL bounded; `404` on unknown/expired/foreign sessions, with automatic `404` re-initialization on upstream clients).
+- **Full MCP Primitives**:
+  - **`tools/*`**: `tools/list` and `tools/call` (`<server>.<tool>` namespacing, preserving `title`, `outputSchema`, and `annotations`).
+  - **`resources/*`**: `resources/list`, `resources/templates/list`, and `resources/read` (with linear-time RFC 6570 URI-template resolution).
+  - **`prompts/*`**: `prompts/list` and `prompts/get` (`<server>.<prompt>` namespacing).
+  - **`GET /v1/mcp/tools`**: REST convenience catalog filtered by caller identity.
+- **Fail-Closed Access Control**: All tools, resources, and prompts are enforced by `mcp.ToolPolicy`. Master keys have access to configured servers; virtual keys are denied by default unless `metadata.allowed_tools` explicitly permits the tool, resource, prompt, or server pattern.
 - **SSRF & Payload Hardening**: Socket-level SSRF dial-control blocks private, loopback, link-local, and cloud metadata IPs unless `allow_private_networks: true` is explicitly set per server. Strict same-origin redirects and bounded payloads (2 MiB inbound / 8 MiB upstream) apply to all upstream calls.
 
 ```bash
@@ -176,13 +207,29 @@ Ogem aggregates upstream Streamable-HTTP Model Context Protocol (MCP) servers be
 curl http://localhost:8080/v1/mcp/tools \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
 
-# Invoke a namespaced tool via JSON-RPC 2.0 Streamable HTTP
-curl http://localhost:8080/v1/mcp \
+# Initialize Streamable HTTP session (2025-11-25 / 2025-06-18)
+curl -i http://localhost:8080/v1/mcp \
   -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY" \
   -d '{
     "jsonrpc": "2.0",
     "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "demo", "version": "1.0"}}
+  }'
+
+# Invoke a namespaced tool via JSON-RPC 2.0 Streamable HTTP
+curl http://localhost:8080/v1/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
+  -H "Mcp-Session-Id: $MCP_SESSION_ID" \
+  -H "Authorization: Bearer $OPEN_GEMINI_API_KEY" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 2,
     "method": "tools/call",
     "params": {
       "name": "docs.search",
@@ -193,33 +240,59 @@ curl http://localhost:8080/v1/mcp \
 
 ---
 
-## 5. OpenRouter Drop-In Aliases, Attribution & Credits
+## 5. OpenRouter Drop-In API (`/api/v1/*`), Attribution & Credits
 
-Every `/v1/*` OpenAI & OpenRouter route is also mounted at **`/api/v1/*`** so existing OpenRouter apps, SDKs, and CLIs work by changing only the base host (`https://openrouter.ai/api/v1` → `http://localhost:8080/api/v1`):
+Every `/v1/*` OpenAI & OpenRouter route is mounted at **`/api/v1/*`** so existing OpenRouter apps, SDKs, and CLIs work by changing only the base host (`https://openrouter.ai/api/v1` → `http://localhost:8080/api/v1`):
 
+- **`GET /api/v1/key`** (plus `GET /v1/auth/key` and `/api/v1/auth/key`): Returns the caller's non-secret key metadata, role, allowed models, rate/budget limits, remaining budget, and spend summary.
+- **`GET /api/v1/models`**: OpenRouter-compatible model catalog returning per-token decimal string pricing (e.g., `"0.0000025"`), context lengths, and architecture metadata, with `?zdr=true` and `?output_modalities=<modality>` filters.
+- **`GET /api/v1/models/count`**: Returns total matching model count (`{"data": {"count": ...}}`).
+- **`GET /api/v1/models/{author}/{slug}/endpoints`**: Lists candidate provider endpoints serving `{author}/{slug}` with per-endpoint pricing, context length, and capability metadata.
+- **`GET /api/v1/endpoints/zdr`**: Lists all Zero Data Retention endpoints currently available on the gateway.
+- **`GET /api/v1/embeddings/models`**: Lists configured embedding models in OpenRouter catalog format.
 - **`GET /v1/generation?id=<gen_id>`** (and `/api/v1/generation?id=<gen_id>`): Tenant-isolated lookup returning the OpenRouter-compatible `{"data": {...}}` envelope with provider, region, model, prompt/completion/cached/reasoning token breakdown, total latency, proxy overhead, cache status, and exact USD cost.
-- **`GET /v1/auth/key`** (and `/api/v1/auth/key`): Returns the caller's non-secret key metadata, role, allowed models, rate/budget limits, remaining budget, and spend summary.
 - **`GET /v1/credits`** (and `/api/v1/credits`): Returns the caller's credit/budget totals and cumulative USD spend in OpenRouter's `{"data": {"total_credits": ..., "total_usage": ...}}` format.
-- **`HTTP-Referer` & `X-Title` Headers**: Accepted on inference requests for OpenRouter-compatible app attribution and recorded cleanly alongside generation telemetry.
-- **Model Variants & Presets**: Supports `:nitro`, `:floor`, `:free`, `:thinking`, `:online`, and `@preset/<name>` (see [Routing & Reliability](routing-and-reliability.md) and [1-Click Switch & Migration](migration.md)).
+- **`GET /v1/providers`** (and `/api/v1/providers`): Supports `?category=native|custom` alongside `enterprise|inference|aggregator|regional|local`, plus `?configured=true|false`.
+- **Attribution Headers**: Accepts `HTTP-Referer`, `X-Title`, **`X-OpenRouter-Title`**, and **`X-OpenRouter-Categories`** on inference requests, recording them in generation telemetry and forwarding them upstream to OpenRouter.
+- **Extensions, Variants & Free Meta-Router**: Supports OpenRouter `reasoning` (`effort`, `max_tokens`, `exclude`, `enabled`), `plugins` (`web`, `file-parser`, etc.), `:exacto` (alongside `:nitro`, `:floor`, `:free`, `:thinking`, `:online`), `openrouter/free` / `ogem/free` free meta-routing, `@preset/<name>` presets, and `usage.cost` / `usage.cost_details` on inference responses (see [Routing & Reliability](routing-and-reliability.md) and [1-Click Switch & Migration](migration.md)).
 
 ```bash
-# Look up generation attribution (OpenRouter {"data": {...}} envelope via /v1 or /api/v1)
+# Inspect caller key metadata, OpenRouter models (ZDR only), and ZDR endpoints
+curl http://localhost:8080/api/v1/key \
+  -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
+curl "http://localhost:8080/api/v1/models?zdr=true" \
+  -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
+curl http://localhost:8080/api/v1/endpoints/zdr \
+  -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
+
+# Look up generation attribution & credit balance
 curl "http://localhost:8080/api/v1/generation?id=chatcmpl-..." \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
-
-# Inspect caller API key metadata & limits
-curl http://localhost:8080/api/v1/auth/key \
-  -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
-
-# Inspect caller credit balance & cumulative usage
 curl http://localhost:8080/api/v1/credits \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
 ```
 
 ---
 
-## 6. Built-In 4-Tab Admin Console (`/admin`)
+## 6. LiteLLM Proxy Drop-In Routes
+
+Existing LiteLLM Proxy clients, SDKs, and Kubernetes probes work directly against Ogem without client rewrites, including LiteLLM's **`x-litellm-api-key`** authentication header (accepted as a fallback when both `Authorization` and `x-api-key` are omitted):
+
+| Route | Method | Auth | Behavior |
+|---|---|---|---|
+| `/health/liveliness` | `GET` | Public | LiteLLM liveness probe (equivalent to `/healthz`). |
+| `/health/readiness` | `GET` | Public | LiteLLM readiness probe checking provider/Valkey state (equivalent to `/readyz`). |
+| `/rerank` | `POST` | Data-plane | Root-level document reranking alias mapping to `/v1/rerank`. |
+| `/model/info` & `/v1/model/info` | `GET` | Data-plane | Returns LiteLLM-format model catalog with `model_name`, `litellm_params`, `model_info` context limits, capabilities, and per-token pricing. |
+| `/key/info` | `GET` | Data-plane | Returns caller virtual-key metadata, spend, budget, rate limits, and allowed models. |
+| `/key/generate` | `POST` | Master key | Issues a new scoped virtual key (LiteLLM drop-in alias for `POST /v1/keys`). |
+| `/spend/calculate` | `POST` | Data-plane | Computes exact USD cost for a `model` and token/usage breakdown using Ogem's active pricing catalog. |
+| `/utils/token_counter` | `POST` | Data-plane | Deterministic multi-script BPE token count for `messages`, `prompt`/`text`, and `tools` (alias for `/v1/tokens/count`). |
+| `/chat/completions`, `/completions`, `/embeddings`, `/models`, `/responses` | `POST` / `GET` | Data-plane | Root-level unprefixed aliases mapping directly onto their `/v1/*` equivalents for LiteLLM clients configured without `/v1`. |
+
+---
+
+## 7. Built-In 4-Tab Admin Console (`/admin`)
 
 Ogem embeds a zero-dependency 4-tab Admin Console at **`GET /admin`** (strict CSP, master-key held strictly in browser memory and never stored in URLs, cookies, or `localStorage`), backed by master-key guarded JSON endpoints (zero CORS):
 
@@ -234,7 +307,7 @@ Ogem embeds a zero-dependency 4-tab Admin Console at **`GET /admin`** (strict CS
 
 ---
 
-## 7. In-Process Go Embedding (`github.com/yanolja/ogem/gateway`)
+## 8. In-Process Go Embedding (`github.com/yanolja/ogem/gateway`)
 
 Every protocol surface above—and Ogem's full routing, failover, circuit-breaker, hedging, guardrails, and caching pipeline—can also be consumed **in-process inside any Go binary** via `github.com/yanolja/ogem/gateway` (`gateway.NewBuilder()...Build(ctx)`), with no separate daemon required:
 
