@@ -498,3 +498,90 @@ func TestApplyMiddleOutTransformStrict(t *testing.T) {
 		}
 	})
 }
+
+func TestTransformsWaveA2_DeepCloneAndSignedThoughtProtection(t *testing.T) {
+	boolPtr := func(b bool) *bool { return &b }
+	signedThoughtText := "SIGNED_THOUGHT " + strings.Repeat("immutable thought ", 60)
+	longUserText := "USER_HEAD " + strings.Repeat("compressible user text ", 200) + " USER_TAIL"
+
+	req := &openai.ChatCompletionRequest{
+		Model: "gemini-3.8-flash",
+		Messages: []openai.Message{
+			{
+				Role:         "user",
+				IsError:      boolPtr(true),
+				CacheControl: &openai.CacheControl{Type: "ephemeral", TTL: testStrPtr("1h")},
+				Content: &openai.MessageContent{
+					Parts: []openai.Part{
+						{Type: "text", Text: testStrPtr(longUserText)},
+						{Type: "input_audio", InputAudio: &openai.InputAudio{Data: "AA==", Format: "wav"}},
+						{Type: "file", File: &openai.FilePart{
+							FileID:   "file_1",
+							FileData: "ZGF0YQ==",
+							Filename: "a.pdf",
+						}},
+						{Type: "refusal", Refusal: testStrPtr("orig refusal")},
+						{Type: "document", Document: &openai.DocumentPart{
+							SourceType:       "text",
+							Text:             "doc text",
+							Title:            "Title",
+							Context:          "Ctx",
+							CitationsEnabled: boolPtr(true),
+						}},
+					},
+				},
+			},
+			{
+				Role: "assistant",
+				Content: &openai.MessageContent{
+					Parts: []openai.Part{
+						{Type: "thought", Text: testStrPtr(signedThoughtText), ThoughtSignature: "sig_must_not_corrupt"},
+						{Type: "text", Text: testStrPtr("VISIBLE_HEAD " + strings.Repeat("visible filler ", 180) + " VISIBLE_TAIL")},
+					},
+				},
+				ThinkingBlocks: []openai.ThinkingBlock{
+					{Type: "thinking", Thinking: "step", Signature: "sig_a"},
+					{Type: "redacted_thinking", Data: "enc"},
+				},
+			},
+		},
+	}
+
+	out, changed := ApplyMiddleOutTransform(req, 500, 0)
+	if !changed {
+		t.Fatal("expected middle-out truncation to run")
+	}
+
+	// Signed thought part MUST NOT be truncated (would invalidate upstream signature).
+	gotSignedThought := out.Messages[1].Content.Parts[0].GetText()
+	if gotSignedThought != signedThoughtText {
+		t.Fatalf("signed thought part was corrupted: got len=%d, want len=%d", len(gotSignedThought), len(signedThoughtText))
+	}
+
+	// Mutating cloned fields must NOT affect original req.
+	*out.Messages[0].CacheControl.TTL = "mutated"
+	out.Messages[0].Content.Parts[1].InputAudio.Data = "mutated"
+	out.Messages[0].Content.Parts[2].File.FileID = "mutated"
+	*out.Messages[0].Content.Parts[3].Refusal = "mutated"
+	*out.Messages[0].Content.Parts[4].Document.CitationsEnabled = false
+	out.Messages[1].ThinkingBlocks[0].Thinking = "mutated"
+
+	if *req.Messages[0].CacheControl.TTL != "1h" {
+		t.Fatal("caller CacheControl was mutated")
+	}
+	if req.Messages[0].Content.Parts[1].InputAudio.Data != "AA==" {
+		t.Fatal("caller InputAudio was mutated")
+	}
+	if req.Messages[0].Content.Parts[2].File.FileID != "file_1" {
+		t.Fatal("caller FilePart was mutated")
+	}
+	if *req.Messages[0].Content.Parts[3].Refusal != "orig refusal" {
+		t.Fatal("caller Refusal was mutated")
+	}
+	if !*req.Messages[0].Content.Parts[4].Document.CitationsEnabled {
+		t.Fatal("caller Document.CitationsEnabled was mutated")
+	}
+	if req.Messages[1].ThinkingBlocks[0].Thinking != "step" {
+		t.Fatal("caller ThinkingBlocks was mutated")
+	}
+}

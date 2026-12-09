@@ -34,9 +34,12 @@ const (
 	chatToolSchemaOverhead = 8
 	chatSchemaOverhead     = 6
 
-	imageTokensLow     = 85
-	imageTokensDefault = 255
-	imageTokensHigh    = 765
+	imageTokensLow        = 85
+	imageTokensDefault    = 255
+	imageTokensHigh       = 765
+	audioTokensDefault    = 128
+	fileTokensDefault     = 128
+	documentTokensDefault = 256
 )
 
 // ContextWindowEstimate reports token usage relative to a model's context window.
@@ -148,6 +151,74 @@ func estimateImageTokens(img *openai.ImageURL) int {
 	}
 }
 
+func estimatePartTokens(part openai.Part) int {
+	switch part.Type {
+	case "thought":
+		if part.HasText() {
+			return EstimateTextTokens(part.GetText())
+		}
+		if part.ThoughtSignature != "" {
+			return 16
+		}
+		return 0
+	case "refusal":
+		if part.Refusal != nil && *part.Refusal != "" {
+			return EstimateTextTokens(*part.Refusal)
+		}
+		return 0
+	case "input_audio":
+		if part.InputAudio == nil {
+			return 0
+		}
+		est := len(part.InputAudio.Data) / 256
+		if est < audioTokensDefault {
+			est = audioTokensDefault
+		}
+		return est
+	case "file":
+		if part.File == nil {
+			return 0
+		}
+		toks := EstimateTextTokens(part.File.Filename) + EstimateTextTokens(part.File.FileID)
+		if part.File.FileData != "" {
+			dataEst := len(part.File.FileData) / 16
+			if dataEst < fileTokensDefault {
+				dataEst = fileTokensDefault
+			}
+			toks += dataEst
+		} else {
+			toks += fileTokensDefault
+		}
+		return toks
+	case "document":
+		if part.Document == nil {
+			return 0
+		}
+		toks := EstimateTextTokens(part.Document.Title) + EstimateTextTokens(part.Document.Context)
+		switch {
+		case part.Document.Text != "":
+			toks += EstimateTextTokens(part.Document.Text)
+		case part.Document.Data != "":
+			dataEst := len(part.Document.Data) / 16
+			if dataEst < documentTokensDefault {
+				dataEst = documentTokensDefault
+			}
+			toks += dataEst
+		default:
+			toks += documentTokensDefault + EstimateTextTokens(part.Document.URL) + EstimateTextTokens(part.Document.FileID)
+		}
+		return toks
+	default:
+		if part.HasText() {
+			return EstimateTextTokens(part.GetText())
+		}
+		if img := part.GetImageURL(); img != nil {
+			return estimateImageTokens(img)
+		}
+		return 0
+	}
+}
+
 // EstimateChatTokens estimates total input tokens for an OpenAI chat completion
 // request, including message framing overhead, roles, text/multimodal parts,
 // tool calls, tool schemas, and structured output schemas.
@@ -165,20 +236,32 @@ func EstimateChatTokens(req *openai.ChatCompletionRequest) int {
 		if msg.ToolCallId != nil && *msg.ToolCallId != "" {
 			total += 1 + EstimateTextTokens(*msg.ToolCallId)
 		}
+		hasThoughtParts := false
 		if msg.Content != nil {
 			if msg.Content.String != nil {
 				total += EstimateTextTokens(*msg.Content.String)
 			}
 			for _, part := range msg.Content.Parts {
-				if part.HasText() {
-					total += EstimateTextTokens(part.GetText())
-				} else if img := part.GetImageURL(); img != nil {
-					total += estimateImageTokens(img)
+				if part.Type == "thought" {
+					hasThoughtParts = true
 				}
+				total += estimatePartTokens(part)
 			}
 		}
-		if msg.ReasoningContent != nil && *msg.ReasoningContent != "" {
+		if !hasThoughtParts && msg.ReasoningContent != nil && *msg.ReasoningContent != "" {
 			total += EstimateTextTokens(*msg.ReasoningContent)
+		} else if !hasThoughtParts && len(msg.ThinkingBlocks) > 0 {
+			for _, tb := range msg.ThinkingBlocks {
+				if tb.Thinking != "" {
+					total += EstimateTextTokens(tb.Thinking)
+				} else if tb.Data != "" {
+					est := len(tb.Data) / 8
+					if est < 16 {
+						est = 16
+					}
+					total += est
+				}
+			}
 		}
 		if msg.Refusal != nil && *msg.Refusal != "" {
 			total += EstimateTextTokens(*msg.Refusal)
@@ -211,6 +294,12 @@ func EstimateChatTokens(req *openai.ChatCompletionRequest) int {
 			if raw, err := json.Marshal(tool.Function.Parameters); err == nil {
 				total += EstimateTextTokens(string(raw))
 			}
+		}
+		if len(tool.RawAnthropic) > 0 && tool.Function.Name == "" {
+			total += EstimateTextTokens(string(tool.RawAnthropic))
+		}
+		if len(tool.Custom) > 0 {
+			total += EstimateTextTokens(string(tool.Custom))
 		}
 	}
 

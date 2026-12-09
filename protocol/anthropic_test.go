@@ -602,7 +602,7 @@ func TestOpenAIToAnthropic(t *testing.T) {
 	assert.Equal(t, "claude-sonnet-5-5", got.Model)
 	assert.Equal(t, "tool_use", got.StopReason)
 	assert.Nil(t, got.StopSequence)
-	assert.Equal(t, int32(250), got.Usage.InputTokens)
+	assert.Equal(t, int32(130), got.Usage.InputTokens)
 	assert.Equal(t, int32(80), got.Usage.OutputTokens)
 	assert.Equal(t, int32(120), got.Usage.CacheReadInputTokens)
 
@@ -802,7 +802,7 @@ func TestWriteAnthropicError(t *testing.T) {
 }
 
 func TestAnthropicEdgeCases_MultimodalToolResultAndFallbackStreamUsage(t *testing.T) {
-	// Tool result containing both text and screenshot image carries image into trailing user message.
+	// Tool result containing both text and screenshot image preserves parts inside role:"tool".
 	chatReq, err := AnthropicToOpenAI(&AnthropicMessagesRequest{
 		Model: "claude-sonnet-5-5",
 		Messages: []AnthropicMessage{
@@ -825,12 +825,12 @@ func TestAnthropicEdgeCases_MultimodalToolResultAndFallbackStreamUsage(t *testin
 		},
 	})
 	require.NoError(t, err)
-	require.Len(t, chatReq.Messages, 2)
+	require.Len(t, chatReq.Messages, 1)
 	assert.Equal(t, "tool", chatReq.Messages[0].Role)
-	assert.Equal(t, "Captured viewport", *chatReq.Messages[0].Content.String)
-	assert.Equal(t, "user", chatReq.Messages[1].Role)
-	require.Len(t, chatReq.Messages[1].Content.Parts, 1)
-	assert.Equal(t, "https://example.com/shot.png", chatReq.Messages[1].Content.Parts[0].GetImageURL().URL)
+	require.NotNil(t, chatReq.Messages[0].Content)
+	require.Len(t, chatReq.Messages[0].Content.Parts, 2)
+	assert.Equal(t, "Captured viewport", chatReq.Messages[0].Content.Parts[0].GetText())
+	assert.Equal(t, "https://example.com/shot.png", chatReq.Messages[0].Content.Parts[1].GetImageURL().URL)
 
 	// OpenAIToAnthropic handles refusal, legacy function_call, and stop+tool_calls normalization.
 	refusal := "cannot comply"
@@ -925,4 +925,626 @@ func TestAnthropicCountTokens(t *testing.T) {
 	var raw map[string]any
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &raw))
 	assert.Contains(t, raw, "input_tokens")
+}
+
+func TestAnthropicWaveA2_ExtendedThinkingDocumentsCachingAndServerTools(t *testing.T) {
+	boolPtr := func(b bool) *bool { return &b }
+	int32Ptr := func(v int32) *int32 { return &v }
+	strPtr := func(s string) *string { return &s }
+
+	t.Run("extended thinking signature and redacted_thinking round-trip", func(t *testing.T) {
+		rawReq := `{
+			"model": "claude-opus-4-6",
+			"max_tokens": 4096,
+			"thinking": {"type": "adaptive", "display": "summarized"},
+			"output_config": {
+				"effort": "max",
+				"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}
+			},
+			"cache_control": {"type": "ephemeral", "ttl": "1h"},
+			"top_k": 50,
+			"service_tier": "auto",
+			"speed": "fast",
+			"inference_geo": "us",
+			"container": {"id": "cntr_1"},
+			"mcp_servers": [{"type": "url", "url": "https://mcp.example.com", "name": "docs"}],
+			"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+			"compaction": {"enabled": true},
+			"messages": [
+				{"role": "user", "content": "Solve this."},
+				{"role": "assistant", "content": [
+					{"type": "thinking", "thinking": "First step.", "signature": "sig_step_1"},
+					{"type": "redacted_thinking", "data": "enc_blob_xyz"},
+					{"type": "thinking", "thinking": "Second step.", "signature": "sig_step_2"},
+					{"type": "text", "text": "Here is the answer."}
+				]},
+				{"role": "user", "content": "Thanks!"}
+			]
+		}`
+		var req AnthropicMessagesRequest
+		require.NoError(t, json.Unmarshal([]byte(rawReq), &req))
+
+		chatReq, err := AnthropicToOpenAI(&req)
+		require.NoError(t, err)
+		require.NotNil(t, chatReq.Thinking)
+		assert.Equal(t, "adaptive", chatReq.Thinking.Type)
+		assert.Equal(t, "summarized", chatReq.Thinking.Display)
+		require.NotNil(t, chatReq.ReasoningEffort)
+		assert.Equal(t, "max", *chatReq.ReasoningEffort)
+		require.NotNil(t, chatReq.ResponseFormat)
+		assert.Equal(t, "json_schema", chatReq.ResponseFormat.Type)
+		require.NotNil(t, chatReq.TopK)
+		assert.InDelta(t, 50.0, float64(*chatReq.TopK), 1e-6)
+		require.NotNil(t, chatReq.CacheControl)
+		assert.Equal(t, "ephemeral", chatReq.CacheControl.Type)
+		require.NotNil(t, chatReq.ServiceTier)
+		assert.Equal(t, "auto", *chatReq.ServiceTier)
+		require.NotNil(t, chatReq.AnthropicExtra)
+		assert.Equal(t, "max", chatReq.AnthropicExtra.Effort)
+		assert.Equal(t, "fast", chatReq.AnthropicExtra.Speed)
+		assert.Equal(t, "us", chatReq.AnthropicExtra.InferenceGeo)
+		assert.JSONEq(t, `{"id":"cntr_1"}`, string(chatReq.AnthropicExtra.Container))
+		assert.JSONEq(t, `[{"type":"url","url":"https://mcp.example.com","name":"docs"}]`, string(chatReq.AnthropicExtra.MCPServers))
+		assert.JSONEq(t, `{"edits":[{"type":"clear_tool_uses_20250919"}]}`, string(chatReq.AnthropicExtra.ContextManagement))
+		assert.JSONEq(t, `{"enabled":true}`, string(chatReq.AnthropicExtra.RawExtra["compaction"]))
+
+		asst := chatReq.Messages[1]
+		require.NotNil(t, asst.ReasoningContent)
+		assert.Equal(t, "First step.\nSecond step.", *asst.ReasoningContent)
+		require.Len(t, asst.ThinkingBlocks, 3)
+		assert.Equal(t, openai.ThinkingBlock{Type: "thinking", Thinking: "First step.", Signature: "sig_step_1"}, asst.ThinkingBlocks[0])
+		assert.Equal(t, openai.ThinkingBlock{Type: "redacted_thinking", Data: "enc_blob_xyz"}, asst.ThinkingBlocks[1])
+		assert.Equal(t, openai.ThinkingBlock{Type: "thinking", Thinking: "Second step.", Signature: "sig_step_2"}, asst.ThinkingBlocks[2])
+
+		// Round-trip OpenAIToAnthropic preserves exact order, signature, redacted_thinking, stop_sequence, RawStopReason, and uncached usage.
+		stopSeq := "</done>"
+		anthResp := OpenAIToAnthropic(&openai.ChatCompletionResponse{
+			Id:    "msg_roundtrip",
+			Model: "claude-opus-4-6",
+			Choices: []openai.Choice{{
+				Index:         0,
+				Message:       asst,
+				FinishReason:  "stop",
+				RawStopReason: "stop_sequence",
+				StopSequence:  &stopSeq,
+			}},
+			Usage: openai.Usage{
+				PromptTokens:     500,
+				CompletionTokens: 120,
+				PromptTokensDetails: &openai.PromptTokensDetails{
+					CachedTokens:          200,
+					CacheCreation5mTokens: 100,
+					CacheCreation1hTokens: 50,
+				},
+			},
+		}, "claude-opus-4-6")
+
+		assert.Equal(t, "stop_sequence", anthResp.StopReason)
+		require.NotNil(t, anthResp.StopSequence)
+		assert.Equal(t, "</done>", *anthResp.StopSequence)
+		assert.Equal(t, int32(150), anthResp.Usage.InputTokens)
+		assert.Equal(t, int32(150), anthResp.Usage.CacheCreationInputTokens)
+		assert.Equal(t, int32(200), anthResp.Usage.CacheReadInputTokens)
+		require.NotNil(t, anthResp.Usage.CacheCreation)
+		assert.Equal(t, int32(100), anthResp.Usage.CacheCreation.Ephemeral5mInputTokens)
+		assert.Equal(t, int32(50), anthResp.Usage.CacheCreation.Ephemeral1hInputTokens)
+
+		require.Len(t, anthResp.Content, 4)
+		assert.Equal(t, "thinking", anthResp.Content[0].Type)
+		assert.Equal(t, "sig_step_1", anthResp.Content[0].Signature)
+		assert.Equal(t, "redacted_thinking", anthResp.Content[1].Type)
+		assert.Equal(t, "enc_blob_xyz", anthResp.Content[1].Data)
+		assert.Equal(t, "thinking", anthResp.Content[2].Type)
+		assert.Equal(t, "sig_step_2", anthResp.Content[2].Signature)
+		assert.Equal(t, "text", anthResp.Content[3].Type)
+
+		encodedRedacted, err := json.Marshal(anthResp.Content[1])
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"type":"redacted_thinking","data":"enc_blob_xyz"}`, string(encodedRedacted))
+
+		// Clamping uncached input tokens to 0 when cached+creation > promptTokens, plus pause_turn / model_context_window_exceeded.
+		for _, reason := range []string{"pause_turn", "model_context_window_exceeded"} {
+			r := OpenAIToAnthropic(&openai.ChatCompletionResponse{
+				Choices: []openai.Choice{{FinishReason: reason}},
+				Usage: openai.Usage{
+					PromptTokens: 50,
+					PromptTokensDetails: &openai.PromptTokensDetails{
+						CachedTokens:        40,
+						CacheCreationTokens: 30,
+					},
+				},
+			}, "claude-opus-4-6")
+			assert.Equal(t, reason, r.StopReason)
+			assert.Equal(t, int32(0), r.Usage.InputTokens)
+		}
+
+		// Assistant turn containing only redacted_thinking succeeds.
+		onlyRedacted, err := AnthropicToOpenAI(&AnthropicMessagesRequest{
+			Model: "claude-opus-4-6",
+			Messages: []AnthropicMessage{{
+				Role:    "assistant",
+				Content: AnthropicBlockContent(AnthropicContentBlock{Type: "redacted_thinking", Data: "opaque"}),
+			}},
+		})
+		require.NoError(t, err)
+		require.Len(t, onlyRedacted.Messages, 1)
+		require.Len(t, onlyRedacted.Messages[0].ThinkingBlocks, 1)
+	})
+
+	t.Run("document blocks and rich tool_result with is_error and cache_control", func(t *testing.T) {
+		rawReq := `{
+			"model": "claude-sonnet-5-5",
+			"max_tokens": 1024,
+			"messages": [
+				{
+					"role": "user",
+					"content": [
+						{
+							"type": "document",
+							"title": "Spec PDF",
+							"context": "Architecture doc",
+							"citations": {"enabled": true},
+							"cache_control": {"type": "ephemeral"},
+							"source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0x"}
+						},
+						{
+							"type": "document",
+							"source": {"type": "url", "url": "https://example.com/spec.pdf"}
+						},
+						{
+							"type": "document",
+							"source": {"type": "text", "media_type": "text/plain", "data": "Plain text doc"}
+						},
+						{
+							"type": "document",
+							"source": {"type": "file", "file_id": "file_abc"}
+						},
+						{
+							"type": "document",
+							"source": {"type": "content", "content": [{"type": "text", "text": "Nested block"}]}
+						},
+						{
+							"type": "tool_result",
+							"tool_use_id": "toolu_doc",
+							"is_error": true,
+							"cache_control": {"type": "ephemeral"},
+							"content": [
+								{"type": "text", "text": "Tool failed with doc"},
+								{"type": "document", "source": {"type": "text", "text": "Error log body"}}
+							]
+						}
+					]
+				}
+			]
+		}`
+		var req AnthropicMessagesRequest
+		require.NoError(t, json.Unmarshal([]byte(rawReq), &req))
+		chatReq, err := AnthropicToOpenAI(&req)
+		require.NoError(t, err)
+		require.Len(t, chatReq.Messages, 2) // tool message first, then user message
+
+		toolMsg := chatReq.Messages[0]
+		assert.Equal(t, "tool", toolMsg.Role)
+		require.NotNil(t, toolMsg.IsError)
+		assert.True(t, *toolMsg.IsError)
+		require.NotNil(t, toolMsg.CacheControl)
+		assert.Equal(t, "ephemeral", toolMsg.CacheControl.Type)
+		require.Len(t, toolMsg.Content.Parts, 2)
+		assert.Equal(t, "text", toolMsg.Content.Parts[0].Type)
+		assert.Equal(t, "document", toolMsg.Content.Parts[1].Type)
+		assert.Equal(t, "Error log body", toolMsg.Content.Parts[1].Document.Text)
+
+		userMsg := chatReq.Messages[1]
+		assert.Equal(t, "user", userMsg.Role)
+		require.Len(t, userMsg.Content.Parts, 5)
+		assert.Equal(t, "base64", userMsg.Content.Parts[0].Document.SourceType)
+		assert.Equal(t, "Spec PDF", userMsg.Content.Parts[0].Document.Title)
+		assert.Equal(t, "Architecture doc", userMsg.Content.Parts[0].Document.Context)
+		require.NotNil(t, userMsg.Content.Parts[0].Document.CitationsEnabled)
+		assert.True(t, *userMsg.Content.Parts[0].Document.CitationsEnabled)
+		assert.Equal(t, "url", userMsg.Content.Parts[1].Document.SourceType)
+		assert.Equal(t, "text", userMsg.Content.Parts[2].Document.SourceType)
+		assert.Equal(t, "Plain text doc", userMsg.Content.Parts[2].Document.Text)
+		assert.Equal(t, "file", userMsg.Content.Parts[3].Document.SourceType)
+		assert.Equal(t, "file_abc", userMsg.Content.Parts[3].Document.FileID)
+		assert.Equal(t, "content", userMsg.Content.Parts[4].Document.SourceType)
+		assert.Equal(t, "Nested block", userMsg.Content.Parts[4].Document.Text)
+	})
+
+	t.Run("server tools passthrough and server_tool_use history blocks", func(t *testing.T) {
+		rawReq := `{
+			"model": "claude-sonnet-5-5",
+			"max_tokens": 1024,
+			"tools": [
+				{
+					"type": "web_search_20250305",
+					"name": "web_search",
+					"max_uses": 5,
+					"allowed_domains": ["golang.org"],
+					"cache_control": {"type": "ephemeral"}
+				},
+				{
+					"type": "bash_20250124",
+					"name": "bash"
+				},
+				{
+					"name": "custom_fn",
+					"description": "Strict deferred function",
+					"strict": true,
+					"defer_loading": true,
+					"eager_input_streaming": true,
+					"cache_control": {"type": "ephemeral"},
+					"input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+				}
+			],
+			"messages": [
+				{"role": "user", "content": "Search Go docs"},
+				{
+					"role": "assistant",
+					"content": [
+						{"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "go 1.26"}},
+						{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": {"type": "web_search_tool_result_error", "error_code": "unavailable"}},
+						{"type": "text", "text": "Fallback answer."}
+					]
+				},
+				{
+					"role": "user",
+					"content": [
+						{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_2", "content": [{"type": "text", "text": "ok"}]}
+					]
+				}
+			]
+		}`
+		var req AnthropicMessagesRequest
+		require.NoError(t, json.Unmarshal([]byte(rawReq), &req))
+		chatReq, err := AnthropicToOpenAI(&req)
+		require.NoError(t, err)
+		require.Len(t, chatReq.Tools, 3)
+
+		assert.Equal(t, "web_search_20250305", chatReq.Tools[0].Type)
+		var webToolMap map[string]any
+		require.NoError(t, json.Unmarshal(chatReq.Tools[0].RawAnthropic, &webToolMap))
+		assert.Equal(t, float64(5), webToolMap["max_uses"])
+		assert.Equal(t, []any{"golang.org"}, webToolMap["allowed_domains"])
+		require.NotNil(t, chatReq.Tools[0].CacheControl)
+
+		assert.Equal(t, "bash_20250124", chatReq.Tools[1].Type)
+		assert.NotEmpty(t, chatReq.Tools[1].RawAnthropic)
+
+		assert.Equal(t, "function", chatReq.Tools[2].Type)
+		assert.Equal(t, "custom_fn", chatReq.Tools[2].Function.Name)
+		require.NotNil(t, chatReq.Tools[2].Function.Strict)
+		assert.True(t, *chatReq.Tools[2].Function.Strict)
+		require.NotNil(t, chatReq.Tools[2].CacheControl)
+		var customToolMap map[string]any
+		require.NoError(t, json.Unmarshal(chatReq.Tools[2].RawAnthropic, &customToolMap))
+		assert.Equal(t, true, customToolMap["defer_loading"])
+
+		// MarshalJSON preserves raw server tool JSON and marshals custom tool normally.
+		marshaledServer, err := json.Marshal(req.Tools[0])
+		require.NoError(t, err)
+		var marshaledServerMap map[string]any
+		require.NoError(t, json.Unmarshal(marshaledServer, &marshaledServerMap))
+		assert.Equal(t, float64(5), marshaledServerMap["max_uses"])
+		marshaledCustom, err := json.Marshal(req.Tools[2])
+		require.NoError(t, err)
+		assert.Contains(t, string(marshaledCustom), `"custom_fn"`)
+
+		// Go-constructed server tool (no Raw pre-populated) also populates RawAnthropic.
+		directReq, err := AnthropicToOpenAI(&AnthropicMessagesRequest{
+			Model:    "claude-sonnet-5-5",
+			Messages: []AnthropicMessage{{Role: "user", Content: AnthropicTextContent("hi")}},
+			Tools: []AnthropicTool{
+				{Type: "computer_20250124", Name: "computer"},
+				{Name: "fn2", DeferLoading: boolPtr(true), EagerInputStreaming: boolPtr(true)},
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "computer_20250124", directReq.Tools[0].Type)
+		assert.Contains(t, string(directReq.Tools[0].RawAnthropic), `"computer_20250124"`)
+		assert.Contains(t, string(directReq.Tools[1].RawAnthropic), `"eager_input_streaming":true`)
+
+		// Assistant turn with only server_tool_use also succeeds without 400.
+		srvOnly, err := AnthropicToOpenAI(&AnthropicMessagesRequest{
+			Model: "claude-sonnet-5-5",
+			Messages: []AnthropicMessage{{
+				Role:    "assistant",
+				Content: AnthropicBlockContent(AnthropicContentBlock{Type: "server_tool_use", ID: "s1", Name: "web_search"}),
+			}},
+		})
+		require.NoError(t, err)
+		require.Len(t, srvOnly.Messages, 1)
+
+		// MarshalJSON of server tool result block with RawContent object preserves content.
+		srvResRaw, err := json.Marshal(req.Messages[1].Content.Blocks[1])
+		require.NoError(t, err)
+		assert.Contains(t, string(srvResRaw), `"web_search_tool_result_error"`)
+
+		// CountTokens supports document, redacted_thinking, output_config, cache_control, server tools.
+		ctResp, err := AnthropicCountTokens(&AnthropicCountTokensRequest{
+			Model:        "claude-opus-4-6",
+			Messages:     req.Messages,
+			Tools:        req.Tools,
+			CacheControl: &openai.CacheControl{Type: "ephemeral"},
+			OutputConfig: &AnthropicOutputConfig{Effort: "high"},
+		})
+		require.NoError(t, err)
+		assert.Greater(t, ctResp.InputTokens, 0)
+	})
+
+	t.Run("stream translator thinking signature_delta redacted_thinking SetInitialMessage and stop_sequence", func(t *testing.T) {
+		tr := NewAnthropicStreamTranslator("", "claude-opus-4-6", 10)
+		tr.SetInitialMessage("chatcmpl-init99", &openai.Usage{
+			PromptTokens: 300,
+			PromptTokensDetails: &openai.PromptTokensDetails{
+				CachedTokens:          100,
+				CacheCreation5mTokens: 40,
+				CacheCreation1hTokens: 20,
+			},
+		})
+
+		var frames [][]byte
+		frames = append(frames, tr.StartFrames()...)
+		// SetInitialMessage after StartFrames is a no-op.
+		tr.SetInitialMessage("msg_ignored", &openai.Usage{PromptTokens: 9999})
+
+		frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+			Choices: []openai.ChoiceDelta{{Delta: openai.MessageDelta{
+				ReasoningContent: strPtr("Thinking carefully."),
+			}}},
+		})...)
+		frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+			Choices: []openai.ChoiceDelta{{Delta: openai.MessageDelta{
+				ThoughtSignature: strPtr("sig_final_123"),
+			}}},
+		})...)
+		frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+			Choices: []openai.ChoiceDelta{{Delta: openai.MessageDelta{
+				RedactedThinkingData: strPtr("redacted_payload_abc"),
+			}}},
+		})...)
+		frames = append(frames, tr.TranslateChunk(&openai.ChatCompletionStreamResponse{
+			Choices: []openai.ChoiceDelta{{
+				Delta:         openai.MessageDelta{Content: strPtr("Final answer.")},
+				FinishReason:  strPtr("stop"),
+				RawStopReason: "stop_sequence",
+				StopSequence:  strPtr("</end>"),
+			}},
+			Usage: &openai.Usage{
+				PromptTokens:     300,
+				CompletionTokens: 55,
+				PromptTokensDetails: &openai.PromptTokensDetails{
+					CachedTokens:          100,
+					CacheCreation5mTokens: 40,
+					CacheCreation1hTokens: 20,
+				},
+			},
+		})...)
+		frames = append(frames, tr.FinishFrames()...)
+
+		parsed := parseSSEFrames(t, frames)
+		events := make([]string, 0, len(parsed))
+		for _, p := range parsed {
+			events = append(events, p.Event)
+		}
+		assert.Equal(t, []string{
+			"message_start",
+			"content_block_start", // 0: thinking (with signature:"")
+			"content_block_delta", // thinking_delta
+			"content_block_delta", // signature_delta
+			"content_block_stop",  // 0
+			"content_block_start", // 1: redacted_thinking
+			"content_block_stop",  // 1
+			"content_block_start", // 2: text
+			"content_block_delta", // text_delta
+			"content_block_stop",  // 2
+			"message_delta",
+			"message_stop",
+		}, events)
+
+		// Verify message_start has normalized ID and uncached input_tokens = 300 - 100 - 60 = 140.
+		msgStart := parsed[0].Data["message"].(map[string]any)
+		assert.Equal(t, "msg_init99", msgStart["id"])
+		startUsage := msgStart["usage"].(map[string]any)
+		assert.Equal(t, float64(140), startUsage["input_tokens"])
+		assert.Equal(t, float64(60), startUsage["cache_creation_input_tokens"])
+		assert.Equal(t, float64(100), startUsage["cache_read_input_tokens"])
+
+		// Verify thinking content_block_start has signature:"".
+		thinkStart := parsed[1].Data["content_block"].(map[string]any)
+		assert.Equal(t, "thinking", thinkStart["type"])
+		assert.Equal(t, "", thinkStart["thinking"])
+		assert.Equal(t, "", thinkStart["signature"])
+
+		// Verify signature_delta emitted on index 0 before content_block_stop.
+		sigDelta := parsed[3].Data["delta"].(map[string]any)
+		assert.Equal(t, "signature_delta", sigDelta["type"])
+		assert.Equal(t, "sig_final_123", sigDelta["signature"])
+		assert.Equal(t, float64(0), parsed[3].Data["index"])
+
+		// Verify redacted_thinking block start + stop.
+		redStart := parsed[5].Data["content_block"].(map[string]any)
+		assert.Equal(t, "redacted_thinking", redStart["type"])
+		assert.Equal(t, "redacted_payload_abc", redStart["data"])
+
+		// Verify message_delta stop_reason, stop_sequence, and uncached usage + 5m/1h breakdown.
+		md := parsed[len(parsed)-2].Data
+		mdDelta := md["delta"].(map[string]any)
+		assert.Equal(t, "stop_sequence", mdDelta["stop_reason"])
+		assert.Equal(t, "</end>", mdDelta["stop_sequence"])
+		mdUsage := md["usage"].(map[string]any)
+		assert.Equal(t, float64(140), mdUsage["input_tokens"])
+		assert.Equal(t, float64(55), mdUsage["output_tokens"])
+		assert.Equal(t, float64(60), mdUsage["cache_creation_input_tokens"])
+		ccObj := mdUsage["cache_creation"].(map[string]any)
+		assert.Equal(t, float64(40), ccObj["ephemeral_5m_input_tokens"])
+		assert.Equal(t, float64(20), ccObj["ephemeral_1h_input_tokens"])
+
+		// Also test standalone ThoughtSignature without prior thinking block and auto ID from first chunk before StartFrames.
+		tr2 := NewAnthropicStreamTranslator("", "claude-opus-4-6", 0)
+		f1 := tr2.TranslateChunk(&openai.ChatCompletionStreamResponse{
+			Id:      "chatcmpl-fromchunk",
+			Choices: []openai.ChoiceDelta{{Delta: openai.MessageDelta{ThoughtSignature: strPtr("sig_only")}}},
+		})
+		fStart := tr2.StartFrames()
+		parsedStart := parseSSEFrames(t, fStart)
+		assert.Equal(t, "msg_fromchunk", parsedStart[0].Data["message"].(map[string]any)["id"])
+		parsedSig := parseSSEFrames(t, f1)
+		require.Len(t, parsedSig, 2)
+		assert.Equal(t, "content_block_start", parsedSig[0].Event)
+		assert.Equal(t, "signature_delta", parsedSig[1].Data["delta"].(map[string]any)["type"])
+	})
+
+	t.Run("validation errors and new error status mappings", func(t *testing.T) {
+		validMsgs := []AnthropicMessage{{Role: "user", Content: AnthropicTextContent("hi")}}
+		errCases := []struct {
+			name    string
+			req     *AnthropicMessagesRequest
+			wantErr string
+		}{
+			{
+				name:    "negative top_k",
+				req:     &AnthropicMessagesRequest{Model: "claude", Messages: validMsgs, TopK: int32Ptr(-1)},
+				wantErr: "top_k must be non-negative",
+			},
+			{
+				name:    "invalid output_config effort",
+				req:     &AnthropicMessagesRequest{Model: "claude", Messages: validMsgs, OutputConfig: &AnthropicOutputConfig{Effort: "ultra"}},
+				wantErr: "unsupported output_config effort",
+			},
+			{
+				name:    "invalid output_config format type",
+				req:     &AnthropicMessagesRequest{Model: "claude", Messages: validMsgs, OutputConfig: &AnthropicOutputConfig{Format: &AnthropicOutputFormat{Type: "xml"}}},
+				wantErr: "unsupported output_config format type",
+			},
+			{
+				name:    "output_config format missing schema",
+				req:     &AnthropicMessagesRequest{Model: "claude", Messages: validMsgs, OutputConfig: &AnthropicOutputConfig{Format: &AnthropicOutputFormat{Type: "json_schema"}}},
+				wantErr: "requires schema",
+			},
+			{
+				name:    "output_config format invalid schema",
+				req:     &AnthropicMessagesRequest{Model: "claude", Messages: validMsgs, OutputConfig: &AnthropicOutputConfig{Format: &AnthropicOutputFormat{Type: "json_schema", Schema: json.RawMessage(`[]`)}}},
+				wantErr: "invalid schema",
+			},
+			{
+				name: "document missing source",
+				req: &AnthropicMessagesRequest{
+					Model:    "claude",
+					Messages: []AnthropicMessage{{Role: "user", Content: AnthropicBlockContent(AnthropicContentBlock{Type: "document"})}},
+				},
+				wantErr: "document source is required",
+			},
+			{
+				name: "base64 document missing media_type",
+				req: &AnthropicMessagesRequest{
+					Model:    "claude",
+					Messages: []AnthropicMessage{{Role: "user", Content: AnthropicBlockContent(AnthropicContentBlock{Type: "document", Source: &AnthropicImageSource{Type: "base64", Data: "AA=="}})}},
+				},
+				wantErr: "requires media_type",
+			},
+			{
+				name: "base64 document missing data",
+				req: &AnthropicMessagesRequest{
+					Model:    "claude",
+					Messages: []AnthropicMessage{{Role: "user", Content: AnthropicBlockContent(AnthropicContentBlock{Type: "document", Source: &AnthropicImageSource{Type: "base64", MediaType: "application/pdf"}})}},
+				},
+				wantErr: "requires data",
+			},
+			{
+				name: "url document missing url",
+				req: &AnthropicMessagesRequest{
+					Model:    "claude",
+					Messages: []AnthropicMessage{{Role: "user", Content: AnthropicBlockContent(AnthropicContentBlock{Type: "document", Source: &AnthropicImageSource{Type: "url"}})}},
+				},
+				wantErr: "requires url",
+			},
+			{
+				name: "text document missing text and data",
+				req: &AnthropicMessagesRequest{
+					Model:    "claude",
+					Messages: []AnthropicMessage{{Role: "user", Content: AnthropicBlockContent(AnthropicContentBlock{Type: "document", Source: &AnthropicImageSource{Type: "text"}})}},
+				},
+				wantErr: "requires text or data",
+			},
+			{
+				name: "file document missing file_id",
+				req: &AnthropicMessagesRequest{
+					Model:    "claude",
+					Messages: []AnthropicMessage{{Role: "user", Content: AnthropicBlockContent(AnthropicContentBlock{Type: "document", Source: &AnthropicImageSource{Type: "file"}})}},
+				},
+				wantErr: "requires file_id",
+			},
+			{
+				name: "content document missing content",
+				req: &AnthropicMessagesRequest{
+					Model:    "claude",
+					Messages: []AnthropicMessage{{Role: "user", Content: AnthropicBlockContent(AnthropicContentBlock{Type: "document", Source: &AnthropicImageSource{Type: "content"}})}},
+				},
+				wantErr: "requires content",
+			},
+			{
+				name: "content document invalid content",
+				req: &AnthropicMessagesRequest{
+					Model:    "claude",
+					Messages: []AnthropicMessage{{Role: "user", Content: AnthropicBlockContent(AnthropicContentBlock{Type: "document", Source: &AnthropicImageSource{Type: "content", Content: json.RawMessage(`123`)}})}},
+				},
+				wantErr: "invalid content document payload",
+			},
+			{
+				name: "unsupported document source type",
+				req: &AnthropicMessagesRequest{
+					Model:    "claude",
+					Messages: []AnthropicMessage{{Role: "user", Content: AnthropicBlockContent(AnthropicContentBlock{Type: "document", Source: &AnthropicImageSource{Type: "s3"}})}},
+				},
+				wantErr: "unsupported document source type",
+			},
+			{
+				name: "tool_result invalid nested document",
+				req: &AnthropicMessagesRequest{
+					Model: "claude",
+					Messages: []AnthropicMessage{{
+						Role: "user",
+						Content: AnthropicBlockContent(AnthropicContentBlock{
+							Type:      "tool_result",
+							ToolUseID: "t1",
+							Content:   AnthropicBlockContent(AnthropicContentBlock{Type: "document"}),
+						}),
+					}},
+				},
+				wantErr: "invalid document",
+			},
+		}
+		for _, tc := range errCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := AnthropicToOpenAI(tc.req)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+
+		// 402 -> billing_error, 408/504 -> timeout_error, RequestID JSON tag.
+		for _, sc := range []struct {
+			code int
+			want string
+		}{
+			{http.StatusPaymentRequired, "billing_error"},
+			{http.StatusRequestTimeout, "timeout_error"},
+			{http.StatusGatewayTimeout, "timeout_error"},
+		} {
+			rec := httptest.NewRecorder()
+			WriteAnthropicError(rec, sc.code, "", "err")
+			var env AnthropicErrorEnvelope
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+			assert.Equal(t, sc.want, env.Error.Type)
+		}
+
+		rawEnv, err := json.Marshal(AnthropicErrorEnvelope{
+			Type:      "error",
+			Error:     AnthropicErrorDetail{Type: "api_error", Message: "boom"},
+			RequestID: "req_abc123",
+		})
+		require.NoError(t, err)
+		assert.Contains(t, string(rawEnv), `"request_id":"req_abc123"`)
+	})
 }

@@ -379,6 +379,10 @@ func collectTruncatableSlots(messages []openai.Message, noticeIdx int) []textSlo
 			}
 			for j := range msg.Content.Parts {
 				part := &msg.Content.Parts[j]
+				// Never mutate signed thought parts so cryptographic signatures remain valid.
+				if part.Type == "thought" && part.ThoughtSignature != "" {
+					continue
+				}
 				if part.HasText() && part.GetText() != "" {
 					p := part
 					slots = append(slots, textSlot{
@@ -472,9 +476,16 @@ func cloneMessage(m openai.Message) openai.Message {
 	cp := openai.Message{
 		Role:             m.Role,
 		ReasoningContent: cloneStringPtr(m.ReasoningContent),
+		IsError:          cloneBoolPtr(m.IsError),
+		CacheControl:     cloneCacheControl(m.CacheControl),
 		Name:             cloneStringPtr(m.Name),
 		Refusal:          cloneStringPtr(m.Refusal),
 		ToolCallId:       cloneStringPtr(m.ToolCallId),
+	}
+
+	if len(m.ThinkingBlocks) > 0 {
+		cp.ThinkingBlocks = make([]openai.ThinkingBlock, len(m.ThinkingBlocks))
+		copy(cp.ThinkingBlocks, m.ThinkingBlocks)
 	}
 
 	if m.Content != nil {
@@ -487,12 +498,26 @@ func cloneMessage(m openai.Message) openai.Message {
 				pc := openai.Part{
 					Type:             p.Type,
 					Text:             cloneStringPtr(p.Text),
+					Refusal:          cloneStringPtr(p.Refusal),
 					CacheControl:     cloneCacheControl(p.CacheControl),
 					ThoughtSignature: p.ThoughtSignature,
 				}
 				if p.ImageURL != nil {
 					img := *p.ImageURL
 					pc.ImageURL = &img
+				}
+				if p.InputAudio != nil {
+					ia := *p.InputAudio
+					pc.InputAudio = &ia
+				}
+				if p.File != nil {
+					f := *p.File
+					pc.File = &f
+				}
+				if p.Document != nil {
+					doc := *p.Document
+					doc.CitationsEnabled = cloneBoolPtr(p.Document.CitationsEnabled)
+					pc.Document = &doc
 				}
 				if p.Content.TextContent != nil {
 					tc := *p.Content.TextContent

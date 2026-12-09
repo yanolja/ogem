@@ -12,19 +12,40 @@ import (
 
 // AnthropicMessagesRequest represents a native Anthropic POST /v1/messages request.
 type AnthropicMessagesRequest struct {
-	Model         string               `json:"model"`
-	MaxTokens     int32                `json:"max_tokens"`
-	Messages      []AnthropicMessage   `json:"messages"`
-	System        AnthropicSystem      `json:"system,omitzero"`
-	Temperature   *float32             `json:"temperature,omitempty"`
-	TopP          *float32             `json:"top_p,omitempty"`
-	TopK          *int32               `json:"top_k,omitempty"`
-	StopSequences []string             `json:"stop_sequences,omitempty"`
-	Stream        bool                 `json:"stream,omitempty"`
-	Tools         []AnthropicTool      `json:"tools,omitempty"`
-	ToolChoice    *AnthropicToolChoice `json:"tool_choice,omitempty"`
-	Thinking      *AnthropicThinking   `json:"thinking,omitempty"`
-	Metadata      map[string]any       `json:"metadata,omitempty"`
+	Model             string                 `json:"model"`
+	MaxTokens         int32                  `json:"max_tokens"`
+	Messages          []AnthropicMessage     `json:"messages"`
+	System            AnthropicSystem        `json:"system,omitzero"`
+	Temperature       *float32               `json:"temperature,omitempty"`
+	TopP              *float32               `json:"top_p,omitempty"`
+	TopK              *int32                 `json:"top_k,omitempty"`
+	StopSequences     []string               `json:"stop_sequences,omitempty"`
+	Stream            bool                   `json:"stream,omitempty"`
+	Tools             []AnthropicTool        `json:"tools,omitempty"`
+	ToolChoice        *AnthropicToolChoice   `json:"tool_choice,omitempty"`
+	Thinking          *AnthropicThinking     `json:"thinking,omitempty"`
+	OutputConfig      *AnthropicOutputConfig `json:"output_config,omitempty"`
+	CacheControl      *openai.CacheControl   `json:"cache_control,omitempty"`
+	ServiceTier       string                 `json:"service_tier,omitempty"`
+	Speed             string                 `json:"speed,omitempty"`
+	InferenceGeo      string                 `json:"inference_geo,omitempty"`
+	Container         json.RawMessage        `json:"container,omitempty"`
+	MCPServers        json.RawMessage        `json:"mcp_servers,omitempty"`
+	ContextManagement json.RawMessage        `json:"context_management,omitempty"`
+	Compaction        json.RawMessage        `json:"compaction,omitempty"`
+	Metadata          map[string]any         `json:"metadata,omitempty"`
+}
+
+// AnthropicOutputConfig configures Anthropic output effort and structured output format.
+type AnthropicOutputConfig struct {
+	Effort string                 `json:"effort,omitempty"`
+	Format *AnthropicOutputFormat `json:"format,omitempty"`
+}
+
+// AnthropicOutputFormat configures structured output inside Anthropic output_config.
+type AnthropicOutputFormat struct {
+	Type   string          `json:"type"`
+	Schema json.RawMessage `json:"schema,omitempty"`
 }
 
 // AnthropicSystem represents the polymorphic Anthropic "system" field, which
@@ -178,12 +199,16 @@ func (c *AnthropicContent) UnmarshalJSON(data []byte) error {
 	}
 }
 
-// AnthropicImageSource describes an inline base64 or remote URL image block source.
+// AnthropicImageSource describes an inline base64, remote URL, plain text,
+// Files API, or nested content block source for image or document blocks.
 type AnthropicImageSource struct {
-	Type      string `json:"type"`
-	MediaType string `json:"media_type,omitempty"`
-	Data      string `json:"data,omitempty"`
-	URL       string `json:"url,omitempty"`
+	Type      string          `json:"type"`
+	MediaType string          `json:"media_type,omitempty"`
+	Data      string          `json:"data,omitempty"`
+	URL       string          `json:"url,omitempty"`
+	Text      string          `json:"text,omitempty"`
+	FileID    string          `json:"file_id,omitempty"`
+	Content   json.RawMessage `json:"content,omitempty"`
 }
 
 // AnthropicContentBlock represents a typed block in Anthropic messages and responses.
@@ -192,6 +217,10 @@ type AnthropicContentBlock struct {
 	Text         string                `json:"text,omitempty"`
 	Thinking     string                `json:"thinking,omitempty"`
 	Signature    string                `json:"signature,omitempty"`
+	Data         string                `json:"data,omitempty"`
+	Title        string                `json:"title,omitempty"`
+	Context      string                `json:"context,omitempty"`
+	Citations    json.RawMessage       `json:"citations,omitempty"`
 	Source       *AnthropicImageSource `json:"source,omitempty"`
 	ID           string                `json:"id,omitempty"`
 	Name         string                `json:"name,omitempty"`
@@ -200,6 +229,74 @@ type AnthropicContentBlock struct {
 	Content      AnthropicContent      `json:"content,omitzero"`
 	IsError      bool                  `json:"is_error,omitempty"`
 	CacheControl *openai.CacheControl  `json:"cache_control,omitempty"`
+	RawContent   json.RawMessage       `json:"-"`
+}
+
+func isAnthropicServerToolResultType(blockType string) bool {
+	return blockType != "tool_result" && strings.HasSuffix(blockType, "_tool_result")
+}
+
+// UnmarshalJSON decodes AnthropicContentBlock while allowing server tool result
+// blocks (e.g., web_search_tool_result) to carry JSON object error payloads in content.
+func (b *AnthropicContentBlock) UnmarshalJSON(data []byte) error {
+	var header struct {
+		Type    string          `json:"type"`
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
+		return err
+	}
+	blockType := strings.ToLower(strings.TrimSpace(header.Type))
+	trimmedContent := bytes.TrimSpace(header.Content)
+	if isAnthropicServerToolResultType(blockType) && len(trimmedContent) > 0 && trimmedContent[0] == '{' {
+		var noContent struct {
+			Type         string                `json:"type"`
+			Text         string                `json:"text,omitempty"`
+			Thinking     string                `json:"thinking,omitempty"`
+			Signature    string                `json:"signature,omitempty"`
+			Data         string                `json:"data,omitempty"`
+			Title        string                `json:"title,omitempty"`
+			Context      string                `json:"context,omitempty"`
+			Citations    json.RawMessage       `json:"citations,omitempty"`
+			Source       *AnthropicImageSource `json:"source,omitempty"`
+			ID           string                `json:"id,omitempty"`
+			Name         string                `json:"name,omitempty"`
+			Input        json.RawMessage       `json:"input,omitempty"`
+			ToolUseID    string                `json:"tool_use_id,omitempty"`
+			IsError      bool                  `json:"is_error,omitempty"`
+			CacheControl *openai.CacheControl  `json:"cache_control,omitempty"`
+		}
+		if err := json.Unmarshal(data, &noContent); err != nil {
+			return err
+		}
+		*b = AnthropicContentBlock{
+			Type:         noContent.Type,
+			Text:         noContent.Text,
+			Thinking:     noContent.Thinking,
+			Signature:    noContent.Signature,
+			Data:         noContent.Data,
+			Title:        noContent.Title,
+			Context:      noContent.Context,
+			Citations:    noContent.Citations,
+			Source:       noContent.Source,
+			ID:           noContent.ID,
+			Name:         noContent.Name,
+			Input:        noContent.Input,
+			ToolUseID:    noContent.ToolUseID,
+			IsError:      noContent.IsError,
+			CacheControl: noContent.CacheControl,
+			RawContent:   cloneRawJSON(trimmedContent),
+		}
+		return nil
+	}
+
+	type blockAlias AnthropicContentBlock
+	var alias blockAlias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*b = AnthropicContentBlock(alias)
+	return nil
 }
 
 // MarshalJSON serializes each AnthropicContentBlock variant cleanly so empty
@@ -211,11 +308,13 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 		type wireTextBlock struct {
 			Type         string               `json:"type"`
 			Text         string               `json:"text"`
+			Citations    json.RawMessage      `json:"citations,omitempty"`
 			CacheControl *openai.CacheControl `json:"cache_control,omitempty"`
 		}
 		return json.Marshal(wireTextBlock{
 			Type:         "text",
 			Text:         b.Text,
+			Citations:    b.Citations,
 			CacheControl: b.CacheControl,
 		})
 	case "thinking":
@@ -229,6 +328,17 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 			Type:         "thinking",
 			Thinking:     b.Thinking,
 			Signature:    b.Signature,
+			CacheControl: b.CacheControl,
+		})
+	case "redacted_thinking":
+		type wireRedactedThinkingBlock struct {
+			Type         string               `json:"type"`
+			Data         string               `json:"data"`
+			CacheControl *openai.CacheControl `json:"cache_control,omitempty"`
+		}
+		return json.Marshal(wireRedactedThinkingBlock{
+			Type:         "redacted_thinking",
+			Data:         b.Data,
 			CacheControl: b.CacheControl,
 		})
 	case "image":
@@ -282,22 +392,28 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 			CacheControl: b.CacheControl,
 		})
 	default:
-		var contentPtr *AnthropicContent
+		var contentVal any
 		if !b.Content.IsZero() {
 			cp := b.Content
-			contentPtr = &cp
+			contentVal = &cp
+		} else if len(b.RawContent) > 0 {
+			contentVal = b.RawContent
 		}
 		type wireGenericBlock struct {
 			Type         string                `json:"type"`
 			Text         string                `json:"text,omitempty"`
 			Thinking     string                `json:"thinking,omitempty"`
 			Signature    string                `json:"signature,omitempty"`
+			Data         string                `json:"data,omitempty"`
+			Title        string                `json:"title,omitempty"`
+			Context      string                `json:"context,omitempty"`
+			Citations    json.RawMessage       `json:"citations,omitempty"`
 			Source       *AnthropicImageSource `json:"source,omitempty"`
 			ID           string                `json:"id,omitempty"`
 			Name         string                `json:"name,omitempty"`
 			Input        json.RawMessage       `json:"input,omitempty"`
 			ToolUseID    string                `json:"tool_use_id,omitempty"`
-			Content      *AnthropicContent     `json:"content,omitempty"`
+			Content      any                   `json:"content,omitempty"`
 			IsError      bool                  `json:"is_error,omitempty"`
 			CacheControl *openai.CacheControl  `json:"cache_control,omitempty"`
 		}
@@ -306,24 +422,62 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 			Text:         b.Text,
 			Thinking:     b.Thinking,
 			Signature:    b.Signature,
+			Data:         b.Data,
+			Title:        b.Title,
+			Context:      b.Context,
+			Citations:    b.Citations,
 			Source:       b.Source,
 			ID:           b.ID,
 			Name:         b.Name,
 			Input:        b.Input,
 			ToolUseID:    b.ToolUseID,
-			Content:      contentPtr,
+			Content:      contentVal,
 			IsError:      b.IsError,
 			CacheControl: b.CacheControl,
 		})
 	}
 }
 
-// AnthropicTool declares a function tool in an Anthropic Messages request.
+// AnthropicTool declares a custom function tool or built-in/server tool in an
+// Anthropic Messages request.
 type AnthropicTool struct {
-	Name         string               `json:"name"`
-	Description  string               `json:"description,omitempty"`
-	InputSchema  json.RawMessage      `json:"input_schema,omitempty"`
-	CacheControl *openai.CacheControl `json:"cache_control,omitempty"`
+	Type                string               `json:"type,omitempty"`
+	Name                string               `json:"name,omitempty"`
+	Description         string               `json:"description,omitempty"`
+	InputSchema         json.RawMessage      `json:"input_schema,omitempty"`
+	Strict              *bool                `json:"strict,omitempty"`
+	DeferLoading        *bool                `json:"defer_loading,omitempty"`
+	EagerInputStreaming *bool                `json:"eager_input_streaming,omitempty"`
+	CacheControl        *openai.CacheControl `json:"cache_control,omitempty"`
+	Raw                 json.RawMessage      `json:"-"`
+}
+
+func isAnthropicServerToolType(toolType string) bool {
+	tt := strings.ToLower(strings.TrimSpace(toolType))
+	return tt != "" && tt != "custom"
+}
+
+// UnmarshalJSON decodes AnthropicTool while preserving the raw JSON object for
+// lossless built-in/server tool passthrough.
+func (t *AnthropicTool) UnmarshalJSON(data []byte) error {
+	type toolAlias AnthropicTool
+	var alias toolAlias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*t = AnthropicTool(alias)
+	t.Raw = cloneRawJSON(data)
+	return nil
+}
+
+// MarshalJSON serializes AnthropicTool, preserving the raw JSON for server tools
+// when available.
+func (t AnthropicTool) MarshalJSON() ([]byte, error) {
+	if isAnthropicServerToolType(t.Type) && len(t.Raw) > 0 && json.Valid(t.Raw) {
+		return t.Raw, nil
+	}
+	type toolAlias AnthropicTool
+	return json.Marshal(toolAlias(t))
 }
 
 // AnthropicToolChoice controls tool selection in an Anthropic Messages request.
@@ -337,14 +491,22 @@ type AnthropicToolChoice struct {
 type AnthropicThinking struct {
 	Type         string `json:"type"`
 	BudgetTokens *int32 `json:"budget_tokens,omitempty"`
+	Display      string `json:"display,omitempty"`
+}
+
+// AnthropicCacheCreation reports ephemeral prompt cache creation token breakdowns by TTL.
+type AnthropicCacheCreation struct {
+	Ephemeral5mInputTokens int32 `json:"ephemeral_5m_input_tokens,omitempty"`
+	Ephemeral1hInputTokens int32 `json:"ephemeral_1h_input_tokens,omitempty"`
 }
 
 // AnthropicUsage reports input, output, and prompt-cache token counts.
 type AnthropicUsage struct {
-	InputTokens              int32 `json:"input_tokens"`
-	OutputTokens             int32 `json:"output_tokens"`
-	CacheCreationInputTokens int32 `json:"cache_creation_input_tokens,omitempty"`
-	CacheReadInputTokens     int32 `json:"cache_read_input_tokens,omitempty"`
+	InputTokens              int32                   `json:"input_tokens"`
+	OutputTokens             int32                   `json:"output_tokens"`
+	CacheCreationInputTokens int32                   `json:"cache_creation_input_tokens,omitempty"`
+	CacheReadInputTokens     int32                   `json:"cache_read_input_tokens,omitempty"`
+	CacheCreation            *AnthropicCacheCreation `json:"cache_creation,omitempty"`
 }
 
 // AnthropicMessagesResponse represents a native Anthropic POST /v1/messages response.
@@ -361,12 +523,21 @@ type AnthropicMessagesResponse struct {
 
 // AnthropicCountTokensRequest represents POST /v1/messages/count_tokens input.
 type AnthropicCountTokensRequest struct {
-	Model      string               `json:"model"`
-	Messages   []AnthropicMessage   `json:"messages"`
-	System     AnthropicSystem      `json:"system,omitzero"`
-	Tools      []AnthropicTool      `json:"tools,omitempty"`
-	ToolChoice *AnthropicToolChoice `json:"tool_choice,omitempty"`
-	Thinking   *AnthropicThinking   `json:"thinking,omitempty"`
+	Model             string                 `json:"model"`
+	Messages          []AnthropicMessage     `json:"messages"`
+	System            AnthropicSystem        `json:"system,omitzero"`
+	Tools             []AnthropicTool        `json:"tools,omitempty"`
+	ToolChoice        *AnthropicToolChoice   `json:"tool_choice,omitempty"`
+	Thinking          *AnthropicThinking     `json:"thinking,omitempty"`
+	OutputConfig      *AnthropicOutputConfig `json:"output_config,omitempty"`
+	CacheControl      *openai.CacheControl   `json:"cache_control,omitempty"`
+	ServiceTier       string                 `json:"service_tier,omitempty"`
+	Speed             string                 `json:"speed,omitempty"`
+	InferenceGeo      string                 `json:"inference_geo,omitempty"`
+	Container         json.RawMessage        `json:"container,omitempty"`
+	MCPServers        json.RawMessage        `json:"mcp_servers,omitempty"`
+	ContextManagement json.RawMessage        `json:"context_management,omitempty"`
+	Compaction        json.RawMessage        `json:"compaction,omitempty"`
 }
 
 // AnthropicCountTokensResponse represents POST /v1/messages/count_tokens output.
@@ -376,8 +547,9 @@ type AnthropicCountTokensResponse struct {
 
 // AnthropicErrorEnvelope is the standard Anthropic JSON error payload.
 type AnthropicErrorEnvelope struct {
-	Type  string               `json:"type"`
-	Error AnthropicErrorDetail `json:"error"`
+	Type      string               `json:"type"`
+	Error     AnthropicErrorDetail `json:"error"`
+	RequestID string               `json:"request_id,omitempty"`
 }
 
 // AnthropicErrorDetail describes an error inside AnthropicErrorEnvelope.
@@ -423,10 +595,23 @@ func AnthropicToOpenAI(req *AnthropicMessagesRequest) (*openai.ChatCompletionReq
 	}
 
 	out := &openai.ChatCompletionRequest{
-		Model:       model,
-		Messages:    messages,
-		Temperature: cloneFloat32Ptr(req.Temperature),
-		TopP:        cloneFloat32Ptr(req.TopP),
+		Model:        model,
+		Messages:     messages,
+		Temperature:  cloneFloat32Ptr(req.Temperature),
+		TopP:         cloneFloat32Ptr(req.TopP),
+		CacheControl: cloneCacheControl(req.CacheControl),
+	}
+
+	if req.TopK != nil {
+		if *req.TopK < 0 {
+			return nil, fmt.Errorf("top_k must be non-negative")
+		}
+		tk := float32(*req.TopK)
+		out.TopK = &tk
+	}
+
+	if st := strings.TrimSpace(req.ServiceTier); st != "" {
+		out.ServiceTier = &st
 	}
 
 	if req.MaxTokens > 0 {
@@ -450,26 +635,11 @@ func AnthropicToOpenAI(req *AnthropicMessagesRequest) (*openai.ChatCompletionReq
 	if len(req.Tools) > 0 {
 		tools := make([]openai.Tool, 0, len(req.Tools))
 		for i, t := range req.Tools {
-			name := strings.TrimSpace(t.Name)
-			if name == "" {
-				return nil, fmt.Errorf("tool[%d] name is required", i)
+			converted, err := translateAnthropicTool(t, i)
+			if err != nil {
+				return nil, err
 			}
-			fn := openai.FunctionTool{Name: name}
-			if t.Description != "" {
-				desc := t.Description
-				fn.Description = &desc
-			}
-			if len(bytes.TrimSpace(t.InputSchema)) > 0 {
-				params, err := unmarshalOrderedMap(t.InputSchema)
-				if err != nil {
-					return nil, fmt.Errorf("tool %q has invalid input_schema: %w", name, err)
-				}
-				fn.Parameters = params
-			}
-			tools = append(tools, openai.Tool{
-				Type:     "function",
-				Function: fn,
-			})
+			tools = append(tools, converted)
 		}
 		out.Tools = tools
 	}
@@ -499,8 +669,17 @@ func AnthropicToOpenAI(req *AnthropicMessagesRequest) (*openai.ChatCompletionReq
 		out.Thinking = &openai.ThinkingConfig{
 			Type:         thinkingType,
 			BudgetTokens: cloneInt32Ptr(req.Thinking.BudgetTokens),
+			Display:      strings.TrimSpace(req.Thinking.Display),
 		}
 	}
+
+	if req.OutputConfig != nil {
+		if err := applyAnthropicOutputConfig(out, req.OutputConfig); err != nil {
+			return nil, err
+		}
+	}
+
+	applyAnthropicRequestExtras(out, req)
 
 	if len(req.Metadata) > 0 {
 		if userID, ok := req.Metadata["user_id"].(string); ok && strings.TrimSpace(userID) != "" {
@@ -511,6 +690,134 @@ func AnthropicToOpenAI(req *AnthropicMessagesRequest) (*openai.ChatCompletionReq
 	}
 
 	return out, nil
+}
+
+func ensureAnthropicExtra(out *openai.ChatCompletionRequest) *openai.AnthropicRequestExtras {
+	if out.AnthropicExtra == nil {
+		out.AnthropicExtra = &openai.AnthropicRequestExtras{}
+	}
+	return out.AnthropicExtra
+}
+
+func applyAnthropicOutputConfig(out *openai.ChatCompletionRequest, cfg *AnthropicOutputConfig) error {
+	if effort := strings.ToLower(strings.TrimSpace(cfg.Effort)); effort != "" {
+		switch effort {
+		case "low", "medium", "high", "xhigh", "max":
+			e := effort
+			out.ReasoningEffort = &e
+			ensureAnthropicExtra(out).Effort = effort
+		default:
+			return fmt.Errorf("unsupported output_config effort %q", cfg.Effort)
+		}
+	}
+
+	if cfg.Format != nil {
+		fmtType := strings.ToLower(strings.TrimSpace(cfg.Format.Type))
+		switch fmtType {
+		case "json_schema":
+			trimmed := bytes.TrimSpace(cfg.Format.Schema)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+				return fmt.Errorf("output_config.format json_schema requires schema")
+			}
+			schema, err := unmarshalOrderedMap(trimmed)
+			if err != nil {
+				return fmt.Errorf("output_config.format has invalid schema: %w", err)
+			}
+			out.ResponseFormat = &openai.ResponseFormat{
+				Type: "json_schema",
+				JsonSchema: &openai.JsonSchema{
+					Name:   "output_schema",
+					Schema: schema,
+				},
+			}
+		default:
+			return fmt.Errorf("unsupported output_config format type %q", cfg.Format.Type)
+		}
+	}
+
+	if rawCfg, err := json.Marshal(cfg); err == nil {
+		ensureAnthropicExtra(out).OutputConfig = rawCfg
+	}
+	return nil
+}
+
+func applyAnthropicRequestExtras(out *openai.ChatCompletionRequest, req *AnthropicMessagesRequest) {
+	if speed := strings.TrimSpace(req.Speed); speed != "" {
+		ensureAnthropicExtra(out).Speed = speed
+	}
+	if geo := strings.TrimSpace(req.InferenceGeo); geo != "" {
+		ensureAnthropicExtra(out).InferenceGeo = geo
+	}
+	if isNonEmptyJSON(req.Container) {
+		ensureAnthropicExtra(out).Container = cloneRawJSON(req.Container)
+	}
+	if isNonEmptyJSON(req.MCPServers) {
+		ensureAnthropicExtra(out).MCPServers = cloneRawJSON(req.MCPServers)
+	}
+	if isNonEmptyJSON(req.ContextManagement) {
+		ensureAnthropicExtra(out).ContextManagement = cloneRawJSON(req.ContextManagement)
+	}
+	if isNonEmptyJSON(req.Compaction) {
+		extra := ensureAnthropicExtra(out)
+		if extra.RawExtra == nil {
+			extra.RawExtra = make(map[string]json.RawMessage)
+		}
+		extra.RawExtra["compaction"] = cloneRawJSON(req.Compaction)
+	}
+}
+
+func translateAnthropicTool(t AnthropicTool, idx int) (openai.Tool, error) {
+	toolType := strings.TrimSpace(t.Type)
+	if isAnthropicServerToolType(toolType) {
+		raw := cloneRawJSON(t.Raw)
+		if len(raw) == 0 {
+			type alias AnthropicTool
+			if marshaled, err := json.Marshal(alias(t)); err == nil {
+				raw = marshaled
+			}
+		}
+		return openai.Tool{
+			Type:         toolType,
+			CacheControl: cloneCacheControl(t.CacheControl),
+			RawAnthropic: raw,
+		}, nil
+	}
+
+	name := strings.TrimSpace(t.Name)
+	if name == "" {
+		return openai.Tool{}, fmt.Errorf("tool[%d] name is required", idx)
+	}
+	fn := openai.FunctionTool{
+		Name:   name,
+		Strict: cloneBoolPtr(t.Strict),
+	}
+	if t.Description != "" {
+		desc := t.Description
+		fn.Description = &desc
+	}
+	if len(bytes.TrimSpace(t.InputSchema)) > 0 {
+		params, err := unmarshalOrderedMap(t.InputSchema)
+		if err != nil {
+			return openai.Tool{}, fmt.Errorf("tool %q has invalid input_schema: %w", name, err)
+		}
+		fn.Parameters = params
+	}
+	var rawAnthropic json.RawMessage
+	if t.DeferLoading != nil || t.EagerInputStreaming != nil {
+		rawAnthropic = cloneRawJSON(t.Raw)
+		if len(rawAnthropic) == 0 {
+			type alias AnthropicTool
+			if marshaled, err := json.Marshal(alias(t)); err == nil {
+				rawAnthropic = marshaled
+			}
+		}
+	}
+	return openai.Tool{
+		Type:         "function",
+		Function:     fn,
+		CacheControl: cloneCacheControl(t.CacheControl),
+		RawAnthropic: rawAnthropic,
+	}, nil
 }
 
 func translateAnthropicSystem(sys AnthropicSystem) (openai.Message, error) {
@@ -575,44 +882,60 @@ func translateAnthropicMessage(msg AnthropicMessage, idx int) ([]openai.Message,
 func translateAnthropicUserBlocks(blocks []AnthropicContentBlock, msgIdx int) ([]openai.Message, error) {
 	var toolMsgs []openai.Message
 	var userParts []openai.Part
+	hasServerBlock := false
 
 	for i, block := range blocks {
-		switch strings.ToLower(strings.TrimSpace(block.Type)) {
-		case "tool_result":
+		blockType := strings.ToLower(strings.TrimSpace(block.Type))
+		switch {
+		case blockType == "tool_result":
 			toolUseID := strings.TrimSpace(block.ToolUseID)
 			if toolUseID == "" {
 				return nil, fmt.Errorf("messages[%d].content[%d] tool_result requires tool_use_id", msgIdx, i)
 			}
-			resultText, extraImages, err := extractToolResultContent(block.Content, msgIdx, i)
+			content, err := buildToolResultMessageContent(block.Content, msgIdx, i)
 			if err != nil {
 				return nil, err
 			}
 			idCopy := toolUseID
-			textCopy := resultText
-			toolMsgs = append(toolMsgs, openai.Message{
-				Role:       "tool",
-				ToolCallId: &idCopy,
-				Content:    &openai.MessageContent{String: &textCopy},
-			})
-			userParts = append(userParts, extraImages...)
+			toolMsg := openai.Message{
+				Role:         "tool",
+				ToolCallId:   &idCopy,
+				Content:      content,
+				CacheControl: cloneCacheControl(block.CacheControl),
+			}
+			if block.IsError {
+				isErr := true
+				toolMsg.IsError = &isErr
+			}
+			toolMsgs = append(toolMsgs, toolMsg)
 
-		case "text":
+		case blockType == "text":
 			userParts = append(userParts, newTextPart(block.Text, block.CacheControl))
 
-		case "image":
+		case blockType == "image":
 			imgURL, err := resolveAnthropicImageSource(block.Source)
 			if err != nil {
 				return nil, fmt.Errorf("messages[%d].content[%d] invalid image: %w", msgIdx, i, err)
 			}
 			userParts = append(userParts, newImagePart(imgURL, "", block.CacheControl))
 
+		case blockType == "document":
+			docPart, err := translateAnthropicDocumentBlock(block)
+			if err != nil {
+				return nil, fmt.Errorf("messages[%d].content[%d] invalid document: %w", msgIdx, i, err)
+			}
+			userParts = append(userParts, docPart)
+
+		case blockType == "server_tool_use" || blockType == "mcp_tool_use" || blockType == "container_upload" || isAnthropicServerToolResultType(blockType):
+			hasServerBlock = true
+
 		default:
 			return nil, fmt.Errorf("messages[%d].content[%d] has unsupported user block type %q", msgIdx, i, block.Type)
 		}
 	}
 
-	// Emit OpenAI role:"tool" messages before any trailing user text/image content
-	// so every tool_call_id immediately follows the preceding assistant tool_calls.
+	// Emit OpenAI role:"tool" messages before any trailing user text/image/document
+	// content so every tool_call_id immediately follows the preceding assistant tool_calls.
 	out := make([]openai.Message, 0, len(toolMsgs)+1)
 	out = append(out, toolMsgs...)
 
@@ -629,6 +952,12 @@ func translateAnthropicUserBlocks(blocks []AnthropicContentBlock, msgIdx int) ([
 				Content: &openai.MessageContent{Parts: userParts},
 			})
 		}
+	} else if len(out) == 0 && hasServerBlock {
+		empty := ""
+		out = append(out, openai.Message{
+			Role:    "user",
+			Content: &openai.MessageContent{String: &empty},
+		})
 	}
 
 	if len(out) == 0 {
@@ -637,45 +966,170 @@ func translateAnthropicUserBlocks(blocks []AnthropicContentBlock, msgIdx int) ([
 	return out, nil
 }
 
-func extractToolResultContent(content AnthropicContent, msgIdx, blockIdx int) (string, []openai.Part, error) {
+func buildToolResultMessageContent(content AnthropicContent, msgIdx, blockIdx int) (*openai.MessageContent, error) {
 	if len(content.Blocks) == 0 {
-		return content.Text, nil, nil
+		text := content.Text
+		return &openai.MessageContent{String: &text}, nil
 	}
-	var textParts []string
-	var images []openai.Part
+
+	var parts []openai.Part
+	var textOnly []string
+	isMultimodalOrCached := false
+
 	for j, inner := range content.Blocks {
+		if inner.CacheControl != nil {
+			isMultimodalOrCached = true
+		}
 		switch strings.ToLower(strings.TrimSpace(inner.Type)) {
 		case "", "text":
-			textParts = append(textParts, inner.Text)
+			textOnly = append(textOnly, inner.Text)
+			parts = append(parts, newTextPart(inner.Text, inner.CacheControl))
 		case "image":
 			imgURL, err := resolveAnthropicImageSource(inner.Source)
 			if err != nil {
-				return "", nil, fmt.Errorf("messages[%d].content[%d].content[%d] invalid image: %w", msgIdx, blockIdx, j, err)
+				return nil, fmt.Errorf("messages[%d].content[%d].content[%d] invalid image: %w", msgIdx, blockIdx, j, err)
 			}
-			images = append(images, newImagePart(imgURL, "", inner.CacheControl))
+			isMultimodalOrCached = true
+			parts = append(parts, newImagePart(imgURL, "", inner.CacheControl))
+		case "document":
+			docPart, err := translateAnthropicDocumentBlock(inner)
+			if err != nil {
+				return nil, fmt.Errorf("messages[%d].content[%d].content[%d] invalid document: %w", msgIdx, blockIdx, j, err)
+			}
+			isMultimodalOrCached = true
+			parts = append(parts, docPart)
 		default:
-			return "", nil, fmt.Errorf("messages[%d].content[%d].content[%d] unsupported tool_result block type %q", msgIdx, blockIdx, j, inner.Type)
+			return nil, fmt.Errorf("messages[%d].content[%d].content[%d] unsupported tool_result block type %q", msgIdx, blockIdx, j, inner.Type)
 		}
 	}
-	return strings.Join(textParts, "\n"), images, nil
+
+	if !isMultimodalOrCached {
+		joined := strings.Join(textOnly, "\n")
+		return &openai.MessageContent{String: &joined}, nil
+	}
+	return &openai.MessageContent{Parts: parts}, nil
+}
+
+func translateAnthropicDocumentBlock(block AnthropicContentBlock) (openai.Part, error) {
+	src := block.Source
+	if src == nil {
+		return openai.Part{}, fmt.Errorf("document source is required")
+	}
+
+	srcType := strings.ToLower(strings.TrimSpace(src.Type))
+	doc := &openai.DocumentPart{
+		SourceType: srcType,
+		MediaType:  strings.TrimSpace(src.MediaType),
+		Title:      block.Title,
+		Context:    block.Context,
+	}
+
+	switch srcType {
+	case "base64":
+		data := strings.TrimSpace(src.Data)
+		if doc.MediaType == "" {
+			return openai.Part{}, fmt.Errorf("base64 document requires media_type")
+		}
+		if data == "" {
+			return openai.Part{}, fmt.Errorf("base64 document requires data")
+		}
+		doc.Data = data
+
+	case "url":
+		u := strings.TrimSpace(src.URL)
+		if u == "" {
+			return openai.Part{}, fmt.Errorf("url document requires url")
+		}
+		doc.URL = u
+
+	case "text":
+		textVal := src.Text
+		if textVal == "" {
+			textVal = src.Data
+		}
+		if textVal == "" {
+			return openai.Part{}, fmt.Errorf("text document requires text or data")
+		}
+		if doc.MediaType == "" {
+			doc.MediaType = "text/plain"
+		}
+		doc.Text = textVal
+		if src.Data != "" {
+			doc.Data = src.Data
+		}
+
+	case "file":
+		fileID := strings.TrimSpace(src.FileID)
+		if fileID == "" {
+			return openai.Part{}, fmt.Errorf("file document requires file_id")
+		}
+		doc.FileID = fileID
+
+	case "content":
+		trimmed := bytes.TrimSpace(src.Content)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return openai.Part{}, fmt.Errorf("content document requires content")
+		}
+		var nested AnthropicContent
+		if err := json.Unmarshal(trimmed, &nested); err != nil {
+			return openai.Part{}, fmt.Errorf("invalid content document payload: %w", err)
+		}
+		doc.Text = nested.PlainText()
+		var compacted bytes.Buffer
+		if err := json.Compact(&compacted, trimmed); err == nil {
+			doc.Data = compacted.String()
+		}
+
+	default:
+		return openai.Part{}, fmt.Errorf("unsupported document source type %q", src.Type)
+	}
+
+	if isNonEmptyJSON(block.Citations) {
+		var cit struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := json.Unmarshal(block.Citations, &cit); err == nil && cit.Enabled != nil {
+			doc.CitationsEnabled = cloneBoolPtr(cit.Enabled)
+		}
+	}
+
+	return openai.Part{
+		Type:         "document",
+		Document:     doc,
+		CacheControl: cloneCacheControl(block.CacheControl),
+	}, nil
 }
 
 func translateAnthropicAssistantBlocks(blocks []AnthropicContentBlock, msgIdx int) ([]openai.Message, error) {
 	var thinkingParts []string
+	var thinkingBlocks []openai.ThinkingBlock
 	var textParts []openai.Part
 	var toolCalls []openai.ToolCall
+	hasServerBlock := false
 
 	for i, block := range blocks {
-		switch strings.ToLower(strings.TrimSpace(block.Type)) {
-		case "thinking":
+		blockType := strings.ToLower(strings.TrimSpace(block.Type))
+		switch {
+		case blockType == "thinking":
+			thinkingBlocks = append(thinkingBlocks, openai.ThinkingBlock{
+				Type:      "thinking",
+				Thinking:  block.Thinking,
+				Signature: block.Signature,
+			})
 			if block.Thinking != "" {
 				thinkingParts = append(thinkingParts, block.Thinking)
 			}
 
-		case "text":
+		case blockType == "redacted_thinking":
+			thinkingBlocks = append(thinkingBlocks, openai.ThinkingBlock{
+				Type: "redacted_thinking",
+				Data: block.Data,
+			})
+
+		case blockType == "text":
 			textParts = append(textParts, newTextPart(block.Text, block.CacheControl))
 
-		case "tool_use":
+		case blockType == "tool_use":
 			id := strings.TrimSpace(block.ID)
 			name := strings.TrimSpace(block.Name)
 			if id == "" {
@@ -705,14 +1159,18 @@ func translateAnthropicAssistantBlocks(blocks []AnthropicContentBlock, msgIdx in
 				},
 			})
 
+		case blockType == "server_tool_use" || blockType == "mcp_tool_use" || blockType == "container_upload" || isAnthropicServerToolResultType(blockType):
+			hasServerBlock = true
+
 		default:
 			return nil, fmt.Errorf("messages[%d].content[%d] has unsupported assistant block type %q", msgIdx, i, block.Type)
 		}
 	}
 
 	msg := openai.Message{
-		Role:      "assistant",
-		ToolCalls: toolCalls,
+		Role:           "assistant",
+		ToolCalls:      toolCalls,
+		ThinkingBlocks: thinkingBlocks,
 	}
 	if len(thinkingParts) > 0 {
 		reasoning := strings.Join(thinkingParts, "\n")
@@ -723,9 +1181,12 @@ func translateAnthropicAssistantBlocks(blocks []AnthropicContentBlock, msgIdx in
 		msg.Content = &openai.MessageContent{String: &text}
 	} else if len(textParts) > 0 {
 		msg.Content = &openai.MessageContent{Parts: textParts}
+	} else if len(msg.ToolCalls) == 0 && msg.ReasoningContent == nil && len(msg.ThinkingBlocks) == 0 && hasServerBlock {
+		empty := ""
+		msg.Content = &openai.MessageContent{String: &empty}
 	}
 
-	if msg.Content == nil && len(msg.ToolCalls) == 0 && msg.ReasoningContent == nil {
+	if msg.Content == nil && len(msg.ToolCalls) == 0 && msg.ReasoningContent == nil && len(msg.ThinkingBlocks) == 0 {
 		return nil, fmt.Errorf("messages[%d] assistant message produced no content", msgIdx)
 	}
 	return []openai.Message{msg}, nil
@@ -806,14 +1267,33 @@ func OpenAIToAnthropic(resp *openai.ChatCompletionResponse, requestedModel strin
 
 	content := make([]AnthropicContentBlock, 0)
 	finishReason := ""
+	rawStopReason := ""
+	var stopSequence *string
 	hasToolUse := false
 
 	if len(resp.Choices) > 0 {
 		choice := resp.Choices[0]
 		finishReason = choice.FinishReason
+		rawStopReason = choice.RawStopReason
+		stopSequence = cloneStringPtr(choice.StopSequence)
 		msg := choice.Message
 
-		if msg.ReasoningContent != nil && *msg.ReasoningContent != "" {
+		if len(msg.ThinkingBlocks) > 0 {
+			for _, tb := range msg.ThinkingBlocks {
+				if strings.EqualFold(strings.TrimSpace(tb.Type), "redacted_thinking") {
+					content = append(content, AnthropicContentBlock{
+						Type: "redacted_thinking",
+						Data: tb.Data,
+					})
+				} else {
+					content = append(content, AnthropicContentBlock{
+						Type:      "thinking",
+						Thinking:  tb.Thinking,
+						Signature: tb.Signature,
+					})
+				}
+			}
+		} else if msg.ReasoningContent != nil && *msg.ReasoningContent != "" {
 			content = append(content, AnthropicContentBlock{
 				Type:     "thinking",
 				Thinking: *msg.ReasoningContent,
@@ -858,13 +1338,7 @@ func OpenAIToAnthropic(resp *openai.ChatCompletionResponse, requestedModel strin
 		}
 	}
 
-	usage := AnthropicUsage{
-		InputTokens:  resp.Usage.PromptTokens,
-		OutputTokens: resp.Usage.CompletionTokens,
-	}
-	if resp.Usage.PromptTokensDetails != nil && resp.Usage.PromptTokensDetails.CachedTokens > 0 {
-		usage.CacheReadInputTokens = resp.Usage.PromptTokensDetails.CachedTokens
-	}
+	usage := buildAnthropicUsage(&resp.Usage)
 
 	return &AnthropicMessagesResponse{
 		ID:           normalizeAnthropicMessageID(resp.Id),
@@ -872,10 +1346,51 @@ func OpenAIToAnthropic(resp *openai.ChatCompletionResponse, requestedModel strin
 		Role:         "assistant",
 		Model:        model,
 		Content:      content,
-		StopReason:   mapFinishReasonToAnthropic(finishReason, hasToolUse),
-		StopSequence: nil,
+		StopReason:   resolveAnthropicStopReason(rawStopReason, finishReason, hasToolUse),
+		StopSequence: stopSequence,
 		Usage:        usage,
 	}
+}
+
+func buildAnthropicUsage(u *openai.Usage) AnthropicUsage {
+	if u == nil {
+		return AnthropicUsage{}
+	}
+	var cachedRead, cacheCreation, cache5m, cache1h int32
+	if u.PromptTokensDetails != nil {
+		if u.PromptTokensDetails.CachedTokens > 0 {
+			cachedRead = u.PromptTokensDetails.CachedTokens
+		}
+		if u.PromptTokensDetails.CacheCreationTokens > 0 {
+			cacheCreation = u.PromptTokensDetails.CacheCreationTokens
+		}
+		if u.PromptTokensDetails.CacheCreation5mTokens > 0 {
+			cache5m = u.PromptTokensDetails.CacheCreation5mTokens
+		}
+		if u.PromptTokensDetails.CacheCreation1hTokens > 0 {
+			cache1h = u.PromptTokensDetails.CacheCreation1hTokens
+		}
+		if cacheCreation == 0 && (cache5m > 0 || cache1h > 0) {
+			cacheCreation = cache5m + cache1h
+		}
+	}
+	uncached := u.PromptTokens - cachedRead - cacheCreation
+	if uncached < 0 {
+		uncached = 0
+	}
+	usage := AnthropicUsage{
+		InputTokens:              uncached,
+		OutputTokens:             u.CompletionTokens,
+		CacheCreationInputTokens: cacheCreation,
+		CacheReadInputTokens:     cachedRead,
+	}
+	if cache5m > 0 || cache1h > 0 {
+		usage.CacheCreation = &AnthropicCacheCreation{
+			Ephemeral5mInputTokens: cache5m,
+			Ephemeral1hInputTokens: cache1h,
+		}
+	}
+	return usage
 }
 
 func normalizeAnthropicMessageID(id string) string {
@@ -890,6 +1405,13 @@ func normalizeAnthropicMessageID(id string) string {
 	return "msg_" + trimmed
 }
 
+func resolveAnthropicStopReason(rawStopReason, finishReason string, hasToolUse bool) string {
+	if raw := strings.TrimSpace(rawStopReason); raw != "" {
+		return raw
+	}
+	return mapFinishReasonToAnthropic(finishReason, hasToolUse)
+}
+
 func mapFinishReasonToAnthropic(finishReason string, hasToolUse bool) string {
 	switch strings.ToLower(strings.TrimSpace(finishReason)) {
 	case "length":
@@ -900,6 +1422,10 @@ func mapFinishReasonToAnthropic(finishReason string, hasToolUse bool) string {
 		return "refusal"
 	case "stop_sequence":
 		return "stop_sequence"
+	case "pause_turn":
+		return "pause_turn"
+	case "model_context_window_exceeded":
+		return "model_context_window_exceeded"
 	default:
 		// Some OpenAI-compatible backends report finish_reason:"stop" alongside
 		// tool_calls; Anthropic clients require stop_reason:"tool_use" to dispatch tools.
@@ -922,12 +1448,17 @@ const (
 // AnthropicStreamTranslator translates a sequence of OpenAI ChatCompletionStreamResponse
 // chunks into strictly ordered Anthropic Messages API SSE frames.
 type AnthropicStreamTranslator struct {
-	messageID       string
-	model           string
-	inputTokens     int32
-	outputTokens    int32
-	cacheReadTokens int32
-	usageSeen       bool
+	messageID             string
+	explicitID            bool
+	model                 string
+	inputTokens           int32
+	promptTokens          int32
+	outputTokens          int32
+	cacheReadTokens       int32
+	cacheCreationTokens   int32
+	cacheCreation5mTokens int32
+	cacheCreation1hTokens int32
+	usageSeen             bool
 
 	started         bool
 	finished        bool
@@ -938,6 +1469,8 @@ type AnthropicStreamTranslator struct {
 	nextAutoToolIdx int32
 	hasToolUse      bool
 	finishReason    string
+	rawStopReason   string
+	stopSequence    *string
 	emittedText     strings.Builder
 }
 
@@ -945,6 +1478,7 @@ type AnthropicStreamTranslator struct {
 // Anthropic Messages stream.
 func NewAnthropicStreamTranslator(messageID, model string, inputTokens int32) *AnthropicStreamTranslator {
 	id := strings.TrimSpace(messageID)
+	explicitID := id != ""
 	if id == "" {
 		id = generateID("msg_")
 	}
@@ -953,12 +1487,83 @@ func NewAnthropicStreamTranslator(messageID, model string, inputTokens int32) *A
 	}
 	return &AnthropicStreamTranslator{
 		messageID:     id,
+		explicitID:    explicitID,
 		model:         model,
 		inputTokens:   inputTokens,
 		activeKind:    anthropicBlockNone,
 		activeIndex:   -1,
 		activeToolIdx: -1,
 	}
+}
+
+// SetInitialMessage updates the message ID and initial usage metadata before
+// message_start has been emitted. Once StartFrames has been called it is a no-op.
+func (t *AnthropicStreamTranslator) SetInitialMessage(id string, usage *openai.Usage) {
+	if t.started {
+		return
+	}
+	if trimmed := strings.TrimSpace(id); trimmed != "" {
+		t.messageID = normalizeAnthropicMessageID(trimmed)
+		t.explicitID = true
+	}
+	if usage != nil {
+		t.recordUsage(usage)
+	}
+}
+
+func (t *AnthropicStreamTranslator) recordUsage(u *openai.Usage) {
+	if u == nil {
+		return
+	}
+	t.usageSeen = true
+	if u.PromptTokens > 0 {
+		t.promptTokens = u.PromptTokens
+	}
+	if u.CompletionTokens > 0 {
+		t.outputTokens = u.CompletionTokens
+	}
+	if u.PromptTokensDetails != nil {
+		if u.PromptTokensDetails.CachedTokens > 0 {
+			t.cacheReadTokens = u.PromptTokensDetails.CachedTokens
+		}
+		if u.PromptTokensDetails.CacheCreationTokens > 0 {
+			t.cacheCreationTokens = u.PromptTokensDetails.CacheCreationTokens
+		}
+		if u.PromptTokensDetails.CacheCreation5mTokens > 0 {
+			t.cacheCreation5mTokens = u.PromptTokensDetails.CacheCreation5mTokens
+		}
+		if u.PromptTokensDetails.CacheCreation1hTokens > 0 {
+			t.cacheCreation1hTokens = u.PromptTokensDetails.CacheCreation1hTokens
+		}
+		if t.cacheCreationTokens == 0 && (t.cacheCreation5mTokens > 0 || t.cacheCreation1hTokens > 0) {
+			t.cacheCreationTokens = t.cacheCreation5mTokens + t.cacheCreation1hTokens
+		}
+	}
+}
+
+func (t *AnthropicStreamTranslator) uncachedInputTokens() int32 {
+	if !t.usageSeen {
+		return t.inputTokens
+	}
+	base := t.promptTokens
+	if base == 0 {
+		base = t.inputTokens
+	}
+	uncached := base - t.cacheReadTokens - t.cacheCreationTokens
+	if uncached < 0 {
+		return 0
+	}
+	return uncached
+}
+
+func (t *AnthropicStreamTranslator) cacheCreationBreakdown() *AnthropicCacheCreation {
+	if t.cacheCreation5mTokens > 0 || t.cacheCreation1hTokens > 0 {
+		return &AnthropicCacheCreation{
+			Ephemeral5mInputTokens: t.cacheCreation5mTokens,
+			Ephemeral1hInputTokens: t.cacheCreation1hTokens,
+		}
+	}
+	return nil
 }
 
 // StartFrames emits the initial Anthropic message_start SSE frame. It is
@@ -984,6 +1589,14 @@ func (t *AnthropicStreamTranslator) StartFrames() [][]byte {
 		Message startMessage `json:"message"`
 	}
 
+	startUsage := AnthropicUsage{
+		InputTokens:              t.uncachedInputTokens(),
+		OutputTokens:             0,
+		CacheCreationInputTokens: t.cacheCreationTokens,
+		CacheReadInputTokens:     t.cacheReadTokens,
+		CacheCreation:            t.cacheCreationBreakdown(),
+	}
+
 	frame := formatSSEFrame("message_start", startEvent{
 		Type: "message_start",
 		Message: startMessage{
@@ -994,10 +1607,7 @@ func (t *AnthropicStreamTranslator) StartFrames() [][]byte {
 			Content:      make([]AnthropicContentBlock, 0),
 			StopReason:   nil,
 			StopSequence: nil,
-			Usage: AnthropicUsage{
-				InputTokens:  t.inputTokens,
-				OutputTokens: 0,
-			},
+			Usage:        startUsage,
 		},
 	})
 	if frame == nil {
@@ -1008,23 +1618,18 @@ func (t *AnthropicStreamTranslator) StartFrames() [][]byte {
 
 // TranslateChunk converts one OpenAI stream chunk into zero or more Anthropic
 // SSE frames, maintaining strict content_block_start/delta/stop ordering across
-// thinking, text, and tool_use transitions.
+// thinking, redacted_thinking, text, and tool_use transitions.
 func (t *AnthropicStreamTranslator) TranslateChunk(chunk *openai.ChatCompletionStreamResponse) [][]byte {
 	if chunk == nil || t.finished {
 		return nil
 	}
 
+	if !t.started && !t.explicitID && strings.TrimSpace(chunk.Id) != "" {
+		t.messageID = normalizeAnthropicMessageID(chunk.Id)
+	}
+
 	if chunk.Usage != nil {
-		t.usageSeen = true
-		if chunk.Usage.PromptTokens > 0 {
-			t.inputTokens = chunk.Usage.PromptTokens
-		}
-		if chunk.Usage.CompletionTokens > 0 {
-			t.outputTokens = chunk.Usage.CompletionTokens
-		}
-		if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
-			t.cacheReadTokens = chunk.Usage.PromptTokensDetails.CachedTokens
-		}
+		t.recordUsage(chunk.Usage)
 	}
 
 	if len(chunk.Choices) == 0 {
@@ -1035,6 +1640,12 @@ func (t *AnthropicStreamTranslator) TranslateChunk(chunk *openai.ChatCompletionS
 	if choice.FinishReason != nil && *choice.FinishReason != "" {
 		t.finishReason = *choice.FinishReason
 	}
+	if strings.TrimSpace(choice.RawStopReason) != "" {
+		t.rawStopReason = strings.TrimSpace(choice.RawStopReason)
+	}
+	if choice.StopSequence != nil {
+		t.stopSequence = cloneStringPtr(choice.StopSequence)
+	}
 
 	delta := choice.Delta
 	var frames [][]byte
@@ -1043,6 +1654,19 @@ func (t *AnthropicStreamTranslator) TranslateChunk(chunk *openai.ChatCompletionS
 		frames = append(frames, t.ensureBlock(anthropicBlockThinking, -1, "", "")...)
 		frames = append(frames, t.emitThinkingDelta(*delta.ReasoningContent))
 		t.emittedText.WriteString(*delta.ReasoningContent)
+	}
+
+	if delta.ThoughtSignature != nil && *delta.ThoughtSignature != "" {
+		if t.activeKind == anthropicBlockThinking {
+			frames = append(frames, t.emitSignatureDelta(*delta.ThoughtSignature))
+		} else if (delta.Content == nil || *delta.Content == "") && len(delta.ToolCalls) == 0 && delta.FunctionCall == nil {
+			frames = append(frames, t.ensureBlock(anthropicBlockThinking, -1, "", "")...)
+			frames = append(frames, t.emitSignatureDelta(*delta.ThoughtSignature))
+		}
+	}
+
+	if delta.RedactedThinkingData != nil && *delta.RedactedThinkingData != "" {
+		frames = append(frames, t.emitRedactedThinkingBlock(*delta.RedactedThinkingData)...)
 	}
 
 	if delta.Content != nil && *delta.Content != "" {
@@ -1115,9 +1739,11 @@ func (t *AnthropicStreamTranslator) FinishFrames() [][]byte {
 		StopSequence *string `json:"stop_sequence"`
 	}
 	type messageDeltaUsage struct {
-		OutputTokens         int32 `json:"output_tokens"`
-		InputTokens          int32 `json:"input_tokens,omitempty"`
-		CacheReadInputTokens int32 `json:"cache_read_input_tokens,omitempty"`
+		OutputTokens             int32                   `json:"output_tokens"`
+		InputTokens              int32                   `json:"input_tokens,omitempty"`
+		CacheCreationInputTokens int32                   `json:"cache_creation_input_tokens,omitempty"`
+		CacheReadInputTokens     int32                   `json:"cache_read_input_tokens,omitempty"`
+		CacheCreation            *AnthropicCacheCreation `json:"cache_creation,omitempty"`
 	}
 	type messageDeltaEvent struct {
 		Type  string            `json:"type"`
@@ -1126,18 +1752,22 @@ func (t *AnthropicStreamTranslator) FinishFrames() [][]byte {
 	}
 
 	usage := messageDeltaUsage{
-		OutputTokens:         outTokens,
-		CacheReadInputTokens: t.cacheReadTokens,
+		OutputTokens:             outTokens,
+		CacheCreationInputTokens: t.cacheCreationTokens,
+		CacheReadInputTokens:     t.cacheReadTokens,
+		CacheCreation:            t.cacheCreationBreakdown(),
 	}
-	if t.usageSeen && t.inputTokens > 0 {
-		usage.InputTokens = t.inputTokens
+	if t.usageSeen {
+		if uncached := t.uncachedInputTokens(); uncached > 0 {
+			usage.InputTokens = uncached
+		}
 	}
 
 	if deltaFrame := formatSSEFrame("message_delta", messageDeltaEvent{
 		Type: "message_delta",
 		Delta: messageDeltaBody{
-			StopReason:   mapFinishReasonToAnthropic(t.finishReason, t.hasToolUse),
-			StopSequence: nil,
+			StopReason:   resolveAnthropicStopReason(t.rawStopReason, t.finishReason, t.hasToolUse),
+			StopSequence: cloneStringPtr(t.stopSequence),
 		},
 		Usage: usage,
 	}); deltaFrame != nil {
@@ -1185,11 +1815,16 @@ func (t *AnthropicStreamTranslator) ensureBlock(kind anthropicBlockKind, toolIdx
 	t.activeKind = kind
 	t.activeIndex = idx
 
-	var block AnthropicContentBlock
+	var block any
 	switch kind {
 	case anthropicBlockThinking:
 		t.activeToolIdx = -1
-		block = AnthropicContentBlock{Type: "thinking", Thinking: ""}
+		type thinkingStartBlock struct {
+			Type      string `json:"type"`
+			Thinking  string `json:"thinking"`
+			Signature string `json:"signature"`
+		}
+		block = thinkingStartBlock{Type: "thinking", Thinking: "", Signature: ""}
 	case anthropicBlockText:
 		t.activeToolIdx = -1
 		block = AnthropicContentBlock{Type: "text", Text: ""}
@@ -1208,9 +1843,9 @@ func (t *AnthropicStreamTranslator) ensureBlock(kind anthropicBlockKind, toolIdx
 	}
 
 	type contentBlockStartEvent struct {
-		Type         string                `json:"type"`
-		Index        int                   `json:"index"`
-		ContentBlock AnthropicContentBlock `json:"content_block"`
+		Type         string `json:"type"`
+		Index        int    `json:"index"`
+		ContentBlock any    `json:"content_block"`
 	}
 	if startFrame := formatSSEFrame("content_block_start", contentBlockStartEvent{
 		Type:         "content_block_start",
@@ -1220,6 +1855,43 @@ func (t *AnthropicStreamTranslator) ensureBlock(kind anthropicBlockKind, toolIdx
 		frames = append(frames, startFrame)
 	}
 
+	return frames
+}
+
+func (t *AnthropicStreamTranslator) emitRedactedThinkingBlock(data string) [][]byte {
+	var frames [][]byte
+	if stopFrame := t.closeActiveBlock(); stopFrame != nil {
+		frames = append(frames, stopFrame)
+	}
+	idx := t.nextIndex
+	t.nextIndex++
+
+	type contentBlockStartEvent struct {
+		Type         string                `json:"type"`
+		Index        int                   `json:"index"`
+		ContentBlock AnthropicContentBlock `json:"content_block"`
+	}
+	if startFrame := formatSSEFrame("content_block_start", contentBlockStartEvent{
+		Type:  "content_block_start",
+		Index: idx,
+		ContentBlock: AnthropicContentBlock{
+			Type: "redacted_thinking",
+			Data: data,
+		},
+	}); startFrame != nil {
+		frames = append(frames, startFrame)
+	}
+
+	type contentBlockStopEvent struct {
+		Type  string `json:"type"`
+		Index int    `json:"index"`
+	}
+	if stopFrame := formatSSEFrame("content_block_stop", contentBlockStopEvent{
+		Type:  "content_block_stop",
+		Index: idx,
+	}); stopFrame != nil {
+		frames = append(frames, stopFrame)
+	}
 	return frames
 }
 
@@ -1256,6 +1928,23 @@ func (t *AnthropicStreamTranslator) emitThinkingDelta(thinking string) []byte {
 		Type:  "content_block_delta",
 		Index: t.activeIndex,
 		Delta: thinkingDelta{Type: "thinking_delta", Thinking: thinking},
+	})
+}
+
+func (t *AnthropicStreamTranslator) emitSignatureDelta(signature string) []byte {
+	type signatureDelta struct {
+		Type      string `json:"type"`
+		Signature string `json:"signature"`
+	}
+	type deltaEvent struct {
+		Type  string         `json:"type"`
+		Index int            `json:"index"`
+		Delta signatureDelta `json:"delta"`
+	}
+	return formatSSEFrame("content_block_delta", deltaEvent{
+		Type:  "content_block_delta",
+		Index: t.activeIndex,
+		Delta: signatureDelta{Type: "signature_delta", Signature: signature},
 	})
 }
 
@@ -1318,10 +2007,14 @@ func defaultAnthropicErrorType(statusCode int) string {
 	switch statusCode {
 	case http.StatusUnauthorized:
 		return "authentication_error"
+	case http.StatusPaymentRequired:
+		return "billing_error"
 	case http.StatusForbidden:
 		return "permission_error"
 	case http.StatusNotFound:
 		return "not_found_error"
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return "timeout_error"
 	case http.StatusRequestEntityTooLarge:
 		return "request_too_large"
 	case http.StatusTooManyRequests:
@@ -1343,12 +2036,21 @@ func AnthropicCountTokens(req *AnthropicCountTokensRequest) (*AnthropicCountToke
 		return nil, fmt.Errorf("anthropic count tokens request is required")
 	}
 	chatReq, err := AnthropicToOpenAI(&AnthropicMessagesRequest{
-		Model:      req.Model,
-		Messages:   req.Messages,
-		System:     req.System,
-		Tools:      req.Tools,
-		ToolChoice: req.ToolChoice,
-		Thinking:   req.Thinking,
+		Model:             req.Model,
+		Messages:          req.Messages,
+		System:            req.System,
+		Tools:             req.Tools,
+		ToolChoice:        req.ToolChoice,
+		Thinking:          req.Thinking,
+		OutputConfig:      req.OutputConfig,
+		CacheControl:      req.CacheControl,
+		ServiceTier:       req.ServiceTier,
+		Speed:             req.Speed,
+		InferenceGeo:      req.InferenceGeo,
+		Container:         req.Container,
+		MCPServers:        req.MCPServers,
+		ContextManagement: req.ContextManagement,
+		Compaction:        req.Compaction,
 	})
 	if err != nil {
 		return nil, err

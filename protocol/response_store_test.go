@@ -681,3 +681,134 @@ func TestToOpenRouterGeneration(t *testing.T) {
 		t.Fatalf("expected empty envelope for nil record, got %+v", empty)
 	}
 }
+
+func TestResponseStoreWaveA2_RawInputItemsAndEnrichedGeneration(t *testing.T) {
+	store := NewResponseStore(16, time.Hour)
+	strPtr := func(s string) *string { return &s }
+	i32Ptr := func(v int32) *int32 { return &v }
+	f32Ptr := func(v float32) *float32 { return &v }
+	boolPtr := func(b bool) *bool { return &b }
+
+	rawItems := []json.RawMessage{
+		json.RawMessage(`{"type":"message","role":"user","content":"Hello"}`),
+		json.RawMessage(`{"type":"function_call_output","call_id":"c1","output":"ok"}`),
+	}
+	rec := StoredResponse{
+		OwnerID:       "tenant-w2",
+		RawInputItems: rawItems,
+		Response: &ResponsesResponse{
+			ID:                 "resp_w2_1",
+			Status:             "completed",
+			Error:              &ResponseError{Code: "none", Message: ""},
+			ParallelToolCalls:  true,
+			Tools:              []ResponseTool{{Type: "function", Name: "f1", Parameters: json.RawMessage(`{"type":"object"}`)}},
+			ToolChoice:         &ResponseToolChoice{Mode: "auto"},
+			Truncation:         "disabled",
+			Instructions:       strPtr("Be helpful"),
+			MaxOutputTokens:    i32Ptr(256),
+			PreviousResponseID: strPtr("resp_w2_0"),
+			Reasoning:          &ResponseReasoning{Effort: "low"},
+			Temperature:        f32Ptr(0.7),
+			TopP:               f32Ptr(0.9),
+			Output: []ResponseOutputItem{{
+				ID:   "msg_1",
+				Type: "message",
+				Content: []ResponseOutputContent{
+					{Type: "output_text", Text: "hi", Annotations: []any{}},
+					{Type: "refusal", Refusal: "nope"},
+				},
+			}},
+		},
+		TurnMessages: []openai.Message{{
+			Role: "user",
+			Content: &openai.MessageContent{
+				Parts: []openai.Part{
+					{Type: "input_audio", InputAudio: &openai.InputAudio{Data: "AA==", Format: "wav"}},
+					{Type: "file", File: &openai.FilePart{FileID: "f_1", FileData: "ZGF0YQ==", Filename: "a.pdf"}},
+					{Type: "refusal", Refusal: strPtr("refused")},
+					{Type: "document", Document: &openai.DocumentPart{SourceType: "text", Text: "doc text", Title: "T", Context: "C", CitationsEnabled: boolPtr(true)}},
+				},
+			},
+			ThinkingBlocks: []openai.ThinkingBlock{
+				{Type: "thinking", Thinking: "step 1", Signature: "sig_1"},
+				{Type: "redacted_thinking", Data: "enc_1"},
+			},
+		}},
+	}
+	store.SaveResponse(rec)
+
+	// Mutate caller slice to verify deep copy isolation on save.
+	rawItems[0][0] = 'X'
+
+	got, ok := store.GetResponse("resp_w2_1", "tenant-w2", false)
+	if !ok || got == nil {
+		t.Fatal("expected stored response")
+	}
+	if len(got.RawInputItems) != 2 || string(got.RawInputItems[0]) != `{"type":"message","role":"user","content":"Hello"}` {
+		t.Fatalf("unexpected RawInputItems: %+v", got.RawInputItems)
+	}
+	if got.Response.Error == nil || *got.Response.Instructions != "Be helpful" || *got.Response.MaxOutputTokens != 256 || *got.Response.PreviousResponseID != "resp_w2_0" || *got.Response.Temperature != 0.7 || *got.Response.TopP != 0.9 {
+		t.Fatalf("missing cloned ResponsesResponse fields: %+v", got.Response)
+	}
+
+	// Mutate retrieved copy and confirm store copy is unaffected.
+	got.RawInputItems[0][0] = 'Y'
+	got.Response.Error.Code = "mutated"
+	*got.Response.Instructions = "mutated"
+	got.Response.Tools[0].Name = "mutated"
+	got.Response.ToolChoice.Mode = "none"
+	got.Response.Reasoning.Effort = "high"
+
+	got2, ok := store.GetResponse("resp_w2_1", "tenant-w2", false)
+	if !ok || string(got2.RawInputItems[0]) != `{"type":"message","role":"user","content":"Hello"}` {
+		t.Fatalf("RawInputItems mutated through retrieved copy: %+v", got2.RawInputItems)
+	}
+	if got2.Response.Error.Code != "none" || *got2.Response.Instructions != "Be helpful" || got2.Response.Tools[0].Name != "f1" || got2.Response.ToolChoice.Mode != "auto" || got2.Response.Reasoning.Effort != "low" {
+		t.Fatalf("ResponsesResponse mutated through retrieved copy: %+v", got2.Response)
+	}
+
+	// Enriched GenerationRecord & ToOpenRouterGeneration.
+	gen := GenerationRecord{
+		ID:                     "gen_w2_1",
+		OwnerID:                "tenant-w2",
+		Provider:               "openrouter",
+		Region:                 "global",
+		Model:                  "gpt-6.2-sol",
+		PromptTokens:           100,
+		CompletionTokens:       50,
+		NativeTokensPrompt:     105,
+		NativeTokensCompletion: 52,
+		TotalCostUSD:           0.0042,
+		Usage:                  0.0045,
+		FinishReason:           "stop",
+		HTTPReferer:            "https://app.example.com",
+		AppTitle:               "MyApp",
+		Cancelled:              true,
+		IsBYOK:                 true,
+		LatencyMs:              310,
+		Streamed:               true,
+		CreatedAt:              time.Now().UTC(),
+	}
+	store.SaveGeneration(gen)
+	gotGen, ok := store.GetGeneration("gen_w2_1", "tenant-w2", false)
+	if !ok || gotGen.NativeTokensPrompt != 105 || gotGen.FinishReason != "stop" || !gotGen.IsBYOK || !gotGen.Cancelled {
+		t.Fatalf("unexpected enriched generation record: %+v", gotGen)
+	}
+	env := ToOpenRouterGeneration(gotGen)
+	if env.Data.NativeTokensPrompt != 105 || env.Data.NativeTokensCompletion != 52 || env.Data.Usage != 0.0045 ||
+		env.Data.FinishReason != "stop" || env.Data.HTTPReferer != "https://app.example.com" || env.Data.AppTitle != "MyApp" ||
+		!env.Data.Cancelled || !env.Data.IsBYOK {
+		t.Fatalf("unexpected OpenRouterGenerationData: %+v", env.Data)
+	}
+
+	// Fallback behavior when NativeTokens* and Usage are 0.
+	fallbackEnv := ToOpenRouterGeneration(&GenerationRecord{
+		ID:               "gen_w2_fb",
+		PromptTokens:     80,
+		CompletionTokens: 20,
+		TotalCostUSD:     0.002,
+	})
+	if fallbackEnv.Data.NativeTokensPrompt != 80 || fallbackEnv.Data.NativeTokensCompletion != 20 || fallbackEnv.Data.Usage != 0.002 {
+		t.Fatalf("expected fallback native tokens and usage, got %+v", fallbackEnv.Data)
+	}
+}

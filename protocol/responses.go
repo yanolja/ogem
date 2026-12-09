@@ -13,25 +13,39 @@ import (
 
 // ResponsesRequest represents an OpenAI POST /v1/responses request payload.
 type ResponsesRequest struct {
-	Model              string              `json:"model"`
-	Input              ResponsesInput      `json:"input"`
-	Instructions       string              `json:"instructions,omitempty"`
-	PreviousResponseID string              `json:"previous_response_id,omitempty"`
-	MaxOutputTokens    *int32              `json:"max_output_tokens,omitempty"`
-	Temperature        *float32            `json:"temperature,omitempty"`
-	TopP               *float32            `json:"top_p,omitempty"`
-	Text               *ResponseTextConfig `json:"text,omitempty"`
-	Tools              []ResponseTool      `json:"tools,omitempty"`
-	ToolChoice         *ResponseToolChoice `json:"tool_choice,omitempty"`
-	Reasoning          *ResponseReasoning  `json:"reasoning,omitempty"`
-	Stream             bool                `json:"stream,omitempty"`
-	Metadata           map[string]string   `json:"metadata,omitempty"`
-	Store              *bool               `json:"store,omitempty"`
+	Model                string                       `json:"model"`
+	Input                ResponsesInput               `json:"input"`
+	Instructions         string                       `json:"instructions,omitempty"`
+	PreviousResponseID   string                       `json:"previous_response_id,omitempty"`
+	MaxOutputTokens      *int32                       `json:"max_output_tokens,omitempty"`
+	Temperature          *float32                     `json:"temperature,omitempty"`
+	TopP                 *float32                     `json:"top_p,omitempty"`
+	Text                 *ResponseTextConfig          `json:"text,omitempty"`
+	Tools                []ResponseTool               `json:"tools,omitempty"`
+	ToolChoice           *ResponseToolChoice          `json:"tool_choice,omitempty"`
+	ParallelToolCalls    *bool                        `json:"parallel_tool_calls,omitempty"`
+	Reasoning            *ResponseReasoning           `json:"reasoning,omitempty"`
+	Stream               bool                         `json:"stream,omitempty"`
+	Background           *bool                        `json:"background,omitempty"`
+	Include              []string                     `json:"include,omitempty"`
+	PromptCacheKey       *string                      `json:"prompt_cache_key,omitempty"`
+	PromptCacheRetention *string                      `json:"prompt_cache_retention,omitempty"`
+	SafetyIdentifier     *string                      `json:"safety_identifier,omitempty"`
+	ServiceTier          *string                      `json:"service_tier,omitempty"`
+	Truncation           string                       `json:"truncation,omitempty"`
+	User                 *string                      `json:"user,omitempty"`
+	Metadata             map[string]string            `json:"metadata,omitempty"`
+	Store                *bool                        `json:"store,omitempty"`
+	Provider             *openai.ProviderRoutingPrefs `json:"provider,omitempty"`
+	Models               []string                     `json:"models,omitempty"`
+	Plugins              []openai.OpenRouterPlugin    `json:"plugins,omitempty"`
+	Transforms           []string                     `json:"transforms,omitempty"`
 }
 
-// ResponseTextConfig configures structured text output on /v1/responses.
+// ResponseTextConfig configures structured text output and verbosity on /v1/responses.
 type ResponseTextConfig struct {
-	Format *ResponseTextFormat `json:"format,omitempty"`
+	Format    *ResponseTextFormat `json:"format,omitempty"`
+	Verbosity *string             `json:"verbosity,omitempty"`
 }
 
 // ResponseTextFormat defines the output format ("text", "json_object", or
@@ -198,15 +212,107 @@ func (r *ResponsesInput) UnmarshalJSON(data []byte) error {
 	}
 }
 
+// ResponseFunctionCallOutput represents the polymorphic "output" field of a
+// Responses API function_call_output item, accepting either a plain string or
+// an array of content parts (such as text, images, or files).
+type ResponseFunctionCallOutput struct {
+	Value  string
+	Parts  []ResponseInputContentPart
+	IsText bool
+}
+
+// ResponseFunctionCallTextOutput constructs a plain-string function_call_output value.
+func ResponseFunctionCallTextOutput(text string) ResponseFunctionCallOutput {
+	return ResponseFunctionCallOutput{Value: text, IsText: true}
+}
+
+// ResponseFunctionCallPartsOutput constructs a multi-part function_call_output value.
+func ResponseFunctionCallPartsOutput(parts ...ResponseInputContentPart) ResponseFunctionCallOutput {
+	return ResponseFunctionCallOutput{Parts: parts}
+}
+
+// IsZero reports whether no output string or parts were provided.
+func (o ResponseFunctionCallOutput) IsZero() bool {
+	return !o.IsText && o.Value == "" && len(o.Parts) == 0
+}
+
+// Text returns the concatenated plain-text representation of the function output.
+func (o ResponseFunctionCallOutput) Text() string {
+	if len(o.Parts) == 0 {
+		return o.Value
+	}
+	var texts []string
+	for _, p := range o.Parts {
+		switch strings.ToLower(strings.TrimSpace(p.Type)) {
+		case "", "input_text", "text", "output_text":
+			if p.Text != "" {
+				texts = append(texts, p.Text)
+			}
+		case "refusal":
+			if p.Refusal != "" {
+				texts = append(texts, p.Refusal)
+			}
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
+// MarshalJSON encodes ResponseFunctionCallOutput as a JSON string or array of parts.
+func (o ResponseFunctionCallOutput) MarshalJSON() ([]byte, error) {
+	if len(o.Parts) > 0 {
+		return json.Marshal(o.Parts)
+	}
+	if o.IsText || o.Value != "" {
+		return json.Marshal(o.Value)
+	}
+	return []byte("null"), nil
+}
+
+// UnmarshalJSON decodes either a JSON string or an array of input content parts.
+func (o *ResponseFunctionCallOutput) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		o.Value = ""
+		o.Parts = nil
+		o.IsText = false
+		return nil
+	}
+	switch trimmed[0] {
+	case '"':
+		var text string
+		if err := json.Unmarshal(trimmed, &text); err != nil {
+			return fmt.Errorf("invalid function_call_output string: %w", err)
+		}
+		o.Value = text
+		o.Parts = nil
+		o.IsText = true
+		return nil
+	case '[':
+		var parts []ResponseInputContentPart
+		if err := json.Unmarshal(trimmed, &parts); err != nil {
+			return fmt.Errorf("invalid function_call_output parts: %w", err)
+		}
+		o.Value = ""
+		o.Parts = parts
+		o.IsText = false
+		return nil
+	default:
+		return fmt.Errorf("function_call_output output must be a string or an array of content parts")
+	}
+}
+
 // ResponseInputItem represents an element inside a /v1/responses input array.
 type ResponseInputItem struct {
-	Type      string               `json:"type,omitempty"`
-	Role      string               `json:"role,omitempty"`
-	Content   ResponseInputContent `json:"content,omitzero"`
-	CallID    string               `json:"call_id,omitempty"`
-	Name      string               `json:"name,omitempty"`
-	Arguments string               `json:"arguments,omitempty"`
-	Output    string               `json:"output,omitempty"`
+	Type             string                     `json:"type,omitempty"`
+	ID               string                     `json:"id,omitempty"`
+	Role             string                     `json:"role,omitempty"`
+	Content          ResponseInputContent       `json:"content,omitzero"`
+	CallID           string                     `json:"call_id,omitempty"`
+	Name             string                     `json:"name,omitempty"`
+	Arguments        string                     `json:"arguments,omitempty"`
+	Output           ResponseFunctionCallOutput `json:"output,omitzero"`
+	Summary          []ResponseOutputContent    `json:"summary,omitempty"`
+	EncryptedContent string                     `json:"encrypted_content,omitempty"`
 }
 
 // ResponseInputContent represents polymorphic item content (plain string or parts).
@@ -275,31 +381,55 @@ func (c *ResponseInputContent) UnmarshalJSON(data []byte) error {
 	}
 }
 
-// ResponseInputContentPart represents a text or image part inside a Responses
-// input item. It accepts both Responses-style string image_url and Chat-style
-// {"url": ..., "detail": ...} objects.
+// ResponseInputContentPart represents a text, refusal, image, audio, or file
+// part inside a Responses input item. It accepts both Responses-style string
+// image_url and Chat-style {"url": ..., "detail": ...} objects.
 type ResponseInputContentPart struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	ImageURL string `json:"image_url,omitempty"`
-	Detail   string `json:"detail,omitempty"`
+	Type       string             `json:"type"`
+	Text       string             `json:"text,omitempty"`
+	Refusal    string             `json:"refusal,omitempty"`
+	ImageURL   string             `json:"image_url,omitempty"`
+	Detail     string             `json:"detail,omitempty"`
+	FileID     string             `json:"file_id,omitempty"`
+	FileData   string             `json:"file_data,omitempty"`
+	Filename   string             `json:"filename,omitempty"`
+	FileURL    string             `json:"file_url,omitempty"`
+	InputAudio *openai.InputAudio `json:"input_audio,omitempty"`
+	Data       string             `json:"data,omitempty"`
+	Format     string             `json:"format,omitempty"`
 }
 
 // UnmarshalJSON parses ResponseInputContentPart accepting both string and
-// object forms of image_url.
+// object forms of image_url along with refusal, file, and audio fields.
 func (p *ResponseInputContentPart) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Type     string          `json:"type"`
-		Text     string          `json:"text"`
-		ImageURL json.RawMessage `json:"image_url"`
-		Detail   string          `json:"detail"`
+		Type       string             `json:"type"`
+		Text       string             `json:"text"`
+		Refusal    string             `json:"refusal"`
+		ImageURL   json.RawMessage    `json:"image_url"`
+		Detail     string             `json:"detail"`
+		FileID     string             `json:"file_id"`
+		FileData   string             `json:"file_data"`
+		Filename   string             `json:"filename"`
+		FileURL    string             `json:"file_url"`
+		InputAudio *openai.InputAudio `json:"input_audio"`
+		Data       string             `json:"data"`
+		Format     string             `json:"format"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	p.Type = raw.Type
 	p.Text = raw.Text
+	p.Refusal = raw.Refusal
 	p.Detail = raw.Detail
+	p.FileID = raw.FileID
+	p.FileData = raw.FileData
+	p.Filename = raw.Filename
+	p.FileURL = raw.FileURL
+	p.InputAudio = raw.InputAudio
+	p.Data = raw.Data
+	p.Format = raw.Format
 	p.ImageURL = ""
 
 	trimmedURL := bytes.TrimSpace(raw.ImageURL)
@@ -330,14 +460,19 @@ func (p *ResponseInputContentPart) UnmarshalJSON(data []byte) error {
 }
 
 // ResponseTool declares a tool in an OpenAI Responses API request. Both the
-// flat Responses schema and nested Chat Completions function schema are accepted.
+// flat Responses schema and nested Chat Completions function schema are accepted,
+// along with built-in and custom tool definitions.
 type ResponseTool struct {
-	Type        string            `json:"type"`
-	Name        string            `json:"name,omitempty"`
-	Description string            `json:"description,omitempty"`
-	Parameters  json.RawMessage   `json:"parameters,omitempty"`
-	Strict      *bool             `json:"strict,omitempty"`
-	Function    *ResponseToolFunc `json:"function,omitempty"`
+	Type              string               `json:"type"`
+	Name              string               `json:"name,omitempty"`
+	Description       string               `json:"description,omitempty"`
+	Parameters        json.RawMessage      `json:"parameters,omitempty"`
+	Strict            *bool                `json:"strict,omitempty"`
+	Function          *ResponseToolFunc    `json:"function,omitempty"`
+	SearchContextSize *string              `json:"search_context_size,omitempty"`
+	UserLocation      *openai.UserLocation `json:"user_location,omitempty"`
+	Format            json.RawMessage      `json:"format,omitempty"`
+	Custom            json.RawMessage      `json:"custom,omitempty"`
 }
 
 // ResponseToolFunc holds nested function metadata when a client sends Chat-style
@@ -360,18 +495,35 @@ type ResponseIncompleteDetails struct {
 	Reason string `json:"reason"`
 }
 
+// ResponseError describes an error attached to a failed ResponsesResponse.
+type ResponseError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 // ResponsesResponse represents an OpenAI POST /v1/responses response payload.
 type ResponsesResponse struct {
-	ID                string                     `json:"id"`
-	Object            string                     `json:"object"`
-	CreatedAt         int64                      `json:"created_at"`
-	Status            string                     `json:"status"`
-	IncompleteDetails *ResponseIncompleteDetails `json:"incomplete_details,omitempty"`
-	Model             string                     `json:"model"`
-	Output            []ResponseOutputItem       `json:"output"`
-	OutputText        string                     `json:"output_text"`
-	Usage             *ResponseUsage             `json:"usage,omitempty"`
-	Metadata          map[string]string          `json:"metadata,omitempty"`
+	ID                 string                     `json:"id"`
+	Object             string                     `json:"object"`
+	CreatedAt          int64                      `json:"created_at"`
+	Status             string                     `json:"status"`
+	Error              *ResponseError             `json:"error"`
+	IncompleteDetails  *ResponseIncompleteDetails `json:"incomplete_details,omitempty"`
+	Instructions       *string                    `json:"instructions,omitempty"`
+	MaxOutputTokens    *int32                     `json:"max_output_tokens,omitempty"`
+	Model              string                     `json:"model"`
+	Output             []ResponseOutputItem       `json:"output"`
+	OutputText         string                     `json:"output_text"`
+	ParallelToolCalls  bool                       `json:"parallel_tool_calls"`
+	PreviousResponseID *string                    `json:"previous_response_id,omitempty"`
+	Reasoning          *ResponseReasoning         `json:"reasoning,omitempty"`
+	Temperature        *float32                   `json:"temperature,omitempty"`
+	Tools              []ResponseTool             `json:"tools"`
+	ToolChoice         *ResponseToolChoice        `json:"tool_choice,omitempty"`
+	TopP               *float32                   `json:"top_p,omitempty"`
+	Truncation         string                     `json:"truncation,omitempty"`
+	Usage              *ResponseUsage             `json:"usage,omitempty"`
+	Metadata           map[string]string          `json:"metadata,omitempty"`
 }
 
 // ResponseOutputItem represents a message, function_call, or reasoning item in
@@ -388,12 +540,57 @@ type ResponseOutputItem struct {
 	Summary   []ResponseOutputContent `json:"summary,omitempty"`
 }
 
-// ResponseOutputContent represents a content or reasoning summary part in
-// ResponseOutputItem.
+// ResponseOutputContent represents a content, refusal, or reasoning summary part
+// in ResponseOutputItem.
 type ResponseOutputContent struct {
 	Type        string `json:"type"`
-	Text        string `json:"text"`
+	Text        string `json:"text,omitempty"`
+	Refusal     string `json:"refusal,omitempty"`
 	Annotations []any  `json:"annotations,omitempty"`
+}
+
+// MarshalJSON guarantees spec-compliant wire encoding for each variant:
+// output_text always includes text and non-null annotations ([]), refusal
+// includes refusal without text/annotations, and summary_text includes text.
+func (c ResponseOutputContent) MarshalJSON() ([]byte, error) {
+	switch c.Type {
+	case "output_text":
+		anns := c.Annotations
+		if anns == nil {
+			anns = make([]any, 0)
+		}
+		type wireOutputText struct {
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			Annotations []any  `json:"annotations"`
+		}
+		return json.Marshal(wireOutputText{
+			Type:        "output_text",
+			Text:        c.Text,
+			Annotations: anns,
+		})
+	case "refusal":
+		type wireRefusal struct {
+			Type    string `json:"type"`
+			Refusal string `json:"refusal"`
+		}
+		return json.Marshal(wireRefusal{
+			Type:    "refusal",
+			Refusal: c.Refusal,
+		})
+	case "summary_text":
+		type wireSummaryText struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		return json.Marshal(wireSummaryText{
+			Type: "summary_text",
+			Text: c.Text,
+		})
+	default:
+		type alias ResponseOutputContent
+		return json.Marshal(alias(c))
+	}
 }
 
 // ResponseUsage reports token usage in OpenAI Responses API format.
@@ -435,14 +632,43 @@ func ResponsesInputMessages(req *ResponsesRequest) ([]openai.Message, error) {
 		}, nil
 	}
 	messages := make([]openai.Message, 0, len(req.Input.Items))
+	var pendingReasoning []string
 	for i, item := range req.Input.Items {
-		msg, err := translateResponseInputItem(item, i)
+		itemType := strings.ToLower(strings.TrimSpace(item.Type))
+		if itemType == "reasoning" {
+			if summary := extractReasoningItemSummary(item); summary != "" {
+				pendingReasoning = append(pendingReasoning, summary)
+			}
+			continue
+		}
+		msg, emit, err := translateResponseInputItem(item, i)
 		if err != nil {
 			return nil, err
+		}
+		if !emit {
+			continue
+		}
+		if len(pendingReasoning) > 0 && msg.Role == "assistant" {
+			joined := strings.Join(pendingReasoning, "\n")
+			msg.ReasoningContent = &joined
+			pendingReasoning = nil
 		}
 		messages = append(messages, msg)
 	}
 	return messages, nil
+}
+
+func extractReasoningItemSummary(item ResponseInputItem) string {
+	if len(item.Summary) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(item.Summary))
+	for _, s := range item.Summary {
+		if s.Text != "" {
+			parts = append(parts, s.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 // ResponsesToChat translates an OpenAI Responses API request into ogem's
@@ -486,14 +712,34 @@ func ResponsesToChat(req *ResponsesRequest) (*openai.ChatCompletionRequest, erro
 	}
 
 	out := &openai.ChatCompletionRequest{
-		Model:               model,
-		Messages:            messages,
-		MaxCompletionTokens: cloneInt32Ptr(req.MaxOutputTokens),
-		Temperature:         cloneFloat32Ptr(req.Temperature),
-		TopP:                cloneFloat32Ptr(req.TopP),
-		ResponseFormat:      responseFormat,
-		ToolChoice:          toolChoice,
-		Store:               cloneBoolPtr(req.Store),
+		Model:                model,
+		Messages:             messages,
+		MaxCompletionTokens:  cloneInt32Ptr(req.MaxOutputTokens),
+		Temperature:          cloneFloat32Ptr(req.Temperature),
+		TopP:                 cloneFloat32Ptr(req.TopP),
+		ResponseFormat:       responseFormat,
+		ToolChoice:           toolChoice,
+		ParallelToolCalls:    cloneBoolPtr(req.ParallelToolCalls),
+		PromptCacheKey:       cloneStringPtr(req.PromptCacheKey),
+		PromptCacheRetention: cloneStringPtr(req.PromptCacheRetention),
+		SafetyIdentifier:     cloneStringPtr(req.SafetyIdentifier),
+		ServiceTier:          cloneStringPtr(req.ServiceTier),
+		User:                 cloneStringPtr(req.User),
+		Store:                cloneBoolPtr(req.Store),
+		Provider:             req.Provider,
+	}
+
+	if req.Text != nil && req.Text.Verbosity != nil {
+		out.Verbosity = cloneStringPtr(req.Text.Verbosity)
+	}
+	if len(req.Models) > 0 {
+		out.Models = append([]string(nil), req.Models...)
+	}
+	if len(req.Plugins) > 0 {
+		out.Plugins = append([]openai.OpenRouterPlugin(nil), req.Plugins...)
+	}
+	if len(req.Transforms) > 0 {
+		out.Transforms = append([]string(nil), req.Transforms...)
 	}
 
 	if req.Stream {
@@ -517,15 +763,44 @@ func ResponsesToChat(req *ResponsesRequest) (*openai.ChatCompletionRequest, erro
 		var tools []openai.Tool
 		for i, t := range req.Tools {
 			toolType := strings.ToLower(strings.TrimSpace(t.Type))
-			switch toolType {
-			case "", "function":
+			switch {
+			case toolType == "" || toolType == "function":
 				converted, err := translateResponseFunctionTool(t, i)
 				if err != nil {
 					return nil, err
 				}
 				tools = append(tools, converted)
-			case "web_search", "web_search_preview":
-				out.WebSearchOptions = &openai.WebSearchOptions{}
+			case toolType == "web_search" || strings.HasPrefix(toolType, "web_search_"):
+				ws := &openai.WebSearchOptions{
+					SearchContextSize: cloneStringPtr(t.SearchContextSize),
+					UserLocation:      t.UserLocation,
+				}
+				out.WebSearchOptions = ws
+			case toolType == "custom":
+				rawCustom := cloneRawJSON(t.Custom)
+				if len(rawCustom) == 0 {
+					customObj := map[string]any{}
+					if name := strings.TrimSpace(t.Name); name != "" {
+						customObj["name"] = name
+					}
+					if t.Description != "" {
+						customObj["description"] = t.Description
+					}
+					if isNonEmptyJSON(t.Format) {
+						customObj["format"] = t.Format
+					}
+					if b, err := json.Marshal(customObj); err == nil {
+						rawCustom = b
+					}
+				}
+				tools = append(tools, openai.Tool{
+					Type:   "custom",
+					Custom: rawCustom,
+				})
+			case isSupportedResponsesBuiltInTool(toolType):
+				// Built-in Responses API tools (file_search, code_interpreter, computer_use_preview,
+				// image_generation, mcp, shell, local_shell, apply_patch, tool_search) are accepted
+				// cleanly without failing translation or corrupting function tool lists.
 			default:
 				return nil, fmt.Errorf("tools[%d] has unsupported type %q", i, t.Type)
 			}
@@ -540,6 +815,16 @@ func ResponsesToChat(req *ResponsesRequest) (*openai.ChatCompletionRequest, erro
 	}
 
 	return out, nil
+}
+
+func isSupportedResponsesBuiltInTool(toolType string) bool {
+	switch toolType {
+	case "file_search", "code_interpreter", "computer_use_preview", "computer",
+		"image_generation", "mcp", "local_shell", "shell", "apply_patch", "tool_search":
+		return true
+	default:
+		return false
+	}
 }
 
 func translateResponseTextConfig(cfg *ResponseTextConfig) (*openai.ResponseFormat, error) {
@@ -657,17 +942,20 @@ func ResponsesToChatWithHistory(req *ResponsesRequest, priorMessages []openai.Me
 	return chatReq, nil
 }
 
-func translateResponseInputItem(item ResponseInputItem, idx int) (openai.Message, error) {
+func translateResponseInputItem(item ResponseInputItem, idx int) (openai.Message, bool, error) {
 	itemType := strings.ToLower(strings.TrimSpace(item.Type))
 	switch itemType {
+	case "reasoning", "compaction", "item_reference":
+		return openai.Message{}, false, nil
+
 	case "function_call":
 		callID := strings.TrimSpace(item.CallID)
 		name := strings.TrimSpace(item.Name)
 		if callID == "" {
-			return openai.Message{}, fmt.Errorf("input[%d] function_call requires call_id", idx)
+			return openai.Message{}, false, fmt.Errorf("input[%d] function_call requires call_id", idx)
 		}
 		if name == "" {
-			return openai.Message{}, fmt.Errorf("input[%d] function_call requires name", idx)
+			return openai.Message{}, false, fmt.Errorf("input[%d] function_call requires name", idx)
 		}
 		return openai.Message{
 			Role: "assistant",
@@ -681,19 +969,29 @@ func translateResponseInputItem(item ResponseInputItem, idx int) (openai.Message
 					},
 				},
 			},
-		}, nil
+		}, true, nil
 
 	case "function_call_output":
 		callID := strings.TrimSpace(item.CallID)
 		if callID == "" {
-			return openai.Message{}, fmt.Errorf("input[%d] function_call_output requires call_id", idx)
+			return openai.Message{}, false, fmt.Errorf("input[%d] function_call_output requires call_id", idx)
 		}
-		outText := item.Output
+		var content *openai.MessageContent
+		if len(item.Output.Parts) > 0 {
+			translated, err := translateResponseInputParts(item.Output.Parts, idx)
+			if err != nil {
+				return openai.Message{}, false, err
+			}
+			content = translated
+		} else {
+			outText := item.Output.Text()
+			content = &openai.MessageContent{String: &outText}
+		}
 		return openai.Message{
 			Role:       "tool",
 			ToolCallId: &callID,
-			Content:    &openai.MessageContent{String: &outText},
-		}, nil
+			Content:    content,
+		}, true, nil
 
 	case "", "message":
 		role := strings.ToLower(strings.TrimSpace(item.Role))
@@ -704,14 +1002,14 @@ func translateResponseInputItem(item ResponseInputItem, idx int) (openai.Message
 		switch role {
 		case "system", "user", "assistant", "tool":
 		default:
-			return openai.Message{}, fmt.Errorf("input[%d] has unsupported role %q", idx, item.Role)
+			return openai.Message{}, false, fmt.Errorf("input[%d] has unsupported role %q", idx, item.Role)
 		}
 		if item.Content.IsZero() {
-			return openai.Message{}, fmt.Errorf("input[%d] content is required", idx)
+			return openai.Message{}, false, fmt.Errorf("input[%d] content is required", idx)
 		}
 		content, err := translateResponseInputContent(item.Content, idx)
 		if err != nil {
-			return openai.Message{}, err
+			return openai.Message{}, false, err
 		}
 		msg := openai.Message{
 			Role:    role,
@@ -721,10 +1019,10 @@ func translateResponseInputItem(item ResponseInputItem, idx int) (openai.Message
 			callID := strings.TrimSpace(item.CallID)
 			msg.ToolCallId = &callID
 		}
-		return msg, nil
+		return msg, true, nil
 
 	default:
-		return openai.Message{}, fmt.Errorf("input[%d] has unsupported item type %q", idx, item.Type)
+		return openai.Message{}, false, fmt.Errorf("input[%d] has unsupported item type %q", idx, item.Type)
 	}
 }
 
@@ -733,18 +1031,91 @@ func translateResponseInputContent(content ResponseInputContent, itemIdx int) (*
 		text := content.Text
 		return &openai.MessageContent{String: &text}, nil
 	}
+	return translateResponseInputParts(content.Parts, itemIdx)
+}
 
-	parts := make([]openai.Part, 0, len(content.Parts))
-	for j, part := range content.Parts {
+func translateResponseInputParts(inputParts []ResponseInputContentPart, itemIdx int) (*openai.MessageContent, error) {
+	parts := make([]openai.Part, 0, len(inputParts))
+	for j, part := range inputParts {
 		switch strings.ToLower(strings.TrimSpace(part.Type)) {
 		case "input_text", "text", "output_text":
 			parts = append(parts, newTextPart(part.Text, nil))
+
+		case "refusal":
+			ref := part.Refusal
+			if ref == "" && part.Text != "" {
+				ref = part.Text
+			}
+			parts = append(parts, openai.Part{
+				Type:    "refusal",
+				Refusal: &ref,
+			})
+
 		case "input_image", "image_url":
 			imgURL := strings.TrimSpace(part.ImageURL)
-			if imgURL == "" {
-				return nil, fmt.Errorf("input[%d].content[%d] image requires image_url", itemIdx, j)
+			fileID := strings.TrimSpace(part.FileID)
+			if imgURL != "" {
+				parts = append(parts, newImagePart(imgURL, part.Detail, nil))
+			} else if fileID != "" {
+				parts = append(parts, openai.Part{
+					Type: "file",
+					File: &openai.FilePart{
+						FileID: fileID,
+					},
+				})
+			} else {
+				return nil, fmt.Errorf("input[%d].content[%d] image requires image_url or file_id", itemIdx, j)
 			}
-			parts = append(parts, newImagePart(imgURL, part.Detail, nil))
+
+		case "input_file", "file":
+			fileID := strings.TrimSpace(part.FileID)
+			fileData := strings.TrimSpace(part.FileData)
+			fileURL := strings.TrimSpace(part.FileURL)
+			filename := strings.TrimSpace(part.Filename)
+			if fileID == "" && fileData == "" && fileURL == "" {
+				return nil, fmt.Errorf("input[%d].content[%d] input_file requires file_id, file_data, or file_url", itemIdx, j)
+			}
+			if fileID != "" || fileData != "" {
+				parts = append(parts, openai.Part{
+					Type: "file",
+					File: &openai.FilePart{
+						FileID:   fileID,
+						FileData: fileData,
+						Filename: filename,
+					},
+				})
+			} else {
+				parts = append(parts, openai.Part{
+					Type: "document",
+					Document: &openai.DocumentPart{
+						SourceType: "url",
+						URL:        fileURL,
+						Title:      filename,
+					},
+				})
+			}
+
+		case "input_audio":
+			var audio *openai.InputAudio
+			if part.InputAudio != nil {
+				audio = &openai.InputAudio{
+					Data:   strings.TrimSpace(part.InputAudio.Data),
+					Format: strings.TrimSpace(part.InputAudio.Format),
+				}
+			} else {
+				audio = &openai.InputAudio{
+					Data:   strings.TrimSpace(part.Data),
+					Format: strings.TrimSpace(part.Format),
+				}
+			}
+			if audio.Data == "" || audio.Format == "" {
+				return nil, fmt.Errorf("input[%d].content[%d] input_audio requires data and format", itemIdx, j)
+			}
+			parts = append(parts, openai.Part{
+				Type:       "input_audio",
+				InputAudio: audio,
+			})
+
 		default:
 			return nil, fmt.Errorf("input[%d].content[%d] has unsupported part type %q", itemIdx, j, part.Type)
 		}
@@ -803,6 +1174,140 @@ func translateResponseFunctionTool(t ResponseTool, idx int) (openai.Tool, error)
 	}, nil
 }
 
+func cloneResponseTools(tools []ResponseTool) []ResponseTool {
+	if len(tools) == 0 {
+		return make([]ResponseTool, 0)
+	}
+	out := make([]ResponseTool, len(tools))
+	for i, t := range tools {
+		tc := ResponseTool{
+			Type:              t.Type,
+			Name:              t.Name,
+			Description:       t.Description,
+			Parameters:        cloneRawJSON(t.Parameters),
+			Strict:            cloneBoolPtr(t.Strict),
+			SearchContextSize: cloneStringPtr(t.SearchContextSize),
+			Format:            cloneRawJSON(t.Format),
+			Custom:            cloneRawJSON(t.Custom),
+		}
+		if t.Function != nil {
+			tc.Function = &ResponseToolFunc{
+				Name:        t.Function.Name,
+				Description: t.Function.Description,
+				Parameters:  cloneRawJSON(t.Function.Parameters),
+				Strict:      cloneBoolPtr(t.Function.Strict),
+			}
+		}
+		if t.UserLocation != nil {
+			ul := *t.UserLocation
+			if t.UserLocation.Approximate != nil {
+				ap := *t.UserLocation.Approximate
+				ap.City = cloneStringPtr(t.UserLocation.Approximate.City)
+				ap.Country = cloneStringPtr(t.UserLocation.Approximate.Country)
+				ap.Region = cloneStringPtr(t.UserLocation.Approximate.Region)
+				ap.Timezone = cloneStringPtr(t.UserLocation.Approximate.Timezone)
+				ul.Approximate = &ap
+			}
+			tc.UserLocation = &ul
+		}
+		out[i] = tc
+	}
+	return out
+}
+
+func cloneResponseToolChoice(tc *ResponseToolChoice) *ResponseToolChoice {
+	if tc == nil {
+		return nil
+	}
+	cp := *tc
+	return &cp
+}
+
+func cloneResponseReasoning(r *ResponseReasoning) *ResponseReasoning {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	return &cp
+}
+
+func populateResponsesRequestDefaults(dst *ResponsesResponse, req *ResponsesRequest) {
+	dst.ParallelToolCalls = true
+	dst.Tools = make([]ResponseTool, 0)
+	dst.Truncation = "disabled"
+	if req == nil {
+		return
+	}
+	if req.ParallelToolCalls != nil {
+		dst.ParallelToolCalls = *req.ParallelToolCalls
+	}
+	if len(req.Tools) > 0 {
+		dst.Tools = cloneResponseTools(req.Tools)
+	}
+	dst.ToolChoice = cloneResponseToolChoice(req.ToolChoice)
+	if tr := strings.TrimSpace(req.Truncation); tr != "" {
+		dst.Truncation = tr
+	}
+	if req.Instructions != "" {
+		instr := req.Instructions
+		dst.Instructions = &instr
+	}
+	dst.MaxOutputTokens = cloneInt32Ptr(req.MaxOutputTokens)
+	if prev := strings.TrimSpace(req.PreviousResponseID); prev != "" {
+		dst.PreviousResponseID = &prev
+	}
+	dst.Reasoning = cloneResponseReasoning(req.Reasoning)
+	dst.Temperature = cloneFloat32Ptr(req.Temperature)
+	dst.TopP = cloneFloat32Ptr(req.TopP)
+}
+
+func extractMessageContentTextAndRefusals(msg openai.Message) (string, []string) {
+	var sb strings.Builder
+	var refusals []string
+	if msg.Content != nil {
+		if msg.Content.String != nil {
+			sb.WriteString(*msg.Content.String)
+		} else {
+			for _, part := range msg.Content.Parts {
+				if part.Type == "refusal" {
+					if part.Refusal != nil && *part.Refusal != "" {
+						refusals = append(refusals, *part.Refusal)
+					}
+					continue
+				}
+				if part.HasText() {
+					sb.WriteString(part.GetText())
+				}
+			}
+		}
+	}
+	if msg.Refusal != nil && *msg.Refusal != "" {
+		refusals = append(refusals, *msg.Refusal)
+	}
+	return sb.String(), refusals
+}
+
+func convertOpenAIAnnotations(anns *[]openai.Annotation) []any {
+	if anns == nil || len(*anns) == 0 {
+		return make([]any, 0)
+	}
+	out := make([]any, 0, len(*anns))
+	for _, a := range *anns {
+		if a.Type == "url_citation" && a.UrlCitation != nil {
+			out = append(out, map[string]any{
+				"type":        "url_citation",
+				"url":         a.UrlCitation.Url,
+				"title":       a.UrlCitation.Title,
+				"start_index": a.UrlCitation.StartIndex,
+				"end_index":   a.UrlCitation.EndIndex,
+			})
+		} else if a.Type != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 // ChatToResponses converts an OpenAI ChatCompletionResponse into an OpenAI
 // Responses API response payload.
 func ChatToResponses(resp *openai.ChatCompletionResponse, req *ResponsesRequest) *ResponsesResponse {
@@ -819,7 +1324,7 @@ func ChatToResponses(resp *openai.ChatCompletionResponse, req *ResponsesRequest)
 	}
 
 	if resp == nil {
-		return &ResponsesResponse{
+		failed := &ResponsesResponse{
 			ID:        generateID("resp_"),
 			Object:    "response",
 			CreatedAt: time.Now().Unix(),
@@ -828,6 +1333,8 @@ func ChatToResponses(resp *openai.ChatCompletionResponse, req *ResponsesRequest)
 			Output:    make([]ResponseOutputItem, 0),
 			Metadata:  metadata,
 		}
+		populateResponsesRequestDefaults(failed, req)
+		return failed
 	}
 
 	createdAt := resp.Created
@@ -864,20 +1371,36 @@ func ChatToResponses(resp *openai.ChatCompletionResponse, req *ResponsesRequest)
 			})
 		}
 
-		text := extractMessageText(msg)
-		if text != "" || (len(msg.ToolCalls) == 0 && msg.FunctionCall == nil) {
+		text, refusals := extractMessageContentTextAndRefusals(msg)
+		msgParts := make([]ResponseOutputContent, 0, 1+len(refusals))
+		if text != "" {
 			outputTextBuilder.WriteString(text)
+			msgParts = append(msgParts, ResponseOutputContent{
+				Type:        "output_text",
+				Text:        text,
+				Annotations: convertOpenAIAnnotations(msg.Annotations),
+			})
+		}
+		for _, r := range refusals {
+			msgParts = append(msgParts, ResponseOutputContent{
+				Type:    "refusal",
+				Refusal: r,
+			})
+		}
+		if len(msgParts) == 0 && len(msg.ToolCalls) == 0 && msg.FunctionCall == nil {
+			msgParts = append(msgParts, ResponseOutputContent{
+				Type:        "output_text",
+				Text:        "",
+				Annotations: make([]any, 0),
+			})
+		}
+		if len(msgParts) > 0 {
 			output = append(output, ResponseOutputItem{
-				Type:   "message",
-				ID:     generateID("msg_"),
-				Status: "completed",
-				Role:   "assistant",
-				Content: []ResponseOutputContent{
-					{
-						Type: "output_text",
-						Text: text,
-					},
-				},
+				Type:    "message",
+				ID:      generateID("msg_"),
+				Status:  "completed",
+				Role:    "assistant",
+				Content: msgParts,
 			})
 		}
 
@@ -914,7 +1437,7 @@ func ChatToResponses(resp *openai.ChatCompletionResponse, req *ResponsesRequest)
 		}
 	}
 
-	return &ResponsesResponse{
+	out := &ResponsesResponse{
 		ID:                normalizeResponsesID(resp.Id),
 		Object:            "response",
 		CreatedAt:         createdAt,
@@ -926,6 +1449,8 @@ func ChatToResponses(resp *openai.ChatCompletionResponse, req *ResponsesRequest)
 		Usage:             convertOpenAIUsageToResponseUsage(&resp.Usage),
 		Metadata:          metadata,
 	}
+	populateResponsesRequestDefaults(out, req)
+	return out
 }
 
 func normalizeResponsesID(id string) string {
@@ -1000,6 +1525,7 @@ type ResponsesStreamTranslator struct {
 	responseID string
 	model      string
 	createdAt  int64
+	req        *ResponsesRequest
 
 	started         bool
 	finished        bool
@@ -1011,10 +1537,16 @@ type ResponsesStreamTranslator struct {
 	reasoningItemID  string
 	reasoningText    strings.Builder
 
-	messageStarted bool
-	messageIndex   int
-	messageItemID  string
-	outputText     strings.Builder
+	messageStarted      bool
+	messageIndex        int
+	messageItemID       string
+	nextContentIndex    int
+	textPartStarted     bool
+	textContentIndex    int
+	outputText          strings.Builder
+	refusalPartStarted  bool
+	refusalContentIndex int
+	refusalText         strings.Builder
 
 	toolCalls       map[int32]*responseStreamToolCall
 	toolCallOrder   []int32
@@ -1041,10 +1573,42 @@ func NewResponsesStreamTranslator(responseID, model string) *ResponsesStreamTran
 	}
 }
 
+// SetRequest optionally attaches the originating ResponsesRequest so lifecycle
+// events echo standard request fields (tools, tool_choice, temperature, etc.).
+func (t *ResponsesStreamTranslator) SetRequest(req *ResponsesRequest) {
+	if !t.started {
+		t.req = req
+	}
+}
+
 func (t *ResponsesStreamTranslator) nextSeq() int {
 	seq := t.sequenceNumber
 	t.sequenceNumber++
 	return seq
+}
+
+// ErrorFrame formats a flat OpenAI Responses API SSE error event with the next
+// monotonic sequence_number.
+func (t *ResponsesStreamTranslator) ErrorFrame(code, message string) []byte {
+	type errorEvent struct {
+		Type           string  `json:"type"`
+		Code           *string `json:"code"`
+		Message        string  `json:"message"`
+		Param          *string `json:"param"`
+		SequenceNumber int     `json:"sequence_number"`
+	}
+	var codePtr *string
+	if code != "" {
+		c := code
+		codePtr = &c
+	}
+	return formatSSEFrame("error", errorEvent{
+		Type:           "error",
+		Code:           codePtr,
+		Message:        message,
+		Param:          nil,
+		SequenceNumber: t.nextSeq(),
+	})
 }
 
 // StartFrames emits response.created and response.in_progress SSE frames. It is
@@ -1063,6 +1627,13 @@ func (t *ResponsesStreamTranslator) StartFrames() [][]byte {
 		Model:      t.model,
 		Output:     make([]ResponseOutputItem, 0),
 		OutputText: "",
+	}
+	populateResponsesRequestDefaults(&baseResp, t.req)
+	if t.req != nil && len(t.req.Metadata) > 0 {
+		baseResp.Metadata = make(map[string]string, len(t.req.Metadata))
+		for k, v := range t.req.Metadata {
+			baseResp.Metadata[k] = v
+		}
 	}
 
 	type lifecycleEvent struct {
@@ -1140,7 +1711,7 @@ func (t *ResponsesStreamTranslator) TranslateChunk(chunk *openai.ChatCompletionS
 	}
 
 	if delta.Refusal != nil && *delta.Refusal != "" {
-		frames = append(frames, t.emitOutputTextDelta(*delta.Refusal)...)
+		frames = append(frames, t.emitRefusalDelta(*delta.Refusal)...)
 	}
 
 	for _, tc := range delta.ToolCalls {
@@ -1199,16 +1770,34 @@ func (t *ResponsesStreamTranslator) FinishFrames() [][]byte {
 			frames = append(frames, f)
 		}
 
+		summaryPart := ResponseOutputContent{
+			Type: "summary_text",
+			Text: fullSummary,
+		}
+		type reasoningSummaryPartDoneEvent struct {
+			Type           string                `json:"type"`
+			SequenceNumber int                   `json:"sequence_number"`
+			ItemID         string                `json:"item_id"`
+			OutputIndex    int                   `json:"output_index"`
+			SummaryIndex   int                   `json:"summary_index"`
+			Part           ResponseOutputContent `json:"part"`
+		}
+		if f := formatSSEFrame("response.reasoning_summary_part.done", reasoningSummaryPartDoneEvent{
+			Type:           "response.reasoning_summary_part.done",
+			SequenceNumber: t.nextSeq(),
+			ItemID:         t.reasoningItemID,
+			OutputIndex:    t.reasoningIndex,
+			SummaryIndex:   0,
+			Part:           summaryPart,
+		}); f != nil {
+			frames = append(frames, f)
+		}
+
 		item := ResponseOutputItem{
-			Type:   "reasoning",
-			ID:     t.reasoningItemID,
-			Status: "completed",
-			Summary: []ResponseOutputContent{
-				{
-					Type: "summary_text",
-					Text: fullSummary,
-				},
-			},
+			Type:    "reasoning",
+			ID:      t.reasoningItemID,
+			Status:  "completed",
+			Summary: []ResponseOutputContent{summaryPart},
 		}
 		if f := t.emitOutputItemDone(t.reasoningIndex, item); f != nil {
 			frames = append(frames, f)
@@ -1217,27 +1806,12 @@ func (t *ResponsesStreamTranslator) FinishFrames() [][]byte {
 	}
 
 	if t.messageStarted {
-		fullText := t.outputText.String()
-		type textDoneEvent struct {
-			Type           string `json:"type"`
-			SequenceNumber int    `json:"sequence_number"`
-			ItemID         string `json:"item_id"`
-			OutputIndex    int    `json:"output_index"`
-			ContentIndex   int    `json:"content_index"`
-			Text           string `json:"text"`
+		type indexedPart struct {
+			contentIndex int
+			part         ResponseOutputContent
 		}
-		if f := formatSSEFrame("response.output_text.done", textDoneEvent{
-			Type:           "response.output_text.done",
-			SequenceNumber: t.nextSeq(),
-			ItemID:         t.messageItemID,
-			OutputIndex:    t.messageIndex,
-			ContentIndex:   0,
-			Text:           fullText,
-		}); f != nil {
-			frames = append(frames, f)
-		}
+		var completedParts []indexedPart
 
-		part := ResponseOutputContent{Type: "output_text", Text: fullText}
 		type contentPartDoneEvent struct {
 			Type           string                `json:"type"`
 			SequenceNumber int                   `json:"sequence_number"`
@@ -1246,15 +1820,88 @@ func (t *ResponsesStreamTranslator) FinishFrames() [][]byte {
 			ContentIndex   int                   `json:"content_index"`
 			Part           ResponseOutputContent `json:"part"`
 		}
-		if f := formatSSEFrame("response.content_part.done", contentPartDoneEvent{
-			Type:           "response.content_part.done",
-			SequenceNumber: t.nextSeq(),
-			ItemID:         t.messageItemID,
-			OutputIndex:    t.messageIndex,
-			ContentIndex:   0,
-			Part:           part,
-		}); f != nil {
-			frames = append(frames, f)
+
+		// Close content parts in exact ContentIndex order.
+		for ci := 0; ci < t.nextContentIndex; ci++ {
+			if t.textPartStarted && ci == t.textContentIndex {
+				fullText := t.outputText.String()
+				type textDoneEvent struct {
+					Type           string `json:"type"`
+					SequenceNumber int    `json:"sequence_number"`
+					ItemID         string `json:"item_id"`
+					OutputIndex    int    `json:"output_index"`
+					ContentIndex   int    `json:"content_index"`
+					Text           string `json:"text"`
+				}
+				if f := formatSSEFrame("response.output_text.done", textDoneEvent{
+					Type:           "response.output_text.done",
+					SequenceNumber: t.nextSeq(),
+					ItemID:         t.messageItemID,
+					OutputIndex:    t.messageIndex,
+					ContentIndex:   ci,
+					Text:           fullText,
+				}); f != nil {
+					frames = append(frames, f)
+				}
+				part := ResponseOutputContent{
+					Type:        "output_text",
+					Text:        fullText,
+					Annotations: make([]any, 0),
+				}
+				if f := formatSSEFrame("response.content_part.done", contentPartDoneEvent{
+					Type:           "response.content_part.done",
+					SequenceNumber: t.nextSeq(),
+					ItemID:         t.messageItemID,
+					OutputIndex:    t.messageIndex,
+					ContentIndex:   ci,
+					Part:           part,
+				}); f != nil {
+					frames = append(frames, f)
+				}
+				completedParts = append(completedParts, indexedPart{contentIndex: ci, part: part})
+			}
+
+			if t.refusalPartStarted && ci == t.refusalContentIndex {
+				fullRefusal := t.refusalText.String()
+				type refusalDoneEvent struct {
+					Type           string `json:"type"`
+					SequenceNumber int    `json:"sequence_number"`
+					ItemID         string `json:"item_id"`
+					OutputIndex    int    `json:"output_index"`
+					ContentIndex   int    `json:"content_index"`
+					Refusal        string `json:"refusal"`
+				}
+				if f := formatSSEFrame("response.refusal.done", refusalDoneEvent{
+					Type:           "response.refusal.done",
+					SequenceNumber: t.nextSeq(),
+					ItemID:         t.messageItemID,
+					OutputIndex:    t.messageIndex,
+					ContentIndex:   ci,
+					Refusal:        fullRefusal,
+				}); f != nil {
+					frames = append(frames, f)
+				}
+				part := ResponseOutputContent{
+					Type:    "refusal",
+					Refusal: fullRefusal,
+				}
+				if f := formatSSEFrame("response.content_part.done", contentPartDoneEvent{
+					Type:           "response.content_part.done",
+					SequenceNumber: t.nextSeq(),
+					ItemID:         t.messageItemID,
+					OutputIndex:    t.messageIndex,
+					ContentIndex:   ci,
+					Part:           part,
+				}); f != nil {
+					frames = append(frames, f)
+				}
+				completedParts = append(completedParts, indexedPart{contentIndex: ci, part: part})
+			}
+		}
+
+		msgParts := make([]ResponseOutputContent, 0, len(completedParts))
+		for _, cp := range completedParts {
+			msgParts = append(msgParts, cp.part)
 		}
 
 		item := ResponseOutputItem{
@@ -1262,7 +1909,7 @@ func (t *ResponsesStreamTranslator) FinishFrames() [][]byte {
 			ID:      t.messageItemID,
 			Status:  "completed",
 			Role:    "assistant",
-			Content: []ResponseOutputContent{part},
+			Content: msgParts,
 		}
 		if f := t.emitOutputItemDone(t.messageIndex, item); f != nil {
 			frames = append(frames, f)
@@ -1278,6 +1925,7 @@ func (t *ResponsesStreamTranslator) FinishFrames() [][]byte {
 			Type           string `json:"type"`
 			SequenceNumber int    `json:"sequence_number"`
 			ItemID         string `json:"item_id"`
+			Name           string `json:"name"`
 			OutputIndex    int    `json:"output_index"`
 			Arguments      string `json:"arguments"`
 		}
@@ -1285,6 +1933,7 @@ func (t *ResponsesStreamTranslator) FinishFrames() [][]byte {
 			Type:           "response.function_call_arguments.done",
 			SequenceNumber: t.nextSeq(),
 			ItemID:         tc.itemID,
+			Name:           tc.name,
 			OutputIndex:    tc.outputIndex,
 			Arguments:      finalArgs,
 		}); f != nil {
@@ -1326,6 +1975,13 @@ func (t *ResponsesStreamTranslator) FinishFrames() [][]byte {
 		OutputText:        t.outputText.String(),
 		Usage:             t.usage,
 	}
+	populateResponsesRequestDefaults(&finalResp, t.req)
+	if t.req != nil && len(t.req.Metadata) > 0 {
+		finalResp.Metadata = make(map[string]string, len(t.req.Metadata))
+		for k, v := range t.req.Metadata {
+			finalResp.Metadata[k] = v
+		}
+	}
 
 	terminalEvent := "response.completed"
 	if status == "incomplete" {
@@ -1357,6 +2013,7 @@ func (t *ResponsesStreamTranslator) ensureReasoningItem() [][]byte {
 	t.nextOutputIndex++
 	t.reasoningItemID = generateID("rs_")
 
+	var frames [][]byte
 	item := ResponseOutputItem{
 		Type:    "reasoning",
 		ID:      t.reasoningItemID,
@@ -1364,45 +2021,83 @@ func (t *ResponsesStreamTranslator) ensureReasoningItem() [][]byte {
 		Summary: make([]ResponseOutputContent, 0),
 	}
 	if f := t.emitOutputItemAdded(t.reasoningIndex, item); f != nil {
+		frames = append(frames, f)
+	}
+
+	type reasoningSummaryPartAddedEvent struct {
+		Type           string                `json:"type"`
+		SequenceNumber int                   `json:"sequence_number"`
+		ItemID         string                `json:"item_id"`
+		OutputIndex    int                   `json:"output_index"`
+		SummaryIndex   int                   `json:"summary_index"`
+		Part           ResponseOutputContent `json:"part"`
+	}
+	if f := formatSSEFrame("response.reasoning_summary_part.added", reasoningSummaryPartAddedEvent{
+		Type:           "response.reasoning_summary_part.added",
+		SequenceNumber: t.nextSeq(),
+		ItemID:         t.reasoningItemID,
+		OutputIndex:    t.reasoningIndex,
+		SummaryIndex:   0,
+		Part:           ResponseOutputContent{Type: "summary_text", Text: ""},
+	}); f != nil {
+		frames = append(frames, f)
+	}
+	return frames
+}
+
+func (t *ResponsesStreamTranslator) ensureMessageItem() [][]byte {
+	if t.messageStarted {
+		return nil
+	}
+	t.messageStarted = true
+	t.messageIndex = t.nextOutputIndex
+	t.nextOutputIndex++
+	t.messageItemID = generateID("msg_")
+
+	item := ResponseOutputItem{
+		Type:    "message",
+		ID:      t.messageItemID,
+		Status:  "in_progress",
+		Role:    "assistant",
+		Content: make([]ResponseOutputContent, 0),
+	}
+	if f := t.emitOutputItemAdded(t.messageIndex, item); f != nil {
 		return [][]byte{f}
 	}
 	return nil
 }
 
+func (t *ResponsesStreamTranslator) emitContentPartAdded(contentIndex int, part ResponseOutputContent) []byte {
+	type contentPartAddedEvent struct {
+		Type           string                `json:"type"`
+		SequenceNumber int                   `json:"sequence_number"`
+		ItemID         string                `json:"item_id"`
+		OutputIndex    int                   `json:"output_index"`
+		ContentIndex   int                   `json:"content_index"`
+		Part           ResponseOutputContent `json:"part"`
+	}
+	return formatSSEFrame("response.content_part.added", contentPartAddedEvent{
+		Type:           "response.content_part.added",
+		SequenceNumber: t.nextSeq(),
+		ItemID:         t.messageItemID,
+		OutputIndex:    t.messageIndex,
+		ContentIndex:   contentIndex,
+		Part:           part,
+	})
+}
+
 func (t *ResponsesStreamTranslator) emitOutputTextDelta(text string) [][]byte {
 	var frames [][]byte
-	if !t.messageStarted {
-		t.messageStarted = true
-		t.messageIndex = t.nextOutputIndex
-		t.nextOutputIndex++
-		t.messageItemID = generateID("msg_")
+	frames = append(frames, t.ensureMessageItem()...)
 
-		item := ResponseOutputItem{
-			Type:    "message",
-			ID:      t.messageItemID,
-			Status:  "in_progress",
-			Role:    "assistant",
-			Content: make([]ResponseOutputContent, 0),
-		}
-		if f := t.emitOutputItemAdded(t.messageIndex, item); f != nil {
-			frames = append(frames, f)
-		}
-
-		type contentPartAddedEvent struct {
-			Type           string                `json:"type"`
-			SequenceNumber int                   `json:"sequence_number"`
-			ItemID         string                `json:"item_id"`
-			OutputIndex    int                   `json:"output_index"`
-			ContentIndex   int                   `json:"content_index"`
-			Part           ResponseOutputContent `json:"part"`
-		}
-		if f := formatSSEFrame("response.content_part.added", contentPartAddedEvent{
-			Type:           "response.content_part.added",
-			SequenceNumber: t.nextSeq(),
-			ItemID:         t.messageItemID,
-			OutputIndex:    t.messageIndex,
-			ContentIndex:   0,
-			Part:           ResponseOutputContent{Type: "output_text", Text: ""},
+	if !t.textPartStarted {
+		t.textPartStarted = true
+		t.textContentIndex = t.nextContentIndex
+		t.nextContentIndex++
+		if f := t.emitContentPartAdded(t.textContentIndex, ResponseOutputContent{
+			Type:        "output_text",
+			Text:        "",
+			Annotations: make([]any, 0),
 		}); f != nil {
 			frames = append(frames, f)
 		}
@@ -1423,8 +2118,47 @@ func (t *ResponsesStreamTranslator) emitOutputTextDelta(text string) [][]byte {
 		SequenceNumber: t.nextSeq(),
 		ItemID:         t.messageItemID,
 		OutputIndex:    t.messageIndex,
-		ContentIndex:   0,
+		ContentIndex:   t.textContentIndex,
 		Delta:          text,
+	}); f != nil {
+		frames = append(frames, f)
+	}
+	return frames
+}
+
+func (t *ResponsesStreamTranslator) emitRefusalDelta(refusal string) [][]byte {
+	var frames [][]byte
+	frames = append(frames, t.ensureMessageItem()...)
+
+	if !t.refusalPartStarted {
+		t.refusalPartStarted = true
+		t.refusalContentIndex = t.nextContentIndex
+		t.nextContentIndex++
+		if f := t.emitContentPartAdded(t.refusalContentIndex, ResponseOutputContent{
+			Type:    "refusal",
+			Refusal: "",
+		}); f != nil {
+			frames = append(frames, f)
+		}
+	}
+
+	t.refusalText.WriteString(refusal)
+
+	type refusalDeltaEvent struct {
+		Type           string `json:"type"`
+		SequenceNumber int    `json:"sequence_number"`
+		ItemID         string `json:"item_id"`
+		OutputIndex    int    `json:"output_index"`
+		ContentIndex   int    `json:"content_index"`
+		Delta          string `json:"delta"`
+	}
+	if f := formatSSEFrame("response.refusal.delta", refusalDeltaEvent{
+		Type:           "response.refusal.delta",
+		SequenceNumber: t.nextSeq(),
+		ItemID:         t.messageItemID,
+		OutputIndex:    t.messageIndex,
+		ContentIndex:   t.refusalContentIndex,
+		Delta:          refusal,
 	}); f != nil {
 		frames = append(frames, f)
 	}

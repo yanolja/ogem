@@ -74,12 +74,14 @@ type KVStore interface {
 
 // StoredResponse retains an OpenAI Responses API payload alongside either
 // per-turn delta storage (ParentResponseID + TurnMessages, O(N) total memory)
-// or a legacy full snapshot (Messages).
+// or a legacy full snapshot (Messages), plus optional raw turn input items for
+// GET /v1/responses/{id}/input_items.
 type StoredResponse struct {
 	Response         *ResponsesResponse `json:"response"`
 	ParentResponseID string             `json:"parent_response_id,omitempty"`
 	TurnMessages     []openai.Message   `json:"turn_messages,omitempty"`
 	Messages         []openai.Message   `json:"messages,omitempty"`
+	RawInputItems    []json.RawMessage  `json:"raw_input_items,omitempty"`
 	OwnerID          string             `json:"owner_id,omitempty"`
 	CreatedAt        time.Time          `json:"created_at"`
 }
@@ -87,22 +89,30 @@ type StoredResponse struct {
 // GenerationRecord retains per-request provider attribution, token breakdown,
 // latency, and USD cost metadata for OpenRouter GET /v1/generation?id=... lookups.
 type GenerationRecord struct {
-	ID               string    `json:"id"`
-	OwnerID          string    `json:"owner_id,omitempty"`
-	Provider         string    `json:"provider"`
-	Region           string    `json:"region"`
-	Model            string    `json:"model"`
-	PromptTokens     int32     `json:"prompt_tokens"`
-	CompletionTokens int32     `json:"completion_tokens"`
-	CachedTokens     int32     `json:"cached_tokens,omitempty"`
-	ReasoningTokens  int32     `json:"reasoning_tokens,omitempty"`
-	TotalCostUSD     float64   `json:"total_cost_usd"`
-	LatencyMs        int64     `json:"latency_ms"`
-	OverheadUs       int64     `json:"overhead_us"`
-	CacheStatus      string    `json:"cache_status,omitempty"`
-	Hedged           bool      `json:"hedged,omitempty"`
-	Streamed         bool      `json:"streamed,omitempty"`
-	CreatedAt        time.Time `json:"created_at"`
+	ID                     string    `json:"id"`
+	OwnerID                string    `json:"owner_id,omitempty"`
+	Provider               string    `json:"provider"`
+	Region                 string    `json:"region"`
+	Model                  string    `json:"model"`
+	PromptTokens           int32     `json:"prompt_tokens"`
+	CompletionTokens       int32     `json:"completion_tokens"`
+	NativeTokensPrompt     int32     `json:"native_tokens_prompt,omitempty"`
+	NativeTokensCompletion int32     `json:"native_tokens_completion,omitempty"`
+	CachedTokens           int32     `json:"cached_tokens,omitempty"`
+	ReasoningTokens        int32     `json:"reasoning_tokens,omitempty"`
+	TotalCostUSD           float64   `json:"total_cost_usd"`
+	Usage                  float64   `json:"usage,omitempty"`
+	LatencyMs              int64     `json:"latency_ms"`
+	OverheadUs             int64     `json:"overhead_us"`
+	CacheStatus            string    `json:"cache_status,omitempty"`
+	FinishReason           string    `json:"finish_reason,omitempty"`
+	HTTPReferer            string    `json:"http_referer,omitempty"`
+	AppTitle               string    `json:"app_title,omitempty"`
+	Cancelled              bool      `json:"cancelled,omitempty"`
+	IsBYOK                 bool      `json:"is_byok,omitempty"`
+	Hedged                 bool      `json:"hedged,omitempty"`
+	Streamed               bool      `json:"streamed,omitempty"`
+	CreatedAt              time.Time `json:"created_at"`
 }
 
 // OpenRouterGenerationEnvelope wraps generation metadata in OpenRouter's
@@ -114,18 +124,26 @@ type OpenRouterGenerationEnvelope struct {
 // OpenRouterGenerationData maps a GenerationRecord strictly to OpenRouter's
 // public wire contract without ever exposing internal tenant ownership.
 type OpenRouterGenerationData struct {
-	ID                    string  `json:"id"`
-	Model                 string  `json:"model"`
-	ProviderName          string  `json:"provider_name"`
-	TokensPrompt          int32   `json:"tokens_prompt"`
-	TokensCompletion      int32   `json:"tokens_completion"`
-	NativeTokensCached    int32   `json:"native_tokens_cached,omitempty"`
-	NativeTokensReasoning int32   `json:"native_tokens_reasoning,omitempty"`
-	TotalCost             float64 `json:"total_cost"`
-	Latency               int64   `json:"latency"`
-	GenerationTime        int64   `json:"generation_time"`
-	Streamed              bool    `json:"streamed"`
-	CreatedAt             string  `json:"created_at"`
+	ID                     string  `json:"id"`
+	Model                  string  `json:"model"`
+	ProviderName           string  `json:"provider_name"`
+	TokensPrompt           int32   `json:"tokens_prompt"`
+	TokensCompletion       int32   `json:"tokens_completion"`
+	NativeTokensPrompt     int32   `json:"native_tokens_prompt,omitempty"`
+	NativeTokensCompletion int32   `json:"native_tokens_completion,omitempty"`
+	NativeTokensCached     int32   `json:"native_tokens_cached,omitempty"`
+	NativeTokensReasoning  int32   `json:"native_tokens_reasoning,omitempty"`
+	TotalCost              float64 `json:"total_cost"`
+	Usage                  float64 `json:"usage,omitempty"`
+	FinishReason           string  `json:"finish_reason,omitempty"`
+	HTTPReferer            string  `json:"http_referer,omitempty"`
+	AppTitle               string  `json:"app_title,omitempty"`
+	Cancelled              bool    `json:"cancelled,omitempty"`
+	IsBYOK                 bool    `json:"is_byok,omitempty"`
+	Latency                int64   `json:"latency"`
+	GenerationTime         int64   `json:"generation_time"`
+	Streamed               bool    `json:"streamed"`
+	CreatedAt              string  `json:"created_at"`
 }
 
 // ToOpenRouterGeneration maps rec into the public OpenRouter generation
@@ -138,20 +156,40 @@ func ToOpenRouterGeneration(rec *GenerationRecord) OpenRouterGenerationEnvelope 
 	if !rec.CreatedAt.IsZero() {
 		createdAt = rec.CreatedAt.UTC().Format(time.RFC3339Nano)
 	}
+	nativePrompt := rec.NativeTokensPrompt
+	if nativePrompt == 0 && rec.PromptTokens > 0 {
+		nativePrompt = rec.PromptTokens
+	}
+	nativeCompletion := rec.NativeTokensCompletion
+	if nativeCompletion == 0 && rec.CompletionTokens > 0 {
+		nativeCompletion = rec.CompletionTokens
+	}
+	usageCost := rec.Usage
+	if usageCost == 0 && rec.TotalCostUSD > 0 {
+		usageCost = rec.TotalCostUSD
+	}
 	return OpenRouterGenerationEnvelope{
 		Data: OpenRouterGenerationData{
-			ID:                    rec.ID,
-			Model:                 rec.Model,
-			ProviderName:          rec.Provider,
-			TokensPrompt:          rec.PromptTokens,
-			TokensCompletion:      rec.CompletionTokens,
-			NativeTokensCached:    rec.CachedTokens,
-			NativeTokensReasoning: rec.ReasoningTokens,
-			TotalCost:             rec.TotalCostUSD,
-			Latency:               rec.LatencyMs,
-			GenerationTime:        rec.LatencyMs,
-			Streamed:              rec.Streamed,
-			CreatedAt:             createdAt,
+			ID:                     rec.ID,
+			Model:                  rec.Model,
+			ProviderName:           rec.Provider,
+			TokensPrompt:           rec.PromptTokens,
+			TokensCompletion:       rec.CompletionTokens,
+			NativeTokensPrompt:     nativePrompt,
+			NativeTokensCompletion: nativeCompletion,
+			NativeTokensCached:     rec.CachedTokens,
+			NativeTokensReasoning:  rec.ReasoningTokens,
+			TotalCost:              rec.TotalCostUSD,
+			Usage:                  usageCost,
+			FinishReason:           rec.FinishReason,
+			HTTPReferer:            rec.HTTPReferer,
+			AppTitle:               rec.AppTitle,
+			Cancelled:              rec.Cancelled,
+			IsBYOK:                 rec.IsBYOK,
+			Latency:                rec.LatencyMs,
+			GenerationTime:         rec.LatencyMs,
+			Streamed:               rec.Streamed,
+			CreatedAt:              createdAt,
 		},
 	}
 }
@@ -1074,7 +1112,7 @@ func estimateStoredResponseBytes(rec StoredResponse) int64 {
 		for _, item := range rec.Response.Output {
 			total += int64(len(item.Type)+len(item.ID)+len(item.Status)+len(item.Role)+len(item.CallID)+len(item.Name)+len(item.Arguments)) + 64
 			for _, c := range item.Content {
-				total += int64(len(c.Type)+len(c.Text)) + 32
+				total += int64(len(c.Type)+len(c.Text)+len(c.Refusal)) + 32
 			}
 			for _, c := range item.Summary {
 				total += int64(len(c.Type)+len(c.Text)) + 32
@@ -1083,6 +1121,9 @@ func estimateStoredResponseBytes(rec StoredResponse) int64 {
 		for k, v := range rec.Response.Metadata {
 			total += int64(len(k)+len(v)) + 16
 		}
+	}
+	for _, rawItem := range rec.RawInputItems {
+		total += int64(len(rawItem)) + 16
 	}
 	total += estimateMessagesBytes(rec.TurnMessages)
 	total += estimateMessagesBytes(rec.Messages)
@@ -1102,10 +1143,25 @@ func estimateMessagesBytes(msgs []openai.Message) int64 {
 				if img := p.GetImageURL(); img != nil {
 					total += int64(len(img.URL) + len(img.Detail))
 				}
+				if p.InputAudio != nil {
+					total += int64(len(p.InputAudio.Data) + len(p.InputAudio.Format))
+				}
+				if p.File != nil {
+					total += int64(len(p.File.FileID) + len(p.File.FileData) + len(p.File.Filename))
+				}
+				if p.Refusal != nil {
+					total += int64(len(*p.Refusal))
+				}
+				if p.Document != nil {
+					total += int64(len(p.Document.SourceType) + len(p.Document.MediaType) + len(p.Document.Data) + len(p.Document.URL) + len(p.Document.Text) + len(p.Document.FileID) + len(p.Document.Title) + len(p.Document.Context))
+				}
 			}
 		}
 		if m.ReasoningContent != nil {
 			total += int64(len(*m.ReasoningContent))
+		}
+		for _, tb := range m.ThinkingBlocks {
+			total += int64(len(tb.Type)+len(tb.Thinking)+len(tb.Signature)+len(tb.Data)) + 16
 		}
 		if m.Name != nil {
 			total += int64(len(*m.Name))
@@ -1138,7 +1194,22 @@ func estimateMessagesBytes(msgs []openai.Message) int64 {
 }
 
 func estimateGenerationRecordBytes(rec GenerationRecord) int64 {
-	return storedEntryBaseOverhead + int64(len(rec.ID)+len(rec.OwnerID)+len(rec.Provider)+len(rec.Region)+len(rec.Model)+len(rec.CacheStatus))
+	return storedEntryBaseOverhead + int64(len(rec.ID)+len(rec.OwnerID)+len(rec.Provider)+len(rec.Region)+len(rec.Model)+len(rec.CacheStatus)+len(rec.FinishReason)+len(rec.HTTPReferer)+len(rec.AppTitle))
+}
+
+func cloneRawInputItems(items []json.RawMessage) []json.RawMessage {
+	if items == nil {
+		return nil
+	}
+	cp := make([]json.RawMessage, len(items))
+	for i, item := range items {
+		if item != nil {
+			buf := make(json.RawMessage, len(item))
+			copy(buf, item)
+			cp[i] = buf
+		}
+	}
+	return cp
 }
 
 func cloneStoredResponse(src StoredResponse) StoredResponse {
@@ -1147,6 +1218,7 @@ func cloneStoredResponse(src StoredResponse) StoredResponse {
 		ParentResponseID: src.ParentResponseID,
 		TurnMessages:     cloneMessages(src.TurnMessages),
 		Messages:         cloneMessages(src.Messages),
+		RawInputItems:    cloneRawInputItems(src.RawInputItems),
 		OwnerID:          src.OwnerID,
 		CreatedAt:        src.CreatedAt,
 	}
@@ -1157,12 +1229,28 @@ func cloneResponsesResponse(src *ResponsesResponse) *ResponsesResponse {
 		return nil
 	}
 	cp := &ResponsesResponse{
-		ID:         src.ID,
-		Object:     src.Object,
-		CreatedAt:  src.CreatedAt,
-		Status:     src.Status,
-		Model:      src.Model,
-		OutputText: src.OutputText,
+		ID:                 src.ID,
+		Object:             src.Object,
+		CreatedAt:          src.CreatedAt,
+		Status:             src.Status,
+		Instructions:       cloneStringPtr(src.Instructions),
+		MaxOutputTokens:    cloneInt32Ptr(src.MaxOutputTokens),
+		Model:              src.Model,
+		OutputText:         src.OutputText,
+		ParallelToolCalls:  src.ParallelToolCalls,
+		PreviousResponseID: cloneStringPtr(src.PreviousResponseID),
+		Reasoning:          cloneResponseReasoning(src.Reasoning),
+		Temperature:        cloneFloat32Ptr(src.Temperature),
+		ToolChoice:         cloneResponseToolChoice(src.ToolChoice),
+		TopP:               cloneFloat32Ptr(src.TopP),
+		Truncation:         src.Truncation,
+	}
+	if src.Error != nil {
+		e := *src.Error
+		cp.Error = &e
+	}
+	if src.Tools != nil {
+		cp.Tools = cloneResponseTools(src.Tools)
 	}
 	if src.IncompleteDetails != nil {
 		d := *src.IncompleteDetails
@@ -1218,8 +1306,9 @@ func cloneOutputContents(src []ResponseOutputContent) []ResponseOutputContent {
 	cp := make([]ResponseOutputContent, len(src))
 	for i, c := range src {
 		cc := ResponseOutputContent{
-			Type: c.Type,
-			Text: c.Text,
+			Type:    c.Type,
+			Text:    c.Text,
+			Refusal: c.Refusal,
 		}
 		if c.Annotations != nil {
 			cc.Annotations = make([]any, len(c.Annotations))

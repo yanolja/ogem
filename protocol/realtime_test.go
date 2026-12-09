@@ -914,3 +914,87 @@ func TestRealtimeProxyServerContextCancel(t *testing.T) {
 
 	waitForZeroActiveSessions(t, proxy)
 }
+
+func TestRealtimeProxyWaveA2_CallIDIntentAndSubprotocol(t *testing.T) {
+	t.Run("accepts call_id and intent=transcription without model and negotiates realtime subprotocol", func(t *testing.T) {
+		gotQueries := make(chan string, 4)
+		gotSubproto := make(chan string, 4)
+		upgrader := websocket.Upgrader{
+			CheckOrigin:  func(*http.Request) bool { return true },
+			Subprotocols: []string{"realtime"},
+		}
+		upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotQueries <- r.URL.RawQuery
+			gotSubproto <- r.Header.Get("Sec-WebSocket-Protocol")
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_, _, _ = conn.ReadMessage()
+		}))
+		defer upstreamSrv.Close()
+
+		var resolvedModels []string
+		var mu sync.Mutex
+		proxy := NewRealtimeProxy(func(_ context.Context, model string) (RealtimeUpstream, error) {
+			mu.Lock()
+			resolvedModels = append(resolvedModels, model)
+			mu.Unlock()
+			return RealtimeUpstream{URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime"}, nil
+		}, RealtimeConfig{})
+		proxySrv := httptest.NewServer(proxy)
+		defer proxySrv.Close()
+
+		// 1. call_id without model, requesting "realtime" subprotocol.
+		dialer := websocket.Dialer{Subprotocols: []string{"realtime", "openai-insecure-api-key.ignored"}}
+		conn1, resp1, err := dialer.Dial(httpToWSURL(proxySrv.URL)+"/v1/realtime?call_id=call_sip_123", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "realtime", conn1.Subprotocol())
+		if resp1 != nil && resp1.Body != nil {
+			_ = resp1.Body.Close()
+		}
+		_ = conn1.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+		_ = conn1.Close()
+
+		q1 := <-gotQueries
+		assert.Contains(t, q1, "call_id=call_sip_123")
+		assert.NotContains(t, q1, "model=")
+		assert.Equal(t, "realtime", <-gotSubproto)
+
+		// 2. intent=transcription without model.
+		conn2, resp2, err := websocket.DefaultDialer.Dial(httpToWSURL(proxySrv.URL)+"/v1/realtime?intent=transcription", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "", conn2.Subprotocol())
+		if resp2 != nil && resp2.Body != nil {
+			_ = resp2.Body.Close()
+		}
+		_ = conn2.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+		_ = conn2.Close()
+
+		q2 := <-gotQueries
+		assert.Contains(t, q2, "intent=transcription")
+		assert.NotContains(t, q2, "model=")
+		assert.Equal(t, "", <-gotSubproto)
+
+		waitForZeroActiveSessions(t, proxy)
+		mu.Lock()
+		assert.Equal(t, []string{"", ""}, resolvedModels)
+		mu.Unlock()
+	})
+
+	t.Run("unsupported intent without model or call_id returns 400 missing_model", func(t *testing.T) {
+		proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
+			t.Fatal("resolver must not be called")
+			return RealtimeUpstream{}, nil
+		}, RealtimeConfig{})
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/v1/realtime?intent=chat", nil)
+		proxy.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		env := decodeOpenAIError(t, rec.Result())
+		require.NotNil(t, env.Error.Code)
+		assert.Equal(t, "missing_model", *env.Error.Code)
+	})
+}

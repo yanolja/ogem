@@ -254,3 +254,53 @@ func TestWriteOpenAIError(t *testing.T) {
 		}
 	})
 }
+
+func TestEstimateChatTokensWaveA2_NewPartTypesAndTools(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+
+	base := &openai.ChatCompletionRequest{
+		Model: "claude-sonnet-5-5",
+		Messages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: strPtr("Hi")}},
+		},
+	}
+
+	rich := &openai.ChatCompletionRequest{
+		Model: "claude-sonnet-5-5",
+		Messages: []openai.Message{
+			{
+				Role: "user",
+				Content: &openai.MessageContent{
+					Parts: []openai.Part{
+						{Type: "input_audio", InputAudio: &openai.InputAudio{Data: "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", Format: "wav"}},
+						{Type: "file", File: &openai.FilePart{FileID: "file_123", Filename: "doc.pdf"}},
+						{Type: "file", File: &openai.FilePart{FileData: "JVBERi0xLjQK" + "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo="}},
+						{Type: "document", Document: &openai.DocumentPart{SourceType: "text", Text: "Plain document body for token counting.", Title: "Design Doc", Context: "Context note"}},
+						{Type: "document", Document: &openai.DocumentPart{SourceType: "base64", Data: "JVBERi0xLjQKQUJDREVGR0hJSktMTU5P"}},
+						{Type: "document", Document: &openai.DocumentPart{SourceType: "url", URL: "https://example.com/a.pdf"}},
+					},
+				},
+			},
+			{
+				Role: "assistant",
+				Content: &openai.MessageContent{
+					Parts: []openai.Part{
+						{Type: "thought", Text: strPtr("Internal reasoning trace."), ThoughtSignature: "sig_1"},
+						{Type: "thought", ThoughtSignature: "sig_only_2"},
+						{Type: "refusal", Refusal: strPtr("I cannot fulfill that part.")},
+					},
+				},
+				ThinkingBlocks: []openai.ThinkingBlock{
+					{Type: "thinking", Thinking: "Structured thinking block.", Signature: "sig_tb_1"},
+					{Type: "redacted_thinking", Data: "cmVkYWN0ZWQ="},
+				},
+			},
+		},
+		Tools: []openai.Tool{
+			{Type: "web_search_20250305", RawAnthropic: json.RawMessage(`{"type":"web_search_20250305","name":"web_search","max_uses":5}`)},
+			{Type: "custom", Custom: json.RawMessage(`{"name":"run_sql","description":"Execute read-only SQL"}`)},
+		},
+	}
+
+	assert.Greater(t, EstimateChatTokens(rich), EstimateChatTokens(base)+100)
+}
