@@ -1,6 +1,7 @@
 package files
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,9 +23,18 @@ import (
 )
 
 const (
-	indexFilename      = ".ogem-files-index.json"
-	indexSchemaVersion = 1
+	indexFilename        = ".ogem-files-index.json"
+	indexSchemaVersion   = 1
+	defaultFileListLimit = 10000
 )
+
+// ListOptions configures filtering, ordering, and cursor pagination for Manager.ListWithOptions.
+type ListOptions struct {
+	Purpose string
+	Limit   int
+	Order   string
+	After   string
+}
 
 type fileRecord struct {
 	file    *openai.File
@@ -181,7 +193,7 @@ func (m *Manager) Upload(ctx context.Context, scope Scope, filename string, cont
 	}
 
 	if !isValidPurpose(purpose) {
-		return nil, fmt.Errorf("%w: %s. Must be one of: fine-tune, assistants, batch", ErrInvalidPurpose, purpose)
+		return nil, fmt.Errorf("%w: %s. Must be one of: fine-tune, assistants, batch, vision, user_data, evals, assistants_output, fine-tune-results", ErrInvalidPurpose, purpose)
 	}
 
 	fileID := fmt.Sprintf("file-%s", uuid.New().String())
@@ -254,24 +266,90 @@ func (m *Manager) Upload(ctx context.Context, scope Scope, filename string, cont
 
 // List returns all files visible to scope.
 func (m *Manager) List(ctx context.Context, scope Scope) (*openai.FileList, error) {
+	return m.ListWithOptions(ctx, scope, ListOptions{})
+}
+
+// ListWithOptions returns files visible to scope filtered by purpose, sorted
+// deterministically by CreatedAt (desc by default, asc if Order=="asc", with ID
+// tie-breaking), and paginated via After cursor and Limit.
+func (m *Manager) ListWithOptions(ctx context.Context, scope Scope, opts ListOptions) (*openai.FileList, error) {
 	if !scope.allowed() {
 		return nil, ErrAccessDenied
 	}
 
-	m.mutex.RLock()
-	defer m.mutex.RUnlock()
+	purpose := strings.TrimSpace(opts.Purpose)
 
-	files := make([]openai.File, 0)
+	m.mutex.RLock()
+	files := make([]openai.File, 0, len(m.entries))
 	for _, rec := range m.entries {
-		if scope.canAccess(rec.ownerID) {
-			files = append(files, *rec.file)
+		if rec == nil || rec.file == nil {
+			continue
 		}
+		if !scope.canAccess(rec.ownerID) {
+			continue
+		}
+		if purpose != "" && rec.file.Purpose != purpose {
+			continue
+		}
+		files = append(files, *rec.file)
+	}
+	m.mutex.RUnlock()
+
+	asc := strings.EqualFold(strings.TrimSpace(opts.Order), "asc")
+	slices.SortFunc(files, func(a, b openai.File) int {
+		if asc {
+			if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+				return c
+			}
+			return strings.Compare(a.ID, b.ID)
+		}
+		if c := cmp.Compare(b.CreatedAt, a.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+
+	if after := strings.TrimSpace(opts.After); after != "" {
+		foundIdx := -1
+		for i, f := range files {
+			if f.ID == after {
+				foundIdx = i
+				break
+			}
+		}
+		if foundIdx >= 0 {
+			files = files[foundIdx+1:]
+		} else {
+			files = files[:0]
+		}
+	}
+
+	limit := opts.Limit
+	if limit <= 0 || limit > defaultFileListLimit {
+		limit = defaultFileListLimit
+	}
+	hasMore := false
+	if len(files) > limit {
+		files = files[:limit]
+		hasMore = true
+	}
+
+	if len(files) == 0 {
+		files = make([]openai.File, 0)
+	}
+
+	var firstID, lastID string
+	if len(files) > 0 {
+		firstID = files[0].ID
+		lastID = files[len(files)-1].ID
 	}
 
 	return &openai.FileList{
 		Object:  "list",
 		Data:    files,
-		HasMore: false,
+		FirstID: firstID,
+		LastID:  lastID,
+		HasMore: hasMore,
 	}, nil
 }
 
@@ -391,10 +469,10 @@ func (m *Manager) ComputeChecksum(ctx context.Context, scope Scope, fileID strin
 }
 
 func isValidPurpose(purpose string) bool {
-	validPurposes := map[string]bool{
-		"fine-tune":  true,
-		"assistants": true,
-		"batch":      true,
+	switch purpose {
+	case "fine-tune", "assistants", "batch", "vision", "user_data", "evals", "assistants_output", "fine-tune-results":
+		return true
+	default:
+		return false
 	}
-	return validPurposes[purpose]
 }

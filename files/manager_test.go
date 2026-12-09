@@ -162,7 +162,10 @@ func TestManager_Upload(t *testing.T) {
 	})
 
 	t.Run("accepts valid purposes", func(t *testing.T) {
-		for _, purpose := range []string{"fine-tune", "assistants", "batch"} {
+		for _, purpose := range []string{
+			"fine-tune", "assistants", "batch",
+			"vision", "user_data", "evals", "assistants_output", "fine-tune-results",
+		} {
 			file, err := manager.Upload(context.Background(), scope, "test.txt", strings.NewReader("test"), purpose)
 			require.NoError(t, err)
 			assert.Equal(t, purpose, file.Purpose)
@@ -370,6 +373,11 @@ func Test_isValidPurpose(t *testing.T) {
 		{"fine-tune", true},
 		{"assistants", true},
 		{"batch", true},
+		{"vision", true},
+		{"user_data", true},
+		{"evals", true},
+		{"assistants_output", true},
+		{"fine-tune-results", true},
 		{"invalid", false},
 		{"", false},
 		{"FINE-TUNE", false},
@@ -734,4 +742,120 @@ func TestScopeAccessSemantics(t *testing.T) {
 	assert.False(t, owner.canAccess("tenant-b"))
 	assert.False(t, owner.canAccess(""))
 	assert.Equal(t, "tenant-a", owner.ownerForUpload())
+}
+
+func TestManager_ListWithOptions(t *testing.T) {
+	ctx := context.Background()
+	admin := AdminScope()
+	tenantA := OwnerScope("tenant-a")
+	tenantB := OwnerScope("tenant-b")
+
+	mgr := &Manager{
+		entries: map[string]*fileRecord{
+			"nil-rec":  nil,
+			"nil-file": {file: nil, ownerID: "tenant-a"},
+			"file-01": {
+				file:    &openai.File{ID: "file-01", Object: "file", CreatedAt: 100, Purpose: "vision", Filename: "a.png"},
+				ownerID: "tenant-a",
+			},
+			"file-02": {
+				file:    &openai.File{ID: "file-02", Object: "file", CreatedAt: 200, Purpose: "vision", Filename: "b.png"},
+				ownerID: "tenant-a",
+			},
+			"file-03": {
+				file:    &openai.File{ID: "file-03", Object: "file", CreatedAt: 200, Purpose: "vision", Filename: "c.png"},
+				ownerID: "tenant-a",
+			},
+			"file-04": {
+				file:    &openai.File{ID: "file-04", Object: "file", CreatedAt: 300, Purpose: "evals", Filename: "d.jsonl"},
+				ownerID: "tenant-a",
+			},
+			"file-05": {
+				file:    &openai.File{ID: "file-05", Object: "file", CreatedAt: 400, Purpose: "vision", Filename: "other.png"},
+				ownerID: "tenant-b",
+			},
+		},
+	}
+
+	t.Run("denied scope fails closed", func(t *testing.T) {
+		_, err := mgr.ListWithOptions(ctx, Scope{}, ListOptions{Limit: 10})
+		assert.ErrorIs(t, err, ErrAccessDenied)
+	})
+
+	t.Run("default desc ordering with ID tie-breaker and FirstID/LastID", func(t *testing.T) {
+		list, err := mgr.ListWithOptions(ctx, tenantA, ListOptions{})
+		require.NoError(t, err)
+		require.Len(t, list.Data, 4)
+		assert.Equal(t, []string{"file-04", "file-03", "file-02", "file-01"}, []string{
+			list.Data[0].ID, list.Data[1].ID, list.Data[2].ID, list.Data[3].ID,
+		})
+		assert.Equal(t, "file-04", list.FirstID)
+		assert.Equal(t, "file-01", list.LastID)
+		assert.False(t, list.HasMore)
+	})
+
+	t.Run("asc ordering with ID tie-breaker", func(t *testing.T) {
+		list, err := mgr.ListWithOptions(ctx, tenantA, ListOptions{Order: "asc"})
+		require.NoError(t, err)
+		require.Len(t, list.Data, 4)
+		assert.Equal(t, []string{"file-01", "file-02", "file-03", "file-04"}, []string{
+			list.Data[0].ID, list.Data[1].ID, list.Data[2].ID, list.Data[3].ID,
+		})
+		assert.Equal(t, "file-01", list.FirstID)
+		assert.Equal(t, "file-04", list.LastID)
+	})
+
+	t.Run("filters by purpose and paginates via After cursor and Limit", func(t *testing.T) {
+		page1, err := mgr.ListWithOptions(ctx, tenantA, ListOptions{
+			Purpose: "vision",
+			Order:   "desc",
+			Limit:   2,
+		})
+		require.NoError(t, err)
+		require.Len(t, page1.Data, 2)
+		assert.Equal(t, "file-03", page1.Data[0].ID)
+		assert.Equal(t, "file-02", page1.Data[1].ID)
+		assert.Equal(t, "file-03", page1.FirstID)
+		assert.Equal(t, "file-02", page1.LastID)
+		assert.True(t, page1.HasMore)
+
+		page2, err := mgr.ListWithOptions(ctx, tenantA, ListOptions{
+			Purpose: "vision",
+			Order:   "desc",
+			Limit:   2,
+			After:   page1.LastID,
+		})
+		require.NoError(t, err)
+		require.Len(t, page2.Data, 1)
+		assert.Equal(t, "file-01", page2.Data[0].ID)
+		assert.Equal(t, "file-01", page2.FirstID)
+		assert.Equal(t, "file-01", page2.LastID)
+		assert.False(t, page2.HasMore)
+
+		// Unknown or cross-tenant cursor yields empty page without leaking.
+		emptyPage, err := mgr.ListWithOptions(ctx, tenantA, ListOptions{
+			Purpose: "vision",
+			After:   "file-05",
+		})
+		require.NoError(t, err)
+		assert.Empty(t, emptyPage.Data)
+		assert.Equal(t, "", emptyPage.FirstID)
+		assert.Equal(t, "", emptyPage.LastID)
+		assert.False(t, emptyPage.HasMore)
+	})
+
+	t.Run("admin sees all tenants and oversized limit caps safely", func(t *testing.T) {
+		list, err := mgr.ListWithOptions(ctx, admin, ListOptions{Limit: 999999})
+		require.NoError(t, err)
+		require.Len(t, list.Data, 5)
+		assert.Equal(t, "file-05", list.FirstID)
+		assert.Equal(t, "file-01", list.LastID)
+		assert.False(t, list.HasMore)
+
+		// Tenant B sees only its own file.
+		listB, err := mgr.ListWithOptions(ctx, tenantB, ListOptions{})
+		require.NoError(t, err)
+		require.Len(t, listB.Data, 1)
+		assert.Equal(t, "file-05", listB.Data[0].ID)
+	})
 }

@@ -363,6 +363,16 @@ func detectNativeProviders(cfg *Config, lookup func(string) string, register reg
 	// 1. OpenAI
 	if keys, envVar := lookupEnvKeys(lookup, "OPENAI_API_KEYS", "OPENAI_API_KEY"); len(keys) > 0 {
 		cfg.OpenAiApiKey = keys[0]
+		if org := strings.TrimSpace(lookup("OPENAI_ORG_ID")); org != "" {
+			cfg.OpenAiOrganization = org
+		} else if org := strings.TrimSpace(lookup("OPENAI_ORGANIZATION")); org != "" {
+			cfg.OpenAiOrganization = org
+		}
+		if proj := strings.TrimSpace(lookup("OPENAI_PROJECT_ID")); proj != "" {
+			cfg.OpenAiProject = proj
+		} else if proj := strings.TrimSpace(lookup("OPENAI_PROJECT")); proj != "" {
+			cfg.OpenAiProject = proj
+		}
 		if len(keys) > 1 {
 			setProviderAPIKeys(cfg, "openai", keys)
 		}
@@ -411,6 +421,7 @@ func detectNativeProviders(cfg *Config, lookup func(string) string, register reg
 			mgRegion = "global"
 		}
 		cfg.ModelGardenRegion = mgRegion
+		cfg.ModelGardenAPIVersion = strings.TrimSpace(lookup("MODELGARDEN_API_VERSION"))
 		register("modelgarden", "native", mgRegion, 1, "MODEL_GARDEN_PROJECT", buildSupportedModels(nativeModelGardenModels), true)
 	}
 
@@ -536,12 +547,14 @@ func detectNativeProviders(cfg *Config, lookup func(string) string, register reg
 		register("bfl", "native", "bfl", len(keys), envVar, buildSupportedModels(nativeBFLModels), false)
 	}
 
-	// 18. IBM watsonx.ai (fail-closed: requires BOTH API key AND project ID)
+	// 18. IBM watsonx.ai (fail-closed: requires API key AND project ID or space ID)
 	wxKeys, wxKeyEnv := lookupEnvKeys(lookup, "WATSONX_API_KEYS", "WATSONX_API_KEY")
 	wxProject := strings.TrimSpace(lookup("WATSONX_PROJECT_ID"))
-	if len(wxKeys) > 0 && wxProject != "" {
+	wxSpace := strings.TrimSpace(lookup("WATSONX_SPACE_ID"))
+	if len(wxKeys) > 0 && (wxProject != "" || wxSpace != "") {
 		cfg.WatsonxApiKey = wxKeys[0]
 		cfg.WatsonxProjectID = wxProject
+		cfg.WatsonxSpaceID = wxSpace
 		cfg.WatsonxBaseUrl = strings.TrimSpace(lookup("WATSONX_BASE_URL"))
 		cfg.WatsonxIAMUrl = strings.TrimSpace(lookup("WATSONX_IAM_URL"))
 		if len(wxKeys) > 1 {
@@ -551,7 +564,11 @@ func detectNativeProviders(cfg *Config, lookup func(string) string, register reg
 		if wxRegion == "" {
 			wxRegion = "us-south"
 		}
-		register("watsonx", "native", wxRegion, len(wxKeys), wxKeyEnv+"+WATSONX_PROJECT_ID", buildSupportedModels(nativeWatsonxModels), true)
+		wxScopeEnv := "WATSONX_PROJECT_ID"
+		if wxProject == "" {
+			wxScopeEnv = "WATSONX_SPACE_ID"
+		}
+		register("watsonx", "native", wxRegion, len(wxKeys), wxKeyEnv+"+"+wxScopeEnv, buildSupportedModels(nativeWatsonxModels), true)
 	}
 }
 

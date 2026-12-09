@@ -587,4 +587,34 @@ func TestDiscoverConfigInjectableLocalProberAndConcurrency(t *testing.T) {
 		assert.Nil(t, buildPresetSupportedModels(compat.Preset{Name: "empty"}))
 		assert.True(t, strings.HasPrefix(buildPresetSupportedModels(compat.Preset{Name: "x", PingModel: "m1"})[0].RateKey, "x-"))
 	})
+
+	t.Run("discovers OpenAI org/project, ModelGarden API version, and watsonx space_id", func(t *testing.T) {
+		cfg, detected := DiscoverConfig(context.Background(), AutoDiscoverOptions{
+			LookupEnv: mapLookup(map[string]string{
+				"OPENAI_API_KEY":          "sk-test",
+				"OPENAI_ORG_ID":           "org-1",
+				"OPENAI_PROJECT_ID":       "proj-1",
+				"MODEL_GARDEN_PROJECT":    "mg-proj",
+				"MODELGARDEN_API_VERSION": "v1beta1",
+				"WATSONX_API_KEY":         "wx-key",
+				"WATSONX_SPACE_ID":        "wx-space-1",
+			}),
+		})
+		assert.Equal(t, "org-1", cfg.OpenAiOrganization)
+		assert.Equal(t, "proj-1", cfg.OpenAiProject)
+		assert.Equal(t, "v1beta1", cfg.ModelGardenAPIVersion)
+		assert.Equal(t, "wx-space-1", cfg.WatsonxSpaceID)
+		_, foundWX := findDetected(detected, "watsonx")
+		assert.True(t, foundWX)
+
+		cfgAlt, _ := DiscoverConfig(context.Background(), AutoDiscoverOptions{
+			LookupEnv: mapLookup(map[string]string{
+				"OPENAI_API_KEY":      "sk-test",
+				"OPENAI_ORGANIZATION": "org-alt",
+				"OPENAI_PROJECT":      "proj-alt",
+			}),
+		})
+		assert.Equal(t, "org-alt", cfgAlt.OpenAiOrganization)
+		assert.Equal(t, "proj-alt", cfgAlt.OpenAiProject)
+	})
 }
