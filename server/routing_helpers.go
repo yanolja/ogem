@@ -351,7 +351,12 @@ func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs
 		}
 		inputPrice, outputPrice := 0.0, 0.0
 		hasPricing := false
-		if pricing, err := cost.GetModelPricingForProvider(ep.endpoint.Provider(), modelName); err == nil {
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(modelName)), ":free") {
+			// Explicit :free tier models are always $0/$0 so openrouter/free and :free variants select them.
+			inputPrice = 0
+			outputPrice = 0
+			hasPricing = true
+		} else if pricing, err := cost.GetModelPricingForProvider(ep.endpoint.Provider(), modelName); err == nil {
 			inputPrice = pricing.InputTokenPrice
 			outputPrice = pricing.OutputTokenPrice
 			hasPricing = true

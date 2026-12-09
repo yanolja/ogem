@@ -255,11 +255,33 @@ func (s *ModelProxy) availableModelIDs(ctx context.Context) []string {
 	return out
 }
 
+func isNonChatSpecialtyModel(modelID, providerName string) bool {
+	if isEmbeddingModelID(modelID) || isImageModelID(modelID, providerName) || isAudioModelID(modelID, providerName) {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return strings.Contains(lower, "rerank") ||
+		strings.Contains(lower, "moderation") ||
+		strings.Contains(lower, "scribe") ||
+		strings.Contains(lower, "orpheus") ||
+		strings.Contains(lower, "aura-") ||
+		strings.Contains(lower, "nova-2-sonic") ||
+		strings.Contains(lower, "nova-canvas") ||
+		strings.Contains(lower, "eleven_")
+}
+
 func (s *ModelProxy) isFreeModel(modelID, providerName string) bool {
+	if isNonChatSpecialtyModel(modelID, providerName) {
+		return false
+	}
 	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(modelID)), ":free") {
 		return true
 	}
 	if pricing, err := cost.GetModelPricingForProvider(providerName, modelID); err == nil {
+		// Paid specialty endpoints bill per search/image/audio minute rather than token prices.
+		if pricing.RerankCostPer1K > 0 || pricing.ImagePricing != nil || pricing.AudioPricing != nil {
+			return false
+		}
 		return pricing.InputTokenPrice == 0 && pricing.OutputTokenPrice == 0
 	}
 	if preset, ok := compat.LookupPreset(providerName); ok && preset.Category == compat.CategoryLocal {
