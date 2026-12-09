@@ -259,9 +259,9 @@ func TestNativeMultiAccountPools_BuildRoundRobinFailoverAndAdminWiring(t *testin
 		}
 		assert.Equal(t, []string{"openai#acct-1", "openai#acct-2"}, oaiRegions)
 
-		// Verify ProviderSummaries returns all 138 built-in providers with live accounts.
+		// Verify ProviderSummaries returns all 137 built-in providers with live accounts.
 		summaries := proxy.ProviderSummaries()
-		assert.Len(t, summaries, 18+compat.PresetCount())
+		assert.Len(t, summaries, 17+compat.PresetCount())
 		byName := make(map[string]admin.ProviderSummary, len(summaries))
 		for _, p := range summaries {
 			byName[p.Name] = p
@@ -275,9 +275,9 @@ func TestNativeMultiAccountPools_BuildRoundRobinFailoverAndAdminWiring(t *testin
 		assert.False(t, byName["perplexity"].Configured)
 		assert.Equal(t, 0, byName["perplexity"].Accounts)
 
-		// Verify CatalogProviderSummaries matches 138 built-in providers.
+		// Verify CatalogProviderSummaries matches 137 built-in providers.
 		catSummaries := CatalogProviderSummaries(map[string]int{"openai": 3, "deepseek": 2})
-		assert.Len(t, catSummaries, 18+compat.PresetCount())
+		assert.Len(t, catSummaries, 17+compat.PresetCount())
 
 		// Verify AccountStatuses reports both compat KeyPool (deepseek) and native pools (openai, etc.) without raw keys.
 		acctStatuses := proxy.AccountStatuses()
@@ -306,7 +306,7 @@ func TestNativeMultiAccountPools_BuildRoundRobinFailoverAndAdminWiring(t *testin
 			Providers  []admin.ProviderSummary `json:"providers"`
 		}
 		require.NoError(t, json.Unmarshal(wProv.Body.Bytes(), &provResp))
-		assert.Equal(t, 138, provResp.Total)
+		assert.Equal(t, 137, provResp.Total)
 		assert.Equal(t, 16, provResp.Configured)
 
 		reqAcct := httptest.NewRequest(http.MethodGet, "/admin/api/accounts", nil)

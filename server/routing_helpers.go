@@ -65,6 +65,73 @@ func (s *ModelProxy) hasExactConfiguredModel(desiredProvider, desiredRegion, mod
 	return found
 }
 
+// hasConfiguredProviderLocked reports whether providerName has at least one
+// live endpoint registered in s.endpoints. Caller must hold s.mutex.RLock or Lock.
+func (s *ModelProxy) hasConfiguredProviderLocked(providerName string) bool {
+	if s == nil {
+		return false
+	}
+	for _, ep := range s.endpoints {
+		if ep != nil && strings.EqualFold(ep.Provider(), providerName) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasConfiguredProvider reports whether providerName has at least one live
+// endpoint registered in s.endpoints.
+func (s *ModelProxy) hasConfiguredProvider(providerName string) bool {
+	if s == nil {
+		return false
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.hasConfiguredProviderLocked(providerName)
+}
+
+// resolveLegacyProviderAliasLocked transparently maps deprecated "vclaude"
+// references to unified "vertex" when no explicit "vclaude" endpoint is
+// configured in s.endpoints. Caller must hold s.mutex.RLock or Lock.
+func (s *ModelProxy) resolveLegacyProviderAliasLocked(providerName string) string {
+	if strings.EqualFold(strings.TrimSpace(providerName), "vclaude") && !s.hasConfiguredProviderLocked("vclaude") {
+		return "vertex"
+	}
+	return providerName
+}
+
+func (s *ModelProxy) resolveLegacyProviderAlias(providerName string) string {
+	if s == nil {
+		return providerName
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.resolveLegacyProviderAliasLocked(providerName)
+}
+
+func rewriteLegacyProviderSlug(slug string) string {
+	trimmed := strings.TrimSpace(slug)
+	lower := strings.ToLower(trimmed)
+	if lower == "vclaude" {
+		return "vertex"
+	}
+	if strings.HasPrefix(lower, "vclaude/") {
+		return "vertex/" + trimmed[len("vclaude/"):]
+	}
+	return slug
+}
+
+func rewriteLegacyProviderSlugs(slugs []string) []string {
+	if len(slugs) == 0 {
+		return slugs
+	}
+	out := make([]string, len(slugs))
+	for i, slug := range slugs {
+		out[i] = rewriteLegacyProviderSlug(slug)
+	}
+	return out
+}
+
 // resolveModelIdentifier resolves verbatim configured model IDs (including multi-slash
 // IDs like "accounts/fireworks/models/deepseek-v3p1", "@cf/meta/llama-4-scout-17b-16e-instruct",
 // and "openai/gpt-oss-120b") BEFORE falling back to slash-splitting provider/region/model.
@@ -79,7 +146,7 @@ func (s *ModelProxy) resolveModelIdentifier(modelIdentifier string) (providerNam
 			return "", "", trimmed, nil
 		}
 		if firstSlash := strings.IndexByte(trimmed, '/'); firstSlash > 0 && firstSlash < len(trimmed)-1 {
-			provCandidate := trimmed[:firstSlash]
+			provCandidate := s.resolveLegacyProviderAlias(trimmed[:firstSlash])
 			rest := trimmed[firstSlash+1:]
 			if s.hasExactConfiguredModel(provCandidate, "", rest) {
 				return provCandidate, "", rest, nil
@@ -94,7 +161,14 @@ func (s *ModelProxy) resolveModelIdentifier(modelIdentifier string) (providerNam
 		}
 	}
 
-	return parseModelIdentifier(trimmed)
+	prov, reg, model, err := parseModelIdentifier(trimmed)
+	if err != nil {
+		return "", "", "", err
+	}
+	if s != nil {
+		prov = s.resolveLegacyProviderAlias(prov)
+	}
+	return prov, reg, model, nil
 }
 
 func parseModelIdentifier(modelIdentifier string) (providerName string, region string, model string, err error) {
@@ -343,6 +417,12 @@ func parseProviderPreferencesWithPriceLimit(raw *openai.ProviderRoutingPrefs, ra
 }
 
 func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs routing.ProviderPreferences) ([]*endpointStatus, error) {
+	if !s.hasConfiguredProvider("vclaude") {
+		prefs.Order = rewriteLegacyProviderSlugs(prefs.Order)
+		prefs.Only = rewriteLegacyProviderSlugs(prefs.Only)
+		prefs.Ignore = rewriteLegacyProviderSlugs(prefs.Ignore)
+	}
+
 	candidates := make([]routing.EndpointCandidate, len(endpoints))
 	for i, ep := range endpoints {
 		modelName := ""
@@ -488,11 +568,14 @@ func (s *ModelProxy) sortedEndpoints(desiredProvider string, desiredRegion strin
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 
+	rawDesiredProvider := desiredProvider
+	desiredProvider = s.resolveLegacyProviderAliasLocked(desiredProvider)
+
 	// Also support exact slash-qualified model names (e.g. "openai/gpt-oss-120b" on Groq or OpenRouter)
 	// when parseModelIdentifier split on "/".
 	fullModel := model
-	if desiredProvider != "" && desiredRegion == "" {
-		fullModel = desiredProvider + "/" + model
+	if rawDesiredProvider != "" && desiredRegion == "" {
+		fullModel = rawDesiredProvider + "/" + model
 	}
 
 	desiredBaseRegion := baseRegionName(desiredRegion)
@@ -1262,6 +1345,13 @@ func isRateLimitError(err error) bool {
 	return ok
 }
 
+func isVertexClaudeModelName(model string) bool {
+	name := strings.ToLower(strings.TrimSpace(model))
+	name = strings.TrimPrefix(name, "publishers/anthropic/models/")
+	name = strings.TrimPrefix(name, "anthropic/")
+	return strings.HasPrefix(name, "claude-") || strings.HasPrefix(name, "claude_") || name == "claude"
+}
+
 // isNativeGeminiEndpoint reports whether ep is a Google Gemini native backend
 // capable of enforcing Google safetySettings categories directly.
 func isNativeGeminiEndpoint(ep *endpointStatus) bool {
@@ -1269,7 +1359,12 @@ func isNativeGeminiEndpoint(ep *endpointStatus) bool {
 		return false
 	}
 	switch ep.endpoint.Provider() {
-	case "studio", "vertex":
+	case "studio":
+		return true
+	case "vertex":
+		if ep.modelStatus != nil && isVertexClaudeModelName(ep.modelStatus.Name) {
+			return false
+		}
 		return true
 	default:
 		return false

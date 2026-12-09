@@ -240,6 +240,36 @@ providers:
       us-east1:
       us-east4:
       us-east5:
+        models:
+          # Anthropic Claude Models on Vertex AI (merged natively into vertex)
+          - name: "claude-fable-5-2"
+            rate_key: "claude-fable-5-2"
+            rpm: 500
+            tpm: 250_000
+          - name: "claude-opus-5-5"
+            rate_key: "claude-opus-5-5"
+            rpm: 1_000
+            tpm: 400_000
+          - name: "claude-sonnet-5-5"
+            rate_key: "claude-sonnet-5-5"
+            rpm: 1_500
+            tpm: 800_000
+          - name: "claude-haiku-5-5"
+            rate_key: "claude-haiku-5-5"
+            rpm: 2_000
+            tpm: 1_000_000
+          - name: "claude-opus-4-6"
+            rate_key: "claude-opus-4-6"
+            rpm: 1_000
+            tpm: 400_000
+          - name: "claude-sonnet-4-6"
+            rate_key: "claude-sonnet-4-6"
+            rpm: 1_500
+            tpm: 800_000
+          - name: "claude-haiku-4-5"
+            rate_key: "claude-haiku-4-5"
+            rpm: 2_000
+            tpm: 1_000_000
       us-south1:
       us-west1:
       us-west4:
@@ -358,41 +388,6 @@ providers:
             rate_key: "claude-haiku-4-5"
             rpm: 6_000
             tpm: 4_000_000
-
-  vclaude:
-    regions:
-      default:
-        models:
-          - name: "claude-haiku-5-5"
-            rate_key: "claude-haiku-5-5"
-            rpm: 2_000
-            tpm: 1_000_000
-          - name: "claude-sonnet-5-5"
-            rate_key: "claude-sonnet-5-5"
-            rpm: 1_500
-            tpm: 800_000
-          - name: "claude-opus-5-5"
-            rate_key: "claude-opus-5-5"
-            rpm: 1_000
-            tpm: 400_000
-      us-east5:
-        models:
-          - name: "claude-fable-5-2"
-            rate_key: "claude-fable-5-2"
-            rpm: 500
-            tpm: 250_000
-          - name: "claude-sonnet-4-6"
-            rate_key: "claude-sonnet-4-6"
-            rpm: 1_500
-            tpm: 800_000
-          - name: "claude-haiku-4-5"
-            rate_key: "claude-haiku-4-5"
-            rpm: 2_000
-            tpm: 1_000_000
-      us-central1:
-      europe-west1:
-      europe-west4:
-      asia-southeast1:
 
   xai:
     regions:

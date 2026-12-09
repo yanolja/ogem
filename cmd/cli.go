@@ -69,7 +69,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprint(w, `ogem — One-Click Enterprise AI Gateway (138+ providers, OpenAI/Anthropic/Gemini/OpenRouter parity)
+	_, _ = fmt.Fprint(w, `ogem — One-Click Enterprise AI Gateway (137+ providers, OpenAI/Anthropic/Gemini/OpenRouter parity)
 
 Usage:
   ogem [flags]                                Start the gateway server (alias for 'ogem serve')
@@ -79,7 +79,7 @@ Usage:
   ogem migrate --from <source> <file> [flags] Migrate a LiteLLM or CLIProxyAPI config to ogem
   ogem env [flags]                            Print shell-safe client exports (Claude Code, Codex, Gemini CLI, etc.)
   ogem doctor [flags]                         Verify config, providers, storage permissions, and auth mode
-  ogem providers [flags]                      List all 138 built-in providers (18 native + 120 compat presets)
+  ogem providers [flags]                      List all 137 built-in providers (17 native + 120 compat presets)
   ogem version                                Print build version, commit, and Go runtime
   ogem help                                   Show this help message
 

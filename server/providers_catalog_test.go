@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,10 +11,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/yanolja/ogem"
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/config"
+	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/provider/bfl"
 	"github.com/yanolja/ogem/provider/compat"
@@ -177,12 +180,13 @@ func TestNewEndpoint_CompatPresetsAllFiveCategories(t *testing.T) {
 }
 
 func TestNativeAndPresetCatalogInvariants(t *testing.T) {
-	assert.Len(t, nativeProviderCatalog, 18)
+	assert.Len(t, nativeProviderCatalog, 17)
 	assert.Equal(t, 120, compat.PresetCount())
 
-	seen := make(map[string]struct{}, 138)
+	seen := make(map[string]struct{}, 137)
 	for _, def := range nativeProviderCatalog {
 		assert.NotEmpty(t, def.name)
+		assert.NotEqual(t, "vclaude", def.name, "vclaude is merged into vertex and must not appear as a separate native provider")
 		assert.True(t, def.category.Valid(), "native provider %q has invalid category", def.name)
 		_, dup := seen[def.name]
 		assert.False(t, dup, "duplicate native provider %q", def.name)
@@ -193,7 +197,7 @@ func TestNativeAndPresetCatalogInvariants(t *testing.T) {
 		assert.False(t, overlap, "preset %q collides with native provider", preset.Name)
 		seen[preset.Name] = struct{}{}
 	}
-	assert.Len(t, seen, 138)
+	assert.Len(t, seen, 137)
 }
 
 func TestNormalizeRouteTemplate_Providers(t *testing.T) {
@@ -329,7 +333,7 @@ func TestHandleListProviders_CatalogFiltersAuthAndZeroSecretExposure(t *testing.
 		}
 	})
 
-	t.Run("unfiltered returns all 138 sorted providers with zero secret or internal URL leakage", func(t *testing.T) {
+	t.Run("unfiltered returns all 137 sorted providers with zero secret or internal URL leakage", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/v1/providers", nil)
 		req.Header.Set("Authorization", "Bearer "+canaryOgemKey)
@@ -350,10 +354,10 @@ func TestHandleListProviders_CatalogFiltersAuthAndZeroSecretExposure(t *testing.
 		var resp ProviderListResponse
 		require.NoError(t, json.Unmarshal([]byte(rawBody), &resp))
 		assert.Equal(t, "list", resp.Object)
-		assert.Equal(t, 138, resp.Total)
-		assert.Equal(t, 18, resp.NativeCount)
+		assert.Equal(t, 137, resp.Total)
+		assert.Equal(t, 17, resp.NativeCount)
 		assert.Equal(t, 120, resp.PresetCount)
-		require.Len(t, resp.Data, 138)
+		require.Len(t, resp.Data, 137)
 
 		byName := make(map[string]ProviderCatalogEntry, len(resp.Data))
 		for i, item := range resp.Data {
@@ -362,6 +366,14 @@ func TestHandleListProviders_CatalogFiltersAuthAndZeroSecretExposure(t *testing.
 			}
 			byName[item.Name] = item
 		}
+
+		_, hasSeparateVClaude := byName["vclaude"]
+		assert.False(t, hasSeparateVClaude, "vclaude must not appear as a separate built-in provider")
+		assert.Equal(t, "Google Vertex AI (Gemini & Claude)", byName["vertex"].Description)
+		assert.True(t, byName["vertex"].Capabilities.Chat)
+		assert.True(t, byName["vertex"].Capabilities.Stream)
+		assert.True(t, byName["vertex"].Capabilities.Embeddings)
+		assert.True(t, byName["vertex"].Capabilities.Images)
 
 		// Verify all 10 configured providers show configured=true and accurate metadata.
 		for _, name := range []string{"openai", "elevenlabs", "deepgram", "bfl", "watsonx", "scaleway", "ovhcloud", "upstage", "aiml", "sglang"} {
@@ -424,7 +436,7 @@ func TestHandleListProviders_CatalogFiltersAuthAndZeroSecretExposure(t *testing.
 			}
 			sum += resp.Total
 		}
-		assert.Equal(t, 138, sum)
+		assert.Equal(t, 137, sum)
 
 		recBad := httptest.NewRecorder()
 		reqBad := httptest.NewRequest(http.MethodGet, "/v1/providers?category=invalid", nil)
@@ -457,7 +469,7 @@ func TestHandleListProviders_CatalogFiltersAuthAndZeroSecretExposure(t *testing.
 
 		var respFalse ProviderListResponse
 		require.NoError(t, json.Unmarshal(recFalse.Body.Bytes(), &respFalse))
-		assert.Equal(t, 128, respFalse.Total)
+		assert.Equal(t, 127, respFalse.Total)
 		for _, item := range respFalse.Data {
 			assert.False(t, item.Configured)
 		}
@@ -497,5 +509,218 @@ func TestHandleListProviders_CatalogFiltersAuthAndZeroSecretExposure(t *testing.
 		active := localProxy.snapshotActiveProviders()
 		assert.True(t, active["scaleway"].configured)
 		assert.False(t, active["scaleway"].zdr, "mixed ZDR and non-ZDR regions must fail closed to zdr=false")
+	})
+}
+
+func TestVertexVClaudeLegacyAliasingAndBackwardsCompatibility(t *testing.T) {
+	t.Run("vclaude/<model> and provider preferences transparently alias to unified vertex when only vertex is configured", func(t *testing.T) {
+		vertexEP := &oneClickMockEndpoint{
+			providerName: "vertex",
+			regionName:   "us-east5",
+			chatFn: func(ctx context.Context, req *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+				msg := "from-unified-vertex:" + req.Model
+				return &openai.ChatCompletionResponse{
+					Id:    "chatcmpl-vertex-1",
+					Model: req.Model,
+					Choices: []openai.Choice{{
+						Index:        0,
+						Message:      openai.Message{Role: "assistant", Content: &openai.MessageContent{String: &msg}},
+						FinishReason: "stop",
+					}},
+				}, nil
+			},
+		}
+		claudeEP := &oneClickMockEndpoint{
+			providerName: "claude",
+			regionName:   "claude",
+			chatFn: func(ctx context.Context, req *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+				msg := "from-direct-claude:" + req.Model
+				return &openai.ChatCompletionResponse{
+					Id:    "chatcmpl-claude-1",
+					Model: req.Model,
+					Choices: []openai.Choice{{
+						Index:        0,
+						Message:      openai.Message{Role: "assistant", Content: &openai.MessageContent{String: &msg}},
+						FinishReason: "stop",
+					}},
+				}, nil
+			},
+		}
+
+		cfg := &config.Config{
+			AllowUnauthenticated: true,
+			Providers: ogem.ProvidersStatus{
+				"vertex": {
+					Regions: map[string]*ogem.RegionStatus{
+						"us-east5": {
+							Models: []*ogem.SupportedModel{
+								{Name: "claude-sonnet-5-5", MaxRequestsPerMinute: 600000},
+								{Name: "gemini-3.8-flash", MaxRequestsPerMinute: 600000},
+							},
+						},
+					},
+				},
+				"claude": {
+					Regions: map[string]*ogem.RegionStatus{
+						"claude": {
+							Models: []*ogem.SupportedModel{
+								{Name: "claude-sonnet-5-5", MaxRequestsPerMinute: 600000},
+							},
+						},
+					},
+				},
+			},
+		}
+		proxy := newOneClickTestProxy(t, cfg, []provider.AiEndpoint{vertexEP, claudeEP})
+
+		// 1. Explicit legacy prefix vclaude/claude-sonnet-5-5 routes cleanly to unified vertex.
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"vclaude/claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`,
+		))
+		proxy.HandleChatCompletions(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "from-unified-vertex:claude-sonnet-5-5")
+		assert.Equal(t, 1, vertexEP.reqCount())
+		assert.Equal(t, 0, claudeEP.reqCount())
+
+		// 2. Explicit legacy region-qualified prefix vclaude/us-east5/claude-sonnet-5-5 routes to unified vertex.
+		recReg := httptest.NewRecorder()
+		reqReg := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"vclaude/us-east5/claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`,
+		))
+		proxy.HandleChatCompletions(recReg, reqReg)
+		require.Equal(t, http.StatusOK, recReg.Code, recReg.Body.String())
+		assert.Contains(t, recReg.Body.String(), "from-unified-vertex:claude-sonnet-5-5")
+		assert.Equal(t, 2, vertexEP.reqCount())
+
+		// 3. provider.only: ["vclaude"] aliases to vertex and excludes direct claude.
+		recOnly := httptest.NewRecorder()
+		reqOnly := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"claude-sonnet-5-5","provider":{"only":["vclaude"]},"messages":[{"role":"user","content":"hi"}]}`,
+		))
+		proxy.HandleChatCompletions(recOnly, reqOnly)
+		require.Equal(t, http.StatusOK, recOnly.Code, recOnly.Body.String())
+		assert.Contains(t, recOnly.Body.String(), "from-unified-vertex:claude-sonnet-5-5")
+		assert.Equal(t, 3, vertexEP.reqCount())
+		assert.Equal(t, 0, claudeEP.reqCount())
+
+		// 4. provider.only: ["vclaude/us-east5"] aliases to vertex/us-east5.
+		recOnlyReg := httptest.NewRecorder()
+		reqOnlyReg := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"claude-sonnet-5-5","provider":{"only":["vclaude/us-east5"]},"messages":[{"role":"user","content":"hi"}]}`,
+		))
+		proxy.HandleChatCompletions(recOnlyReg, reqOnlyReg)
+		require.Equal(t, http.StatusOK, recOnlyReg.Code, recOnlyReg.Body.String())
+		assert.Contains(t, recOnlyReg.Body.String(), "from-unified-vertex:claude-sonnet-5-5")
+		assert.Equal(t, 4, vertexEP.reqCount())
+
+		// 5. provider.order: ["vclaude", "claude"] prefers unified vertex over direct claude.
+		recOrder := httptest.NewRecorder()
+		reqOrder := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"claude-sonnet-5-5","provider":{"order":["vclaude","claude"]},"messages":[{"role":"user","content":"hi"}]}`,
+		))
+		proxy.HandleChatCompletions(recOrder, reqOrder)
+		require.Equal(t, http.StatusOK, recOrder.Code, recOrder.Body.String())
+		assert.Contains(t, recOrder.Body.String(), "from-unified-vertex:claude-sonnet-5-5")
+		assert.Equal(t, 5, vertexEP.reqCount())
+
+		// 6. provider.ignore: ["vclaude"] ignores unified vertex and routes to direct claude.
+		recIgnore := httptest.NewRecorder()
+		reqIgnore := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"claude-sonnet-5-5","provider":{"ignore":["vclaude"]},"messages":[{"role":"user","content":"hi"}]}`,
+		))
+		proxy.HandleChatCompletions(recIgnore, reqIgnore)
+		require.Equal(t, http.StatusOK, recIgnore.Code, recIgnore.Body.String())
+		assert.Contains(t, recIgnore.Body.String(), "from-direct-claude:claude-sonnet-5-5")
+		assert.Equal(t, 1, claudeEP.reqCount())
+
+		// 7. isNativeGeminiEndpoint rejects Vertex Claude models and accepts Vertex Gemini models.
+		assert.False(t, isNativeGeminiEndpoint(&endpointStatus{
+			endpoint:    vertexEP,
+			modelStatus: &ogem.SupportedModel{Name: "claude-sonnet-5-5"},
+		}))
+		assert.True(t, isNativeGeminiEndpoint(&endpointStatus{
+			endpoint:    vertexEP,
+			modelStatus: &ogem.SupportedModel{Name: "gemini-3.8-flash"},
+		}))
+	})
+
+	t.Run("legacy providers.vclaude config logs deprecation warning and continues routing cleanly", func(t *testing.T) {
+		core, recorded := observer.New(zap.WarnLevel)
+		logger := zap.New(core).Sugar()
+
+		// buildEndpoints with legacy providers.vclaude logs deprecation warning (even without real GCP ADC).
+		legacyCfg := &config.Config{
+			GoogleCloudProject: "",
+			Providers: ogem.ProvidersStatus{
+				"vclaude": {
+					Regions: map[string]*ogem.RegionStatus{
+						"us-east5": {
+							Models: []*ogem.SupportedModel{{Name: "claude-sonnet-5-5"}},
+						},
+						"europe-west1": {
+							Models: []*ogem.SupportedModel{{Name: "claude-sonnet-5-5"}},
+						},
+					},
+				},
+			},
+		}
+		_ = buildEndpoints(legacyCfg.Providers, legacyCfg, nil, logger)
+		deprecationWarnings := 0
+		for _, entry := range recorded.All() {
+			if strings.Contains(entry.Message, "Provider 'vclaude' is deprecated; configure claude-* models under 'vertex' instead") {
+				deprecationWarnings++
+			}
+		}
+		assert.Equal(t, 1, deprecationWarnings, "expected single deprecation warning for legacy providers.vclaude")
+
+		// When a legacy vclaude endpoint is live alongside vertex, vclaude/<model> routes directly to vclaude.
+		vclaudeEP := &oneClickMockEndpoint{
+			providerName: "vclaude",
+			regionName:   "us-east5",
+			chatFn: func(ctx context.Context, req *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+				msg := "from-legacy-vclaude:" + req.Model
+				return &openai.ChatCompletionResponse{
+					Id:    "chatcmpl-vclaude-legacy",
+					Model: req.Model,
+					Choices: []openai.Choice{{
+						Index:        0,
+						Message:      openai.Message{Role: "assistant", Content: &openai.MessageContent{String: &msg}},
+						FinishReason: "stop",
+					}},
+				}, nil
+			},
+		}
+		vertexEP := &oneClickMockEndpoint{
+			providerName: "vertex",
+			regionName:   "us-east5",
+		}
+		bothCfg := &config.Config{
+			AllowUnauthenticated: true,
+			Providers: ogem.ProvidersStatus{
+				"vclaude": {
+					Regions: map[string]*ogem.RegionStatus{
+						"us-east5": {Models: []*ogem.SupportedModel{{Name: "claude-sonnet-5-5"}}},
+					},
+				},
+				"vertex": {
+					Regions: map[string]*ogem.RegionStatus{
+						"us-east5": {Models: []*ogem.SupportedModel{{Name: "claude-sonnet-5-5"}}},
+					},
+				},
+			},
+		}
+		proxy := newOneClickTestProxy(t, bothCfg, []provider.AiEndpoint{vclaudeEP, vertexEP})
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			`{"model":"vclaude/claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`,
+		))
+		proxy.HandleChatCompletions(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "from-legacy-vclaude:claude-sonnet-5-5")
+		assert.Equal(t, 1, vclaudeEP.reqCount())
+		assert.Equal(t, 0, vertexEP.reqCount())
 	})
 }

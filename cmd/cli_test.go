@@ -93,13 +93,13 @@ func TestBuildHandler_OpenRouterAPIV1AliasCreditsAndAdminCatalog(t *testing.T) {
 	require.Equal(t, http.StatusOK, wModel.Code)
 	assert.Contains(t, wModel.Body.String(), `"id":"gpt-6.2-sol"`)
 
-	// /api/v1/providers returns full 138-provider catalog
+	// /api/v1/providers returns full 137-provider catalog
 	reqProv := httptest.NewRequest(http.MethodGet, "/api/v1/providers", nil)
 	reqProv.Header.Set("Authorization", "Bearer api-secret")
 	wProv := httptest.NewRecorder()
 	handler.ServeHTTP(wProv, reqProv)
 	require.Equal(t, http.StatusOK, wProv.Code)
-	assert.Contains(t, wProv.Body.String(), `"total":138`)
+	assert.Contains(t, wProv.Body.String(), `"total":137`)
 
 	// /api/v1/auth/key
 	reqAuthKey := httptest.NewRequest(http.MethodGet, "/api/v1/auth/key", nil)
@@ -180,7 +180,7 @@ func TestBuildHandler_OpenRouterAPIV1AliasCreditsAndAdminCatalog(t *testing.T) {
 	wAdminProv := httptest.NewRecorder()
 	handler.ServeHTTP(wAdminProv, reqAdminProv)
 	require.Equal(t, http.StatusOK, wAdminProv.Code)
-	assert.Contains(t, wAdminProv.Body.String(), `"total":138`)
+	assert.Contains(t, wAdminProv.Body.String(), `"total":137`)
 	assert.Contains(t, wAdminProv.Body.String(), `"configured":2`)
 
 	reqAdminAcct := httptest.NewRequest(http.MethodGet, "/admin/api/accounts", nil)
@@ -563,14 +563,14 @@ providers:
 		assert.Equal(t, 0, runCLI([]string{"doctor", "--help"}, &out, &errBuf))
 	})
 
-	t.Run("providers lists all 138 built-in providers and supports --category and --configured", func(t *testing.T) {
+	t.Run("providers lists all 137 built-in providers and supports --category and --configured", func(t *testing.T) {
 		t.Setenv("OPENAI_API_KEYS", "sk-p1,sk-p2")
 
 		var out, errBuf bytes.Buffer
 		code := runCLI([]string{"providers"}, &out, &errBuf)
 		require.Equal(t, 0, code, errBuf.String())
 		assert.Contains(t, out.String(), "PROVIDER")
-		assert.Contains(t, out.String(), "Total: 138 provider(s) (18 native, 120 compat presets)")
+		assert.Contains(t, out.String(), "Total: 137 provider(s) (17 native, 120 compat presets)")
 
 		out.Reset()
 		code = runCLI([]string{"providers", "--category", "local"}, &out, &errBuf)
@@ -583,7 +583,7 @@ providers:
 		require.Equal(t, 0, code)
 		assert.Contains(t, out.String(), "openai")
 		assert.Contains(t, out.String(), "2")
-		assert.Less(t, strings.Count(out.String(), "\n"), 18+compat.PresetCount())
+		assert.Less(t, strings.Count(out.String(), "\n"), 17+compat.PresetCount())
 
 		assert.Equal(t, 2, runCLI([]string{"providers", "--category", "invalid"}, &out, &errBuf))
 		assert.Equal(t, 2, runCLI([]string{"providers", "extra"}, &out, &errBuf))

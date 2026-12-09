@@ -70,6 +70,7 @@ var liteLLMPrefixMap = map[string]string{
 	"google":           "studio",
 	"vertex_ai":        "vertex",
 	"vertex_ai_beta":   "vertex",
+	"vclaude":          "vertex",
 	"bedrock":          "bedrock",
 	"bedrock_converse": "bedrock",
 	"azure":            "azure",

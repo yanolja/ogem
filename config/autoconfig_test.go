@@ -252,7 +252,7 @@ func TestDiscoverConfigMultiProviderAndMultiAccountKeys(t *testing.T) {
 	assert.Equal(t, "gpt-6.2-astra", cfg.AutoRouter.FrontierModels[0])
 }
 
-func TestDiscoverConfigAll18NativeProvidersAndFailClosedRequirements(t *testing.T) {
+func TestDiscoverConfigAll17NativeProvidersAndFailClosedRequirements(t *testing.T) {
 	t.Run("incomplete composite credentials fail closed", func(t *testing.T) {
 		cfg, detected := DiscoverConfig(context.Background(), AutoDiscoverOptions{
 			LookupEnv: mapLookup(map[string]string{
@@ -265,7 +265,7 @@ func TestDiscoverConfigAll18NativeProvidersAndFailClosedRequirements(t *testing.
 		assert.Empty(t, cfg.Providers)
 	})
 
-	t.Run("all 18 native providers discovered cleanly", func(t *testing.T) {
+	t.Run("all 17 native providers discovered cleanly with unified vertex", func(t *testing.T) {
 		cfg, detected := DiscoverConfig(context.Background(), AutoDiscoverOptions{
 			LookupEnv: mapLookup(map[string]string{
 				"OPENAI_API_KEY":           "k-oa",
@@ -299,11 +299,12 @@ func TestDiscoverConfigAll18NativeProvidersAndFailClosedRequirements(t *testing.
 		})
 
 		expectedNative := []string{
-			"openai", "claude", "studio", "vertex", "vclaude", "modelgarden",
+			"openai", "claude", "studio", "vertex", "modelgarden",
 			"azure", "bedrock", "cohere", "groq", "mistral", "xai",
 			"openrouter", "huggingface", "elevenlabs", "deepgram", "bfl", "watsonx",
 		}
 		require.Len(t, detected, len(expectedNative))
+		assert.NotContains(t, cfg.Providers, "vclaude")
 		for _, name := range expectedNative {
 			d, ok := findDetected(detected, name)
 			require.True(t, ok, "missing native provider %s", name)
@@ -324,19 +325,57 @@ func TestDiscoverConfigAll18NativeProvidersAndFailClosedRequirements(t *testing.
 
 		vx, _ := findDetected(detected, "vertex")
 		assert.Equal(t, "europe-west4", vx.Region)
+		assert.Contains(t, vx.Models, "gemini-4-carbon")
+		assert.Contains(t, vx.Models, "claude-sonnet-5-5")
+		require.Contains(t, cfg.Providers["vertex"].Regions, "europe-west4")
+		require.Contains(t, cfg.Providers["vertex"].Regions, "us-east5")
 
 		wx, _ := findDetected(detected, "watsonx")
 		assert.Equal(t, "eu-de", wx.Region)
 		assert.Equal(t, 2, wx.AccountCount)
 
-		// Verify every configured provider yields at least one region in ProvidersStatus.ForEach.
+		// Verify every configured provider yields at least one region in ProvidersStatus.ForEach
+		// (16 single-region providers + 2 regions on unified vertex = 18).
 		visited := 0
 		cfg.Providers.ForEach(func(_ string, _ ogem.ProviderStatus, _ string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
 			assert.NotEmpty(t, models)
 			visited++
 			return false
 		})
-		assert.Equal(t, len(expectedNative), visited)
+		assert.Equal(t, len(expectedNative)+1, visited)
+	})
+
+	t.Run("unified vertex merges Gemini and Claude into one region by default or two regions when VERTEX_CLAUDE_REGION differs", func(t *testing.T) {
+		// Default: single region us-central1 carries both Gemini and Claude models.
+		cfgDefault, detDefault := DiscoverConfig(context.Background(), AutoDiscoverOptions{
+			LookupEnv: mapLookup(map[string]string{
+				"GOOGLE_CLOUD_PROJECT": "proj-default",
+			}),
+		})
+		require.Len(t, detDefault, 1)
+		assert.Equal(t, "vertex", detDefault[0].Name)
+		assert.Equal(t, "us-central1", detDefault[0].Region)
+		assert.Contains(t, detDefault[0].Models, "gemini-3.8-flash")
+		assert.Contains(t, detDefault[0].Models, "claude-sonnet-5-5")
+		assert.NotContains(t, cfgDefault.Providers, "vclaude")
+		require.Len(t, cfgDefault.Providers["vertex"].Regions, 1)
+		require.Contains(t, cfgDefault.Providers["vertex"].Regions, "us-central1")
+		assert.Len(t, cfgDefault.Providers["vertex"].Regions["us-central1"].Models, len(nativeGeminiModels)+len(nativeClaudeModels))
+
+		// Distinct VERTEX_REGION and VERTEX_CLAUDE_REGION registers both regions under vertex.
+		cfgSplit, detSplit := DiscoverConfig(context.Background(), AutoDiscoverOptions{
+			LookupEnv: mapLookup(map[string]string{
+				"GOOGLE_CLOUD_PROJECT": "proj-split",
+				"VERTEX_REGION":        "global",
+				"VERTEX_CLAUDE_REGION": "us-east5",
+			}),
+		})
+		require.Len(t, detSplit, 1)
+		assert.Equal(t, "vertex", detSplit[0].Name)
+		assert.Equal(t, "global", detSplit[0].Region)
+		require.Len(t, cfgSplit.Providers["vertex"].Regions, 2)
+		assert.Len(t, cfgSplit.Providers["vertex"].Regions["global"].Models, len(nativeGeminiModels))
+		assert.Len(t, cfgSplit.Providers["vertex"].Regions["us-east5"].Models, len(nativeClaudeModels))
 	})
 
 	t.Run("bedrock with AWS_ACCESS_KEY_ID sets key env label", func(t *testing.T) {

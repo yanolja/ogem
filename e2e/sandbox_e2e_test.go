@@ -2038,7 +2038,7 @@ providers:
 	}, nil)
 	require.Equal(t, http.StatusNoContent, status, string(raw))
 
-	// 3. Admin console HTML + /admin/api/providers (138) + /admin/api/accounts + /metrics
+	// 3. Admin console HTML + /admin/api/providers (137) + /admin/api/accounts + /metrics
 	status, hdrs, raw = inst.doRequest(t, http.MethodGet, "/admin", bearerHdr(masterKey), nil)
 	require.Equal(t, http.StatusOK, status, string(raw))
 	assert.Contains(t, hdrs.Get("Content-Type"), "text/html")
@@ -2047,7 +2047,7 @@ providers:
 	status, _, raw = inst.doRequest(t, http.MethodGet, "/admin/api/providers", bearerHdr(masterKey), nil)
 	require.Equal(t, http.StatusOK, status, string(raw))
 	provObj := decodeJSONMap(t, raw)
-	assert.Equal(t, float64(138), provObj["total"], "Ogem must expose all 138 built-in providers")
+	assert.Equal(t, float64(137), provObj["total"], "Ogem must expose all 137 built-in providers")
 
 	status, _, raw = inst.doRequest(t, http.MethodGet, "/admin/api/accounts", bearerHdr(masterKey), nil)
 	require.Equal(t, http.StatusOK, status, string(raw))

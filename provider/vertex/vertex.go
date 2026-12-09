@@ -21,6 +21,7 @@ import (
 	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/provider/vclaude" //nolint:staticcheck // SA1019: vertex delegates claude-* models to the internal Vertex Claude backend.
 	"github.com/yanolja/ogem/utils"
 	"github.com/yanolja/ogem/utils/orderedmap"
 )
@@ -34,7 +35,10 @@ const (
 	maxInlineMediaBytes   = 50 << 20
 )
 
-var _ provider.AiEndpoint = (*Endpoint)(nil)
+var (
+	_ provider.AiEndpoint = (*Endpoint)(nil)
+	_ vertexClaudeBackend = (*vclaude.Endpoint)(nil)
+)
 
 type geminiModels interface {
 	GenerateContent(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
@@ -43,11 +47,26 @@ type geminiModels interface {
 	GenerateImages(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error)
 }
 
+type vertexClaudeBackend interface {
+	GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error)
+	GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error)
+	SetImageDownloader(downloader *image.Downloader)
+	Shutdown() error
+}
+
 type Endpoint struct {
 	client          *genai.Client
 	models          geminiModels
+	claudeEndpoint  vertexClaudeBackend
 	region          string
 	imageDownloader *image.Downloader
+}
+
+func isVertexClaudeModel(model string) bool {
+	name := strings.ToLower(strings.TrimSpace(model))
+	name = strings.TrimPrefix(name, "publishers/anthropic/models/")
+	name = strings.TrimPrefix(name, "anthropic/")
+	return strings.HasPrefix(name, "claude-") || strings.HasPrefix(name, "claude_") || name == "claude"
 }
 
 func NewEndpoint(projectId string, region string) (*Endpoint, error) {
@@ -72,15 +91,23 @@ func NewEndpoint(projectId string, region string) (*Endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
+	claudeEp, err := vclaude.NewEndpoint(projectId, region)
+	if err != nil {
+		return nil, err
+	}
 	return &Endpoint{
-		client: client,
-		models: client.Models,
-		region: region,
+		client:         client,
+		models:         client.Models,
+		claudeEndpoint: claudeEp,
+		region:         region,
 	}, nil
 }
 
 func (ep *Endpoint) SetImageDownloader(downloader *image.Downloader) {
 	ep.imageDownloader = downloader
+	if ep.claudeEndpoint != nil {
+		ep.claudeEndpoint.SetImageDownloader(downloader)
+	}
 }
 
 func (ep *Endpoint) withImageBudget(ctx context.Context) context.Context {
@@ -849,6 +876,12 @@ func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *o
 	if openaiRequest == nil {
 		return nil, fmt.Errorf("request is required")
 	}
+	if isVertexClaudeModel(openaiRequest.Model) {
+		if ep.claudeEndpoint == nil {
+			return nil, fmt.Errorf("vertex claude backend is not initialized")
+		}
+		return ep.claudeEndpoint.GenerateChatCompletion(ctx, openaiRequest)
+	}
 	models, err := ep.getModels()
 	if err != nil {
 		return nil, err
@@ -878,6 +911,18 @@ func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *o
 }
 
 func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
+	if openaiRequest != nil && isVertexClaudeModel(openaiRequest.Model) {
+		if ep.claudeEndpoint == nil {
+			responseCh := make(chan *openai.ChatCompletionStreamResponse)
+			errorCh := make(chan error, 1)
+			errorCh <- fmt.Errorf("vertex claude backend is not initialized")
+			close(responseCh)
+			close(errorCh)
+			return responseCh, errorCh
+		}
+		return ep.claudeEndpoint.GenerateChatCompletionStream(ctx, openaiRequest)
+	}
+
 	responseCh := make(chan *openai.ChatCompletionStreamResponse)
 	errorCh := make(chan error, 1)
 
@@ -1594,6 +1639,9 @@ func (ep *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 }
 
 func (ep *Endpoint) Shutdown() error {
+	if ep.claudeEndpoint != nil {
+		return ep.claudeEndpoint.Shutdown()
+	}
 	return nil
 }
 

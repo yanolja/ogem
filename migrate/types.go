@@ -123,7 +123,6 @@ var nativeProviders = map[string]providerEnvSpec{
 	"claude":      {SingleEnv: "CLAUDE_API_KEY", MultiEnv: "CLAUDE_API_KEYS", RequiresAPIKey: true, DefaultRegion: "claude"},
 	"studio":      {SingleEnv: "GENAI_STUDIO_API_KEY", MultiEnv: "GENAI_STUDIO_API_KEYS", RequiresAPIKey: true, DefaultRegion: "studio"},
 	"vertex":      {RequiresAPIKey: false, DefaultRegion: defaultVertexRegion},
-	"vclaude":     {RequiresAPIKey: false, DefaultRegion: "us-east5"},
 	"modelgarden": {RequiresAPIKey: false, DefaultRegion: defaultModelGardenReg},
 	"bedrock":     {RequiresAPIKey: false, DefaultRegion: defaultBedrockRegion},
 	"azure":       {SingleEnv: "AZURE_OPENAI_API_KEY", MultiEnv: "AZURE_OPENAI_API_KEYS", BaseURLEnv: "AZURE_OPENAI_ENDPOINT", RequiresAPIKey: true, DefaultRegion: "azure"},
@@ -139,8 +138,16 @@ var nativeProviders = map[string]providerEnvSpec{
 	"watsonx":     {SingleEnv: "WATSONX_API_KEY", MultiEnv: "WATSONX_API_KEYS", BaseURLEnv: "WATSONX_BASE_URL", RequiresAPIKey: true, DefaultRegion: defaultWatsonxRegion},
 }
 
-func lookupProviderEnvSpec(provider string) providerEnvSpec {
+func canonicalNativeProvider(provider string) string {
 	name := strings.ToLower(strings.TrimSpace(provider))
+	if name == "vclaude" {
+		return "vertex"
+	}
+	return name
+}
+
+func lookupProviderEnvSpec(provider string) providerEnvSpec {
+	name := canonicalNativeProvider(provider)
 	if spec, ok := nativeProviders[name]; ok {
 		return spec
 	}
@@ -168,7 +175,7 @@ func lookupProviderEnvSpec(provider string) providerEnvSpec {
 }
 
 func isNativeProvider(name string) bool {
-	_, ok := nativeProviders[strings.ToLower(strings.TrimSpace(name))]
+	_, ok := nativeProviders[canonicalNativeProvider(name)]
 	return ok
 }
 
@@ -661,13 +668,10 @@ func starterModelsForProvider(provider string) []*generatedModel {
 			{Name: "gemini-3.8-flash", RateKey: "gemini-3.8-flash", RPM: 3000, TPM: 12000000},
 			{Name: "gemini-4-carbon", RateKey: "gemini-4-carbon", RPM: 1000, TPM: 4000000},
 		}
-	case "vertex":
+	case "vertex", "vclaude":
 		return []*generatedModel{
 			{Name: "gemini-3.8-flash", RateKey: "gemini-3.8-flash", RPM: 1000, TPM: 12000000},
 			{Name: "gemini-4-carbon", RateKey: "gemini-4-carbon", RPM: 200, TPM: 4000000},
-		}
-	case "vclaude":
-		return []*generatedModel{
 			{Name: "claude-sonnet-5-5", RateKey: "claude-sonnet-5-5", RPM: 1500, TPM: 800000},
 			{Name: "claude-haiku-5-5", RateKey: "claude-haiku-5-5", RPM: 2000, TPM: 1000000},
 		}

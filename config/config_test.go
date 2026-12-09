@@ -496,11 +496,20 @@ func TestDefaultConfigYAML_Dec2026FrontierModels(t *testing.T) {
 	assert.Contains(t, cfg.FallbackModels, "gpt-6.2-sol")
 
 	expectedProviders := []string{
-		"openai", "vertex", "studio", "claude", "vclaude",
+		"openai", "vertex", "studio", "claude",
 		"xai", "mistral", "cohere", "groq", "openrouter", "azure", "bedrock",
 	}
 	for _, p := range expectedProviders {
 		assert.Contains(t, cfg.Providers, p, "config.yaml must declare provider %q", p)
+	}
+	assert.NotContains(t, cfg.Providers, "vclaude", "vclaude models must be merged into vertex")
+	require.Contains(t, cfg.Providers["vertex"].Regions, "us-east5")
+	vertexEast5Models := make([]string, 0, len(cfg.Providers["vertex"].Regions["us-east5"].Models))
+	for _, m := range cfg.Providers["vertex"].Regions["us-east5"].Models {
+		vertexEast5Models = append(vertexEast5Models, m.Name)
+	}
+	for _, expectedClaude := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"} {
+		assert.Contains(t, vertexEast5Models, expectedClaude, "vertex us-east5 must include %q", expectedClaude)
 	}
 }
 

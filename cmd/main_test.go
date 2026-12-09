@@ -195,7 +195,7 @@ func TestBuildHandler_LiteLLMParityAndOperationalRoutes(t *testing.T) {
 	require.Equal(t, http.StatusOK, wModels.Code)
 	assert.Contains(t, wModels.Body.String(), "gpt-6.2-sol")
 
-	// GET /v1/providers requires auth, returns full 138-provider catalog, supports filters, rejects POST with 405
+	// GET /v1/providers requires auth, returns full 137-provider catalog, supports filters, rejects POST with 405
 	reqProvidersNoAuth := httptest.NewRequest(http.MethodGet, "/v1/providers", nil)
 	wProvidersNoAuth := httptest.NewRecorder()
 	handler.ServeHTTP(wProvidersNoAuth, reqProvidersNoAuth)
@@ -209,8 +209,8 @@ func TestBuildHandler_LiteLLMParityAndOperationalRoutes(t *testing.T) {
 	var provResp server.ProviderListResponse
 	require.NoError(t, json.Unmarshal(wProviders.Body.Bytes(), &provResp))
 	assert.Equal(t, "list", provResp.Object)
-	assert.Equal(t, 138, provResp.Total)
-	assert.Equal(t, 18, provResp.NativeCount)
+	assert.Equal(t, 137, provResp.Total)
+	assert.Equal(t, 17, provResp.NativeCount)
 	assert.Equal(t, 120, provResp.PresetCount)
 	assert.NotContains(t, wProviders.Body.String(), "api-secret")
 
