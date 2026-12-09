@@ -5,8 +5,10 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
+ARG BUILD_VERSION=dev
+ARG BUILD_COMMIT=none
 # Explicitly disable CGO and strip debug info for a smaller, portable binary.
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ogem ./cmd/
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${BUILD_VERSION} -X main.commit=${BUILD_COMMIT}" -o ogem ./cmd/
 
 FROM alpine:3.22
 
