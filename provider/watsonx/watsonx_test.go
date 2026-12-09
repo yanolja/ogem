@@ -3,11 +3,13 @@ package watsonx
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -674,3 +676,237 @@ func TestUnsupportedMethods(t *testing.T) {
 	_, err = ep.CancelFineTuningJob(ctx, "job-1")
 	require.Error(t, err)
 }
+
+func TestWatsonxRegionalBaseURLSpaceID401RetryAndStreamNormalization(t *testing.T) {
+	t.Run("derives regional base URL for all known IBM Cloud regions", func(t *testing.T) {
+		for _, tc := range []struct {
+			region string
+			want   string
+		}{
+			{"us-south", "https://us-south.ml.cloud.ibm.com"},
+			{"eu-de", "https://eu-de.ml.cloud.ibm.com"},
+			{"eu-gb", "https://eu-gb.ml.cloud.ibm.com"},
+			{"jp-tok", "https://jp-tok.ml.cloud.ibm.com"},
+			{"ca-tor", "https://ca-tor.ml.cloud.ibm.com"},
+			{"au-syd", "https://au-syd.ml.cloud.ibm.com"},
+			{"unknown-region", defaultBaseURL},
+		} {
+			ep, err := NewEndpointWithConfig(Config{
+				Region:    tc.region,
+				APIKey:    "ibm-key",
+				ProjectID: "proj-1",
+			})
+			require.NoError(t, err, tc.region)
+			assert.Equal(t, tc.want, ep.baseURL.String(), tc.region)
+			require.NoError(t, ep.Shutdown())
+		}
+	})
+
+	t.Run("SpaceID only sends space_id and omits project_id on chat, stream, and embeddings", func(t *testing.T) {
+		iamSrv := newMockIAMServer(t, "space-token")
+		defer iamSrv.Close()
+
+		var seenBodies []map[string]any
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var raw map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&raw))
+			seenBodies = append(seenBodies, raw)
+			switch r.URL.Path {
+			case "/ml/v1/text/chat":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"c1","model_id":"ibm/granite","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+			case "/ml/v1/text/chat_stream":
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w,
+					"data: {\"id\":\"s1\",\"model_id\":\"ibm/granite-3-8b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello \"}}]}\n\n"+
+						"data: {\"id\":\"s1\",\"object\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"space\"},\"finish_reason\":\"stop\"}]}\n\n"+
+						"data: [DONE]\n\n",
+				)
+			case "/ml/v1/text/embeddings":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"model_id":"ibm/slate","results":[{"embedding":[0.1,0.2]}],"input_token_count":2}`))
+			}
+		}))
+		defer apiSrv.Close()
+
+		ep, err := NewEndpointWithConfig(Config{
+			Region:  "eu-de",
+			BaseURL: apiSrv.URL,
+			IAMURL:  iamSrv.URL,
+			APIKey:  "ibm-key",
+			SpaceID: "space-eu-99",
+		})
+		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
+
+		parallelFalse := false
+		includeUsage := true
+		chatReq := &openai.ChatCompletionRequest{
+			Model:               "ibm/granite-3-8b",
+			MaxCompletionTokens: i32Ptr(300),
+			ParallelToolCalls:   &parallelFalse,
+			StreamOptions:       &openai.StreamOptions{IncludeUsage: &includeUsage},
+			Messages:            []openai.Message{{Role: "user", Content: &openai.MessageContent{String: strPtr("hi")}}},
+		}
+
+		_, err = ep.GenerateChatCompletion(context.Background(), chatReq)
+		require.NoError(t, err)
+
+		respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), chatReq)
+		var chunks []*openai.ChatCompletionStreamResponse
+		for ch := range respCh {
+			chunks = append(chunks, ch)
+		}
+		require.NoError(t, <-errCh)
+		require.Len(t, chunks, 2)
+		// First chunk normalized model_id -> model and missing object -> chat.completion.chunk.
+		assert.Equal(t, "ibm/granite-3-8b", chunks[0].Model)
+		assert.Equal(t, "chat.completion.chunk", chunks[0].Object)
+		// Second chunk fell back to request model and normalized empty object.
+		assert.Equal(t, "ibm/granite-3-8b", chunks[1].Model)
+		assert.Equal(t, "chat.completion.chunk", chunks[1].Object)
+
+		_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
+			Model: "ibm/slate",
+			Input: []string{"hello"},
+		})
+		require.NoError(t, err)
+
+		require.Len(t, seenBodies, 3)
+		// Sync chat: space_id set, project_id omitted, max_completion_tokens & parallel_tool_calls set, stream_options omitted.
+		assert.Equal(t, "space-eu-99", seenBodies[0]["space_id"])
+		assert.NotContains(t, seenBodies[0], "project_id")
+		assert.Equal(t, float64(300), seenBodies[0]["max_completion_tokens"])
+		assert.Equal(t, false, seenBodies[0]["parallel_tool_calls"])
+		assert.NotContains(t, seenBodies[0], "stream_options")
+
+		// Stream chat: space_id set, stream_options & max_completion_tokens & parallel_tool_calls set.
+		assert.Equal(t, "space-eu-99", seenBodies[1]["space_id"])
+		assert.NotContains(t, seenBodies[1], "project_id")
+		assert.Equal(t, float64(300), seenBodies[1]["max_completion_tokens"])
+		assert.Contains(t, seenBodies[1], "stream_options")
+
+		// Embedding: space_id set, project_id omitted.
+		assert.Equal(t, "space-eu-99", seenBodies[2]["space_id"])
+		assert.NotContains(t, seenBodies[2], "project_id")
+	})
+
+	t.Run("401 invalidates cached IAM token, refreshes once, and retries once across endpoints", func(t *testing.T) {
+		var iamCalls atomic.Int32
+		iamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := iamCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"tok-%d","expires_in":3600}`, n)
+		}))
+		defer iamSrv.Close()
+
+		var validToken atomic.Value
+		validToken.Store("tok-2")
+		var apiCalls atomic.Int32
+
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			apiCalls.Add(1)
+			wantAuth := "Bearer " + validToken.Load().(string)
+			if r.Header.Get("Authorization") != wantAuth {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"message":"token revoked"}`))
+				return
+			}
+			switch r.URL.Path {
+			case "/ml/v1/text/chat":
+				_, _ = w.Write([]byte(`{"id":"ok-1","model_id":"ibm/granite","choices":[{"index":0,"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}]}`))
+			case "/ml/v1/text/chat_stream":
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "data: {\"id\":\"s-ok\",\"model_id\":\"ibm/granite\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stream ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			case "/ml/v1/text/embeddings":
+				_, _ = w.Write([]byte(`{"model_id":"ibm/slate","results":[{"embedding":[0.5]}],"input_token_count":1}`))
+			case "/ml/v1/foundation_model_specs":
+				_, _ = w.Write([]byte(`{"resources":[]}`))
+			}
+		}))
+		defer apiSrv.Close()
+
+		ep, err := NewEndpointWithConfig(Config{
+			BaseURL:   apiSrv.URL,
+			IAMURL:    iamSrv.URL,
+			APIKey:    "ibm-key",
+			ProjectID: "proj-retry",
+		})
+		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
+
+		// 1. Chat: tok-1 gets 401 -> refreshes to tok-2 -> succeeds.
+		resp, err := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+			Model:    "ibm/granite",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: strPtr("hi")}}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "recovered", *resp.Choices[0].Message.Content.String)
+		assert.Equal(t, int32(2), iamCalls.Load())
+
+		// 2. Stream: rotate expected token to tok-3 -> tok-2 gets 401 -> refreshes to tok-3 -> succeeds.
+		validToken.Store("tok-3")
+		respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+			Model:    "ibm/granite",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: strPtr("hi")}}},
+		})
+		var text string
+		for ch := range respCh {
+			if len(ch.Choices) > 0 && ch.Choices[0].Delta.Content != nil {
+				text += *ch.Choices[0].Delta.Content
+			}
+		}
+		require.NoError(t, <-errCh)
+		assert.Equal(t, "stream ok", text)
+		assert.Equal(t, int32(3), iamCalls.Load())
+
+		// 3. Embedding: rotate to tok-4 -> retries once -> succeeds.
+		validToken.Store("tok-4")
+		emb, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "ibm/slate", Input: []string{"x"}})
+		require.NoError(t, err)
+		require.Len(t, emb.Data, 1)
+		assert.Equal(t, int32(4), iamCalls.Load())
+
+		// 4. Ping: rotate to tok-5 -> retries once -> succeeds.
+		validToken.Store("tok-5")
+		_, err = ep.Ping(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, int32(5), iamCalls.Load())
+
+		// 5. Persistent 401 stops after a single retry (does not loop infinitely).
+		beforeAPI := apiCalls.Load()
+		validToken.Store("never-matches")
+		_, err = ep.Ping(context.Background())
+		require.Error(t, err)
+		assert.Equal(t, beforeAPI+2, apiCalls.Load(), "must attempt at most twice (initial + single retry)")
+	})
+
+	t.Run("SSE normalizer preserves inline errors and handles reader errors/no-newline EOF", func(t *testing.T) {
+		// Inline error line passes through unchanged.
+		errLine := []byte("data: {\"error\":{\"message\":\"stream failure\"}}\n")
+		assert.Equal(t, string(errLine), string(normalizeWatsonxSSELine(errLine, "m")))
+
+		// Invalid JSON passes through unchanged.
+		badLine := []byte("data: {not-json}\n")
+		assert.Equal(t, string(badLine), string(normalizeWatsonxSSELine(badLine, "m")))
+
+		// Non-data lines pass through unchanged.
+		commentLine := []byte(": keepalive\n")
+		assert.Equal(t, string(commentLine), string(normalizeWatsonxSSELine(commentLine, "m")))
+
+		// No-trailing-newline EOF and error propagation on watsonxSSEReader.
+		r := newWatsonxSSEReader(io.NopCloser(strings.NewReader("data: [DONE]")), "m")
+		b, err := io.ReadAll(r)
+		require.NoError(t, err)
+		assert.Equal(t, "data: [DONE]", string(b))
+		assert.NoError(t, r.Close())
+
+		rErr := newWatsonxSSEReader(io.NopCloser(wxErrReader{err: errors.New("read failed")}), "m")
+		_, err = io.ReadAll(rErr)
+		require.ErrorContains(t, err, "read failed")
+	})
+}
+
+type wxErrReader struct{ err error }
+
+func (e wxErrReader) Read([]byte) (int, error) { return 0, e.err }
