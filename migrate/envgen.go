@@ -123,26 +123,21 @@ const (
 	secretTokenByteLen   = 32
 )
 
-type envEntry struct {
-	name          string
-	value         string
-	isEnvRefValue bool
+// EnvVar represents a single environment variable key/value assignment.
+type EnvVar struct {
+	Name  string
+	Value string
 }
 
-// GenerateClientEnv renders strictly shell-escaped environment assignments for
-// connecting client tools (Claude Code, Codex, Gemini CLI, OpenAI SDKs,
-// OpenRouter clients, Cursor) to an ogem proxy.
-//
-// All user-supplied values are strictly single-quote escaped so injected shell
-// metacharacters can never execute commands when evaluated.
-func GenerateClientEnv(opts ClientEnvOptions) (string, error) {
+type clientEnvSpec struct {
+	name  string
+	value string
+	isKey bool
+}
+
+func resolveClientEnvInputs(opts ClientEnvOptions) (string, error) {
 	if !opts.Target.Valid() {
 		return "", fmt.Errorf("invalid client target %d", opts.Target)
-	}
-
-	sh, err := parseShellKind(opts.Shell)
-	if err != nil {
-		return "", err
 	}
 
 	rawURL := strings.TrimSpace(opts.BaseURL)
@@ -162,8 +157,100 @@ func GenerateClientEnv(opts ClientEnvOptions) (string, error) {
 	// "http://localhost:8080/v1" yields clean per-protocol URLs.
 	rootURL := strings.TrimSuffix(cleanURL, "/api/v1")
 	rootURL = strings.TrimSuffix(rootURL, "/v1")
+	return rootURL, nil
+}
+
+func targetClientEnvSpecs(target ClientTarget, rootURL string) []clientEnvSpec {
 	openAIBaseURL := rootURL + "/v1"
 	openRouterBaseURL := rootURL + "/api/v1"
+
+	switch target {
+	case TargetClaudeCode:
+		return []clientEnvSpec{
+			{name: "ANTHROPIC_BASE_URL", value: rootURL},
+			{name: "ANTHROPIC_API_KEY", isKey: true},
+			{name: "ANTHROPIC_AUTH_TOKEN", isKey: true},
+		}
+	case TargetCodex, TargetOpenAI, TargetCursor:
+		return []clientEnvSpec{
+			{name: "OPENAI_BASE_URL", value: openAIBaseURL},
+			{name: "OPENAI_API_KEY", isKey: true},
+		}
+	case TargetGeminiCLI:
+		return []clientEnvSpec{
+			{name: "GOOGLE_GEMINI_BASE_URL", value: rootURL},
+			{name: "GEMINI_API_KEY", isKey: true},
+		}
+	case TargetOpenRouter:
+		return []clientEnvSpec{
+			{name: "OPENROUTER_BASE_URL", value: openRouterBaseURL},
+			{name: "OPENROUTER_API_KEY", isKey: true},
+		}
+	default: // TargetAll
+		return []clientEnvSpec{
+			{name: "ANTHROPIC_BASE_URL", value: rootURL},
+			{name: "ANTHROPIC_API_KEY", isKey: true},
+			{name: "ANTHROPIC_AUTH_TOKEN", isKey: true},
+			{name: "OPENAI_BASE_URL", value: openAIBaseURL},
+			{name: "OPENAI_API_KEY", isKey: true},
+			{name: "GOOGLE_GEMINI_BASE_URL", value: rootURL},
+			{name: "GEMINI_API_KEY", isKey: true},
+			{name: "OPENROUTER_BASE_URL", value: openRouterBaseURL},
+			{name: "OPENROUTER_API_KEY", isKey: true},
+		}
+	}
+}
+
+// ClientEnvVars returns the exact environment variable assignments needed to point
+// the selected ClientTarget at opts.BaseURL using opts.APIKey.
+// Unlike GenerateClientEnv, it returns raw (unquoted) values suitable for direct
+// os/exec Cmd.Env injection, plus OGEM_BASE_URL and OGEM_API_KEY when APIKey is set.
+func ClientEnvVars(opts ClientEnvOptions) ([]EnvVar, error) {
+	rootURL, err := resolveClientEnvInputs(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	specs := targetClientEnvSpecs(opts.Target, rootURL)
+	vars := make([]EnvVar, 0, len(specs)+2)
+	vars = append(vars, EnvVar{Name: "OGEM_BASE_URL", Value: rootURL})
+	if opts.APIKey != "" {
+		vars = append(vars, EnvVar{Name: "OGEM_API_KEY", Value: opts.APIKey})
+	}
+	for _, spec := range specs {
+		if spec.isKey {
+			if opts.APIKey == "" {
+				continue
+			}
+			vars = append(vars, EnvVar{Name: spec.name, Value: opts.APIKey})
+			continue
+		}
+		vars = append(vars, EnvVar{Name: spec.name, Value: spec.value})
+	}
+	return vars, nil
+}
+
+// GenerateClientEnv renders strictly shell-escaped environment assignments for
+// connecting client tools (Claude Code, Codex, Gemini CLI, OpenAI SDKs,
+// OpenRouter clients, Cursor) to an ogem proxy.
+//
+// All user-supplied values are strictly single-quote escaped so injected shell
+// metacharacters can never execute commands when evaluated.
+func GenerateClientEnv(opts ClientEnvOptions) (string, error) {
+	if !opts.Target.Valid() {
+		return "", fmt.Errorf("invalid client target %d", opts.Target)
+	}
+
+	sh, err := parseShellKind(opts.Shell)
+	if err != nil {
+		return "", err
+	}
+
+	rootURL, err := resolveClientEnvInputs(opts)
+	if err != nil {
+		return "", err
+	}
+	openAIBaseURL := rootURL + "/v1"
 
 	usePlaceholder := opts.APIKey == ""
 	keyVal := opts.APIKey
@@ -177,74 +264,36 @@ func GenerateClientEnv(opts ClientEnvOptions) (string, error) {
 		b.WriteString(line)
 		b.WriteByte('\n')
 	}
-	writeEntries := func(entries []envEntry) {
-		for _, e := range entries {
-			b.WriteString(formatShellExport(sh, e.name, e.value, e.isEnvRefValue))
-			b.WriteByte('\n')
-		}
-	}
-
-	keyEntry := func(name string) envEntry {
-		return envEntry{name: name, value: keyVal, isEnvRefValue: usePlaceholder}
-	}
-	urlEntry := func(name, u string) envEntry {
-		return envEntry{name: name, value: u, isEnvRefValue: false}
-	}
 
 	switch opts.Target {
 	case TargetClaudeCode:
 		writeComment("Claude Code -> ogem")
-		writeEntries([]envEntry{
-			urlEntry("ANTHROPIC_BASE_URL", rootURL),
-			keyEntry("ANTHROPIC_API_KEY"),
-			keyEntry("ANTHROPIC_AUTH_TOKEN"),
-		})
 	case TargetCodex:
 		writeComment("OpenAI Codex CLI -> ogem")
-		writeEntries([]envEntry{
-			urlEntry("OPENAI_BASE_URL", openAIBaseURL),
-			keyEntry("OPENAI_API_KEY"),
-		})
 	case TargetGeminiCLI:
 		writeComment("Google Gemini CLI -> ogem")
-		writeEntries([]envEntry{
-			urlEntry("GOOGLE_GEMINI_BASE_URL", rootURL),
-			keyEntry("GEMINI_API_KEY"),
-		})
 	case TargetOpenAI:
 		writeComment("OpenAI SDK / CLI -> ogem")
-		writeEntries([]envEntry{
-			urlEntry("OPENAI_BASE_URL", openAIBaseURL),
-			keyEntry("OPENAI_API_KEY"),
-		})
 	case TargetOpenRouter:
 		writeComment("OpenRouter SDK / CLI -> ogem")
-		writeEntries([]envEntry{
-			urlEntry("OPENROUTER_BASE_URL", openRouterBaseURL),
-			keyEntry("OPENROUTER_API_KEY"),
-		})
 	case TargetCursor:
 		writeComment("Cursor IDE -> ogem")
 		writeComment("In Cursor: Settings -> Models -> Override OpenAI Base URL -> " + openAIBaseURL)
 		writeComment("Set the OpenAI API Key field in Cursor to your ogem API key.")
-		writeEntries([]envEntry{
-			urlEntry("OPENAI_BASE_URL", openAIBaseURL),
-			keyEntry("OPENAI_API_KEY"),
-		})
 	case TargetAll:
 		writeComment("ogem 1-click client environment (Claude Code, Codex, Gemini CLI, OpenAI, OpenRouter, Cursor)")
 		writeComment("Cursor IDE: Settings -> Models -> Override OpenAI Base URL -> " + openAIBaseURL)
-		writeEntries([]envEntry{
-			urlEntry("ANTHROPIC_BASE_URL", rootURL),
-			keyEntry("ANTHROPIC_API_KEY"),
-			keyEntry("ANTHROPIC_AUTH_TOKEN"),
-			urlEntry("OPENAI_BASE_URL", openAIBaseURL),
-			keyEntry("OPENAI_API_KEY"),
-			urlEntry("GOOGLE_GEMINI_BASE_URL", rootURL),
-			keyEntry("GEMINI_API_KEY"),
-			urlEntry("OPENROUTER_BASE_URL", openRouterBaseURL),
-			keyEntry("OPENROUTER_API_KEY"),
-		})
+	}
+
+	for _, spec := range targetClientEnvSpecs(opts.Target, rootURL) {
+		val := spec.value
+		isEnvRef := false
+		if spec.isKey {
+			val = keyVal
+			isEnvRef = usePlaceholder
+		}
+		b.WriteString(formatShellExport(sh, spec.name, val, isEnvRef))
+		b.WriteByte('\n')
 	}
 
 	return b.String(), nil
