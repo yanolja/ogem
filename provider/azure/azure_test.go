@@ -356,22 +356,22 @@ func TestAzureEmbeddingsImagesModerationAndSpeech(t *testing.T) {
 		_, err := ep.ModerateContent(context.Background(), nil)
 		require.Error(t, err)
 
-		// Default model.
+		// Default model routes to Azure OpenAI v1 /openai/v1/moderations.
 		resp, err := ep.ModerateContent(context.Background(), &openai.ModerationRequest{
 			Input: []string{"completely safe text"},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "/openai/deployments/omni-moderation-latest/moderations", lastPath)
+		assert.Equal(t, "/openai/v1/moderations", lastPath)
 		require.Len(t, resp.Results, 1)
 		assert.False(t, resp.Results[0].Flagged)
 
-		// Explicit model.
+		// Explicit model also routes to /openai/v1/moderations (not /deployments/).
 		_, err = ep.ModerateContent(context.Background(), &openai.ModerationRequest{
 			Model: ptr("custom-mod-deploy"),
 			Input: []string{"check"},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "/openai/deployments/custom-mod-deploy/moderations", lastPath)
+		assert.Equal(t, "/openai/v1/moderations", lastPath)
 
 		failNext = true
 		_, err = ep.ModerateContent(context.Background(), &openai.ModerationRequest{Input: []string{"check"}})

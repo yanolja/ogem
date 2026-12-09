@@ -3,6 +3,8 @@ package openrouter
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +15,8 @@ import (
 
 	"github.com/yanolja/ogem/openai"
 )
+
+func strPtr(s string) *string { return &s }
 
 func TestOpenRouterEndpointValidation(t *testing.T) {
 	t.Run("default base URL and metadata", func(t *testing.T) {
@@ -34,6 +38,11 @@ func TestOpenRouterEndpointValidation(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "must use http or https scheme")
 	})
+
+	t.Run("AttributionHeadersFromContext handles nil context", func(t *testing.T) {
+		_, ok := AttributionHeadersFromContext(nil) //nolint:staticcheck // intentional nil-context guard test
+		assert.False(t, ok)
+	})
 }
 
 func TestOpenRouterChatStreamPingAndErrors(t *testing.T) {
@@ -43,6 +52,7 @@ func TestOpenRouterChatStreamPingAndErrors(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer or-key", r.Header.Get("Authorization"))
 		assert.Equal(t, "Ogem-Proxy", r.Header.Get("X-Title"))
+		assert.Equal(t, "Ogem-Proxy", r.Header.Get("X-OpenRouter-Title"))
 		assert.Equal(t, "https://github.com/yanolja/ogem", r.Header.Get("HTTP-Referer"))
 		assert.Equal(t, "/chat/completions", r.URL.Path)
 
@@ -192,21 +202,9 @@ func TestOpenRouterChatStreamPingAndErrors(t *testing.T) {
 	})
 
 	t.Run("unsupported capabilities return explicit errors", func(t *testing.T) {
-		_, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{})
+		_, err := ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not supported")
-
-		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{})
-		require.Error(t, err)
-
-		_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{})
-		require.Error(t, err)
-
-		_, err = ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{})
-		require.Error(t, err)
-
-		_, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{})
-		require.Error(t, err)
 
 		_, err = ep.ModerateContent(context.Background(), &openai.ModerationRequest{})
 		require.Error(t, err)
@@ -223,4 +221,239 @@ func TestOpenRouterChatStreamPingAndErrors(t *testing.T) {
 		_, err = ep.CancelFineTuningJob(context.Background(), "job-1")
 		require.Error(t, err)
 	})
+}
+
+func TestOpenRouterAttributionHeadersAndMultimodalEndpoints(t *testing.T) {
+	var (
+		gotReferer    string
+		gotTitle      string
+		gotORTitle    string
+		gotCategories string
+		gotAccept     string
+		audioMode     string
+		failNext      bool
+		audioFields   map[string]string
+		audioArrays   map[string][]string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer = r.Header.Get("HTTP-Referer")
+		gotTitle = r.Header.Get("X-Title")
+		gotORTitle = r.Header.Get("X-OpenRouter-Title")
+		gotCategories = r.Header.Get("X-OpenRouter-Categories")
+		gotAccept = r.Header.Get("Accept")
+
+		if failNext {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"message":"upstream down"}}`))
+			return
+		}
+
+		switch r.URL.Path {
+		case "/embeddings":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","model":"openai/text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":3,"total_tokens":3}}`))
+		case "/images/generations":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"created":1,"data":[{"b64_json":"aW1n"}]}`))
+		case "/audio/transcriptions":
+			audioFields = make(map[string]string)
+			audioArrays = make(map[string][]string)
+			mr, err := r.MultipartReader()
+			require.NoError(t, err)
+			for {
+				p, err := mr.NextPart()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				require.NoError(t, err)
+				data, err := io.ReadAll(p)
+				require.NoError(t, err)
+				name := p.FormName()
+				if strings.HasSuffix(name, "[]") {
+					audioArrays[name] = append(audioArrays[name], string(data))
+				} else {
+					audioFields[name] = string(data)
+				}
+			}
+			switch audioMode {
+			case "vtt":
+				w.Header().Set("Content-Type", "")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("WEBVTT\n\nHi\n"))
+			case "srt":
+				w.Header().Set("Content-Type", "")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("1\n00:00:00,000 --> 00:00:01,000\nHi\n"))
+			case "text-ct":
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = w.Write([]byte("raw text"))
+			case "bad-json":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{bad`))
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"text":"hello openrouter","language":"en"}`))
+			}
+		case "/audio/speech":
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write([]byte("MP3DATA"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ep, err := NewEndpoint("openrouter", srv.URL, "or-key")
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	// Configurable endpoint attribution.
+	ep.SetAttribution(AttributionHeaders{
+		Referer:    "https://configured.example.com\r\n",
+		Title:      "ConfiguredApp",
+		Categories: "cli-agent,general-chat",
+	})
+
+	// Embeddings with configured attribution.
+	_, err = ep.GenerateEmbedding(context.Background(), nil)
+	require.Error(t, err)
+	emb, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
+		Model: "openai/text-embedding-3-small",
+		Input: []string{"hello"},
+	})
+	require.NoError(t, err)
+	require.Len(t, emb.Data, 1)
+	assert.Equal(t, "https://configured.example.com", gotReferer)
+	assert.Equal(t, "ConfiguredApp", gotTitle)
+	assert.Equal(t, "ConfiguredApp", gotORTitle)
+	assert.Equal(t, "cli-agent,general-chat", gotCategories)
+
+	// Per-request context attribution override on Image generation.
+	ctxAttr := WithAttributionHeaders(context.Background(), AttributionHeaders{
+		Referer:    "https://caller.example.com",
+		Title:      "CallerApp",
+		Categories: "design",
+	})
+	_, err = ep.GenerateImage(ctxAttr, nil)
+	require.Error(t, err)
+	img, err := ep.GenerateImage(ctxAttr, &openai.ImageGenerationRequest{
+		Model:  strPtr("openai/gpt-image-1.5"),
+		Prompt: "sunset",
+	})
+	require.NoError(t, err)
+	require.Len(t, img.Data, 1)
+	assert.Equal(t, "https://caller.example.com", gotReferer)
+	assert.Equal(t, "CallerApp", gotTitle)
+	assert.Equal(t, "CallerApp", gotORTitle)
+	assert.Equal(t, "design", gotCategories)
+
+	// TranscribeAudio happy path + all optional fields + text/srt/vtt/error paths.
+	_, err = ep.TranscribeAudio(context.Background(), nil)
+	require.Error(t, err)
+	_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{Model: "m"})
+	require.Error(t, err)
+
+	temp := float32(0.2)
+	tr, err := ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+		Filename:               "clip.wav",
+		AudioData:              []byte("WAV"),
+		Language:               strPtr("en"),
+		Prompt:                 strPtr("terms"),
+		ResponseFormat:         strPtr("verbose_json"),
+		Temperature:            &temp,
+		TimestampGranularities: []string{"word"},
+		Include:                []string{"logprobs"},
+		ChunkingStrategy:       "auto",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "hello openrouter", tr.Text)
+	assert.Equal(t, "application/json", tr.ContentType)
+	assert.Equal(t, "openai/gpt-4o-transcribe", audioFields["model"])
+	assert.Equal(t, "en", audioFields["language"])
+	assert.Equal(t, "terms", audioFields["prompt"])
+	assert.Equal(t, "0.20", audioFields["temperature"])
+	assert.Equal(t, "auto", audioFields["chunking_strategy"])
+	assert.Equal(t, []string{"word"}, audioArrays["timestamp_granularities[]"])
+	assert.Equal(t, []string{"logprobs"}, audioArrays["include[]"])
+
+	audioMode = "vtt"
+	tr, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+		Filename:       "clip.wav",
+		AudioData:      []byte("WAV"),
+		ResponseFormat: strPtr("vtt"),
+	})
+	require.NoError(t, err)
+	assert.Contains(t, tr.Text, "WEBVTT")
+	assert.Equal(t, "text/vtt; charset=utf-8", tr.ContentType)
+
+	audioMode = "srt"
+	tr, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+		Filename:       "clip.wav",
+		AudioData:      []byte("WAV"),
+		ResponseFormat: strPtr("srt"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "text/plain; charset=utf-8", tr.ContentType)
+
+	audioMode = "text-ct"
+	tr, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+		Filename:  "clip.wav",
+		AudioData: []byte("WAV"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "raw text", tr.Text)
+	assert.Equal(t, "text/plain", tr.ContentType)
+
+	audioMode = "bad-json"
+	_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+		Filename:  "clip.wav",
+		AudioData: []byte("WAV"),
+	})
+	require.ErrorContains(t, err, "failed to decode response")
+	audioMode = ""
+
+	// GenerateSpeech normal + SSE + nil/error paths.
+	_, err = ep.GenerateSpeech(context.Background(), nil)
+	require.Error(t, err)
+
+	speech, err := ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{
+		Model: "openai/gpt-4o-mini-tts",
+		Input: "hello",
+		Voice: "alloy",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []byte("MP3DATA"), speech.Data)
+	assert.Empty(t, gotAccept)
+
+	speechSSE, err := ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{
+		Model:        "openai/gpt-4o-mini-tts",
+		Input:        "hello",
+		Voice:        "alloy",
+		StreamFormat: strPtr("sse"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []byte("MP3DATA"), speechSSE.Data)
+	assert.Equal(t, "text/event-stream", gotAccept)
+
+	// Upstream error paths.
+	failNext = true
+	_, err = ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{Model: "m", Input: []string{"x"}})
+	require.Error(t, err)
+	_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{Prompt: "x"})
+	require.Error(t, err)
+	_, err = ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{Filename: "a.wav", AudioData: []byte("W")})
+	require.Error(t, err)
+	_, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{Model: "m", Input: "x", Voice: "v"})
+	require.Error(t, err)
+
+	// Transport / cancelled context error paths for TranscribeAudio and GenerateSpeech.
+	ctxCancel, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = ep.TranscribeAudio(ctxCancel, &openai.AudioTranscriptionRequest{Filename: "a.wav", AudioData: []byte("W")})
+	require.ErrorContains(t, err, "failed to send request")
+	_, err = ep.GenerateSpeech(ctxCancel, &openai.TextToSpeechRequest{Model: "m", Input: "x", Voice: "v"})
+	require.ErrorContains(t, err, "failed to send request")
+	_, err = ep.GenerateSpeech(ctxCancel, &openai.TextToSpeechRequest{Model: "m", Input: "x", Voice: "v", StreamFormat: strPtr("sse")})
+	require.ErrorContains(t, err, "failed to send request")
 }

@@ -540,6 +540,7 @@ func TestAudioEndpoints_FullOptionsAndErrors(t *testing.T) {
 			case 1:
 				w.WriteHeader(http.StatusBadRequest)
 			default:
+				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`not-json`))
 			}
