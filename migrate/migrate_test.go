@@ -917,6 +917,172 @@ func TestGenerateClientEnv_ShellInjectionSafety(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestClientEnvVars_AllTargetsKeysAndValidation(t *testing.T) {
+	toMap := func(t *testing.T, vars []EnvVar) map[string]string {
+		t.Helper()
+		m := make(map[string]string, len(vars))
+		for _, v := range vars {
+			_, dup := m[v.Name]
+			assert.False(t, dup, "duplicate env var %q", v.Name)
+			m[v.Name] = v.Value
+		}
+		return m
+	}
+
+	rawKey := `sk-raw'; $(whoami) "quoted"`
+
+	cases := []struct {
+		target   ClientTarget
+		wantURLs map[string]string
+		wantKeys []string
+	}{
+		{
+			target: TargetAll,
+			wantURLs: map[string]string{
+				"OGEM_BASE_URL":          "https://proxy.example.com/gw",
+				"ANTHROPIC_BASE_URL":     "https://proxy.example.com/gw",
+				"OPENAI_BASE_URL":        "https://proxy.example.com/gw/v1",
+				"GOOGLE_GEMINI_BASE_URL": "https://proxy.example.com/gw",
+				"OPENROUTER_BASE_URL":    "https://proxy.example.com/gw/api/v1",
+			},
+			wantKeys: []string{
+				"OGEM_API_KEY",
+				"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+				"OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY",
+			},
+		},
+		{
+			target: TargetClaudeCode,
+			wantURLs: map[string]string{
+				"OGEM_BASE_URL":      "https://proxy.example.com/gw",
+				"ANTHROPIC_BASE_URL": "https://proxy.example.com/gw",
+			},
+			wantKeys: []string{"OGEM_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"},
+		},
+		{
+			target: TargetCodex,
+			wantURLs: map[string]string{
+				"OGEM_BASE_URL":   "https://proxy.example.com/gw",
+				"OPENAI_BASE_URL": "https://proxy.example.com/gw/v1",
+			},
+			wantKeys: []string{"OGEM_API_KEY", "OPENAI_API_KEY"},
+		},
+		{
+			target: TargetGeminiCLI,
+			wantURLs: map[string]string{
+				"OGEM_BASE_URL":          "https://proxy.example.com/gw",
+				"GOOGLE_GEMINI_BASE_URL": "https://proxy.example.com/gw",
+			},
+			wantKeys: []string{"OGEM_API_KEY", "GEMINI_API_KEY"},
+		},
+		{
+			target: TargetOpenAI,
+			wantURLs: map[string]string{
+				"OGEM_BASE_URL":   "https://proxy.example.com/gw",
+				"OPENAI_BASE_URL": "https://proxy.example.com/gw/v1",
+			},
+			wantKeys: []string{"OGEM_API_KEY", "OPENAI_API_KEY"},
+		},
+		{
+			target: TargetOpenRouter,
+			wantURLs: map[string]string{
+				"OGEM_BASE_URL":       "https://proxy.example.com/gw",
+				"OPENROUTER_BASE_URL": "https://proxy.example.com/gw/api/v1",
+			},
+			wantKeys: []string{"OGEM_API_KEY", "OPENROUTER_API_KEY"},
+		},
+		{
+			target: TargetCursor,
+			wantURLs: map[string]string{
+				"OGEM_BASE_URL":   "https://proxy.example.com/gw",
+				"OPENAI_BASE_URL": "https://proxy.example.com/gw/v1",
+			},
+			wantKeys: []string{"OGEM_API_KEY", "OPENAI_API_KEY"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.target.String()+"_with_key", func(t *testing.T) {
+			vars, err := ClientEnvVars(ClientEnvOptions{
+				BaseURL: "https://proxy.example.com/gw/v1/",
+				APIKey:  rawKey,
+				Target:  tc.target,
+			})
+			require.NoError(t, err)
+
+			got := toMap(t, vars)
+			assert.Len(t, got, len(tc.wantURLs)+len(tc.wantKeys))
+			for k, wantVal := range tc.wantURLs {
+				assert.Equal(t, wantVal, got[k], "url var %s", k)
+			}
+			for _, k := range tc.wantKeys {
+				assert.Equal(t, rawKey, got[k], "key var %s must carry raw unquoted key", k)
+			}
+		})
+
+		t.Run(tc.target.String()+"_empty_key_omits_keys", func(t *testing.T) {
+			vars, err := ClientEnvVars(ClientEnvOptions{
+				BaseURL: "https://proxy.example.com/gw/api/v1",
+				APIKey:  "",
+				Target:  tc.target,
+			})
+			require.NoError(t, err)
+
+			got := toMap(t, vars)
+			assert.Len(t, got, len(tc.wantURLs))
+			for k, wantVal := range tc.wantURLs {
+				assert.Equal(t, wantVal, got[k], "url var %s", k)
+			}
+			for _, k := range tc.wantKeys {
+				_, exists := got[k]
+				assert.False(t, exists, "key var %s must be omitted when APIKey is empty", k)
+			}
+			for _, v := range vars {
+				assert.NotContains(t, v.Value, "OPEN_GEMINI_API_KEY", "must never inject literal placeholder into Cmd.Env")
+			}
+		})
+	}
+
+	t.Run("default base URL and fail-closed validation", func(t *testing.T) {
+		testVal := "unit-test-token-value"
+		vars, err := ClientEnvVars(ClientEnvOptions{
+			APIKey: testVal,
+			Target: TargetOpenAI,
+		})
+		require.NoError(t, err)
+		got := toMap(t, vars)
+		assert.Equal(t, "http://localhost:8080", got["OGEM_BASE_URL"])
+		assert.Equal(t, "http://localhost:8080/v1", got["OPENAI_BASE_URL"])
+		assert.Equal(t, testVal, got["OGEM_API_KEY"])
+		assert.Equal(t, testVal, got["OPENAI_API_KEY"])
+
+		_, err = ClientEnvVars(ClientEnvOptions{Target: ClientTarget(99)})
+		require.Error(t, err)
+
+		_, err = ClientEnvVars(ClientEnvOptions{BaseURL: "javascript:alert(1)", Target: TargetOpenAI})
+		require.Error(t, err)
+
+		urlWithUserinfo := "http://" + "alice" + ":" + "bob" + "@localhost:8080"
+		_, err = ClientEnvVars(ClientEnvOptions{BaseURL: urlWithUserinfo, Target: TargetOpenAI})
+		require.Error(t, err)
+
+		_, err = ClientEnvVars(ClientEnvOptions{BaseURL: "http://localhost:8080\nEVIL=1", Target: TargetOpenAI})
+		require.Error(t, err)
+
+		badLF := testVal + "\nEVIL=1"
+		_, err = ClientEnvVars(ClientEnvOptions{APIKey: badLF, Target: TargetOpenAI})
+		require.Error(t, err)
+
+		badCR := testVal + "\rEVIL=1"
+		_, err = ClientEnvVars(ClientEnvOptions{APIKey: badCR, Target: TargetOpenAI})
+		require.Error(t, err)
+
+		badNUL := testVal + "\x00EVIL=1"
+		_, err = ClientEnvVars(ClientEnvOptions{APIKey: badNUL, Target: TargetOpenAI})
+		require.Error(t, err)
+	})
+}
+
 func TestGenerateSecretToken(t *testing.T) {
 	tokDefault, err := GenerateSecretToken("")
 	require.NoError(t, err)

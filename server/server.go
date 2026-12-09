@@ -103,6 +103,9 @@ type ModelProxy struct {
 	// Status of the endpoints. Used for latency checking and rate limiting.
 	endpointStatus ogem.ProvidersStatus
 
+	// Programmatically registered in-process custom endpoints preserved across Reload().
+	customEndpoints []customEndpointRegistration
+
 	// Mutex to synchronize access to mutable runtime state swapped during Reload.
 	mutex sync.RWMutex
 
@@ -1505,7 +1508,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 
 	declaredEndpoints := countConfiguredEndpoints(newStatus)
 	newEndpoints := buildEndpoints(newStatus, newCfg, newDownloader, s.logger)
-	if declaredEndpoints > 0 && len(newEndpoints) == 0 {
+	if declaredEndpoints > 0 && len(newEndpoints) == 0 && !s.hasCustomEndpointForStatus(newStatus) {
 		if newCacheManager != nil {
 			newCacheManager.Stop()
 		}
@@ -1555,8 +1558,14 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	oldMCPGateway := s.mcpGateway
 	activeCacheAPI := s.cacheAPI
 
+	var replacedDuringReload []provider.AiEndpoint
+	newEndpoints, replacedDuringReload = mergeCustomEndpointsLocked(newEndpoints, newStatus, s.customEndpoints, newDownloader)
+	retireEndpoints := filterRetirableEndpoints(oldEndpoints, s.customEndpoints)
+	retireEndpoints = append(retireEndpoints, replacedDuringReload...)
+
 	s.endpoints = newEndpoints
 	s.endpointStatus = newStatus
+	finalEndpointCount := len(newEndpoints)
 	s.config = newCfg
 	s.retryInterval = retryInterval
 	s.pingInterval = pingInterval
@@ -1604,7 +1613,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	}
 
 	// Cleanly retire replaced resources outside the lock.
-	shutdownEndpoints(oldEndpoints, s.logger)
+	shutdownEndpoints(retireEndpoints, s.logger)
 	if oldRateLimiter != nil {
 		_ = oldRateLimiter.Close()
 	}
@@ -1622,7 +1631,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	}
 
 	if s.logger != nil {
-		s.logger.Infow("Configuration reloaded successfully", "endpoints", len(newEndpoints))
+		s.logger.Infow("Configuration reloaded successfully", "endpoints", finalEndpointCount)
 	}
 	return nil
 }
