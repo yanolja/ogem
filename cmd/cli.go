@@ -47,6 +47,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdVersion(stdout)
 	case "serve":
 		return cmdServe(args[1:], stdout, stderr)
+	case "run":
+		return cmdRun(args[1:], os.Stdin, stdout, stderr)
 	case "init":
 		return cmdInit(args[1:], stdout, stderr)
 	case "migrate":
@@ -72,6 +74,7 @@ func printUsage(w io.Writer) {
 Usage:
   ogem [flags]                                Start the gateway server (alias for 'ogem serve')
   ogem serve [flags]                          Start the gateway server
+  ogem run [flags] -- <command> [args...]     Run a command against a one-shot in-process ogem proxy
   ogem init [flags]                           Auto-detect providers and generate config.yaml + .env
   ogem migrate --from <source> <file> [flags] Migrate a LiteLLM or CLIProxyAPI config to ogem
   ogem env [flags]                            Print shell-safe client exports (Claude Code, Codex, Gemini CLI, etc.)
@@ -85,6 +88,13 @@ Serve flags:
   --auto                Force zero-config environment auto-discovery
   --detect-local        Probe local inference engines (ollama, lmstudio, vllm, sglang)
   --port <port>         Override HTTP listen port (1-65535)
+
+Run flags:
+  --config <path>       Path to config YAML file (default "config.yaml", auto-discovers if missing)
+  --auto                Force zero-config environment auto-discovery
+  --detect-local        Probe local inference engines (ollama, lmstudio, vllm, sglang)
+  --target <name>       Client env vars to inject: all, claude-code, codex, gemini-cli, openai, openrouter, cursor (default "all")
+  --listen <addr>       Loopback listen address for ephemeral proxy (default "127.0.0.1:0")
 
 Init flags:
   --output <path>       Output config YAML path (default "config.yaml")

@@ -627,12 +627,29 @@ enable_virtual_keys: true
 	handleSignals(sigCh, nil, 2*time.Second, pingCancel, &wg, proxy, func() { valkeyClosed = true }, logger)
 	assert.True(t, valkeyClosed)
 
-	// setupProxyRuntime error path (bad retry_interval)
+	// setupProxyRuntime error paths (unreachable Valkey, unwritable key store, bad retry_interval)
+	_, _, err = setupProxyRuntime(cfgPath, &config.Config{ValkeyEndpoint: "127.0.0.1:1"}, logger)
+	assert.Error(t, err)
+
+	_, _, err = setupProxyRuntime(cfgPath, &config.Config{
+		EnableVirtualKeys: true,
+		KeyStorePath:      tmpDir, // directory path fails file key store creation
+	}, logger)
+	assert.Error(t, err)
+
 	_, _, err = setupProxyRuntime(cfgPath, &config.Config{RetryInterval: "bad-dur"}, logger)
 	assert.Error(t, err)
 
-	// 5. run() error paths: missing config file, and port bind failure cleanup
+	// 5. run() / runServe() error paths: missing config file, bad runtime config, and port bind failure cleanup
 	err = run(filepath.Join(tmpDir, "does-not-exist.yaml"), logger)
+	assert.Error(t, err)
+
+	badRuntimeCfg := filepath.Join(tmpDir, "bad-runtime.yaml")
+	require.NoError(t, os.WriteFile(badRuntimeCfg, []byte(`
+port: 0
+retry_interval: "bad-dur"
+`), 0o600))
+	err = runServe(serveOptions{ConfigPath: badRuntimeCfg}, logger)
 	assert.Error(t, err)
 
 	badPortCfg := filepath.Join(tmpDir, "bad-port.yaml")

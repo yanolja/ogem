@@ -274,6 +274,7 @@ func TestRunCLI_AllSubcommands(t *testing.T) {
 			var out, errBuf bytes.Buffer
 			code := runCLI(args, &out, &errBuf)
 			assert.Equal(t, 0, code)
+			assert.Contains(t, out.String(), "ogem run")
 			assert.Contains(t, out.String(), "ogem init")
 			assert.Contains(t, out.String(), "ogem migrate")
 			assert.Contains(t, out.String(), "ogem doctor")
@@ -587,5 +588,76 @@ providers:
 		assert.Equal(t, 2, runCLI([]string{"providers", "--category", "invalid"}, &out, &errBuf))
 		assert.Equal(t, 2, runCLI([]string{"providers", "extra"}, &out, &errBuf))
 		assert.Equal(t, 0, runCLI([]string{"providers", "--help"}, &out, &errBuf))
+	})
+}
+
+func TestCLIHelpers_EdgeCases(t *testing.T) {
+	t.Run("reorderFlagsFirst stops flag scanning at --", func(t *testing.T) {
+		got := reorderFlagsFirst(
+			[]string{"input.yaml", "--from", "litellm", "--", "--literal-file"},
+			map[string]bool{"from": true},
+		)
+		assert.Equal(t, []string{"--from", "litellm", "input.yaml", "--literal-file"}, got)
+	})
+
+	t.Run("readBoundedFile rejects files exceeding maxBytes", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "big.yaml")
+		require.NoError(t, os.WriteFile(p, []byte("0123456789abcdef"), 0o600))
+		_, err := readBoundedFile(p, 8)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds maximum allowed size")
+	})
+
+	t.Run("checkFilePathWritable validates existing writable regular file", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "existing.json")
+		require.NoError(t, os.WriteFile(p, []byte("{}"), 0o600))
+		require.NoError(t, checkFilePathWritable(p))
+	})
+
+	t.Run("writeFileSafe creates parent directories and fails when parent is a regular file", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		nested := filepath.Join(tmpDir, "sub", "dir", "out.yaml")
+		require.NoError(t, writeFileSafe(nested, []byte("ok: true\n"), 0o600, false))
+
+		blocker := filepath.Join(tmpDir, "blocker")
+		require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
+		err := writeFileSafe(filepath.Join(blocker, "child.yaml"), []byte("x"), 0o600, false)
+		assert.Error(t, err)
+	})
+
+	t.Run("countConfigProvidersAndAccounts handles nil config and single-account fallback", func(t *testing.T) {
+		p, a := countConfigProvidersAndAccounts(nil, nil)
+		assert.Equal(t, 0, p)
+		assert.Equal(t, 0, a)
+
+		cfg := &config.Config{
+			Providers: ogem.ProvidersStatus{
+				"openai": {},
+			},
+		}
+		p, a = countConfigProvidersAndAccounts(cfg, nil)
+		assert.Equal(t, 1, p)
+		assert.Equal(t, 1, a)
+	})
+
+	t.Run("migrate reports migration errors on malformed input and supports --output - with --env", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		badInput := filepath.Join(tmpDir, "bad.yaml")
+		require.NoError(t, os.WriteFile(badInput, []byte(":::not-yaml:::"), 0o600))
+
+		var out, errBuf bytes.Buffer
+		assert.Equal(t, 1, runCLI([]string{"migrate", "--from", "litellm", badInput}, &out, &errBuf))
+		assert.Contains(t, errBuf.String(), "migration failed")
+
+		goodInput := filepath.Join(tmpDir, "good.yaml")
+		require.NoError(t, os.WriteFile(goodInput, []byte("model_list:\n  - model_name: m1\n    litellm_params:\n      model: openai/gpt-6.2-sol\n      api_key: sk-m1\n"), 0o600))
+		envOut := filepath.Join(tmpDir, "stdout-mode.env")
+		out.Reset()
+		errBuf.Reset()
+		assert.Equal(t, 0, runCLI([]string{"migrate", "--from", "litellm", "--output", "-", "--env", envOut, goodInput}, &out, &errBuf))
+		assert.Contains(t, out.String(), "providers:")
+		assert.Contains(t, errBuf.String(), "Wrote env draft:")
+		_, statErr := os.Stat(envOut)
+		assert.NoError(t, statErr)
 	})
 }
