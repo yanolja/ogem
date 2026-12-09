@@ -47,6 +47,12 @@ var (
 	// ErrToolNotFound indicates a requested server or tool does not exist.
 	ErrToolNotFound = errors.New("mcp tool not found")
 
+	// ErrResourceNotFound indicates a requested resource URI does not exist.
+	ErrResourceNotFound = errors.New("mcp resource not found")
+
+	// ErrPromptNotFound indicates a requested server or prompt does not exist.
+	ErrPromptNotFound = errors.New("mcp prompt not found")
+
 	// ErrToolForbidden indicates the caller is not authorized to access the requested tool.
 	ErrToolForbidden = errors.New("mcp tool access denied")
 

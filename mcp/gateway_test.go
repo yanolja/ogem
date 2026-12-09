@@ -736,10 +736,17 @@ func TestGateway_MalformedRequestsBodyLimitsAndLifecycle(t *testing.T) {
 	require.NoError(t, err)
 
 	// Wrong HTTP methods.
-	getMCP := httptest.NewRequest(http.MethodGet, "/v1/mcp", nil)
+	putMCP := httptest.NewRequest(http.MethodPut, "/v1/mcp", nil)
 	rec := httptest.NewRecorder()
-	gw.HandleMCP(rec, getMCP)
+	gw.HandleMCP(rec, putMCP)
 	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	assert.Equal(t, "GET, POST, DELETE", rec.Header().Get("Allow"))
+
+	// GET without Accept: text/event-stream -> 406 Not Acceptable.
+	getMCP := httptest.NewRequest(http.MethodGet, "/v1/mcp", nil)
+	rec = httptest.NewRecorder()
+	gw.HandleMCP(rec, getMCP)
+	assert.Equal(t, http.StatusNotAcceptable, rec.Code)
 
 	postTools := httptest.NewRequest(http.MethodPost, "/v1/mcp/tools", nil)
 	rec = httptest.NewRecorder()
@@ -899,13 +906,30 @@ func TestClient_StreamableHTTPSessionLifecycleAndSSEMatching(t *testing.T) {
 		initializedSess = make(map[string]bool)
 		initCount       int
 		notifCount      int
+		deleteCount     int
 		expiredOnce     bool
 	)
 
 	statefulSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Verify MCP 2025-06-18 required headers on every request.
-		assert.Equal(t, acceptStreamableHTTP, r.Header.Get("Accept"))
+		// Verify MCP Streamable HTTP protocol version header on every request.
 		assert.Equal(t, ProtocolVersion, r.Header.Get(headerMCPProtocolVersion))
+
+		if r.Method == http.MethodDelete {
+			sid := r.Header.Get(headerMCPSessionID)
+			mu.Lock()
+			defer mu.Unlock()
+			if activeSessions[sid] {
+				delete(activeSessions, sid)
+				delete(initializedSess, sid)
+				deleteCount++
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+
+		assert.Equal(t, acceptStreamableHTTP, r.Header.Get("Accept"))
 
 		var req JSONRPCRequest
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
@@ -1037,8 +1061,11 @@ func TestClient_StreamableHTTPSessionLifecycleAndSSEMatching(t *testing.T) {
 	assert.Equal(t, 3, notifCount)
 	mu.Unlock()
 
-	// Close clears cached sessions and rejects subsequent calls fail-closed.
+	// Close sends best-effort DELETE for active upstream sessions, clears cache, and rejects subsequent calls fail-closed.
 	require.NoError(t, client.Close())
+	mu.Lock()
+	assert.Equal(t, 2, deleteCount)
+	mu.Unlock()
 	_, err = client.ListTools(ctxA)
 	assert.ErrorIs(t, err, ErrGatewayClosed)
 }
