@@ -18,18 +18,19 @@ All data-plane OpenAI endpoints accept `Authorization: Bearer <key>` (or `x-api-
 | `/v1/responses` | `POST` | Stateful OpenAI Responses API supporting polymorphic `input` (`string` or item array), `instructions` kept separate from durable history, `text.format` (`text`, `json_object`, `json_schema`), flat & nested `tool_choice`, reasoning config, `response.incomplete` SSE emission with `incomplete_details`, and O(N) delta `previous_response_id` chaining. |
 | `/v1/responses/{id}` | `GET`, `DELETE` | Retrieve or delete stored responses from the bounded, tenant-isolated `ResponseStore` (in-memory FIFO + TTL with per-owner/global byte memory caps, or multi-replica Valkey `StateResponseStore` with cycle/depth/tenant enforcement). |
 | `/v1/completions` | `POST` | Legacy text completions. |
-| `/v1/embeddings` | `POST` | Full OpenAI wire unions: scalar string, `[]string`, or token-ID array (`[]int` / `[][]int`) inputs, and `float` or IEEE-754 little-endian `base64` output vectors across OpenAI, Gemini (`gemini-embedding-2`), Cohere (`embed-v4.0`), Voyage (`voyage-4-lite`), Jina (`jina-embeddings-v4`), and local engines. |
-| `/v1/images/generations` | `POST` | Image generation (`gpt-image-1.5`, `gemini-nano-banana-2.1`, `imagen-4.0-generate-001`, Bedrock Nova Canvas). |
+| `/v1/embeddings` | `POST` | Full OpenAI wire unions: scalar string, `[]string`, or token-ID array (`[]int` / `[][]int`) inputs, and `float` or IEEE-754 little-endian `base64` output vectors across OpenAI, Gemini (`gemini-embedding-2`), Cohere (`embed-v4.0`), IBM watsonx.ai, Voyage (`voyage-4-lite`), Jina (`jina-embeddings-v4`), and local engines. |
+| `/v1/images/generations` | `POST` | Image generation (`gpt-image-1.5`, Black Forest Labs FLUX `flux-pro-1.1` / `flux-pro-1.1-ultra` / `flux-kontext-pro` / `flux-dev`, `gemini-nano-banana-2.1`, `imagen-4.0-generate-001`, Bedrock Nova Canvas). |
 | `/v1/images/edits` | `POST` | Multipart image editing (`gpt-image-1.5`). |
-| `/v1/audio/transcriptions` | `POST` | Speech-to-text transcription (`gpt-4o-transcribe`, `whisper-large-v3-turbo`). |
+| `/v1/audio/transcriptions` | `POST` | Speech-to-text transcription (`gpt-4o-transcribe`, Deepgram `nova-3`, ElevenLabs `scribe_v1`, `whisper-large-v3-turbo`). |
 | `/v1/audio/translations` | `POST` | Audio translation to English text. |
-| `/v1/audio/speech` | `POST` | Text-to-speech synthesis (`gpt-4o-mini-tts`, `gemini-3.8-flash-tts`). |
+| `/v1/audio/speech` | `POST` | Text-to-speech synthesis (`gpt-4o-mini-tts`, ElevenLabs `eleven_multilingual_v2` / `eleven_flash_v2_5`, Deepgram `aura-2-thalia-en`, `gemini-3.8-flash-tts`). |
 | `/v1/moderations` | `POST` | Content safety moderation. |
 | `/v1/files` & `/v1/files/{id}[/content]` | `POST`, `GET`, `DELETE` | Tenant-isolated file upload, listing, metadata retrieval, content download, and deletion enforced by `files.Scope`. |
 | `/v1/fine_tuning/jobs` & `/v1/fine_tuning/jobs/{id}[/cancel]` | `POST`, `GET` | Tenant-scoped fine-tuning job creation, listing, retrieval, and cancellation. |
 | `/v1/batches` & `/v1/batches/{id}[/cancel]` | `POST`, `GET` | Async batch lifecycle with durable upstream file staging (`output_file_id` and `error_file_id` staged back into the caller's tenant-scoped local file namespace). Also see inline `@batch` routing in [Routing & Reliability](routing-and-reliability.md). |
 | `/v1/rerank` | `POST` | Cross-encoder document reranking (Cohere `rerank-v4.0-pro` / `rerank-v4.0-fast`, Together, Voyage, Jina). |
 | `/v1/models` & `/v1/models/{id}` | `GET` | Tenant-filtered catalog of configured models and context metadata. |
+| `/v1/providers` | `GET` | Discovery catalog of all 138 built-in providers (18 native/enterprise + 120 `provider/compat` presets) and custom endpoints, with category, capabilities, env var hints, ZDR attestation, and live configured state. Supports `?category=<native\|enterprise\|inference\|aggregator\|regional\|local\|custom>` and `?configured=true` filters. |
 | `/v1/tokens/count` | `POST` | Deterministic multi-script BPE token counting with `context_window`, `remaining_tokens`, and `exceeds_window` reporting (zero external vocabulary downloads). |
 | `/v1/cost/estimate` | `POST` | Unauthenticated, rate-limited pre-flight USD cost estimation. |
 | `/v1/realtime` | `GET` (WebSocket) | Fail-closed GA bidirectional WebSocket proxy for voice/realtime agents (`ENABLE_REALTIME=true`). |
@@ -82,6 +83,10 @@ curl http://localhost:8080/v1/responses \
 curl http://localhost:8080/v1/responses/"$RESP_ID" \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
 curl -X DELETE http://localhost:8080/v1/responses/"$RESP_ID" \
+  -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
+
+# Discover built-in and active providers (optional ?category=... & ?configured=true)
+curl "http://localhost:8080/v1/providers?configured=true" \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
 ```
 
@@ -207,7 +212,7 @@ curl http://localhost:8080/v1/auth/key \
 
 ## Related Guides
 
-- [Providers & KeyPool](providers.md) — All 14 native/enterprise providers, 19 presets, and `KeyPool` rotation
+- [Providers & KeyPool](providers.md) — All 18 native/enterprise providers, 120 presets across 5 categories, `GET /v1/providers`, and `KeyPool` rotation
 - [Routing & Reliability](routing-and-reliability.md) — `ogem/auto`, `provider` preferences, `middle-out`, hedging, and circuit breakers
 - [Security & Operations](security-and-operations.md) — Auth gate, guardrails, streaming PII redaction, caching, and control-plane endpoints
 - [Configuration & Deployment](configuration.md) — Complete `config.yaml` and environment variable reference
