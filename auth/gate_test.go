@@ -93,12 +93,16 @@ func TestGate_AuthorizeMaster(t *testing.T) {
 		assert.Equal(t, DecisionAllow, gate.AuthorizeMaster(reqValid))
 	})
 
-	t.Run("x-api-key is never accepted for master authorization", func(t *testing.T) {
+	t.Run("x-api-key and x-litellm-api-key are never accepted for master authorization", func(t *testing.T) {
 		gate := NewGate(GateConfig{MasterKey: NewSecret("master-secret")})
 
 		reqXKey := httptest.NewRequest(http.MethodGet, "/admin", nil)
 		reqXKey.Header.Set("x-api-key", "master-secret")
 		assert.Equal(t, DecisionUnauthorized, gate.AuthorizeMaster(reqXKey))
+
+		reqLiteLLM := httptest.NewRequest(http.MethodGet, "/admin", nil)
+		reqLiteLLM.Header.Set("x-litellm-api-key", "master-secret")
+		assert.Equal(t, DecisionUnauthorized, gate.AuthorizeMaster(reqLiteLLM))
 	})
 }
 
@@ -235,6 +239,63 @@ func TestGate_Authenticate(t *testing.T) {
 		reqMalformed.Header.Set("Authorization", "Basic bad")
 		reqMalformed.Header.Set("x-api-key", "ogem-api-secret")
 		_, dec = gate.Authenticate(reqMalformed)
+		assert.Equal(t, DecisionUnauthorized, dec)
+	})
+
+	t.Run("x-litellm-api-key fallback authenticates strictly when Authorization and x-api-key are absent", func(t *testing.T) {
+		reqVK := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		reqVK.Header.Set("x-litellm-api-key", "  "+vk.Key+"  ")
+		id, dec := gate.Authenticate(reqVK)
+		assert.Equal(t, DecisionAllow, dec)
+		assert.Equal(t, RoleVirtualKey, id.Role())
+		assert.Equal(t, vk.ID, id.KeyID())
+
+		reqAPI := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		reqAPI.Header.Set("x-litellm-api-key", "ogem-api-secret")
+		id, dec = gate.Authenticate(reqAPI)
+		assert.Equal(t, DecisionAllow, dec)
+		assert.True(t, id.IsMaster())
+
+		reqWrong := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		reqWrong.Header.Set("x-litellm-api-key", "wrong-key")
+		_, dec = gate.Authenticate(reqWrong)
+		assert.Equal(t, DecisionUnauthorized, dec)
+
+		reqBlank := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		reqBlank.Header.Set("x-litellm-api-key", "   ")
+		_, dec = gate.Authenticate(reqBlank)
+		assert.Equal(t, DecisionUnauthorized, dec)
+
+		reqEmpty := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		reqEmpty.Header.Set("x-litellm-api-key", "")
+		_, dec = gate.Authenticate(reqEmpty)
+		assert.Equal(t, DecisionUnauthorized, dec)
+
+		// Malformed Authorization takes precedence and fails closed even if x-litellm-api-key is valid.
+		reqMalformedAuth := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		reqMalformedAuth.Header.Set("Authorization", "Basic bad")
+		reqMalformedAuth.Header.Set("x-litellm-api-key", "ogem-api-secret")
+		_, dec = gate.Authenticate(reqMalformedAuth)
+		assert.Equal(t, DecisionUnauthorized, dec)
+
+		// Present x-api-key (even blank or wrong) takes precedence over x-litellm-api-key and fails closed.
+		reqBlankXKey := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		reqBlankXKey.Header.Set("x-api-key", "   ")
+		reqBlankXKey.Header.Set("x-litellm-api-key", "ogem-api-secret")
+		_, dec = gate.Authenticate(reqBlankXKey)
+		assert.Equal(t, DecisionUnauthorized, dec)
+
+		reqWrongXKey := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		reqWrongXKey.Header.Set("x-api-key", "wrong-key")
+		reqWrongXKey.Header.Set("x-litellm-api-key", "ogem-api-secret")
+		_, dec = gate.Authenticate(reqWrongXKey)
+		assert.Equal(t, DecisionUnauthorized, dec)
+
+		// Blank x-litellm-api-key fails closed even when AllowUnauthenticated is true.
+		openGate := NewGate(GateConfig{AllowUnauthenticated: true})
+		reqOpenBlank := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		reqOpenBlank.Header.Set("x-litellm-api-key", "   ")
+		_, dec = openGate.Authenticate(reqOpenBlank)
 		assert.Equal(t, DecisionUnauthorized, dec)
 	})
 

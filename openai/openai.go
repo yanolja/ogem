@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"time"
@@ -143,6 +144,16 @@ type ChatCompletionRequest struct {
 	// or [evals](https://platform.openai.com/docs/guides/evals) products.
 	Store *bool `json:"store,omitempty"`
 
+	// OpenAI prompt caching, safety, and verbosity controls.
+	PromptCacheKey       *string `json:"prompt_cache_key,omitempty"`
+	PromptCacheRetention *string `json:"prompt_cache_retention,omitempty"`
+	SafetyIdentifier     *string `json:"safety_identifier,omitempty"`
+	Verbosity            *string `json:"verbosity,omitempty"`
+
+	// Sampling and modality extensions (Gemini / Anthropic / compatible providers).
+	TopK               *float32 `json:"top_k,omitempty"`
+	ResponseModalities []string `json:"response_modalities,omitempty"`
+
 	// Optional prompt caching configuration (e.g., Anthropic ephemeral caching).
 	CacheControl *CacheControl `json:"cache_control,omitempty"`
 
@@ -156,9 +167,18 @@ type ChatCompletionRequest struct {
 	SafetySettings []SafetySetting `json:"safety_settings,omitempty"`
 
 	// OpenRouter-compatible gateway extensions (stripped before upstream dispatch).
-	Models     []string              `json:"models,omitempty"`
-	Provider   *ProviderRoutingPrefs `json:"provider,omitempty"`
-	Transforms []string              `json:"transforms,omitempty"`
+	Models     []string               `json:"models,omitempty"`
+	Provider   *ProviderRoutingPrefs  `json:"provider,omitempty"`
+	Transforms []string               `json:"transforms,omitempty"`
+	Reasoning  *OpenRouterReasoning   `json:"reasoning,omitempty"`
+	Plugins    []OpenRouterPlugin     `json:"plugins,omitempty"`
+	Route      string                 `json:"route,omitempty"`
+	Usage      *OpenRouterUsageConfig `json:"usage,omitempty"`
+
+	// Internal Anthropic protocol pass-through metadata (never serialized on OpenAI wire).
+	AnthropicBeta    string                  `json:"-"`
+	AnthropicVersion string                  `json:"-"`
+	AnthropicExtra   *AnthropicRequestExtras `json:"-"`
 }
 
 // SafetySetting configures provider-specific content safety blocking thresholds
@@ -166,6 +186,25 @@ type ChatCompletionRequest struct {
 type SafetySetting struct {
 	Category  string `json:"category"`
 	Threshold string `json:"threshold"`
+	Method    string `json:"method,omitempty"`
+}
+
+// StripGatewayExtensionsPreserveSafety returns a shallow copy of the request with
+// gateway-only routing, transform, and OpenRouter extension fields cleared while
+// preserving SafetySettings for native Gemini upstreams (studio/vertex).
+func (r *ChatCompletionRequest) StripGatewayExtensionsPreserveSafety() *ChatCompletionRequest {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.Models = nil
+	cp.Provider = nil
+	cp.Transforms = nil
+	cp.Reasoning = nil
+	cp.Plugins = nil
+	cp.Route = ""
+	cp.Usage = nil
+	return &cp
 }
 
 // StripGatewayExtensions returns a shallow copy of the request with gateway-only
@@ -175,12 +214,63 @@ func (r *ChatCompletionRequest) StripGatewayExtensions() *ChatCompletionRequest 
 	if r == nil {
 		return nil
 	}
-	cp := *r
-	cp.Models = nil
-	cp.Provider = nil
-	cp.Transforms = nil
+	cp := r.StripGatewayExtensionsPreserveSafety()
 	cp.SafetySettings = nil
-	return &cp
+	return cp
+}
+
+// StripOpenAIIncompatibleFields returns a copy of the request with gateway-only
+// and non-OpenAI provider extension fields stripped across top-level fields,
+// messages, parts, tool calls, and tools without mutating the original request.
+func (r *ChatCompletionRequest) StripOpenAIIncompatibleFields() *ChatCompletionRequest {
+	if r == nil {
+		return nil
+	}
+	cp := r.StripGatewayExtensions()
+	cp.CacheControl = nil
+	cp.Thinking = nil
+	cp.TopK = nil
+	cp.ResponseModalities = nil
+
+	if len(r.Messages) > 0 {
+		msgs := make([]Message, len(r.Messages))
+		for i, msg := range r.Messages {
+			msg.ReasoningContent = nil
+			msg.CacheControl = nil
+			if msg.Content != nil && len(msg.Content.Parts) > 0 {
+				contentCopy := *msg.Content
+				parts := make([]Part, len(msg.Content.Parts))
+				for j, part := range msg.Content.Parts {
+					part.CacheControl = nil
+					part.ThoughtSignature = ""
+					parts[j] = part
+				}
+				contentCopy.Parts = parts
+				msg.Content = &contentCopy
+			}
+			if len(msg.ToolCalls) > 0 {
+				tcs := make([]ToolCall, len(msg.ToolCalls))
+				for j, tc := range msg.ToolCalls {
+					tc.ThoughtSignature = ""
+					tcs[j] = tc
+				}
+				msg.ToolCalls = tcs
+			}
+			msgs[i] = msg
+		}
+		cp.Messages = msgs
+	}
+
+	if len(r.Tools) > 0 {
+		tools := make([]Tool, len(r.Tools))
+		for i, tool := range r.Tools {
+			tool.CacheControl = nil
+			tools[i] = tool
+		}
+		cp.Tools = tools
+	}
+
+	return cp
 }
 
 // CacheControl configures prompt caching hints on requests or content parts.
@@ -191,24 +281,92 @@ type CacheControl struct {
 
 // ThinkingConfig configures extended thinking / reasoning token budgets.
 type ThinkingConfig struct {
-	Type         string `json:"type"`
-	BudgetTokens *int32 `json:"budget_tokens,omitempty"`
+	Type            string `json:"type"`
+	BudgetTokens    *int32 `json:"budget_tokens,omitempty"`
+	ThinkingLevel   string `json:"thinking_level,omitempty"`
+	IncludeThoughts *bool  `json:"include_thoughts,omitempty"`
+	Display         string `json:"display,omitempty"`
 }
 
 type Prediction struct {
-	Content Type `json:"content"`
+	Type    string          `json:"type"`
+	Content *MessageContent `json:"content"`
+}
+
+func (p Prediction) MarshalJSON() ([]byte, error) {
+	predType := p.Type
+	if predType == "" {
+		predType = "content"
+	}
+	type wirePrediction struct {
+		Type    string          `json:"type"`
+		Content *MessageContent `json:"content"`
+	}
+	return json.Marshal(wirePrediction{
+		Type:    predType,
+		Content: p.Content,
+	})
+}
+
+func (p *Prediction) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Type    string          `json:"type"`
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("invalid prediction: expected JSON object")
+	}
+	p.Type = raw.Type
+	p.Content = nil
+	trimmed := bytes.TrimSpace(raw.Content)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		var content MessageContent
+		if err := json.Unmarshal(trimmed, &content); err != nil {
+			return fmt.Errorf("invalid prediction content: expected string or array of parts")
+		}
+		p.Content = &content
+	}
+	return nil
 }
 
 type Type string
 
 type WebSearchOptions struct {
-	SearchContextSize *string `json:"search_context_size,omitempty"`
-	UserLocation      *string `json:"user_location,omitempty"`
+	SearchContextSize *string       `json:"search_context_size,omitempty"`
+	UserLocation      *UserLocation `json:"user_location,omitempty"`
 }
 
 type UserLocation struct {
 	Type        string       `json:"type"`
 	Approximate *Approximate `json:"approximate,omitempty"`
+}
+
+func (u *UserLocation) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*u = UserLocation{}
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var legacy string
+		if err := json.Unmarshal(trimmed, &legacy); err != nil {
+			return fmt.Errorf("invalid user_location: expected object or string")
+		}
+		*u = UserLocation{}
+		if legacy != "" {
+			country := legacy
+			u.Type = "approximate"
+			u.Approximate = &Approximate{Country: &country}
+		}
+		return nil
+	}
+	type alias UserLocation
+	var obj alias
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return fmt.Errorf("invalid user_location: expected object or string")
+	}
+	*u = UserLocation(obj)
+	return nil
 }
 
 type Approximate struct {
@@ -242,8 +400,28 @@ func (ss *StopSequences) UnmarshalJSON(data []byte) error {
 }
 
 type Tool struct {
-	Type     string       `json:"type"`
-	Function FunctionTool `json:"function"`
+	Type         string          `json:"type"`
+	Function     FunctionTool    `json:"function"`
+	CacheControl *CacheControl   `json:"cache_control,omitempty"`
+	Custom       json.RawMessage `json:"custom,omitempty"`
+	RawAnthropic json.RawMessage `json:"-"`
+}
+
+func (t Tool) MarshalJSON() ([]byte, error) {
+	if len(t.Custom) > 0 && t.Function == (FunctionTool{}) {
+		type wireCustomTool struct {
+			Type         string          `json:"type"`
+			CacheControl *CacheControl   `json:"cache_control,omitempty"`
+			Custom       json.RawMessage `json:"custom,omitempty"`
+		}
+		return json.Marshal(wireCustomTool{
+			Type:         t.Type,
+			CacheControl: t.CacheControl,
+			Custom:       t.Custom,
+		})
+	}
+	type toolAlias Tool
+	return json.Marshal(toolAlias(t))
 }
 
 type ToolChoice struct {
@@ -266,30 +444,41 @@ const (
 )
 
 type ToolChoiceStruct struct {
-	Type     string    `json:"type"`
-	Function *Function `json:"function,omitempty"`
+	Type         string          `json:"type"`
+	Function     *Function       `json:"function,omitempty"`
+	AllowedTools json.RawMessage `json:"allowed_tools,omitempty"`
+	Custom       json.RawMessage `json:"custom,omitempty"`
 }
 
 func (tc *ToolChoice) MarshalJSON() ([]byte, error) {
+	if tc == nil {
+		return []byte("null"), nil
+	}
 	if tc.Value != nil {
 		return json.Marshal(tc.Value)
 	}
 	if tc.Struct != nil {
 		return json.Marshal(tc.Struct)
 	}
-	return nil, nil
+	return []byte("null"), nil
 }
 
 func (tc *ToolChoice) UnmarshalJSON(data []byte) error {
+	tc.Value = nil
+	tc.Struct = nil
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
 	var stringValue string
-	if err := json.Unmarshal(data, &stringValue); err == nil {
+	if err := json.Unmarshal(trimmed, &stringValue); err == nil {
 		choiceValue := ToolChoiceValue(stringValue)
 		tc.Value = &choiceValue
 		return nil
 	}
 
 	var objectValue ToolChoiceStruct
-	if err := json.Unmarshal(data, &objectValue); err == nil {
+	if err := json.Unmarshal(trimmed, &objectValue); err == nil {
 		tc.Struct = &objectValue
 		return nil
 	}
@@ -312,24 +501,33 @@ type LegacyFunctionChoice struct {
 }
 
 func (fc *LegacyFunctionChoice) MarshalJSON() ([]byte, error) {
+	if fc == nil {
+		return []byte("null"), nil
+	}
 	if fc.Value != nil {
 		return json.Marshal(fc.Value)
 	}
 	if fc.Function != nil {
 		return json.Marshal(fc.Function)
 	}
-	return nil, nil
+	return []byte("null"), nil
 }
 
 func (fc *LegacyFunctionChoice) UnmarshalJSON(data []byte) error {
+	fc.Value = nil
+	fc.Function = nil
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
 	var stringValue string
-	if err := json.Unmarshal(data, &stringValue); err == nil {
+	if err := json.Unmarshal(trimmed, &stringValue); err == nil {
 		fc.Value = &stringValue
 		return nil
 	}
 
 	var objectValue Function
-	if err := json.Unmarshal(data, &objectValue); err == nil {
+	if err := json.Unmarshal(trimmed, &objectValue); err == nil {
 		fc.Function = &objectValue
 		return nil
 	}
@@ -343,11 +541,22 @@ type FunctionTool struct {
 	Strict      *bool           `json:"strict,omitempty"`
 }
 
+// ThinkingBlock represents an Anthropic extended thinking or redacted thinking block.
+type ThinkingBlock struct {
+	Type      string `json:"type"`
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Data      string `json:"data,omitempty"`
+}
+
 type Message struct {
 	Role string `json:"role"`
 	// When the role is "tool" or "function", the content must be a JSON string.
 	Content          *MessageContent `json:"content"`
 	ReasoningContent *string         `json:"reasoning_content,omitempty"`
+	ThinkingBlocks   []ThinkingBlock `json:"-"`
+	IsError          *bool           `json:"-"`
+	CacheControl     *CacheControl   `json:"cache_control,omitempty"`
 	Name             *string         `json:"name,omitempty"`
 	Refusal          *string         `json:"refusal,omitempty"`
 	ToolCalls        []ToolCall      `json:"tool_calls,omitempty"`
@@ -355,6 +564,24 @@ type Message struct {
 	FunctionCall     *FunctionCall   `json:"function_call,omitempty"`
 	Annotations      *[]Annotation   `json:"annotations,omitempty"`
 	Audio            *AudioResponse  `json:"audio,omitempty"`
+}
+
+func (m *Message) UnmarshalJSON(data []byte) error {
+	type messageAlias Message
+	var raw struct {
+		messageAlias
+		Reasoning *string `json:"reasoning,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*m = Message(raw.messageAlias)
+	if (m.ReasoningContent == nil || *m.ReasoningContent == "") && raw.Reasoning != nil {
+		if m.ReasoningContent == nil || *raw.Reasoning != "" {
+			m.ReasoningContent = raw.Reasoning
+		}
+	}
+	return nil
 }
 
 type Annotation struct {
@@ -408,10 +635,40 @@ type ImageURL struct {
 	Detail string `json:"detail,omitempty"`
 }
 
+// InputAudio represents the standard OpenAI input_audio content payload.
+type InputAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format"`
+}
+
+// FilePart represents the standard OpenAI file content payload.
+type FilePart struct {
+	FileID   string `json:"file_id,omitempty"`
+	FileData string `json:"file_data,omitempty"`
+	Filename string `json:"filename,omitempty"`
+}
+
+// DocumentPart represents a document content payload (e.g., PDF or plain-text document).
+type DocumentPart struct {
+	SourceType       string `json:"source_type,omitempty"`
+	MediaType        string `json:"media_type,omitempty"`
+	Data             string `json:"data,omitempty"`
+	URL              string `json:"url,omitempty"`
+	Text             string `json:"text,omitempty"`
+	FileID           string `json:"file_id,omitempty"`
+	Title            string `json:"title,omitempty"`
+	Context          string `json:"context,omitempty"`
+	CitationsEnabled *bool  `json:"citations_enabled,omitempty"`
+}
+
 type Part struct {
 	Type             string        `json:"type"`
 	Text             *string       `json:"text,omitempty"`
 	ImageURL         *ImageURL     `json:"image_url,omitempty"`
+	InputAudio       *InputAudio   `json:"input_audio,omitempty"`
+	File             *FilePart     `json:"file,omitempty"`
+	Refusal          *string       `json:"refusal,omitempty"`
+	Document         *DocumentPart `json:"document,omitempty"`
 	Content          Content       `json:"content,omitempty"`
 	CacheControl     *CacheControl `json:"cache_control,omitempty"`
 	ThoughtSignature string        `json:"thought_signature,omitempty"`
@@ -476,6 +733,24 @@ func (p Part) MarshalJSON() ([]byte, error) {
 			CacheControl:     p.CacheControl,
 			ThoughtSignature: p.ThoughtSignature,
 		})
+	case "thought":
+		type wireThoughtPart struct {
+			Type             string        `json:"type"`
+			Text             *string       `json:"text,omitempty"`
+			CacheControl     *CacheControl `json:"cache_control,omitempty"`
+			ThoughtSignature string        `json:"thought_signature,omitempty"`
+		}
+		textPtr := p.Text
+		if textPtr == nil && p.Content.TextContent != nil {
+			t := p.Content.TextContent.Text
+			textPtr = &t
+		}
+		return json.Marshal(wireThoughtPart{
+			Type:             "thought",
+			Text:             textPtr,
+			CacheControl:     p.CacheControl,
+			ThoughtSignature: p.ThoughtSignature,
+		})
 	case "image_url", "image":
 		imgURL := p.GetImageURL()
 		if imgURL == nil {
@@ -493,11 +768,79 @@ func (p Part) MarshalJSON() ([]byte, error) {
 			CacheControl:     p.CacheControl,
 			ThoughtSignature: p.ThoughtSignature,
 		})
+	case "input_audio":
+		if p.InputAudio == nil {
+			return nil, fmt.Errorf("input_audio part missing input_audio")
+		}
+		type wireInputAudioPart struct {
+			Type             string        `json:"type"`
+			InputAudio       *InputAudio   `json:"input_audio"`
+			CacheControl     *CacheControl `json:"cache_control,omitempty"`
+			ThoughtSignature string        `json:"thought_signature,omitempty"`
+		}
+		return json.Marshal(wireInputAudioPart{
+			Type:             "input_audio",
+			InputAudio:       p.InputAudio,
+			CacheControl:     p.CacheControl,
+			ThoughtSignature: p.ThoughtSignature,
+		})
+	case "file":
+		if p.File == nil {
+			return nil, fmt.Errorf("file part missing file")
+		}
+		type wireFilePart struct {
+			Type             string        `json:"type"`
+			File             *FilePart     `json:"file"`
+			CacheControl     *CacheControl `json:"cache_control,omitempty"`
+			ThoughtSignature string        `json:"thought_signature,omitempty"`
+		}
+		return json.Marshal(wireFilePart{
+			Type:             "file",
+			File:             p.File,
+			CacheControl:     p.CacheControl,
+			ThoughtSignature: p.ThoughtSignature,
+		})
+	case "refusal":
+		if p.Refusal == nil {
+			return nil, fmt.Errorf("refusal part missing refusal")
+		}
+		type wireRefusalPart struct {
+			Type             string        `json:"type"`
+			Refusal          string        `json:"refusal"`
+			CacheControl     *CacheControl `json:"cache_control,omitempty"`
+			ThoughtSignature string        `json:"thought_signature,omitempty"`
+		}
+		return json.Marshal(wireRefusalPart{
+			Type:             "refusal",
+			Refusal:          *p.Refusal,
+			CacheControl:     p.CacheControl,
+			ThoughtSignature: p.ThoughtSignature,
+		})
+	case "document":
+		if p.Document == nil {
+			return nil, fmt.Errorf("document part missing document")
+		}
+		type wireDocumentPart struct {
+			Type             string        `json:"type"`
+			Document         *DocumentPart `json:"document"`
+			CacheControl     *CacheControl `json:"cache_control,omitempty"`
+			ThoughtSignature string        `json:"thought_signature,omitempty"`
+		}
+		return json.Marshal(wireDocumentPart{
+			Type:             "document",
+			Document:         p.Document,
+			CacheControl:     p.CacheControl,
+			ThoughtSignature: p.ThoughtSignature,
+		})
 	default:
 		type wireGenericPart struct {
 			Type             string        `json:"type"`
 			Text             *string       `json:"text,omitempty"`
 			ImageURL         *ImageURL     `json:"image_url,omitempty"`
+			InputAudio       *InputAudio   `json:"input_audio,omitempty"`
+			File             *FilePart     `json:"file,omitempty"`
+			Refusal          *string       `json:"refusal,omitempty"`
+			Document         *DocumentPart `json:"document,omitempty"`
 			CacheControl     *CacheControl `json:"cache_control,omitempty"`
 			ThoughtSignature string        `json:"thought_signature,omitempty"`
 		}
@@ -505,6 +848,10 @@ func (p Part) MarshalJSON() ([]byte, error) {
 			Type:             p.Type,
 			Text:             p.Text,
 			ImageURL:         p.ImageURL,
+			InputAudio:       p.InputAudio,
+			File:             p.File,
+			Refusal:          p.Refusal,
+			Document:         p.Document,
 			CacheControl:     p.CacheControl,
 			ThoughtSignature: p.ThoughtSignature,
 		})
@@ -516,9 +863,26 @@ func (p *Part) UnmarshalJSON(data []byte) error {
 		Type             string          `json:"type"`
 		Text             *string         `json:"text"`
 		ImageURL         *ImageURL       `json:"image_url"`
+		InputAudio       *InputAudio     `json:"input_audio"`
+		File             *FilePart       `json:"file"`
+		Refusal          *string         `json:"refusal"`
+		Document         *DocumentPart   `json:"document"`
 		Content          json.RawMessage `json:"content"`
 		CacheControl     *CacheControl   `json:"cache_control"`
 		ThoughtSignature string          `json:"thought_signature"`
+		Source           *struct {
+			Type      string `json:"type"`
+			MediaType string `json:"media_type"`
+			Data      string `json:"data"`
+			URL       string `json:"url"`
+			Text      string `json:"text"`
+			FileID    string `json:"file_id"`
+		} `json:"source"`
+		Title     string `json:"title"`
+		Context   string `json:"context"`
+		Citations *struct {
+			Enabled bool `json:"enabled"`
+		} `json:"citations"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("invalid content part: expected JSON object")
@@ -528,6 +892,10 @@ func (p *Part) UnmarshalJSON(data []byte) error {
 	p.ThoughtSignature = raw.ThoughtSignature
 	p.Text = nil
 	p.ImageURL = nil
+	p.InputAudio = nil
+	p.File = nil
+	p.Refusal = nil
+	p.Document = nil
 	p.Content = Content{}
 
 	switch raw.Type {
@@ -549,6 +917,27 @@ func (p *Part) UnmarshalJSON(data []byte) error {
 			return nil
 		}
 		return fmt.Errorf("invalid text content: missing text field")
+	case "thought":
+		if raw.Text != nil {
+			text := *raw.Text
+			p.Text = &text
+			p.Content.TextContent = &TextContent{Text: text}
+			return nil
+		}
+		if len(raw.Content) > 0 && string(raw.Content) != "null" {
+			var textContent TextContent
+			if err := json.Unmarshal(raw.Content, &textContent); err != nil {
+				return fmt.Errorf("invalid thought content: expected object with non-empty text field")
+			}
+			text := textContent.Text
+			p.Text = &text
+			p.Content.TextContent = &textContent
+			return nil
+		}
+		if raw.ThoughtSignature != "" {
+			return nil
+		}
+		return fmt.Errorf("invalid thought content: missing text or thought_signature")
 	case "image_url":
 		if raw.ImageURL == nil {
 			return fmt.Errorf("invalid image_url content: missing image_url field")
@@ -584,6 +973,67 @@ func (p *Part) UnmarshalJSON(data []byte) error {
 			Detail: imageContent.Detail,
 		}
 		return nil
+	case "input_audio":
+		if raw.InputAudio == nil {
+			return fmt.Errorf("invalid input_audio content: missing input_audio field")
+		}
+		if strings.TrimSpace(raw.InputAudio.Data) == "" || strings.TrimSpace(raw.InputAudio.Format) == "" {
+			return fmt.Errorf("invalid input_audio content: data and format are required")
+		}
+		p.InputAudio = raw.InputAudio
+		return nil
+	case "file":
+		if raw.File == nil {
+			return fmt.Errorf("invalid file content: missing file field")
+		}
+		if strings.TrimSpace(raw.File.FileID) == "" && strings.TrimSpace(raw.File.FileData) == "" {
+			return fmt.Errorf("invalid file content: file_id or file_data is required")
+		}
+		p.File = raw.File
+		return nil
+	case "refusal":
+		if raw.Refusal == nil {
+			return fmt.Errorf("invalid refusal content: missing refusal field")
+		}
+		refusal := *raw.Refusal
+		p.Refusal = &refusal
+		return nil
+	case "document":
+		if raw.Document != nil {
+			if strings.TrimSpace(raw.Document.Data) == "" &&
+				strings.TrimSpace(raw.Document.URL) == "" &&
+				strings.TrimSpace(raw.Document.Text) == "" &&
+				strings.TrimSpace(raw.Document.FileID) == "" {
+				return fmt.Errorf("invalid document content: missing document source")
+			}
+			p.Document = raw.Document
+			return nil
+		}
+		if raw.Source != nil {
+			doc := &DocumentPart{
+				SourceType: raw.Source.Type,
+				MediaType:  raw.Source.MediaType,
+				Data:       raw.Source.Data,
+				URL:        raw.Source.URL,
+				Text:       raw.Source.Text,
+				FileID:     raw.Source.FileID,
+				Title:      raw.Title,
+				Context:    raw.Context,
+			}
+			if raw.Citations != nil {
+				enabled := raw.Citations.Enabled
+				doc.CitationsEnabled = &enabled
+			}
+			if strings.TrimSpace(doc.Data) == "" &&
+				strings.TrimSpace(doc.URL) == "" &&
+				strings.TrimSpace(doc.Text) == "" &&
+				strings.TrimSpace(doc.FileID) == "" {
+				return fmt.Errorf("invalid document content: missing document source")
+			}
+			p.Document = doc
+			return nil
+		}
+		return fmt.Errorf("invalid document content: missing document field")
 	default:
 		return fmt.Errorf("invalid content part: unsupported type")
 	}
@@ -680,10 +1130,12 @@ type ChatCompletionResponse struct {
 }
 
 type Choice struct {
-	Index        int32     `json:"index"`
-	Message      Message   `json:"message"`
-	Logprobs     *Logprobs `json:"logprobs"`
-	FinishReason string    `json:"finish_reason"`
+	Index         int32     `json:"index"`
+	Message       Message   `json:"message"`
+	Logprobs      *Logprobs `json:"logprobs"`
+	FinishReason  string    `json:"finish_reason"`
+	RawStopReason string    `json:"-"`
+	StopSequence  *string   `json:"-"`
 }
 
 type Logprobs struct {
@@ -694,14 +1146,14 @@ type Logprobs struct {
 type Logprob struct {
 	Token       string       `json:"token"`
 	Logprob     float32      `json:"logprob"`
-	Bytes       []byte       `json:"bytes,omitempty"`
+	Bytes       []int        `json:"bytes,omitempty"`
 	TopLogprobs []TopLogprob `json:"top_logprobs,omitempty"`
 }
 
 type TopLogprob struct {
 	Token   string  `json:"token"`
 	Logprob float32 `json:"logprob"`
-	Bytes   []byte  `json:"bytes,omitempty"`
+	Bytes   []int   `json:"bytes,omitempty"`
 }
 
 type Usage struct {
@@ -710,6 +1162,9 @@ type Usage struct {
 	TotalTokens             int32                    `json:"total_tokens"`
 	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
 	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
+	Cost                    *float64                 `json:"cost,omitempty"`
+	CostDetails             *UsageCostDetails        `json:"cost_details,omitempty"`
+	IsBYOK                  *bool                    `json:"is_byok,omitempty"`
 }
 
 type CompletionTokensDetails struct {
@@ -720,13 +1175,16 @@ type CompletionTokensDetails struct {
 }
 
 type PromptTokensDetails struct {
-	AudioTokens         int32 `json:"audio_tokens,omitempty"`
-	CachedTokens        int32 `json:"cached_tokens,omitempty"`
-	CacheCreationTokens int32 `json:"cache_creation_tokens,omitempty"`
+	AudioTokens           int32 `json:"audio_tokens,omitempty"`
+	CachedTokens          int32 `json:"cached_tokens,omitempty"`
+	CacheCreationTokens   int32 `json:"cache_creation_tokens,omitempty"`
+	CacheCreation5mTokens int32 `json:"cache_creation_5m_tokens,omitempty"`
+	CacheCreation1hTokens int32 `json:"cache_creation_1h_tokens,omitempty"`
 }
 
 type StreamOptions struct {
-	IncludeUsage *bool `json:"include_usage,omitempty"`
+	IncludeUsage       *bool `json:"include_usage,omitempty"`
+	IncludeObfuscation *bool `json:"include_obfuscation,omitempty"`
 }
 
 type ChatCompletionStreamResponse struct {
@@ -741,20 +1199,42 @@ type ChatCompletionStreamResponse struct {
 }
 
 type ChoiceDelta struct {
-	Index        int32        `json:"index"`
-	Delta        MessageDelta `json:"delta"`
-	Logprobs     *Logprobs    `json:"logprobs,omitempty"`
-	FinishReason *string      `json:"finish_reason"`
+	Index         int32        `json:"index"`
+	Delta         MessageDelta `json:"delta"`
+	Logprobs      *Logprobs    `json:"logprobs,omitempty"`
+	FinishReason  *string      `json:"finish_reason"`
+	RawStopReason string       `json:"-"`
+	StopSequence  *string      `json:"-"`
 }
 
 type MessageDelta struct {
-	Role             *string         `json:"role,omitempty"`
-	Content          *string         `json:"content,omitempty"`
-	ReasoningContent *string         `json:"reasoning_content,omitempty"`
-	ThoughtSignature *string         `json:"thought_signature,omitempty"`
-	Refusal          *string         `json:"refusal,omitempty"`
-	ToolCalls        []ToolCallDelta `json:"tool_calls,omitempty"`
-	FunctionCall     *FunctionCall   `json:"function_call,omitempty"`
+	Role                 *string         `json:"role,omitempty"`
+	Content              *string         `json:"content,omitempty"`
+	ReasoningContent     *string         `json:"reasoning_content,omitempty"`
+	ThoughtSignature     *string         `json:"thought_signature,omitempty"`
+	Refusal              *string         `json:"refusal,omitempty"`
+	ToolCalls            []ToolCallDelta `json:"tool_calls,omitempty"`
+	FunctionCall         *FunctionCall   `json:"function_call,omitempty"`
+	Audio                *AudioResponse  `json:"audio,omitempty"`
+	RedactedThinkingData *string         `json:"-"`
+}
+
+func (d *MessageDelta) UnmarshalJSON(data []byte) error {
+	type messageDeltaAlias MessageDelta
+	var raw struct {
+		messageDeltaAlias
+		Reasoning *string `json:"reasoning,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*d = MessageDelta(raw.messageDeltaAlias)
+	if (d.ReasoningContent == nil || *d.ReasoningContent == "") && raw.Reasoning != nil {
+		if d.ReasoningContent == nil || *raw.Reasoning != "" {
+			d.ReasoningContent = raw.Reasoning
+		}
+	}
+	return nil
 }
 
 type ToolCallDelta struct {
@@ -1107,19 +1587,30 @@ type EmbeddingUsage struct {
 }
 
 type ImageGenerationRequest struct {
-	Prompt         string  `json:"prompt"`
-	Model          *string `json:"model,omitempty"`
-	N              *int32  `json:"n,omitempty"`
-	Quality        *string `json:"quality,omitempty"`
-	ResponseFormat *string `json:"response_format,omitempty"`
-	Size           *string `json:"size,omitempty"`
-	Style          *string `json:"style,omitempty"`
-	User           *string `json:"user,omitempty"`
+	Prompt            string  `json:"prompt"`
+	Model             *string `json:"model,omitempty"`
+	N                 *int32  `json:"n,omitempty"`
+	Quality           *string `json:"quality,omitempty"`
+	ResponseFormat    *string `json:"response_format,omitempty"`
+	Size              *string `json:"size,omitempty"`
+	Style             *string `json:"style,omitempty"`
+	User              *string `json:"user,omitempty"`
+	Background        *string `json:"background,omitempty"`
+	Moderation        *string `json:"moderation,omitempty"`
+	OutputCompression *int32  `json:"output_compression,omitempty"`
+	OutputFormat      *string `json:"output_format,omitempty"`
+	PartialImages     *int32  `json:"partial_images,omitempty"`
+	Stream            *bool   `json:"stream,omitempty"`
 }
 
 type ImageGenerationResponse struct {
-	Created int64       `json:"created"`
-	Data    []ImageData `json:"data"`
+	Created      int64           `json:"created"`
+	Data         []ImageData     `json:"data"`
+	Background   string          `json:"background,omitempty"`
+	OutputFormat string          `json:"output_format,omitempty"`
+	Quality      string          `json:"quality,omitempty"`
+	Size         string          `json:"size,omitempty"`
+	Usage        json.RawMessage `json:"usage,omitempty"`
 }
 
 type ImageData struct {
@@ -1129,19 +1620,31 @@ type ImageData struct {
 }
 
 type AudioTranscriptionRequest struct {
-	File           string   `json:"file"`
-	AudioData      []byte   `json:"-"`
-	Filename       string   `json:"-"`
-	ContentType    string   `json:"-"`
-	Model          string   `json:"model"`
-	Language       *string  `json:"language,omitempty"`
-	Prompt         *string  `json:"prompt,omitempty"`
-	ResponseFormat *string  `json:"response_format,omitempty"`
-	Temperature    *float32 `json:"temperature,omitempty"`
+	File                   string   `json:"file"`
+	AudioData              []byte   `json:"-"`
+	Filename               string   `json:"-"`
+	ContentType            string   `json:"-"`
+	Model                  string   `json:"model"`
+	Language               *string  `json:"language,omitempty"`
+	Prompt                 *string  `json:"prompt,omitempty"`
+	ResponseFormat         *string  `json:"response_format,omitempty"`
+	Temperature            *float32 `json:"temperature,omitempty"`
+	TimestampGranularities []string `json:"timestamp_granularities,omitempty"`
+	Include                []string `json:"include,omitempty"`
+	ChunkingStrategy       string   `json:"chunking_strategy,omitempty"`
 }
 
 type AudioTranscriptionResponse struct {
-	Text string `json:"text"`
+	Text        string          `json:"text"`
+	Task        string          `json:"task,omitempty"`
+	Language    string          `json:"language,omitempty"`
+	Duration    *float64        `json:"duration,omitempty"`
+	Words       json.RawMessage `json:"words,omitempty"`
+	Segments    json.RawMessage `json:"segments,omitempty"`
+	Usage       json.RawMessage `json:"usage,omitempty"`
+	Logprobs    json.RawMessage `json:"logprobs,omitempty"`
+	RawBody     []byte          `json:"-"`
+	ContentType string          `json:"-"`
 }
 
 type AudioTranslationRequest struct {
@@ -1156,7 +1659,16 @@ type AudioTranslationRequest struct {
 }
 
 type AudioTranslationResponse struct {
-	Text string `json:"text"`
+	Text        string          `json:"text"`
+	Task        string          `json:"task,omitempty"`
+	Language    string          `json:"language,omitempty"`
+	Duration    *float64        `json:"duration,omitempty"`
+	Words       json.RawMessage `json:"words,omitempty"`
+	Segments    json.RawMessage `json:"segments,omitempty"`
+	Usage       json.RawMessage `json:"usage,omitempty"`
+	Logprobs    json.RawMessage `json:"logprobs,omitempty"`
+	RawBody     []byte          `json:"-"`
+	ContentType string          `json:"-"`
 }
 
 type TextToSpeechRequest struct {
@@ -1165,15 +1677,130 @@ type TextToSpeechRequest struct {
 	Voice          string   `json:"voice"`
 	ResponseFormat *string  `json:"response_format,omitempty"`
 	Speed          *float32 `json:"speed,omitempty"`
+	Instructions   *string  `json:"instructions,omitempty"`
+	StreamFormat   *string  `json:"stream_format,omitempty"`
 }
 
 type TextToSpeechResponse struct {
 	Data []byte `json:"-"` // Raw audio data
 }
 
+// ModerationInputPart represents a multimodal input item for omni-moderation models.
+type ModerationInputPart struct {
+	Type     string    `json:"type"`
+	Text     *string   `json:"text,omitempty"`
+	ImageURL *ImageURL `json:"image_url,omitempty"`
+}
+
 type ModerationRequest struct {
-	Input []string `json:"input"`
-	Model *string  `json:"model,omitempty"`
+	Input           []string              `json:"input"`
+	MultiModalInput []ModerationInputPart `json:"-"`
+	Model           *string               `json:"model,omitempty"`
+
+	singleStringInput bool
+}
+
+// HasInput reports whether the moderation request carries at least one string
+// or multimodal input item.
+func (r *ModerationRequest) HasInput() bool {
+	if r == nil {
+		return false
+	}
+	return len(r.Input) > 0 || len(r.MultiModalInput) > 0
+}
+
+func (r ModerationRequest) MarshalJSON() ([]byte, error) {
+	type wireModerationRequest struct {
+		Input any     `json:"input"`
+		Model *string `json:"model,omitempty"`
+	}
+	var inputField any = r.Input
+	if len(r.MultiModalInput) > 0 {
+		inputField = r.MultiModalInput
+	} else if len(r.Input) == 1 && r.singleStringInput {
+		inputField = r.Input[0]
+	}
+	return json.Marshal(wireModerationRequest{
+		Input: inputField,
+		Model: r.Model,
+	})
+}
+
+func (r *ModerationRequest) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Input json.RawMessage `json:"input"`
+		Model *string         `json:"model,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("invalid moderation request: expected JSON object")
+	}
+	r.Model = raw.Model
+	r.Input = nil
+	r.MultiModalInput = nil
+	r.singleStringInput = false
+
+	trimmed := bytes.TrimSpace(raw.Input)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	switch trimmed[0] {
+	case '"':
+		var single string
+		if err := json.Unmarshal(trimmed, &single); err != nil {
+			return fmt.Errorf("invalid moderation input: expected string, array of strings, or array of input objects")
+		}
+		r.Input = []string{single}
+		r.singleStringInput = true
+		return nil
+	case '[':
+		var elems []json.RawMessage
+		if err := json.Unmarshal(trimmed, &elems); err != nil {
+			return fmt.Errorf("invalid moderation input: expected string, array of strings, or array of input objects")
+		}
+		if len(elems) == 0 {
+			r.Input = []string{}
+			return nil
+		}
+		first := bytes.TrimSpace(elems[0])
+		if len(first) == 0 {
+			return fmt.Errorf("invalid moderation input: expected string, array of strings, or array of input objects")
+		}
+		switch first[0] {
+		case '"':
+			var strs []string
+			if err := json.Unmarshal(trimmed, &strs); err != nil {
+				return fmt.Errorf("invalid moderation input: expected string, array of strings, or array of input objects")
+			}
+			r.Input = strs
+			return nil
+		case '{':
+			var parts []ModerationInputPart
+			if err := json.Unmarshal(trimmed, &parts); err != nil {
+				return fmt.Errorf("invalid moderation input: expected string, array of strings, or array of input objects")
+			}
+			for _, part := range parts {
+				switch part.Type {
+				case "text":
+					if part.Text == nil {
+						return fmt.Errorf("invalid moderation input part: missing text field")
+					}
+				case "image_url":
+					if part.ImageURL == nil || strings.TrimSpace(part.ImageURL.URL) == "" {
+						return fmt.Errorf("invalid moderation input part: missing image_url url")
+					}
+				default:
+					return fmt.Errorf("invalid moderation input part: unsupported type")
+				}
+			}
+			r.MultiModalInput = parts
+			return nil
+		default:
+			return fmt.Errorf("invalid moderation input: expected string, array of strings, or array of input objects")
+		}
+	default:
+		return fmt.Errorf("invalid moderation input: expected string, array of strings, or array of input objects")
+	}
 }
 
 type ModerationResponse struct {
@@ -1183,9 +1810,10 @@ type ModerationResponse struct {
 }
 
 type ModerationResult struct {
-	Categories     ModerationCategories     `json:"categories"`
-	CategoryScores ModerationCategoryScores `json:"category_scores"`
-	Flagged        bool                     `json:"flagged"`
+	Categories                ModerationCategories     `json:"categories"`
+	CategoryScores            ModerationCategoryScores `json:"category_scores"`
+	CategoryAppliedInputTypes map[string][]string      `json:"category_applied_input_types,omitempty"`
+	Flagged                   bool                     `json:"flagged"`
 }
 
 type ModerationCategories struct {
@@ -1200,6 +1828,8 @@ type ModerationCategories struct {
 	SelfHarmInstructions  bool `json:"self-harm/instructions"`
 	HarassmentThreatening bool `json:"harassment/threatening"`
 	Violence              bool `json:"violence"`
+	Illicit               bool `json:"illicit,omitempty"`
+	IllicitViolent        bool `json:"illicit/violent,omitempty"`
 }
 
 type ModerationCategoryScores struct {
@@ -1214,6 +1844,8 @@ type ModerationCategoryScores struct {
 	SelfHarmInstructions  float32 `json:"self-harm/instructions"`
 	HarassmentThreatening float32 `json:"harassment/threatening"`
 	Violence              float32 `json:"violence"`
+	Illicit               float32 `json:"illicit,omitempty"`
+	IllicitViolent        float32 `json:"illicit/violent,omitempty"`
 }
 
 // Fine-tuning types
@@ -1225,12 +1857,79 @@ type FineTuningJobRequest struct {
 	Suffix          *string                    `json:"suffix,omitempty"`
 	Integrations    []FineTuningIntegration    `json:"integrations,omitempty"`
 	Seed            *int32                     `json:"seed,omitempty"`
+	Method          json.RawMessage            `json:"method,omitempty"`
+	Metadata        map[string]string          `json:"metadata,omitempty"`
+}
+
+// HyperparameterValue represents an OpenAI fine-tuning hyperparameter value
+// that may be either a string (such as "auto") or a JSON int/float.
+type HyperparameterValue struct {
+	String *string
+	Int    *int64
+	Float  *float64
+}
+
+func (v HyperparameterValue) MarshalJSON() ([]byte, error) {
+	if v.String != nil {
+		return json.Marshal(*v.String)
+	}
+	if v.Int != nil {
+		return json.Marshal(*v.Int)
+	}
+	if v.Float != nil {
+		return json.Marshal(*v.Float)
+	}
+	return []byte("null"), nil
+}
+
+func (v *HyperparameterValue) UnmarshalJSON(data []byte) error {
+	v.String = nil
+	v.Int = nil
+	v.Float = nil
+
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return fmt.Errorf("invalid hyperparameter value: expected string or number")
+		}
+		v.String = &s
+		return nil
+	}
+
+	var num json.Number
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&num); err != nil {
+		return fmt.Errorf("invalid hyperparameter value: expected string or number")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("invalid hyperparameter value: expected string or number")
+	}
+	rawStr := num.String()
+	if !strings.ContainsAny(rawStr, ".eE") {
+		if i, err := num.Int64(); err == nil {
+			v.Int = &i
+			return nil
+		}
+	}
+	f, err := num.Float64()
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Errorf("invalid hyperparameter value: expected string or number")
+	}
+	v.Float = &f
+	return nil
 }
 
 type FineTuningHyperparameters struct {
-	BatchSize              *string `json:"batch_size,omitempty"`
-	LearningRateMultiplier *string `json:"learning_rate_multiplier,omitempty"`
-	NEpochs                *string `json:"n_epochs,omitempty"`
+	BatchSize              *HyperparameterValue `json:"batch_size,omitempty"`
+	LearningRateMultiplier *HyperparameterValue `json:"learning_rate_multiplier,omitempty"`
+	NEpochs                *HyperparameterValue `json:"n_epochs,omitempty"`
 }
 
 type FineTuningIntegration struct {
@@ -1263,6 +1962,8 @@ type FineTuningJob struct {
 	Seed            *int32                    `json:"seed"`
 	EstimatedFinish *int64                    `json:"estimated_finish"`
 	Error           *FineTuningError          `json:"error,omitempty"`
+	Method          json.RawMessage           `json:"method,omitempty"`
+	Metadata        map[string]string         `json:"metadata,omitempty"`
 }
 
 type FineTuningError struct {
@@ -1302,7 +2003,7 @@ type FineTuningJobCheckpoint struct {
 	ID              string                         `json:"id"`
 	Object          string                         `json:"object"`
 	CreatedAt       int64                          `json:"created_at"`
-	FineTunedModel  string                         `json:"fine_tuned_model"`
+	FineTunedModel  string                         `json:"fine_tuned_model_checkpoint"`
 	FineTuningJobID string                         `json:"fine_tuning_job_id"`
 	Metrics         FineTuningJobCheckpointMetrics `json:"metrics"`
 	StepNumber      int32                          `json:"step_number"`
@@ -1332,6 +2033,7 @@ type File struct {
 	Object        string `json:"object"`
 	Bytes         int64  `json:"bytes"`
 	CreatedAt     int64  `json:"created_at"`
+	ExpiresAt     *int64 `json:"expires_at,omitempty"`
 	Filename      string `json:"filename"`
 	Purpose       string `json:"purpose"`
 	Status        string `json:"status,omitempty"`
@@ -1342,6 +2044,8 @@ type File struct {
 type FileList struct {
 	Object  string `json:"object"`
 	Data    []File `json:"data"`
+	FirstID string `json:"first_id,omitempty"`
+	LastID  string `json:"last_id,omitempty"`
 	HasMore bool   `json:"has_more"`
 }
 

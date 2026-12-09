@@ -1042,3 +1042,81 @@ provider_api_keys:
 		assert.Equal(t, []string{"yaml-c1"}, cfg.ProviderAPIKeys["claude"])
 	})
 }
+
+func TestLoadConfig_ProviderScopingAndVersionFields(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+
+	t.Run("loads scoping and version fields from YAML", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "scoping.yaml")
+		yamlBody := `
+openai_organization: "org-yaml"
+openai_project: "proj-yaml"
+modelgarden_api_version: "v1beta1"
+watsonx_space_id: "space-yaml"
+presets:
+  strict:
+    model: "gpt-5.4"
+    provider:
+      require_parameters: true
+      quantizations: ["fp8", "bf16"]
+      max_price:
+        prompt: 1.5
+        completion: 4.5
+        image: 0.04
+        request: 0.002
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+		assert.Equal(t, "org-yaml", cfg.OpenAiOrganization)
+		assert.Equal(t, "proj-yaml", cfg.OpenAiProject)
+		assert.Equal(t, "v1beta1", cfg.ModelGardenAPIVersion)
+		assert.Equal(t, "space-yaml", cfg.WatsonxSpaceID)
+
+		require.Contains(t, cfg.Presets, "strict")
+		require.NotNil(t, cfg.Presets["strict"].Provider)
+		assert.True(t, cfg.Presets["strict"].Provider.RequireParameters)
+		assert.Equal(t, []string{"fp8", "bf16"}, cfg.Presets["strict"].Provider.Quantizations)
+		require.NotNil(t, cfg.Presets["strict"].Provider.MaxPrice)
+		assert.InDelta(t, 0.04, cfg.Presets["strict"].Provider.MaxPrice.Image, 1e-9)
+		assert.InDelta(t, 0.002, cfg.Presets["strict"].Provider.MaxPrice.Request, 1e-9)
+
+		// Redacted() preserves non-secret scoping fields and masks secrets.
+		cfg.OpenAiApiKey = "sk-secret"
+		redacted := cfg.Redacted()
+		assert.Equal(t, "[REDACTED]", redacted.OpenAiApiKey)
+		assert.Equal(t, "org-yaml", redacted.OpenAiOrganization)
+		assert.Equal(t, "proj-yaml", redacted.OpenAiProject)
+		assert.Equal(t, "v1beta1", redacted.ModelGardenAPIVersion)
+		assert.Equal(t, "space-yaml", redacted.WatsonxSpaceID)
+	})
+
+	t.Run("env overrides scoping and version fields with alias priority", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "scoping_env.yaml")
+		require.NoError(t, os.WriteFile(configFile, []byte("openai_organization: org-yaml\nopenai_project: proj-yaml\n"), 0o600))
+
+		t.Setenv("OPENAI_ORGANIZATION", "org-fallback")
+		t.Setenv("OPENAI_PROJECT", "proj-fallback")
+		t.Setenv("MODELGARDEN_API_VERSION", "v1")
+		t.Setenv("WATSONX_SPACE_ID", "space-env")
+
+		cfg1, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+		assert.Equal(t, "org-fallback", cfg1.OpenAiOrganization)
+		assert.Equal(t, "proj-fallback", cfg1.OpenAiProject)
+		assert.Equal(t, "v1", cfg1.ModelGardenAPIVersion)
+		assert.Equal(t, "space-env", cfg1.WatsonxSpaceID)
+
+		// OPENAI_ORG_ID and OPENAI_PROJECT_ID take precedence over OPENAI_ORGANIZATION / OPENAI_PROJECT.
+		t.Setenv("OPENAI_ORG_ID", "org-primary")
+		t.Setenv("OPENAI_PROJECT_ID", "proj-primary")
+
+		cfg2, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+		assert.Equal(t, "org-primary", cfg2.OpenAiOrganization)
+		assert.Equal(t, "proj-primary", cfg2.OpenAiProject)
+	})
+}

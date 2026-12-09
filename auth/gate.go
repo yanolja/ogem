@@ -245,8 +245,9 @@ func (g *Gate) MasterGuard() Guard {
 }
 
 // Authenticate authenticates a data-plane request and returns the verified Identity and Decision.
-// Supports Authorization: Bearer <token>, and falls back to Anthropic's x-api-key header
-// strictly when the Authorization header is absent.
+// Supports Authorization: Bearer <token>, falling back to Anthropic's x-api-key header when
+// Authorization is absent, and to LiteLLM's x-litellm-api-key header strictly when both
+// Authorization and x-api-key are absent.
 // When neither APIKey nor VirtualKeys is configured, requests are rejected (fail-closed)
 // unless AllowUnauthenticated is explicitly true.
 func (g *Gate) Authenticate(r *http.Request) (Identity, Decision) {
@@ -256,8 +257,15 @@ func (g *Gate) Authenticate(r *http.Request) (Identity, Decision) {
 
 	token, state := parseBearerToken(r)
 	if state == bearerMissing {
-		if rawXKey := r.Header.Get("x-api-key"); rawXKey != "" {
-			trimmed := strings.TrimSpace(rawXKey)
+		if vals := r.Header.Values("x-api-key"); len(vals) > 0 {
+			trimmed := strings.TrimSpace(vals[0])
+			if trimmed == "" {
+				return AnonymousIdentity(), DecisionUnauthorized
+			}
+			token = trimmed
+			state = bearerPresent
+		} else if vals := r.Header.Values("x-litellm-api-key"); len(vals) > 0 {
+			trimmed := strings.TrimSpace(vals[0])
 			if trimmed == "" {
 				return AnonymousIdentity(), DecisionUnauthorized
 			}

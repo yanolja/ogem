@@ -1,29 +1,385 @@
 package openai
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 )
 
 // ProviderMaxPrice caps maximum accepted pricing in USD per 1,000,000 tokens
-// for OpenRouter-compatible per-request provider preferences.
+// (or per image/request) for OpenRouter-compatible per-request provider preferences.
+// All fields accept either JSON numbers or numeric strings on unmarshal.
 type ProviderMaxPrice struct {
 	Prompt     float64 `json:"prompt,omitempty"`
 	Completion float64 `json:"completion,omitempty"`
+	Image      float64 `json:"image,omitempty"`
+	Request    float64 `json:"request,omitempty"`
+}
+
+func parseFlexFloat64(raw json.RawMessage) (float64, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, nil
+	}
+	var val float64
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return 0, fmt.Errorf("invalid max_price value: expected number or numeric string")
+		}
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid max_price value: expected number or numeric string")
+		}
+		val = parsed
+	} else {
+		if err := json.Unmarshal(trimmed, &val); err != nil {
+			return 0, fmt.Errorf("invalid max_price value: expected number or numeric string")
+		}
+	}
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		return 0, fmt.Errorf("invalid max_price value: must be a finite number")
+	}
+	return val, nil
+}
+
+func (p *ProviderMaxPrice) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Prompt     json.RawMessage `json:"prompt"`
+		Completion json.RawMessage `json:"completion"`
+		Image      json.RawMessage `json:"image"`
+		Request    json.RawMessage `json:"request"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("invalid max_price: expected JSON object")
+	}
+	prompt, err := parseFlexFloat64(raw.Prompt)
+	if err != nil {
+		return err
+	}
+	completion, err := parseFlexFloat64(raw.Completion)
+	if err != nil {
+		return err
+	}
+	image, err := parseFlexFloat64(raw.Image)
+	if err != nil {
+		return err
+	}
+	req, err := parseFlexFloat64(raw.Request)
+	if err != nil {
+		return err
+	}
+	p.Prompt = prompt
+	p.Completion = completion
+	p.Image = image
+	p.Request = req
+	return nil
+}
+
+// PercentileThreshold represents an OpenRouter performance threshold that accepts
+// either a scalar number or percentile-keyed values (p50, p75, p90, p99).
+type PercentileThreshold struct {
+	Value *float64 `json:"-"`
+	P50   *float64 `json:"p50,omitempty"`
+	P75   *float64 `json:"p75,omitempty"`
+	P90   *float64 `json:"p90,omitempty"`
+	P99   *float64 `json:"p99,omitempty"`
+}
+
+func (t PercentileThreshold) MarshalJSON() ([]byte, error) {
+	if t.Value != nil && t.P50 == nil && t.P75 == nil && t.P90 == nil && t.P99 == nil {
+		return json.Marshal(*t.Value)
+	}
+	type wirePercentileThreshold struct {
+		P50 *float64 `json:"p50,omitempty"`
+		P75 *float64 `json:"p75,omitempty"`
+		P90 *float64 `json:"p90,omitempty"`
+		P99 *float64 `json:"p99,omitempty"`
+	}
+	return json.Marshal(wirePercentileThreshold{
+		P50: t.P50,
+		P75: t.P75,
+		P90: t.P90,
+		P99: t.P99,
+	})
+}
+
+func (t *PercentileThreshold) UnmarshalJSON(data []byte) error {
+	t.Value = nil
+	t.P50 = nil
+	t.P75 = nil
+	t.P90 = nil
+	t.P99 = nil
+
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+
+	if trimmed[0] == '{' {
+		var obj struct {
+			P50 *float64 `json:"p50,omitempty"`
+			P75 *float64 `json:"p75,omitempty"`
+			P90 *float64 `json:"p90,omitempty"`
+			P99 *float64 `json:"p99,omitempty"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return fmt.Errorf("invalid percentile threshold: expected number or percentile object")
+		}
+		t.P50 = obj.P50
+		t.P75 = obj.P75
+		t.P90 = obj.P90
+		t.P99 = obj.P99
+		return nil
+	}
+
+	var scalar float64
+	if err := json.Unmarshal(trimmed, &scalar); err != nil || math.IsNaN(scalar) || math.IsInf(scalar, 0) {
+		return fmt.Errorf("invalid percentile threshold: expected number or percentile object")
+	}
+	t.Value = &scalar
+	return nil
 }
 
 // ProviderRoutingPrefs carries OpenRouter-compatible per-request provider
 // filtering and ranking preferences on ChatCompletionRequest.
+// Sort accepts both string form ("price") and object form ({"by":"throughput","partition":"none"}).
 type ProviderRoutingPrefs struct {
-	Order          []string          `json:"order,omitempty"`
-	Only           []string          `json:"only,omitempty"`
-	Ignore         []string          `json:"ignore,omitempty"`
-	AllowFallbacks *bool             `json:"allow_fallbacks,omitempty"`
-	Sort           string            `json:"sort,omitempty"`
-	ZDR            bool              `json:"zdr,omitempty"`
-	DataCollection string            `json:"data_collection,omitempty"`
-	MaxPrice       *ProviderMaxPrice `json:"max_price,omitempty"`
+	Order                  []string             `json:"order,omitempty"`
+	Only                   []string             `json:"only,omitempty"`
+	Ignore                 []string             `json:"ignore,omitempty"`
+	AllowFallbacks         *bool                `json:"allow_fallbacks,omitempty"`
+	RequireParameters      bool                 `json:"require_parameters,omitempty"`
+	Sort                   string               `json:"sort,omitempty"`
+	SortPartition          string               `json:"-"`
+	ZDR                    bool                 `json:"zdr,omitempty"`
+	DataCollection         string               `json:"data_collection,omitempty"`
+	Quantizations          []string             `json:"quantizations,omitempty"`
+	MaxPrice               *ProviderMaxPrice    `json:"max_price,omitempty"`
+	PreferredMinThroughput *PercentileThreshold `json:"preferred_min_throughput,omitempty"`
+	PreferredMaxLatency    *PercentileThreshold `json:"preferred_max_latency,omitempty"`
+}
+
+func (p ProviderRoutingPrefs) MarshalJSON() ([]byte, error) {
+	type wireProviderSort struct {
+		By        string `json:"by,omitempty"`
+		Partition string `json:"partition,omitempty"`
+	}
+	type wireProviderRoutingPrefs struct {
+		Order                  []string             `json:"order,omitempty"`
+		Only                   []string             `json:"only,omitempty"`
+		Ignore                 []string             `json:"ignore,omitempty"`
+		AllowFallbacks         *bool                `json:"allow_fallbacks,omitempty"`
+		RequireParameters      bool                 `json:"require_parameters,omitempty"`
+		Sort                   any                  `json:"sort,omitempty"`
+		ZDR                    bool                 `json:"zdr,omitempty"`
+		DataCollection         string               `json:"data_collection,omitempty"`
+		Quantizations          []string             `json:"quantizations,omitempty"`
+		MaxPrice               *ProviderMaxPrice    `json:"max_price,omitempty"`
+		PreferredMinThroughput *PercentileThreshold `json:"preferred_min_throughput,omitempty"`
+		PreferredMaxLatency    *PercentileThreshold `json:"preferred_max_latency,omitempty"`
+	}
+	var sortVal any
+	if p.SortPartition != "" {
+		sortVal = wireProviderSort{
+			By:        p.Sort,
+			Partition: p.SortPartition,
+		}
+	} else if p.Sort != "" {
+		sortVal = p.Sort
+	}
+	return json.Marshal(wireProviderRoutingPrefs{
+		Order:                  p.Order,
+		Only:                   p.Only,
+		Ignore:                 p.Ignore,
+		AllowFallbacks:         p.AllowFallbacks,
+		RequireParameters:      p.RequireParameters,
+		Sort:                   sortVal,
+		ZDR:                    p.ZDR,
+		DataCollection:         p.DataCollection,
+		Quantizations:          p.Quantizations,
+		MaxPrice:               p.MaxPrice,
+		PreferredMinThroughput: p.PreferredMinThroughput,
+		PreferredMaxLatency:    p.PreferredMaxLatency,
+	})
+}
+
+func (p *ProviderRoutingPrefs) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Order                  []string             `json:"order,omitempty"`
+		Only                   []string             `json:"only,omitempty"`
+		Ignore                 []string             `json:"ignore,omitempty"`
+		AllowFallbacks         *bool                `json:"allow_fallbacks,omitempty"`
+		RequireParameters      bool                 `json:"require_parameters,omitempty"`
+		Sort                   json.RawMessage      `json:"sort,omitempty"`
+		ZDR                    bool                 `json:"zdr,omitempty"`
+		DataCollection         string               `json:"data_collection,omitempty"`
+		Quantizations          []string             `json:"quantizations,omitempty"`
+		MaxPrice               *ProviderMaxPrice    `json:"max_price,omitempty"`
+		PreferredMinThroughput *PercentileThreshold `json:"preferred_min_throughput,omitempty"`
+		PreferredMaxLatency    *PercentileThreshold `json:"preferred_max_latency,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("invalid provider routing preferences: expected JSON object")
+	}
+	p.Order = raw.Order
+	p.Only = raw.Only
+	p.Ignore = raw.Ignore
+	p.AllowFallbacks = raw.AllowFallbacks
+	p.RequireParameters = raw.RequireParameters
+	p.ZDR = raw.ZDR
+	p.DataCollection = raw.DataCollection
+	p.Quantizations = raw.Quantizations
+	p.MaxPrice = raw.MaxPrice
+	p.PreferredMinThroughput = raw.PreferredMinThroughput
+	p.PreferredMaxLatency = raw.PreferredMaxLatency
+	p.Sort = ""
+	p.SortPartition = ""
+
+	trimmedSort := bytes.TrimSpace(raw.Sort)
+	if len(trimmedSort) == 0 || bytes.Equal(trimmedSort, []byte("null")) {
+		return nil
+	}
+	switch trimmedSort[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmedSort, &s); err != nil {
+			return fmt.Errorf("invalid provider sort: expected string or object")
+		}
+		p.Sort = s
+	case '{':
+		var sortObj struct {
+			By        string `json:"by"`
+			Partition string `json:"partition"`
+		}
+		if err := json.Unmarshal(trimmedSort, &sortObj); err != nil {
+			return fmt.Errorf("invalid provider sort: expected string or object")
+		}
+		p.Sort = sortObj.By
+		p.SortPartition = sortObj.Partition
+	default:
+		return fmt.Errorf("invalid provider sort: expected string or object")
+	}
+	return nil
+}
+
+// OpenRouterReasoning configures OpenRouter's unified reasoning extension.
+type OpenRouterReasoning struct {
+	Effort    string `json:"effort,omitempty"`
+	MaxTokens *int32 `json:"max_tokens,omitempty"`
+	Exclude   *bool  `json:"exclude,omitempty"`
+	Enabled   *bool  `json:"enabled,omitempty"`
+}
+
+// OpenRouterPlugin configures an OpenRouter request plugin (e.g., "web", "file-parser").
+type OpenRouterPlugin struct {
+	ID           string                     `json:"id"`
+	Enabled      *bool                      `json:"enabled,omitempty"`
+	MaxResults   *int32                     `json:"max_results,omitempty"`
+	SearchPrompt string                     `json:"search_prompt,omitempty"`
+	Engine       string                     `json:"engine,omitempty"`
+	PDF          json.RawMessage            `json:"pdf,omitempty"`
+	Extra        map[string]json.RawMessage `json:"-"`
+}
+
+func (p OpenRouterPlugin) MarshalJSON() ([]byte, error) {
+	if len(p.Extra) == 0 {
+		type alias OpenRouterPlugin
+		return json.Marshal(alias(p))
+	}
+	out := make(map[string]any, len(p.Extra)+6)
+	for k, v := range p.Extra {
+		out[k] = v
+	}
+	out["id"] = p.ID
+	if p.Enabled != nil {
+		out["enabled"] = *p.Enabled
+	}
+	if p.MaxResults != nil {
+		out["max_results"] = *p.MaxResults
+	}
+	if p.SearchPrompt != "" {
+		out["search_prompt"] = p.SearchPrompt
+	}
+	if p.Engine != "" {
+		out["engine"] = p.Engine
+	}
+	if len(p.PDF) > 0 {
+		out["pdf"] = p.PDF
+	}
+	return json.Marshal(out)
+}
+
+func (p *OpenRouterPlugin) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("invalid plugin: expected JSON object")
+	}
+	*p = OpenRouterPlugin{}
+	for k, v := range raw {
+		switch k {
+		case "id":
+			if err := json.Unmarshal(v, &p.ID); err != nil {
+				return fmt.Errorf("invalid plugin id: expected string")
+			}
+		case "enabled":
+			var b bool
+			if err := json.Unmarshal(v, &b); err != nil {
+				return fmt.Errorf("invalid plugin enabled: expected boolean")
+			}
+			p.Enabled = &b
+		case "max_results":
+			var n int32
+			if err := json.Unmarshal(v, &n); err != nil {
+				return fmt.Errorf("invalid plugin max_results: expected integer")
+			}
+			p.MaxResults = &n
+		case "search_prompt":
+			if err := json.Unmarshal(v, &p.SearchPrompt); err != nil {
+				return fmt.Errorf("invalid plugin search_prompt: expected string")
+			}
+		case "engine":
+			if err := json.Unmarshal(v, &p.Engine); err != nil {
+				return fmt.Errorf("invalid plugin engine: expected string")
+			}
+		case "pdf":
+			p.PDF = append(json.RawMessage(nil), v...)
+		default:
+			if p.Extra == nil {
+				p.Extra = make(map[string]json.RawMessage)
+			}
+			p.Extra[k] = append(json.RawMessage(nil), v...)
+		}
+	}
+	return nil
+}
+
+// OpenRouterUsageConfig configures OpenRouter's per-request usage accounting extension.
+type OpenRouterUsageConfig struct {
+	Include bool `json:"include"`
+}
+
+// UsageCostDetails reports granular OpenRouter-compatible USD cost breakdowns.
+type UsageCostDetails struct {
+	UpstreamInferenceCost            *float64 `json:"upstream_inference_cost,omitempty"`
+	UpstreamInferencePromptCost      *float64 `json:"upstream_inference_prompt_cost,omitempty"`
+	UpstreamInferenceCompletionsCost *float64 `json:"upstream_inference_completions_cost,omitempty"`
+}
+
+// AnthropicRequestExtras carries internal Anthropic Messages API request parameters
+// that do not have direct OpenAI ChatCompletions equivalents.
+type AnthropicRequestExtras struct {
+	Container         json.RawMessage            `json:"-"`
+	ContextManagement json.RawMessage            `json:"-"`
+	MCPServers        json.RawMessage            `json:"-"`
+	OutputConfig      json.RawMessage            `json:"-"`
+	InferenceGeo      string                     `json:"-"`
+	Speed             string                     `json:"-"`
+	Effort            string                     `json:"-"`
+	RawExtra          map[string]json.RawMessage `json:"-"`
 }
 
 // ModelPricingInfo reports USD per 1M token pricing metadata on GET /v1/models.
@@ -146,6 +502,8 @@ type RerankRequest struct {
 	TopN            *int32           `json:"top_n,omitempty"`
 	ReturnDocuments *bool            `json:"return_documents,omitempty"`
 	MaxChunksPerDoc *int32           `json:"max_chunks_per_doc,omitempty"`
+	MaxTokensPerDoc *int32           `json:"max_tokens_per_doc,omitempty"`
+	RankFields      []string         `json:"rank_fields,omitempty"`
 }
 
 // RerankResult represents a single ranked document result.
@@ -187,10 +545,11 @@ type BatchErrors struct {
 
 // CreateBatchRequest represents the request payload for POST /v1/batches.
 type CreateBatchRequest struct {
-	InputFileID      string            `json:"input_file_id"`
-	Endpoint         string            `json:"endpoint"`
-	CompletionWindow string            `json:"completion_window"`
-	Metadata         map[string]string `json:"metadata,omitempty"`
+	InputFileID        string            `json:"input_file_id"`
+	Endpoint           string            `json:"endpoint"`
+	CompletionWindow   string            `json:"completion_window"`
+	Metadata           map[string]string `json:"metadata,omitempty"`
+	OutputExpiresAfter json.RawMessage   `json:"output_expires_after,omitempty"`
 }
 
 // BatchObject represents a Batch API resource (/v1/batches).
@@ -215,6 +574,7 @@ type BatchObject struct {
 	CancelledAt      *int64             `json:"cancelled_at,omitempty"`
 	RequestCounts    BatchRequestCounts `json:"request_counts"`
 	Metadata         map[string]string  `json:"metadata,omitempty"`
+	Usage            json.RawMessage    `json:"usage,omitempty"`
 }
 
 // BatchListResponse represents the paginated response for GET /v1/batches.
@@ -231,6 +591,7 @@ type TokenCountRequest struct {
 	Model    string    `json:"model"`
 	Messages []Message `json:"messages,omitempty"`
 	Text     *string   `json:"text,omitempty"`
+	Prompt   string    `json:"prompt,omitempty"`
 	Tools    []Tool    `json:"tools,omitempty"`
 }
 
@@ -244,15 +605,22 @@ type TokenCountResponse struct {
 
 // ImageEditRequest represents the multipart payload for POST /v1/images/edits.
 type ImageEditRequest struct {
-	Model          string  `json:"model,omitempty"`
-	Prompt         string  `json:"prompt"`
-	N              *int32  `json:"n,omitempty"`
-	Size           *string `json:"size,omitempty"`
-	ResponseFormat *string `json:"response_format,omitempty"`
-	User           *string `json:"user,omitempty"`
+	Model             string  `json:"model,omitempty"`
+	Prompt            string  `json:"prompt"`
+	N                 *int32  `json:"n,omitempty"`
+	Size              *string `json:"size,omitempty"`
+	ResponseFormat    *string `json:"response_format,omitempty"`
+	User              *string `json:"user,omitempty"`
+	Background        *string `json:"background,omitempty"`
+	Quality           *string `json:"quality,omitempty"`
+	InputFidelity     *string `json:"input_fidelity,omitempty"`
+	OutputFormat      *string `json:"output_format,omitempty"`
+	OutputCompression *int32  `json:"output_compression,omitempty"`
 
-	ImageData     []byte `json:"-"`
-	ImageFilename string `json:"-"`
-	MaskData      []byte `json:"-"`
-	MaskFilename  string `json:"-"`
+	ImageData            []byte   `json:"-"`
+	ImageFilename        string   `json:"-"`
+	MaskData             []byte   `json:"-"`
+	MaskFilename         string   `json:"-"`
+	AdditionalImages     [][]byte `json:"-"`
+	AdditionalImageNames []string `json:"-"`
 }

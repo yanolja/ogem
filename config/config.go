@@ -92,17 +92,21 @@ type PresetConfig struct {
 type presetProviderMaxPriceYAML struct {
 	Prompt     float64 `yaml:"prompt,omitempty"`
 	Completion float64 `yaml:"completion,omitempty"`
+	Image      float64 `yaml:"image,omitempty"`
+	Request    float64 `yaml:"request,omitempty"`
 }
 
 type presetProviderPrefsYAML struct {
-	Order          []string                    `yaml:"order,omitempty"`
-	Only           []string                    `yaml:"only,omitempty"`
-	Ignore         []string                    `yaml:"ignore,omitempty"`
-	AllowFallbacks *bool                       `yaml:"allow_fallbacks,omitempty"`
-	Sort           string                      `yaml:"sort,omitempty"`
-	ZDR            bool                        `yaml:"zdr,omitempty"`
-	DataCollection string                      `yaml:"data_collection,omitempty"`
-	MaxPrice       *presetProviderMaxPriceYAML `yaml:"max_price,omitempty"`
+	Order             []string                    `yaml:"order,omitempty"`
+	Only              []string                    `yaml:"only,omitempty"`
+	Ignore            []string                    `yaml:"ignore,omitempty"`
+	AllowFallbacks    *bool                       `yaml:"allow_fallbacks,omitempty"`
+	RequireParameters bool                        `yaml:"require_parameters,omitempty"`
+	Sort              string                      `yaml:"sort,omitempty"`
+	ZDR               bool                        `yaml:"zdr,omitempty"`
+	DataCollection    string                      `yaml:"data_collection,omitempty"`
+	Quantizations     []string                    `yaml:"quantizations,omitempty"`
+	MaxPrice          *presetProviderMaxPriceYAML `yaml:"max_price,omitempty"`
 }
 
 // UnmarshalYAML decodes PresetConfig preserving snake_case YAML tags for nested
@@ -130,18 +134,22 @@ func (p *PresetConfig) UnmarshalYAML(value *yaml.Node) error {
 	p.Transforms = raw.Transforms
 	if raw.Provider != nil {
 		prefs := &openai.ProviderRoutingPrefs{
-			Order:          raw.Provider.Order,
-			Only:           raw.Provider.Only,
-			Ignore:         raw.Provider.Ignore,
-			AllowFallbacks: raw.Provider.AllowFallbacks,
-			Sort:           raw.Provider.Sort,
-			ZDR:            raw.Provider.ZDR,
-			DataCollection: raw.Provider.DataCollection,
+			Order:             raw.Provider.Order,
+			Only:              raw.Provider.Only,
+			Ignore:            raw.Provider.Ignore,
+			AllowFallbacks:    raw.Provider.AllowFallbacks,
+			RequireParameters: raw.Provider.RequireParameters,
+			Sort:              raw.Provider.Sort,
+			ZDR:               raw.Provider.ZDR,
+			DataCollection:    raw.Provider.DataCollection,
+			Quantizations:     raw.Provider.Quantizations,
 		}
 		if raw.Provider.MaxPrice != nil {
 			prefs.MaxPrice = &openai.ProviderMaxPrice{
 				Prompt:     raw.Provider.MaxPrice.Prompt,
 				Completion: raw.Provider.MaxPrice.Completion,
+				Image:      raw.Provider.MaxPrice.Image,
+				Request:    raw.Provider.MaxPrice.Request,
 			}
 		}
 		p.Provider = prefs
@@ -169,8 +177,10 @@ type Config struct {
 	// API key to access the GenAI Studio service.
 	GenaiStudioApiKey string
 
-	// API key to access the OpenAI service.
-	OpenAiApiKey string
+	// API key and optional org/project scoping to access the OpenAI service.
+	OpenAiApiKey       string
+	OpenAiOrganization string `yaml:"openai_organization"`
+	OpenAiProject      string `yaml:"openai_project"`
 
 	// API key to access the Claude service.
 	ClaudeApiKey string
@@ -207,8 +217,9 @@ type Config struct {
 	HuggingFaceBaseUrl string `yaml:"huggingface_base_url"`
 
 	// Vertex AI Model Garden MaaS configuration.
-	ModelGardenProject string `yaml:"model_garden_project"`
-	ModelGardenRegion  string `yaml:"model_garden_region"`
+	ModelGardenProject    string `yaml:"model_garden_project"`
+	ModelGardenRegion     string `yaml:"model_garden_region"`
+	ModelGardenAPIVersion string `yaml:"modelgarden_api_version"`
 
 	// ElevenLabs Audio (TTS & STT) configuration.
 	ElevenLabsApiKey  string `yaml:"elevenlabs_api_key"`
@@ -225,6 +236,7 @@ type Config struct {
 	// IBM watsonx.ai configuration.
 	WatsonxApiKey    string `yaml:"watsonx_api_key"`
 	WatsonxProjectID string `yaml:"watsonx_project_id"`
+	WatsonxSpaceID   string `yaml:"watsonx_space_id"`
 	WatsonxBaseUrl   string `yaml:"watsonx_base_url"`
 	WatsonxIAMUrl    string `yaml:"watsonx_iam_url"`
 
@@ -497,6 +509,10 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	}
 	config.GoogleCloudProject = env.OptionalStringVariable("GOOGLE_CLOUD_PROJECT", config.GoogleCloudProject)
 
+	// OpenAI organization and project scoping environment overrides.
+	config.OpenAiOrganization = firstNonEmptyEnv(config.OpenAiOrganization, "OPENAI_ORG_ID", "OPENAI_ORGANIZATION")
+	config.OpenAiProject = firstNonEmptyEnv(config.OpenAiProject, "OPENAI_PROJECT_ID", "OPENAI_PROJECT")
+
 	// Azure OpenAI non-key environment overrides.
 	config.AzureBaseUrl = env.OptionalStringVariable("AZURE_OPENAI_ENDPOINT", config.AzureBaseUrl)
 	config.AzureApiVersion = env.OptionalStringVariable("AZURE_OPENAI_API_VERSION", config.AzureApiVersion)
@@ -531,6 +547,7 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	// Vertex AI Model Garden environment overrides.
 	config.ModelGardenProject = env.OptionalStringVariable("MODEL_GARDEN_PROJECT", config.ModelGardenProject)
 	config.ModelGardenRegion = env.OptionalStringVariable("MODEL_GARDEN_REGION", config.ModelGardenRegion)
+	config.ModelGardenAPIVersion = env.OptionalStringVariable("MODELGARDEN_API_VERSION", config.ModelGardenAPIVersion)
 
 	// ElevenLabs non-key environment overrides.
 	config.ElevenLabsBaseUrl = env.OptionalStringVariable("ELEVENLABS_BASE_URL", config.ElevenLabsBaseUrl)
@@ -543,6 +560,7 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 
 	// IBM watsonx.ai non-key environment overrides.
 	config.WatsonxProjectID = env.OptionalStringVariable("WATSONX_PROJECT_ID", config.WatsonxProjectID)
+	config.WatsonxSpaceID = env.OptionalStringVariable("WATSONX_SPACE_ID", config.WatsonxSpaceID)
 	config.WatsonxBaseUrl = env.OptionalStringVariable("WATSONX_BASE_URL", config.WatsonxBaseUrl)
 	config.WatsonxIAMUrl = env.OptionalStringVariable("WATSONX_IAM_URL", config.WatsonxIAMUrl)
 
@@ -608,6 +626,15 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	}
 
 	return &config, nil
+}
+
+func firstNonEmptyEnv(fallback string, keys ...string) string {
+	for _, key := range keys {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return fallback
 }
 
 func splitTrimmedCSV(raw string) []string {
