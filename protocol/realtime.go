@@ -225,6 +225,7 @@ func (p *RealtimeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	dialHeaders := buildUpstreamDialHeaders(upstream.Headers)
 	dialer := websocket.Dialer{
+		Proxy:            http.ProxyFromEnvironment,
 		HandshakeTimeout: p.cfg.HandshakeTimeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
