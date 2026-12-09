@@ -293,6 +293,7 @@ func classifyError(err error) classifiedError {
 	var rateLimitErr RateLimitError
 	var timeoutErr RequestTimeoutError
 	var internalErr InternalServerError
+	var httpErr *provider.HTTPStatusError
 
 	switch {
 	case errors.As(err, &guardrailErr):
@@ -306,6 +307,8 @@ func classifyError(err error) classifiedError {
 			errType = "content_policy_violation"
 		}
 		return classifiedError{status, errType, "content_policy_violation", "invalid_request_error", msg}
+	case errors.As(err, &httpErr) && httpErr != nil && httpErr.StatusCode >= http.StatusBadRequest:
+		return classifyUpstreamHTTPStatusError(httpErr)
 	case errors.As(err, &badReqErr):
 		msg := sanitizePublicErrorMessage(badReqErr.Error(), "Invalid request")
 		return classifiedError{http.StatusBadRequest, "invalid_request_error", "invalid_request", "invalid_request_error", msg}
@@ -321,12 +324,73 @@ func classifyError(err error) classifiedError {
 	case errors.As(err, &unavailableErr):
 		return classifiedError{http.StatusServiceUnavailable, "server_error", "service_unavailable", "overloaded_error", "No available endpoints"}
 	case errors.As(err, &timeoutErr):
-		return classifiedError{http.StatusRequestTimeout, "timeout_error", "request_timeout", "api_error", "Request timed out"}
+		return classifiedError{http.StatusRequestTimeout, "timeout_error", "request_timeout", "timeout_error", "Request timed out"}
 	case errors.As(err, &internalErr):
 		return classifiedError{http.StatusInternalServerError, "server_error", "internal_error", "api_error", "Internal server error"}
 	default:
 		return classifiedError{http.StatusInternalServerError, "server_error", "internal_error", "api_error", "Internal server error"}
 	}
+}
+
+func isValidAnthropicErrorType(t string) bool {
+	switch t {
+	case "invalid_request_error", "authentication_error", "billing_error",
+		"permission_error", "not_found_error", "request_too_large",
+		"rate_limit_error", "api_error", "overloaded_error", "timeout_error":
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyUpstreamHTTPStatusError(httpErr *provider.HTTPStatusError) classifiedError {
+	var ce classifiedError
+	switch httpErr.StatusCode {
+	case http.StatusBadRequest:
+		ce = classifiedError{http.StatusBadRequest, "invalid_request_error", "invalid_request", "invalid_request_error", "Invalid request"}
+	case http.StatusUnauthorized:
+		ce = classifiedError{http.StatusUnauthorized, "authentication_error", "invalid_api_key", "authentication_error", "Unauthorized"}
+	case http.StatusPaymentRequired:
+		ce = classifiedError{http.StatusPaymentRequired, "billing_error", "billing_error", "billing_error", "Payment required"}
+	case http.StatusForbidden:
+		ce = classifiedError{http.StatusForbidden, "permission_error", "insufficient_permissions", "permission_error", "Forbidden"}
+	case http.StatusNotFound:
+		ce = classifiedError{http.StatusNotFound, "not_found_error", "not_found", "not_found_error", "Not found"}
+	case http.StatusRequestTimeout:
+		ce = classifiedError{http.StatusRequestTimeout, "timeout_error", "timeout_error", "timeout_error", "Request timed out"}
+	case http.StatusConflict:
+		ce = classifiedError{http.StatusConflict, "conflict_error", "conflict", "invalid_request_error", "Conflict"}
+	case http.StatusRequestEntityTooLarge:
+		ce = classifiedError{http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "request_too_large", "Request too large"}
+	case http.StatusUnprocessableEntity:
+		ce = classifiedError{http.StatusUnprocessableEntity, "invalid_request_error", "unprocessable_entity", "invalid_request_error", "Unprocessable entity"}
+	case http.StatusTooManyRequests:
+		ce = classifiedError{http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "rate_limit_error", "Rate limit exceeded"}
+	case http.StatusGatewayTimeout:
+		ce = classifiedError{http.StatusGatewayTimeout, "timeout_error", "timeout_error", "timeout_error", "Upstream request timed out"}
+	case 529:
+		ce = classifiedError{529, "overloaded_error", "overloaded_error", "overloaded_error", "Service overloaded"}
+	default:
+		if httpErr.StatusCode >= http.StatusBadRequest && httpErr.StatusCode < http.StatusInternalServerError {
+			ce = classifiedError{httpErr.StatusCode, "invalid_request_error", "invalid_request", "invalid_request_error", "Invalid request"}
+		} else {
+			return classifiedError{http.StatusInternalServerError, "server_error", "internal_error", "api_error", "Internal server error"}
+		}
+	}
+
+	if upType := sanitizePublicErrorMessage(httpErr.Type, ""); upType != "" {
+		ce.openAIType = upType
+		if isValidAnthropicErrorType(upType) {
+			ce.anthropicType = upType
+		}
+	}
+	if upCode := sanitizePublicErrorMessage(httpErr.Code, ""); upCode != "" {
+		ce.openAICode = upCode
+	}
+	if upMsg := sanitizePublicErrorMessage(httpErr.Message, ""); upMsg != "" {
+		ce.message = upMsg
+	}
+	return ce
 }
 
 func sanitizePublicErrorMessage(msg, fallback string) string {

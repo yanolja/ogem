@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,10 +27,57 @@ import (
 	"github.com/yanolja/ogem/security"
 )
 
-// HandleListModels implements GET /v1/models with tenant-scoped model allowlist filtering.
+type anthropicModelInfo struct {
+	ID             string `json:"id"`
+	Type           string `json:"type"`
+	DisplayName    string `json:"display_name"`
+	CreatedAt      string `json:"created_at"`
+	MaxInputTokens int    `json:"max_input_tokens,omitempty"`
+	MaxTokens      int    `json:"max_tokens,omitempty"`
+}
+
+type anthropicModelListResponse struct {
+	Data    []anthropicModelInfo `json:"data"`
+	FirstID *string              `json:"first_id"`
+	LastID  *string              `json:"last_id"`
+	HasMore bool                 `json:"has_more"`
+}
+
+func toAnthropicModelInfo(m openai.ModelObject) anthropicModelInfo {
+	created := time.Unix(m.Created, 0).UTC().Format(time.RFC3339)
+	return anthropicModelInfo{
+		ID:             m.ID,
+		Type:           "model",
+		DisplayName:    m.ID,
+		CreatedAt:      created,
+		MaxInputTokens: m.ContextLength,
+		MaxTokens:      m.MaxOutputTokens,
+	}
+}
+
+func isAnthropicModelsRequest(r *http.Request) bool {
+	return strings.TrimSpace(r.Header.Get("anthropic-version")) != ""
+}
+
+// HandleListModels implements GET /v1/models (OpenAI, Anthropic when anthropic-version
+// header is present, and OpenRouter when arriving via /api/v1/models) with tenant-scoped
+// model allowlist filtering.
 func (s *ModelProxy) HandleListModels(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	isAnthropic := isAnthropicModelsRequest(httpRequest)
+	if isAnthropic {
+		setAnthropicRequestIDHeader(httpResponse, httpRequest)
+	}
 	if httpRequest.Method != http.MethodGet {
+		if isAnthropic {
+			protocol.WriteAnthropicError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed")
+			return
+		}
 		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+
+	if !isAnthropic && IsOpenRouterPrefix(httpRequest.Context()) {
+		s.handleOpenRouterListModels(httpResponse, httpRequest)
 		return
 	}
 
@@ -44,6 +92,85 @@ func (s *ModelProxy) HandleListModels(httpResponse http.ResponseWriter, httpRequ
 		filtered = append(filtered, m)
 	}
 
+	if isAnthropic {
+		q := httpRequest.URL.Query()
+		limit := 20
+		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+			parsed, err := strconv.Atoi(rawLimit)
+			if err != nil || parsed <= 0 {
+				protocol.WriteAnthropicError(httpResponse, http.StatusBadRequest, "invalid_request_error", "limit must be a positive integer")
+				return
+			}
+			if parsed > 1000 {
+				parsed = 1000
+			}
+			limit = parsed
+		}
+		afterID := strings.TrimSpace(q.Get("after_id"))
+		beforeID := strings.TrimSpace(q.Get("before_id"))
+
+		window := filtered
+		if afterID != "" {
+			foundIdx := -1
+			for i, m := range window {
+				if m.ID == afterID {
+					foundIdx = i
+					break
+				}
+			}
+			if foundIdx >= 0 {
+				window = window[foundIdx+1:]
+			} else {
+				window = nil
+			}
+		}
+		if beforeID != "" {
+			foundIdx := -1
+			for i, m := range window {
+				if m.ID == beforeID {
+					foundIdx = i
+					break
+				}
+			}
+			if foundIdx >= 0 {
+				window = window[:foundIdx]
+			} else {
+				window = nil
+			}
+		}
+
+		hasMore := false
+		if len(window) > limit {
+			if beforeID != "" && afterID == "" {
+				window = window[len(window)-limit:]
+			} else {
+				window = window[:limit]
+			}
+			hasMore = true
+		}
+
+		data := make([]anthropicModelInfo, 0, len(window))
+		for _, m := range window {
+			data = append(data, toAnthropicModelInfo(m))
+		}
+		var firstID, lastID *string
+		if len(data) > 0 {
+			f := data[0].ID
+			l := data[len(data)-1].ID
+			firstID = &f
+			lastID = &l
+		}
+		if err := writeJSON(httpResponse, anthropicModelListResponse{
+			Data:    data,
+			FirstID: firstID,
+			LastID:  lastID,
+			HasMore: hasMore,
+		}); err != nil {
+			s.logger.Errorw("Failed to encode Anthropic model list response", "error", err)
+		}
+		return
+	}
+
 	if err := writeJSON(httpResponse, openai.ModelListResponse{
 		Object: "list",
 		Data:   filtered,
@@ -52,9 +179,18 @@ func (s *ModelProxy) HandleListModels(httpResponse http.ResponseWriter, httpRequ
 	}
 }
 
-// HandleGetModel implements GET /v1/models/{id} with tenant-scoped model allowlist enforcement.
+// HandleGetModel implements GET /v1/models/{id} with tenant-scoped model allowlist
+// enforcement and Anthropic format parity when anthropic-version header is set.
 func (s *ModelProxy) HandleGetModel(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	isAnthropic := isAnthropicModelsRequest(httpRequest)
+	if isAnthropic {
+		setAnthropicRequestIDHeader(httpResponse, httpRequest)
+	}
 	if httpRequest.Method != http.MethodGet {
+		if isAnthropic {
+			protocol.WriteAnthropicError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed")
+			return
+		}
 		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
@@ -65,21 +201,40 @@ func (s *ModelProxy) HandleGetModel(httpResponse http.ResponseWriter, httpReques
 	}
 	modelID := strings.TrimSpace(rawID)
 	if modelID == "" {
+		if isAnthropic {
+			protocol.WriteAnthropicError(httpResponse, http.StatusBadRequest, "invalid_request_error", "Model ID is required")
+			return
+		}
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_model_id", "Model ID is required")
 		return
 	}
 
 	modelObj, found := s.findConfiguredModel(modelID)
 	if !found {
+		if isAnthropic {
+			protocol.WriteAnthropicError(httpResponse, http.StatusNotFound, "not_found_error", fmt.Sprintf("Model %q not found", modelID))
+			return
+		}
 		protocol.WriteOpenAIError(httpResponse, http.StatusNotFound, "not_found_error", "model_not_found", fmt.Sprintf("Model %q not found", modelID))
 		return
 	}
 
 	if vk, ok := auth.IdentityFromContext(httpRequest.Context()).VirtualKey(); ok {
 		if !virtualKeyAllowsModel(vk, modelObj.ID, modelObj.OwnedBy) && !virtualKeyAllowsModel(vk, modelID, modelObj.OwnedBy) {
+			if isAnthropic {
+				protocol.WriteAnthropicError(httpResponse, http.StatusNotFound, "not_found_error", fmt.Sprintf("Model %q not found", modelID))
+				return
+			}
 			protocol.WriteOpenAIError(httpResponse, http.StatusNotFound, "not_found_error", "model_not_found", fmt.Sprintf("Model %q not found", modelID))
 			return
 		}
+	}
+
+	if isAnthropic {
+		if err := writeJSON(httpResponse, toAnthropicModelInfo(modelObj)); err != nil {
+			s.logger.Errorw("Failed to encode Anthropic model object response", "error", err)
+		}
+		return
 	}
 
 	if err := writeJSON(httpResponse, modelObj); err != nil {
@@ -87,10 +242,11 @@ func (s *ModelProxy) HandleGetModel(httpResponse http.ResponseWriter, httpReques
 	}
 }
 
-// ProviderCatalogEntry describes a built-in native or OpenAI-compatible provider
+// ProviderCatalogEntry describes a built-in native, preset, or custom provider
 // returned by GET /v1/providers without exposing secrets, custom headers, or internal base URLs.
 type ProviderCatalogEntry struct {
 	Name         string              `json:"name"`
+	Slug         string              `json:"slug"`
 	Type         string              `json:"type"`
 	Category     string              `json:"category"`
 	Configured   bool                `json:"configured"`
@@ -124,7 +280,7 @@ var nativeProviderCatalog = []nativeProviderDef{
 	{
 		name:         "azure",
 		category:     compat.CategoryEnterprise,
-		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true, Audio: true},
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true, Audio: true, TextCompletions: true},
 	},
 	{
 		name:         "claude",
@@ -169,17 +325,17 @@ var nativeProviderCatalog = []nativeProviderDef{
 	{
 		name:         "mistral",
 		category:     compat.CategoryEnterprise,
-		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true},
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Audio: true},
 	},
 	{
 		name:         "xai",
 		category:     compat.CategoryEnterprise,
-		capabilities: compat.Capabilities{Chat: true, Stream: true},
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true},
 	},
 	{
 		name:         "openrouter",
 		category:     compat.CategoryAggregator,
-		capabilities: compat.Capabilities{Chat: true, Stream: true},
+		capabilities: compat.Capabilities{Chat: true, Stream: true, Embeddings: true, Images: true, Audio: true},
 	},
 	{
 		name:         "huggingface",
@@ -218,7 +374,9 @@ func parseProviderCategoryFilter(raw string) (string, bool) {
 		compat.CategoryInference.String(),
 		compat.CategoryAggregator.String(),
 		compat.CategoryRegional.String(),
-		compat.CategoryLocal.String():
+		compat.CategoryLocal.String(),
+		"native",
+		"custom":
 		return trimmed, true
 	default:
 		return "", false
@@ -388,21 +546,37 @@ func (s *ModelProxy) HandleListProviders(httpResponse http.ResponseWriter, httpR
 	presetCount := 0
 
 	appendIfMatched := func(entry ProviderCatalogEntry) {
-		if categoryFilter != "" && entry.Category != categoryFilter {
-			return
+		if categoryFilter != "" {
+			switch categoryFilter {
+			case "native":
+				if entry.Type != "native" {
+					return
+				}
+			case "custom":
+				if entry.Type != "custom" {
+					return
+				}
+			default:
+				if entry.Category != categoryFilter {
+					return
+				}
+			}
 		}
 		if filterConfigured && entry.Configured != wantConfigured {
 			return
 		}
 		entries = append(entries, entry)
-		if entry.Type == "native" {
+		switch entry.Type {
+		case "native":
 			nativeCount++
-		} else {
+		case "preset":
 			presetCount++
 		}
 	}
 
+	known := make(map[string]struct{}, len(nativeProviderCatalog)+len(presets))
 	for _, def := range nativeProviderCatalog {
+		known[def.name] = struct{}{}
 		st := active[def.name]
 		zdr := def.zdr
 		if st.configured {
@@ -410,6 +584,7 @@ func (s *ModelProxy) HandleListProviders(httpResponse http.ResponseWriter, httpR
 		}
 		appendIfMatched(ProviderCatalogEntry{
 			Name:         def.name,
+			Slug:         def.name,
 			Type:         "native",
 			Category:     def.category.String(),
 			Configured:   st.configured,
@@ -419,6 +594,7 @@ func (s *ModelProxy) HandleListProviders(httpResponse http.ResponseWriter, httpR
 	}
 
 	for _, preset := range presets {
+		known[preset.Name] = struct{}{}
 		st := active[preset.Name]
 		zdr := preset.ZeroDataRetention
 		if st.configured {
@@ -426,11 +602,27 @@ func (s *ModelProxy) HandleListProviders(httpResponse http.ResponseWriter, httpR
 		}
 		appendIfMatched(ProviderCatalogEntry{
 			Name:         preset.Name,
+			Slug:         preset.Name,
 			Type:         "preset",
 			Category:     preset.Category.String(),
 			Configured:   st.configured,
 			ZDR:          zdr,
 			Capabilities: preset.Capabilities,
+		})
+	}
+
+	for name, st := range active {
+		if _, exists := known[name]; exists {
+			continue
+		}
+		appendIfMatched(ProviderCatalogEntry{
+			Name:         name,
+			Slug:         name,
+			Type:         "custom",
+			Category:     "custom",
+			Configured:   st.configured,
+			ZDR:          st.zdr,
+			Capabilities: compat.Capabilities{Chat: true, Stream: true},
 		})
 	}
 
@@ -550,11 +742,16 @@ func (s *ModelProxy) findConfiguredModel(modelID string) (openai.ModelObject, bo
 }
 
 // anthropicStreamSink translates OpenAI stream chunks into native Anthropic SSE frames.
+// It defers message_start until the first chunk arrives so real upstream ID and initial
+// usage/cache metrics populate message_start, followed by an Anthropic SSE ping event.
 type anthropicStreamSink struct {
 	w          http.ResponseWriter
 	flusher    http.Flusher
 	translator *protocol.AnthropicStreamTranslator
+	started    bool
 }
+
+var anthropicPingFrame = []byte("event: ping\ndata: {\"type\":\"ping\"}\n\n")
 
 func (s *anthropicStreamSink) writeFrames(frames [][]byte) error {
 	for _, f := range frames {
@@ -569,6 +766,18 @@ func (s *anthropicStreamSink) writeFrames(frames [][]byte) error {
 	return nil
 }
 
+func (s *anthropicStreamSink) emitDeferredStart() error {
+	if s.started {
+		return nil
+	}
+	s.started = true
+	frames := s.translator.StartFrames()
+	if len(frames) > 0 {
+		frames = append(frames, anthropicPingFrame)
+	}
+	return s.writeFrames(frames)
+}
+
 func (s *anthropicStreamSink) WriteStart(meta executionMeta) error {
 	clearStreamDeadlines(s.w)
 	s.w.Header().Set("Content-Type", "text/event-stream")
@@ -576,10 +785,19 @@ func (s *anthropicStreamSink) WriteStart(meta executionMeta) error {
 	s.w.Header().Set("Connection", "keep-alive")
 	writeAttributionHeaders(s.w, meta)
 	s.w.WriteHeader(http.StatusOK)
-	return s.writeFrames(s.translator.StartFrames())
+	s.flusher.Flush()
+	return nil
 }
 
 func (s *anthropicStreamSink) WriteChunk(chunk *openai.ChatCompletionStreamResponse) error {
+	if !s.started {
+		if chunk != nil {
+			s.translator.SetInitialMessage(chunk.Id, chunk.Usage)
+		}
+		if err := s.emitDeferredStart(); err != nil {
+			return err
+		}
+	}
 	frames := s.translator.TranslateChunk(chunk)
 	if len(frames) == 0 {
 		return nil
@@ -588,6 +806,11 @@ func (s *anthropicStreamSink) WriteChunk(chunk *openai.ChatCompletionStreamRespo
 }
 
 func (s *anthropicStreamSink) WriteFinish() error {
+	if !s.started {
+		if err := s.emitDeferredStart(); err != nil {
+			return err
+		}
+	}
 	return s.writeFrames(s.translator.FinishFrames())
 }
 
@@ -610,6 +833,7 @@ func (s *anthropicStreamSink) WriteMidStreamError(err error) {
 // HandleMessages implements the native Anthropic Messages API (POST /v1/messages),
 // supporting both synchronous and streaming execution with Anthropic-native JSON errors.
 func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	setAnthropicRequestIDHeader(httpResponse, httpRequest)
 	if httpRequest.Method != http.MethodPost {
 		protocol.WriteAnthropicError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed")
 		return
@@ -637,6 +861,8 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 		protocol.WriteAnthropicError(httpResponse, http.StatusBadRequest, "invalid_request_error", sanitizePublicErrorMessage(err.Error(), "Invalid request"))
 		return
 	}
+	chatReq.AnthropicBeta = extractSanitizedHeaderValues(httpRequest, "anthropic-beta", 1024)
+	chatReq.AnthropicVersion = sanitizeAppHeaderValue(httpRequest.Header.Get("anthropic-version"), 64)
 
 	if anthReq.Stream {
 		flusher, ok := httpResponse.(http.Flusher)
@@ -673,8 +899,10 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 	}
 }
 
-// HandleMessagesCountTokens implements POST /v1/messages/count_tokens.
+// HandleMessagesCountTokens implements POST /v1/messages/count_tokens with virtual-key
+// model allowlist enforcement, model alias resolution, and native AnthropicTokenCounter delegation.
 func (s *ModelProxy) HandleMessagesCountTokens(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	setAnthropicRequestIDHeader(httpResponse, httpRequest)
 	if httpRequest.Method != http.MethodPost {
 		protocol.WriteAnthropicError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed")
 		return
@@ -697,6 +925,57 @@ func (s *ModelProxy) HandleMessagesCountTokens(httpResponse http.ResponseWriter,
 		return
 	}
 
+	rawModel := strings.TrimSpace(req.Model)
+	if rawModel == "" {
+		protocol.WriteAnthropicError(httpResponse, http.StatusBadRequest, "invalid_request_error", "model is required")
+		return
+	}
+	if err := s.validateVirtualKeyForModel(httpRequest.Context(), rawModel); err != nil {
+		handleAnthropicError(httpResponse, err)
+		return
+	}
+	resolvedModel := s.resolveModelAlias(rawModel)
+	if resolvedModel != rawModel {
+		if err := s.validateVirtualKeyForModel(httpRequest.Context(), resolvedModel); err != nil {
+			handleAnthropicError(httpResponse, err)
+			return
+		}
+	}
+	if err := s.admitTenantRequest(httpRequest.Context(), resolvedModel, 0, 0); err != nil {
+		handleAnthropicError(httpResponse, err)
+		return
+	}
+
+	// Delegate to native provider.AnthropicTokenCounter when the resolved model routes
+	// to an Anthropic-native endpoint; otherwise fall back to local token estimation.
+	if prov, reg, modelOrAlias, parseErr := s.resolveModelIdentifier(resolvedModel); parseErr == nil {
+		if endpoints, epErr := s.sortedEndpoints(prov, reg, modelOrAlias); epErr == nil {
+			for _, ep := range endpoints {
+				tc, ok := unwrapEndpoint(ep.endpoint).(provider.AnthropicTokenCounter)
+				if !ok {
+					continue
+				}
+				upstreamBody := bodyBytes
+				if ep.modelStatus != nil && ep.modelStatus.Name != "" && ep.modelStatus.Name != rawModel {
+					upstreamBody = rewriteJSONTopLevelModel(bodyBytes, ep.modelStatus.Name)
+				}
+				betaHeader := extractSanitizedHeaderValues(httpRequest, "anthropic-beta", 1024)
+				execCtx, cancel := s.withRequestTimeout(httpRequest.Context())
+				tokens, countErr := tc.CountAnthropicTokens(execCtx, upstreamBody, betaHeader)
+				cancel()
+				if countErr != nil {
+					handleAnthropicError(httpResponse, mapUpstreamStatusError(countErr, InternalServerError{fmt.Errorf("token count failed")}))
+					return
+				}
+				if err := writeJSON(httpResponse, &protocol.AnthropicCountTokensResponse{InputTokens: int(tokens)}); err != nil {
+					s.logger.Errorw("Failed to encode native Anthropic count_tokens response", "error", err)
+				}
+				return
+			}
+		}
+	}
+
+	req.Model = resolvedModel
 	resp, err := protocol.AnthropicCountTokens(&req)
 	if err != nil {
 		protocol.WriteAnthropicError(httpResponse, http.StatusBadRequest, "invalid_request_error", sanitizePublicErrorMessage(err.Error(), "Invalid request"))
@@ -713,7 +992,9 @@ type responsesStreamSink struct {
 	w          http.ResponseWriter
 	flusher    http.Flusher
 	translator *protocol.ResponsesStreamTranslator
-	onComplete func(resp *protocol.ResponsesResponse)
+	startMeta  executionMeta
+	lastUsage  *openai.Usage
+	onComplete func(resp *protocol.ResponsesResponse, meta executionMeta, usage *openai.Usage)
 }
 
 func (s *responsesStreamSink) writeFrames(frames [][]byte) error {
@@ -730,6 +1011,7 @@ func (s *responsesStreamSink) writeFrames(frames [][]byte) error {
 }
 
 func (s *responsesStreamSink) WriteStart(meta executionMeta) error {
+	s.startMeta = meta
 	clearStreamDeadlines(s.w)
 	s.w.Header().Set("Content-Type", "text/event-stream")
 	s.w.Header().Set("Cache-Control", "no-cache, no-store")
@@ -740,6 +1022,10 @@ func (s *responsesStreamSink) WriteStart(meta executionMeta) error {
 }
 
 func (s *responsesStreamSink) WriteChunk(chunk *openai.ChatCompletionStreamResponse) error {
+	if chunk != nil && chunk.Usage != nil {
+		u := *chunk.Usage
+		s.lastUsage = &u
+	}
 	frames := s.translator.TranslateChunk(chunk)
 	if len(frames) == 0 {
 		return nil
@@ -754,7 +1040,7 @@ func (s *responsesStreamSink) WriteFinish() error {
 	}
 	if s.onComplete != nil {
 		if completed := extractCompletedResponsesPayload(frames); completed != nil {
-			s.onComplete(completed)
+			s.onComplete(completed, s.startMeta, s.lastUsage)
 		}
 	}
 	return nil
@@ -808,24 +1094,37 @@ func assistantMessageFromResponsesResponse(resp *protocol.ResponsesResponse) (op
 
 func (s *responsesStreamSink) WriteMidStreamError(err error) {
 	ce := classifyError(err)
-	payload, marshalErr := json.Marshal(map[string]any{
-		"type": "error",
-		"error": map[string]any{
-			"type":    ce.openAIType,
-			"code":    ce.openAICode,
-			"message": ce.message,
-		},
-	})
-	if marshalErr != nil {
-		payload = []byte(`{"type":"error","error":{"type":"server_error","code":"internal_error","message":"Internal server error"}}`)
+	var frame []byte
+	if s.translator != nil {
+		frame = s.translator.ErrorFrame(ce.openAICode, ce.message)
 	}
-	_, _ = fmt.Fprintf(s.w, "event: error\ndata: %s\n\n", payload)
+	if len(frame) == 0 {
+		var codePtr *string
+		if ce.openAICode != "" {
+			c := ce.openAICode
+			codePtr = &c
+		}
+		payload, marshalErr := json.Marshal(map[string]any{
+			"type":            "error",
+			"code":            codePtr,
+			"message":         ce.message,
+			"param":           nil,
+			"sequence_number": 0,
+		})
+		if marshalErr != nil {
+			payload = []byte(`{"type":"error","code":"internal_error","message":"Internal server error","param":null,"sequence_number":0}`)
+		}
+		frame = []byte(fmt.Sprintf("event: error\ndata: %s\n\n", payload))
+	}
+	_, _ = s.w.Write(frame)
 	s.flusher.Flush()
 }
 
 // HandleResponses implements the OpenAI Responses API (POST /v1/responses),
-// supporting synchronous, streaming, and stateful previous_response_id continuation.
+// supporting synchronous, streaming, stateful previous_response_id continuation,
+// in-flight cancellation, and native provider.ResponsesEndpoint passthrough.
 func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	reqStart := time.Now()
 	if httpRequest.Method != http.MethodPost {
 		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
@@ -851,6 +1150,7 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 	ownerID, isMaster := callerStoreScope(httpRequest.Context())
 	shouldStore := respReq.Store == nil || *respReq.Store
 	prevID := strings.TrimSpace(respReq.PreviousResponseID)
+	rawInputItems := extractRawResponseInputItems(&respReq)
 
 	// Extract ONLY turn input items (excluding top-level Instructions) for durable
 	// delta conversation chains.
@@ -858,6 +1158,28 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 	if turnErr != nil {
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", sanitizePublicErrorMessage(turnErr.Error(), "Invalid request"))
 		return
+	}
+
+	// Native provider.ResponsesEndpoint passthrough when OpenAI-hosted tools or
+	// background execution are requested and a native endpoint is configured.
+	if needsNativeResponsesPassthrough(&respReq) {
+		if ep, respEP := s.findNativeResponsesEndpoint(respReq.Model); ep != nil && respEP != nil {
+			s.handleNativeResponsesPassthrough(
+				httpRequest.Context(),
+				httpResponse,
+				reqStart,
+				bodyBytes,
+				&respReq,
+				ep,
+				respEP,
+				ownerID,
+				shouldStore,
+				prevID,
+				turnInputs,
+				rawInputItems,
+			)
+			return
+		}
 	}
 
 	var chatReq *openai.ChatCompletionRequest
@@ -880,42 +1202,84 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 		return
 	}
 
+	respID := generateResponseID()
+	execCtx, cancelExec := context.WithCancel(httpRequest.Context())
+	defer cancelExec()
+	s.registerInflightResponse(respID, ownerID, respReq.Model, cancelExec)
+	defer s.unregisterInflightResponse(respID)
+
 	if respReq.Stream {
 		flusher, ok := httpResponse.(http.Flusher)
 		if !ok {
 			protocol.WriteOpenAIError(httpResponse, http.StatusInternalServerError, "server_error", "streaming_unsupported", "Streaming unsupported")
 			return
 		}
+		translator := protocol.NewResponsesStreamTranslator(respID, respReq.Model)
+		translator.SetRequest(&respReq)
 		sink := &responsesStreamSink{
 			w:          httpResponse,
 			flusher:    flusher,
-			translator: protocol.NewResponsesStreamTranslator("", respReq.Model),
-			onComplete: func(completed *protocol.ResponsesResponse) {
-				if !shouldStore || completed == nil {
+			translator: translator,
+			onComplete: func(completed *protocol.ResponsesResponse, startMeta executionMeta, usage *openai.Usage) {
+				if completed == nil {
 					return
 				}
-				turnMsgs := make([]openai.Message, 0, len(turnInputs)+1)
-				turnMsgs = append(turnMsgs, turnInputs...)
-				if assistantMsg, ok := assistantMessageFromResponsesResponse(completed); ok {
-					turnMsgs = append(turnMsgs, assistantMsg)
+				if shouldStore {
+					turnMsgs := make([]openai.Message, 0, len(turnInputs)+1)
+					turnMsgs = append(turnMsgs, turnInputs...)
+					if assistantMsg, ok := assistantMessageFromResponsesResponse(completed); ok {
+						turnMsgs = append(turnMsgs, assistantMsg)
+					}
+					s.getResponseStore().SaveResponse(protocol.StoredResponse{
+						Response:         completed,
+						ParentResponseID: prevID,
+						TurnMessages:     turnMsgs,
+						RawInputItems:    rawInputItems,
+						OwnerID:          ownerID,
+						CreatedAt:        time.Now(),
+					})
 				}
-				s.getResponseStore().SaveResponse(protocol.StoredResponse{
-					Response:         completed,
-					ParentResponseID: prevID,
-					TurnMessages:     turnMsgs,
-					OwnerID:          ownerID,
-					CreatedAt:        time.Now(),
-				})
+				if completed.ID != "" {
+					genMeta := startMeta
+					genMeta.ResponseID = completed.ID
+					genMeta.Streamed = true
+					genMeta.TotalLatency = time.Since(reqStart)
+					if usage != nil {
+						genMeta.InputTokens = int64(usage.PromptTokens)
+						genMeta.OutputTokens = int64(usage.CompletionTokens)
+						genMeta.TotalTokens = int64(usage.TotalTokens)
+						if genMeta.TotalTokens == 0 {
+							genMeta.TotalTokens = genMeta.InputTokens + genMeta.OutputTokens
+						}
+						if usage.PromptTokensDetails != nil {
+							genMeta.CachedTokens = int64(usage.PromptTokensDetails.CachedTokens)
+						}
+						if usage.CompletionTokensDetails != nil {
+							genMeta.ReasoningTokens = int64(usage.CompletionTokensDetails.ReasoningTokens)
+						}
+						genMeta.CostUSD = cost.CalculateChatCostForProvider(genMeta.Provider, genMeta.Model, *usage)
+					} else if completed.Usage != nil {
+						genMeta.InputTokens = int64(completed.Usage.InputTokens)
+						genMeta.OutputTokens = int64(completed.Usage.OutputTokens)
+						genMeta.TotalTokens = int64(completed.Usage.TotalTokens)
+						genMeta.CostUSD = cost.CalculateChatCostForProvider(genMeta.Provider, genMeta.Model, openai.Usage{
+							PromptTokens:     completed.Usage.InputTokens,
+							CompletionTokens: completed.Usage.OutputTokens,
+							TotalTokens:      completed.Usage.TotalTokens,
+						})
+					}
+					s.recordGeneration(httpRequest.Context(), completed.ID, genMeta)
+				}
 			},
 		}
-		committed, streamErr := s.executeChatStream(httpRequest.Context(), chatReq, "/v1/responses", sink)
+		committed, streamErr := s.executeChatStream(execCtx, chatReq, "/v1/responses", sink)
 		if streamErr != nil && !committed {
 			handleError(httpResponse, streamErr)
 		}
 		return
 	}
 
-	chatResp, meta, err := s.executeChatCompletion(httpRequest.Context(), chatReq, "/v1/responses")
+	chatResp, meta, err := s.executeChatCompletion(execCtx, chatReq, "/v1/responses")
 	if err != nil {
 		handleError(httpResponse, err)
 		return
@@ -932,6 +1296,7 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 			Response:         responsesResp,
 			ParentResponseID: prevID,
 			TurnMessages:     turnMsgs,
+			RawInputItems:    rawInputItems,
 			OwnerID:          ownerID,
 			CreatedAt:        time.Now(),
 		})
@@ -1310,6 +1675,21 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 
 	estTokens := protocol.EstimateTextTokens(promptText)
 
+	if req.Stream != nil && *req.Stream {
+		s.handleCompletionsStream(
+			httpRequest.Context(),
+			httpResponse,
+			&req,
+			resolvedChat,
+			promptText,
+			presetSystemMsg,
+			extraModels,
+			providerPrefs,
+			estTokens,
+		)
+		return
+	}
+
 	completionResp, meta, err := executeModelOperation(httpRequest.Context(), s, modelExecOptions[*openai.LegacyCompletionResponse]{
 		EndpointPath:    "/v1/completions",
 		RawModel:        req.Model,
@@ -1399,6 +1779,10 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 	if postErr := s.applyLegacyCompletionPostCallPolicy(httpRequest.Context(), meta.Model, piiMasker, maskPII, pipeline, completionResp); postErr != nil {
 		handleError(httpResponse, postErr)
 		return
+	}
+
+	if completionResp != nil && completionResp.ID != "" {
+		s.recordGeneration(httpRequest.Context(), completionResp.ID, meta)
 	}
 
 	writeAttributionHeaders(httpResponse, meta)
@@ -1694,6 +2078,27 @@ func (s *ModelProxy) HandleBatchesList(httpResponse http.ResponseWriter, httpReq
 	}
 }
 
+func extractExactBatchID(path, expectedAction string) (batchID string, status int, code string, msg string) {
+	rest := strings.TrimPrefix(path, "/v1/batches/")
+	if expectedAction == "" {
+		if rest == "" {
+			return "", http.StatusBadRequest, "missing_batch_id", "Batch ID required"
+		}
+		if strings.Contains(rest, "/") {
+			return "", http.StatusNotFound, "not_found", "Not found"
+		}
+		return rest, 0, "", ""
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[1] != expectedAction {
+		return "", http.StatusNotFound, "not_found", "Not found"
+	}
+	if parts[0] == "" {
+		return "", http.StatusBadRequest, "missing_batch_id", "Batch ID required"
+	}
+	return parts[0], 0, "", ""
+}
+
 // HandleBatchesGet implements GET /v1/batches/{id} with tenant ownership enforcement.
 func (s *ModelProxy) HandleBatchesGet(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	scope, ownerID := s.fileScopeAndOwner(httpRequest.Context())
@@ -1702,12 +2107,15 @@ func (s *ModelProxy) HandleBatchesGet(httpResponse http.ResponseWriter, httpRequ
 		return
 	}
 
-	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 4 || pathParts[3] == "" {
-		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_batch_id", "Batch ID required")
+	batchID, status, code, msg := extractExactBatchID(httpRequest.URL.Path, "")
+	if status != 0 {
+		errType := "invalid_request_error"
+		if status == http.StatusNotFound {
+			errType = "not_found_error"
+		}
+		protocol.WriteOpenAIError(httpResponse, status, errType, code, msg)
 		return
 	}
-	batchID := pathParts[3]
 
 	if !s.getBatchOwners().CanAccess(batchID, scope) {
 		handleError(httpResponse, files.ErrNotFound)
@@ -1746,12 +2154,15 @@ func (s *ModelProxy) HandleBatchesCancel(httpResponse http.ResponseWriter, httpR
 		return
 	}
 
-	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 5 || pathParts[3] == "" {
-		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_batch_id", "Batch ID required")
+	batchID, status, code, msg := extractExactBatchID(httpRequest.URL.Path, "cancel")
+	if status != 0 {
+		errType := "invalid_request_error"
+		if status == http.StatusNotFound {
+			errType = "not_found_error"
+		}
+		protocol.WriteOpenAIError(httpResponse, status, errType, code, msg)
 		return
 	}
-	batchID := pathParts[3]
 
 	if !s.getBatchOwners().CanAccess(batchID, scope) {
 		handleError(httpResponse, files.ErrNotFound)
@@ -1782,15 +2193,20 @@ func (s *ModelProxy) HandleBatchesCancel(httpResponse http.ResponseWriter, httpR
 	handleError(httpResponse, NotFoundError{fmt.Errorf("failed to cancel batch: %s", batchID)})
 }
 
-// tokenCountResponseWithWindow augments openai.TokenCountResponse with context window metadata.
+// tokenCountResponseWithWindow augments openai.TokenCountResponse with context window
+// and LiteLLM /utils/token_counter metadata.
 type tokenCountResponseWithWindow struct {
 	*openai.TokenCountResponse
-	ContextWindow   int  `json:"context_window,omitempty"`
-	RemainingTokens int  `json:"remaining_tokens,omitempty"`
-	ExceedsWindow   bool `json:"exceeds_window,omitempty"`
+	ContextWindow   int    `json:"context_window,omitempty"`
+	RemainingTokens int    `json:"remaining_tokens,omitempty"`
+	ExceedsWindow   bool   `json:"exceeds_window,omitempty"`
+	RequestModel    string `json:"request_model,omitempty"`
+	ModelUsed       string `json:"model_used,omitempty"`
+	TokenizerType   string `json:"tokenizer_type,omitempty"`
 }
 
-// HandleCountTokens implements POST /v1/tokens/count with context window metadata.
+// HandleCountTokens implements POST /v1/tokens/count and POST /utils/token_counter
+// with context window metadata and LiteLLM prompt compatibility.
 func (s *ModelProxy) HandleCountTokens(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	if httpRequest.Method != http.MethodPost {
 		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -1814,6 +2230,14 @@ func (s *ModelProxy) HandleCountTokens(httpResponse http.ResponseWriter, httpReq
 		return
 	}
 
+	if req.Text == nil && req.Prompt != "" {
+		p := req.Prompt
+		req.Text = &p
+	}
+	requestModel := strings.TrimSpace(req.Model)
+	resolvedModel := s.resolveModelAlias(requestModel)
+	req.Model = resolvedModel
+
 	res, err := protocol.CountTokens(&req)
 	if err != nil {
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_request", sanitizePublicErrorMessage(err.Error(), "Invalid request"))
@@ -1831,6 +2255,9 @@ func (s *ModelProxy) HandleCountTokens(httpResponse http.ResponseWriter, httpReq
 		ContextWindow:      cw.ContextWindow,
 		RemainingTokens:    cw.RemainingTokens,
 		ExceedsWindow:      cw.ExceedsWindow,
+		RequestModel:       requestModel,
+		ModelUsed:          resolvedModel,
+		TokenizerType:      "estimated",
 	}
 
 	if err := writeJSON(httpResponse, out); err != nil {

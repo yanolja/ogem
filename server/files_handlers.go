@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -713,9 +714,29 @@ func (s *ModelProxy) HandleFilesUpload(httpResponse http.ResponseWriter, httpReq
 	}
 }
 
-// HandleFilesList handles file listing requests
+// HandleFilesList handles file listing requests with OpenAI query filtering & pagination
+// (?purpose=, ?limit=, ?order=, ?after=).
 func (s *ModelProxy) HandleFilesList(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	fileList, err := s.listFiles(httpRequest.Context())
+	q := httpRequest.URL.Query()
+	opts := files.ListOptions{
+		Purpose: strings.TrimSpace(q.Get("purpose")),
+		After:   strings.TrimSpace(q.Get("after")),
+		Order:   strings.TrimSpace(q.Get("order")),
+	}
+	if opts.Order != "" && !strings.EqualFold(opts.Order, "asc") && !strings.EqualFold(opts.Order, "desc") {
+		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_order", "Parameter 'order' must be 'asc' or 'desc'")
+		return
+	}
+	if limitParam := strings.TrimSpace(q.Get("limit")); limitParam != "" {
+		parsed, err := strconv.Atoi(limitParam)
+		if err != nil || parsed <= 0 {
+			protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_limit", "Parameter 'limit' must be a positive integer")
+			return
+		}
+		opts.Limit = parsed
+	}
+
+	fileList, err := s.fileManager.ListWithOptions(httpRequest.Context(), s.fileScope(httpRequest.Context()), opts)
 	if err != nil {
 		s.logger.Warnw("Failed to list files", "error", err)
 		handleError(httpResponse, err)
@@ -727,14 +748,38 @@ func (s *ModelProxy) HandleFilesList(httpResponse http.ResponseWriter, httpReque
 	}
 }
 
+func extractExactFileID(path, expectedAction string) (fileID string, status int, code string, msg string) {
+	rest := strings.TrimPrefix(path, "/v1/files/")
+	if expectedAction == "" {
+		if rest == "" {
+			return "", http.StatusBadRequest, "missing_file_id", "File ID required"
+		}
+		if strings.Contains(rest, "/") {
+			return "", http.StatusNotFound, "not_found", "Not found"
+		}
+		return rest, 0, "", ""
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[1] != expectedAction {
+		return "", http.StatusNotFound, "not_found", "Not found"
+	}
+	if parts[0] == "" {
+		return "", http.StatusBadRequest, "missing_file_id", "File ID required"
+	}
+	return parts[0], 0, "", ""
+}
+
 // HandleFilesRetrieve handles file metadata retrieval
 func (s *ModelProxy) HandleFilesRetrieve(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 4 || pathParts[3] == "" {
-		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_file_id", "File ID required")
+	fileID, status, code, msg := extractExactFileID(httpRequest.URL.Path, "")
+	if status != 0 {
+		errType := "invalid_request_error"
+		if status == http.StatusNotFound {
+			errType = "not_found_error"
+		}
+		protocol.WriteOpenAIError(httpResponse, status, errType, code, msg)
 		return
 	}
-	fileID := pathParts[3]
 
 	file, err := s.retrieveFile(httpRequest.Context(), fileID)
 	if err != nil {
@@ -750,12 +795,15 @@ func (s *ModelProxy) HandleFilesRetrieve(httpResponse http.ResponseWriter, httpR
 
 // HandleFilesDelete handles file deletion
 func (s *ModelProxy) HandleFilesDelete(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 4 || pathParts[3] == "" {
-		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_file_id", "File ID required")
+	fileID, status, code, msg := extractExactFileID(httpRequest.URL.Path, "")
+	if status != 0 {
+		errType := "invalid_request_error"
+		if status == http.StatusNotFound {
+			errType = "not_found_error"
+		}
+		protocol.WriteOpenAIError(httpResponse, status, errType, code, msg)
 		return
 	}
-	fileID := pathParts[3]
 
 	deleteResp, err := s.deleteFile(httpRequest.Context(), fileID)
 	if err != nil {
@@ -771,12 +819,15 @@ func (s *ModelProxy) HandleFilesDelete(httpResponse http.ResponseWriter, httpReq
 
 // HandleFilesContent handles file content retrieval
 func (s *ModelProxy) HandleFilesContent(httpResponse http.ResponseWriter, httpRequest *http.Request) {
-	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 5 || pathParts[3] == "" {
-		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_file_id", "File ID required")
+	fileID, status, code, msg := extractExactFileID(httpRequest.URL.Path, "content")
+	if status != 0 {
+		errType := "invalid_request_error"
+		if status == http.StatusNotFound {
+			errType = "not_found_error"
+		}
+		protocol.WriteOpenAIError(httpResponse, status, errType, code, msg)
 		return
 	}
-	fileID := pathParts[3]
 
 	content, err := s.getFileContent(httpRequest.Context(), fileID)
 	if err != nil {
@@ -878,6 +929,27 @@ func (s *ModelProxy) HandleFineTuningJobCreate(httpResponse http.ResponseWriter,
 	}
 }
 
+func extractExactFineTuningJobID(path, expectedAction string) (jobID string, status int, code string, msg string) {
+	rest := strings.TrimPrefix(path, "/v1/fine_tuning/jobs/")
+	if expectedAction == "" {
+		if rest == "" {
+			return "", http.StatusBadRequest, "missing_job_id", "Job ID required"
+		}
+		if strings.Contains(rest, "/") {
+			return "", http.StatusNotFound, "not_found", "Not found"
+		}
+		return rest, 0, "", ""
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[1] != expectedAction {
+		return "", http.StatusNotFound, "not_found", "Not found"
+	}
+	if parts[0] == "" {
+		return "", http.StatusBadRequest, "missing_job_id", "Job ID required"
+	}
+	return parts[0], 0, "", ""
+}
+
 // HandleFineTuningJobGet retrieves a fine-tuning job by ID
 func (s *ModelProxy) HandleFineTuningJobGet(httpResponse http.ResponseWriter, httpRequest *http.Request) {
 	scope, ownerID := s.fileScopeAndOwner(httpRequest.Context())
@@ -886,12 +958,15 @@ func (s *ModelProxy) HandleFineTuningJobGet(httpResponse http.ResponseWriter, ht
 		return
 	}
 
-	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 5 || pathParts[4] == "" {
-		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_job_id", "Job ID required")
+	jobID, status, code, msg := extractExactFineTuningJobID(httpRequest.URL.Path, "")
+	if status != 0 {
+		errType := "invalid_request_error"
+		if status == http.StatusNotFound {
+			errType = "not_found_error"
+		}
+		protocol.WriteOpenAIError(httpResponse, status, errType, code, msg)
 		return
 	}
-	jobID := pathParts[4]
 
 	if !s.getJobOwners().CanAccess(jobID, scope) {
 		handleError(httpResponse, files.ErrNotFound)
@@ -964,12 +1039,15 @@ func (s *ModelProxy) HandleFineTuningJobCancel(httpResponse http.ResponseWriter,
 		return
 	}
 
-	pathParts := strings.Split(httpRequest.URL.Path, "/")
-	if len(pathParts) < 6 || pathParts[4] == "" {
-		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "missing_job_id", "Job ID required")
+	jobID, status, code, msg := extractExactFineTuningJobID(httpRequest.URL.Path, "cancel")
+	if status != 0 {
+		errType := "invalid_request_error"
+		if status == http.StatusNotFound {
+			errType = "not_found_error"
+		}
+		protocol.WriteOpenAIError(httpResponse, status, errType, code, msg)
 		return
 	}
-	jobID := pathParts[4]
 
 	if !s.getJobOwners().CanAccess(jobID, scope) {
 		handleError(httpResponse, files.ErrNotFound)
@@ -987,6 +1065,128 @@ func (s *ModelProxy) HandleFineTuningJobCancel(httpResponse http.ResponseWriter,
 	if err := writeJSON(httpResponse, job); err != nil {
 		s.logger.Errorw("Failed to encode fine-tuning job cancel response", "error", err)
 	}
+}
+
+type fineTuningExtHandle struct {
+	ep  provider.AiEndpoint
+	ext provider.FineTuningExtendedEndpoint
+}
+
+func (s *ModelProxy) selectFineTuningExtendedEndpoints() []fineTuningExtHandle {
+	endpoints := s.snapshotEndpoints()
+	out := make([]fineTuningExtHandle, 0, len(endpoints))
+	for _, ep := range endpoints {
+		if ext, ok := unwrapEndpoint(ep).(provider.FineTuningExtendedEndpoint); ok {
+			out = append(out, fineTuningExtHandle{ep: ep, ext: ext})
+		}
+	}
+	return out
+}
+
+func parseFineTuningPagination(r *http.Request) (*string, *int32) {
+	query := r.URL.Query()
+	var after *string
+	var limit *int32
+	if afterParam := strings.TrimSpace(query.Get("after")); afterParam != "" {
+		after = &afterParam
+	}
+	if limitParam := strings.TrimSpace(query.Get("limit")); limitParam != "" {
+		var limitInt int32
+		if _, err := fmt.Sscanf(limitParam, "%d", &limitInt); err == nil && limitInt > 0 {
+			limit = &limitInt
+		}
+	}
+	return after, limit
+}
+
+func (s *ModelProxy) executeFineTuningExtendedOp(
+	w http.ResponseWriter,
+	r *http.Request,
+	method string,
+	action string,
+	invoke func(h fineTuningExtHandle, jobID string, scope files.Scope, ownerID string) (any, error),
+) {
+	if r.Method != method {
+		protocol.WriteOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	scope, ownerID := s.fileScopeAndOwner(r.Context())
+	if scope == (files.Scope{}) {
+		handleError(w, files.ErrAccessDenied)
+		return
+	}
+	jobID, status, code, msg := extractExactFineTuningJobID(r.URL.Path, action)
+	if status != 0 {
+		errType := "invalid_request_error"
+		if status == http.StatusNotFound {
+			errType = "not_found_error"
+		}
+		protocol.WriteOpenAIError(w, status, errType, code, msg)
+		return
+	}
+	if !s.getJobOwners().CanAccess(jobID, scope) {
+		handleError(w, files.ErrNotFound)
+		return
+	}
+	handles := s.selectFineTuningExtendedEndpoints()
+	if len(handles) == 0 {
+		handleError(w, UnavailableError{fmt.Errorf("no endpoint supports fine-tuning job %s", action)})
+		return
+	}
+	var lastErr error
+	for _, h := range handles {
+		payload, err := invoke(h, jobID, scope, ownerID)
+		if err == nil {
+			if writeErr := writeJSON(w, payload); writeErr != nil {
+				s.logger.Errorw("Failed to encode fine-tuning job response", "action", action, "error", writeErr)
+			}
+			return
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			handleError(w, RequestTimeoutError{err})
+			return
+		}
+		lastErr = err
+	}
+	handleError(w, mapUpstreamStatusError(lastErr, NotFoundError{fmt.Errorf("fine-tuning job %s failed: %s", action, jobID)}))
+}
+
+// HandleFineTuningJobEvents implements GET /v1/fine_tuning/jobs/{id}/events.
+func (s *ModelProxy) HandleFineTuningJobEvents(w http.ResponseWriter, r *http.Request) {
+	after, limit := parseFineTuningPagination(r)
+	s.executeFineTuningExtendedOp(w, r, http.MethodGet, "events", func(h fineTuningExtHandle, jobID string, _ files.Scope, _ string) (any, error) {
+		return h.ext.ListFineTuningJobEvents(r.Context(), jobID, after, limit)
+	})
+}
+
+// HandleFineTuningJobCheckpoints implements GET /v1/fine_tuning/jobs/{id}/checkpoints.
+func (s *ModelProxy) HandleFineTuningJobCheckpoints(w http.ResponseWriter, r *http.Request) {
+	after, limit := parseFineTuningPagination(r)
+	s.executeFineTuningExtendedOp(w, r, http.MethodGet, "checkpoints", func(h fineTuningExtHandle, jobID string, _ files.Scope, _ string) (any, error) {
+		return h.ext.ListFineTuningJobCheckpoints(r.Context(), jobID, after, limit)
+	})
+}
+
+// HandleFineTuningJobPause implements POST /v1/fine_tuning/jobs/{id}/pause.
+func (s *ModelProxy) HandleFineTuningJobPause(w http.ResponseWriter, r *http.Request) {
+	s.executeFineTuningExtendedOp(w, r, http.MethodPost, "pause", func(h fineTuningExtHandle, jobID string, scope files.Scope, ownerID string) (any, error) {
+		job, err := h.ext.PauseFineTuningJob(r.Context(), jobID)
+		if err != nil {
+			return nil, err
+		}
+		return s.rewriteFineTuningJobFiles(r.Context(), scope, ownerID, h.ep, job), nil
+	})
+}
+
+// HandleFineTuningJobResume implements POST /v1/fine_tuning/jobs/{id}/resume.
+func (s *ModelProxy) HandleFineTuningJobResume(w http.ResponseWriter, r *http.Request) {
+	s.executeFineTuningExtendedOp(w, r, http.MethodPost, "resume", func(h fineTuningExtHandle, jobID string, scope files.Scope, ownerID string) (any, error) {
+		job, err := h.ext.ResumeFineTuningJob(r.Context(), jobID)
+		if err != nil {
+			return nil, err
+		}
+		return s.rewriteFineTuningJobFiles(r.Context(), scope, ownerID, h.ep, job), nil
+	})
 }
 
 // Helper methods for fine-tuning operations — always snapshot endpoints BEFORE making remote HTTP calls.

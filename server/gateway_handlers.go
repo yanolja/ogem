@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,6 +21,7 @@ import (
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/protocol"
+	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/security"
 )
 
@@ -481,6 +484,7 @@ func (s *ModelProxy) recordGeneration(ctx context.Context, primaryID string, met
 		if trimmed == "" {
 			return
 		}
+		attr := AppAttributionFromContext(ctx)
 		store.SaveGeneration(protocol.GenerationRecord{
 			ID:               trimmed,
 			OwnerID:          ownerID,
@@ -492,9 +496,12 @@ func (s *ModelProxy) recordGeneration(ctx context.Context, primaryID string, met
 			CachedTokens:     clampInt32(meta.CachedTokens),
 			ReasoningTokens:  clampInt32(meta.ReasoningTokens),
 			TotalCostUSD:     meta.CostUSD,
+			Usage:            meta.CostUSD,
 			LatencyMs:        max(meta.TotalLatency.Milliseconds(), 0),
 			OverheadUs:       overheadUs,
 			CacheStatus:      cacheDisp,
+			HTTPReferer:      attr.Referer,
+			AppTitle:         attr.Title,
 			Hedged:           meta.Hedged,
 			Streamed:         meta.Streamed,
 			CreatedAt:        time.Now(),
@@ -658,6 +665,109 @@ func (s *ModelProxy) HandleRealtime(w http.ResponseWriter, r *http.Request) {
 	rt.ServeHTTP(w, reqToServe)
 }
 
+func extractRealtimeRESTModel(bodyBytes []byte) string {
+	trimmed := bytes.TrimSpace(bodyBytes)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var env struct {
+		Model   string `json:"model"`
+		Session *struct {
+			Model string `json:"model"`
+		} `json:"session"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return ""
+	}
+	if m := strings.TrimSpace(env.Model); m != "" {
+		return m
+	}
+	if env.Session != nil {
+		return strings.TrimSpace(env.Session.Model)
+	}
+	return ""
+}
+
+func (s *ModelProxy) selectRealtimeRESTEndpoint() provider.RealtimeRESTEndpoint {
+	endpoints := s.snapshotEndpoints()
+	var fallback provider.RealtimeRESTEndpoint
+	for _, ep := range endpoints {
+		rtEP, ok := unwrapEndpoint(ep).(provider.RealtimeRESTEndpoint)
+		if !ok {
+			continue
+		}
+		if ep.Provider() == "openai" {
+			return rtEP
+		}
+		if fallback == nil {
+			fallback = rtEP
+		}
+	}
+	return fallback
+}
+
+// HandleRealtimeREST implements POST /v1/realtime/{client_secrets,sessions,transcription_sessions,calls}
+// delegating to providers implementing provider.RealtimeRESTEndpoint while enforcing virtual-key
+// and tenant model authorization.
+func (s *ModelProxy) HandleRealtimeREST(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		protocol.WriteOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if r.Body != nil {
+		defer func() { _ = r.Body.Close() }()
+	}
+
+	subpath := strings.TrimPrefix(r.URL.Path, "/v1/realtime/")
+	switch subpath {
+	case "client_secrets", "sessions", "transcription_sessions", "calls":
+	default:
+		protocol.WriteOpenAIError(w, http.StatusNotFound, "not_found_error", "not_found", "Not found")
+		return
+	}
+
+	bodyBytes, err := readBoundedBody(w, r, maxInferenceBodyBytes)
+	if err != nil {
+		s.logger.Warnw("Failed to read realtime REST request body", "error", err)
+		writeBodyReadError(w, err)
+		return
+	}
+
+	if model := extractRealtimeRESTModel(bodyBytes); model != "" {
+		if authErr := s.authorizeRealtimeModel(r.Context(), model); authErr != nil {
+			handleError(w, authErr)
+			return
+		}
+	}
+
+	rtEP := s.selectRealtimeRESTEndpoint()
+	if rtEP == nil {
+		protocol.WriteOpenAIError(w, http.StatusServiceUnavailable, "server_error", "realtime_rest_unavailable", "No endpoint supports Realtime REST API")
+		return
+	}
+
+	execCtx, cancel := s.withRequestTimeout(r.Context())
+	defer cancel()
+
+	respBody, respCT, statusCode, proxyErr := rtEP.ProxyRealtimeREST(execCtx, subpath, r.Header.Get("Content-Type"), bodyBytes)
+	if proxyErr != nil {
+		handleError(w, mapUpstreamStatusError(proxyErr, InternalServerError{fmt.Errorf("realtime REST request failed")}))
+		return
+	}
+	if strings.TrimSpace(respCT) == "" {
+		respCT = "application/json"
+	}
+	if statusCode == 0 {
+		statusCode = http.StatusOK
+	}
+	w.Header().Set("Content-Type", respCT)
+	w.WriteHeader(statusCode)
+	// #nosec G705 -- upstream Realtime REST response with explicit Content-Type and nosniff
+	if _, writeErr := w.Write(respBody); writeErr != nil {
+		s.logger.Warnw("Failed to write realtime REST response", "error", writeErr)
+	}
+}
+
 // HandleMCP implements POST /v1/mcp Streamable-HTTP JSON-RPC 2.0 MCP Gateway.
 func (s *ModelProxy) HandleMCP(w http.ResponseWriter, r *http.Request) {
 	gw := s.getMCPGateway()
@@ -680,11 +790,92 @@ func (s *ModelProxy) HandleMCPListTools(w http.ResponseWriter, r *http.Request) 
 
 // Native Google Gemini v1beta inbound API handlers (/v1beta/models...)
 
-// HandleGeminiListModels implements GET /v1beta/models with tenant model allowlist filtering.
+func isEmbeddingModelID(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return strings.Contains(lower, "embedding") ||
+		strings.Contains(lower, "embed-") ||
+		strings.HasPrefix(lower, "embed") ||
+		strings.Contains(lower, "/embed") ||
+		strings.Contains(lower, "bge-") ||
+		strings.Contains(lower, "e5-") ||
+		strings.Contains(lower, "nomic-embed")
+}
+
+func isImageModelID(modelID, providerName string) bool {
+	if strings.EqualFold(providerName, "bfl") {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return strings.Contains(lower, "imagen") ||
+		strings.Contains(lower, "dall-e") ||
+		strings.Contains(lower, "gpt-image") ||
+		strings.Contains(lower, "flux") ||
+		strings.Contains(lower, "stable-diffusion") ||
+		strings.Contains(lower, "grok-2-image") ||
+		strings.Contains(lower, "grok-imagine")
+}
+
+func isAudioModelID(modelID, providerName string) bool {
+	if strings.EqualFold(providerName, "elevenlabs") || strings.EqualFold(providerName, "deepgram") {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return strings.Contains(lower, "whisper") ||
+		strings.Contains(lower, "transcribe") ||
+		strings.Contains(lower, "-tts") ||
+		strings.HasPrefix(lower, "tts-") ||
+		strings.Contains(lower, "voxtral")
+}
+
+func geminiSupportedMethodsForModel(modelID, providerName string) []string {
+	if isEmbeddingModelID(modelID) {
+		return []string{"embedContent", "batchEmbedContents"}
+	}
+	if isImageModelID(modelID, providerName) {
+		return []string{"predict"}
+	}
+	return []string{"generateContent", "streamGenerateContent", "countTokens"}
+}
+
+func toGeminiModelInfo(m openai.ModelObject) protocol.GeminiModelInfo {
+	return protocol.GeminiModelInfo{
+		Name:                       "models/" + m.ID,
+		DisplayName:                m.ID,
+		InputTokenLimit:            clampInt32(int64(m.ContextLength)),
+		OutputTokenLimit:           clampInt32(int64(m.MaxOutputTokens)),
+		SupportedGenerationMethods: geminiSupportedMethodsForModel(m.ID, m.OwnedBy),
+	}
+}
+
+// HandleGeminiListModels implements GET /v1beta/models with tenant model allowlist
+// filtering and pageSize/pageToken pagination.
 func (s *ModelProxy) HandleGeminiListModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		protocol.WriteGeminiError(w, http.StatusMethodNotAllowed, "INVALID_ARGUMENT", "Method not allowed")
 		return
+	}
+
+	q := r.URL.Query()
+	pageSize := 0
+	if ps := strings.TrimSpace(q.Get("pageSize")); ps != "" {
+		parsed, err := strconv.Atoi(ps)
+		if err != nil || parsed <= 0 {
+			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "pageSize must be a positive integer")
+			return
+		}
+		if parsed > 1000 {
+			parsed = 1000
+		}
+		pageSize = parsed
+	}
+	offset := 0
+	if pt := strings.TrimSpace(q.Get("pageToken")); pt != "" {
+		parsed, err := strconv.Atoi(pt)
+		if err != nil || parsed < 0 {
+			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid pageToken")
+			return
+		}
+		offset = parsed
 	}
 
 	vk, hasVK := auth.IdentityFromContext(r.Context()).VirtualKey()
@@ -694,24 +885,41 @@ func (s *ModelProxy) HandleGeminiListModels(w http.ResponseWriter, r *http.Reque
 		if hasVK && !virtualKeyAllowsModel(vk, m.ID, m.OwnedBy) {
 			continue
 		}
-		items = append(items, protocol.GeminiModelInfo{
-			Name:                       "models/" + m.ID,
-			DisplayName:                m.ID,
-			InputTokenLimit:            clampInt32(int64(m.ContextLength)),
-			OutputTokenLimit:           clampInt32(int64(m.MaxOutputTokens)),
-			SupportedGenerationMethods: []string{"generateContent", "streamGenerateContent", "countTokens"},
-		})
+		items = append(items, toGeminiModelInfo(m))
 	}
 
-	if err := writeJSON(w, protocol.GeminiModelListResponse{Models: items}); err != nil {
+	if offset >= len(items) {
+		items = []protocol.GeminiModelInfo{}
+	} else if offset > 0 {
+		items = items[offset:]
+	}
+
+	nextPageToken := ""
+	if pageSize > 0 && len(items) > pageSize {
+		items = items[:pageSize]
+		nextPageToken = strconv.Itoa(offset + pageSize)
+	}
+
+	if err := writeJSON(w, protocol.GeminiModelListResponse{
+		Models:        items,
+		NextPageToken: nextPageToken,
+	}); err != nil {
 		s.logger.Errorw("Failed to encode Gemini model list response", "error", err)
 	}
 }
 
 type geminiStreamSink struct {
-	w          http.ResponseWriter
-	flusher    http.Flusher
-	translator *protocol.GeminiStreamTranslator
+	w            http.ResponseWriter
+	flusher      http.Flusher
+	translator   *protocol.GeminiStreamTranslator
+	sse          bool
+	emittedCount int
+}
+
+func extractJSONFromGeminiSSEFrame(frame []byte) []byte {
+	trimmed := bytes.TrimSpace(frame)
+	trimmed = bytes.TrimPrefix(trimmed, []byte("data:"))
+	return bytes.TrimSpace(trimmed)
 }
 
 func (g *geminiStreamSink) writeFrames(frames [][]byte) error {
@@ -719,9 +927,25 @@ func (g *geminiStreamSink) writeFrames(frames [][]byte) error {
 		if len(f) == 0 {
 			continue
 		}
-		if _, err := g.w.Write(f); err != nil {
+		if g.sse {
+			if _, err := g.w.Write(f); err != nil {
+				return err
+			}
+			continue
+		}
+		rawJSON := extractJSONFromGeminiSSEFrame(f)
+		if len(rawJSON) == 0 {
+			continue
+		}
+		if g.emittedCount > 0 {
+			if _, err := g.w.Write([]byte(",\n")); err != nil {
+				return err
+			}
+		}
+		if _, err := g.w.Write(rawJSON); err != nil {
 			return err
 		}
+		g.emittedCount++
 	}
 	g.flusher.Flush()
 	return nil
@@ -729,11 +953,20 @@ func (g *geminiStreamSink) writeFrames(frames [][]byte) error {
 
 func (g *geminiStreamSink) WriteStart(meta executionMeta) error {
 	clearStreamDeadlines(g.w)
-	g.w.Header().Set("Content-Type", "text/event-stream")
-	g.w.Header().Set("Cache-Control", "no-cache, no-store")
-	g.w.Header().Set("Connection", "keep-alive")
+	if g.sse {
+		g.w.Header().Set("Content-Type", "text/event-stream")
+		g.w.Header().Set("Cache-Control", "no-cache, no-store")
+		g.w.Header().Set("Connection", "keep-alive")
+	} else {
+		g.w.Header().Set("Content-Type", "application/json")
+	}
 	writeAttributionHeaders(g.w, meta)
 	g.w.WriteHeader(http.StatusOK)
+	if !g.sse {
+		if _, err := g.w.Write([]byte("[\n")); err != nil {
+			return err
+		}
+	}
 	g.flusher.Flush()
 	return nil
 }
@@ -747,29 +980,103 @@ func (g *geminiStreamSink) WriteChunk(chunk *openai.ChatCompletionStreamResponse
 }
 
 func (g *geminiStreamSink) WriteFinish() error {
-	return g.writeFrames(g.translator.FinishFrames())
+	if err := g.writeFrames(g.translator.FinishFrames()); err != nil {
+		return err
+	}
+	if !g.sse {
+		if _, err := g.w.Write([]byte("\n]")); err != nil {
+			return err
+		}
+		g.flusher.Flush()
+	}
+	return nil
 }
 
 func (g *geminiStreamSink) WriteMidStreamError(err error) {
 	ce := classifyError(err)
+	statusStr := protocol.DefaultGeminiErrorStatus(ce.status)
 	payload, marshalErr := json.Marshal(protocol.GeminiErrorEnvelope{
 		Error: protocol.GeminiErrorDetail{
 			Code:    ce.status,
 			Message: ce.message,
-			Status:  "INTERNAL",
+			Status:  statusStr,
 		},
 	})
 	if marshalErr != nil {
 		payload = []byte(`{"error":{"code":500,"message":"Internal server error","status":"INTERNAL"}}`)
 	}
-	_, _ = fmt.Fprintf(g.w, "data: %s\n\n", payload)
+	if g.sse {
+		_, _ = fmt.Fprintf(g.w, "data: %s\n\n", payload)
+	} else {
+		if g.emittedCount > 0 {
+			_, _ = g.w.Write([]byte(",\n"))
+		}
+		_, _ = g.w.Write(payload)
+		_, _ = g.w.Write([]byte("\n]"))
+	}
 	g.flusher.Flush()
 }
 
-// HandleGeminiModelAction implements POST /v1beta/models/{model}:{action} for
-// :generateContent, :streamGenerateContent, and :countTokens through the unified
-// inference pipeline (circuit breakers, guardrails, hedging, fallbacks, attribution).
+func normalizeGeminiModelPath(rawPath string) string {
+	if strings.HasPrefix(rawPath, "/v1/models/") {
+		return "/v1beta/models/" + strings.TrimPrefix(rawPath, "/v1/models/")
+	}
+	return rawPath
+}
+
+func isValidGeminiBareModelID(model string) bool {
+	if model == "" || strings.HasPrefix(model, "/") || strings.HasSuffix(model, "/") || strings.Contains(model, "..") {
+		return false
+	}
+	for i := 0; i < len(model); i++ {
+		b := model[i]
+		if b <= 0x20 || b == 0x7f || b == '\\' || b == '?' || b == '#' || b == '%' {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(model, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// HandleGeminiModelAction implements GET /v1beta/models/{model} and
+// POST /v1beta/models/{model}:{action} (plus stable /v1/models/{model}:{action})
+// for :generateContent, :streamGenerateContent, :countTokens, :embedContent,
+// :batchEmbedContents, and :predict through the unified inference pipeline.
 func (s *ModelProxy) HandleGeminiModelAction(w http.ResponseWriter, r *http.Request) {
+	normPath := normalizeGeminiModelPath(r.URL.Path)
+
+	if r.Method == http.MethodGet {
+		rest := strings.TrimPrefix(normPath, "/v1beta/models/")
+		if rest == normPath || strings.Contains(rest, ":") {
+			protocol.WriteGeminiError(w, http.StatusMethodNotAllowed, "INVALID_ARGUMENT", "Method not allowed")
+			return
+		}
+		modelID := strings.TrimSpace(rest)
+		if !isValidGeminiBareModelID(modelID) {
+			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid Gemini model path")
+			return
+		}
+		modelObj, found := s.findConfiguredModel(modelID)
+		if !found {
+			protocol.WriteGeminiError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Model %q not found", modelID))
+			return
+		}
+		if vk, ok := auth.IdentityFromContext(r.Context()).VirtualKey(); ok {
+			if !virtualKeyAllowsModel(vk, modelObj.ID, modelObj.OwnedBy) && !virtualKeyAllowsModel(vk, modelID, modelObj.OwnedBy) {
+				protocol.WriteGeminiError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Model %q not found", modelID))
+				return
+			}
+		}
+		if err := writeJSON(w, toGeminiModelInfo(modelObj)); err != nil {
+			s.logger.Errorw("Failed to encode Gemini get model response", "error", err)
+		}
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		protocol.WriteGeminiError(w, http.StatusMethodNotAllowed, "INVALID_ARGUMENT", "Method not allowed")
 		return
@@ -778,7 +1085,7 @@ func (s *ModelProxy) HandleGeminiModelAction(w http.ResponseWriter, r *http.Requ
 		defer func() { _ = r.Body.Close() }()
 	}
 
-	model, action, ok := protocol.ParseGeminiModelAction(r.URL.Path)
+	model, action, ok := protocol.ParseGeminiModelAction(normPath)
 	if !ok {
 		protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid Gemini model action path")
 		return
@@ -793,6 +1100,22 @@ func (s *ModelProxy) HandleGeminiModelAction(w http.ResponseWriter, r *http.Requ
 
 	switch action {
 	case "countTokens":
+		if err := s.validateVirtualKeyForModel(r.Context(), model); err != nil {
+			handleGeminiError(w, err)
+			return
+		}
+		resolvedModel := s.resolveModelAlias(model)
+		if resolvedModel != model {
+			if err := s.validateVirtualKeyForModel(r.Context(), resolvedModel); err != nil {
+				handleGeminiError(w, err)
+				return
+			}
+		}
+		if err := s.admitTenantRequest(r.Context(), resolvedModel, 0, 0); err != nil {
+			handleGeminiError(w, err)
+			return
+		}
+
 		var countReq protocol.GeminiCountTokensRequest
 		if err := json.Unmarshal(bodyBytes, &countReq); err != nil {
 			s.logger.Warnw("Invalid Gemini countTokens request JSON", "reason", classifyDecodeError(err))
@@ -806,6 +1129,72 @@ func (s *ModelProxy) HandleGeminiModelAction(w http.ResponseWriter, r *http.Requ
 		}
 		if err := writeJSON(w, resp); err != nil {
 			s.logger.Errorw("Failed to encode Gemini countTokens response", "error", err)
+		}
+
+	case "embedContent":
+		var embedReq protocol.GeminiEmbedContentRequest
+		if err := json.Unmarshal(bodyBytes, &embedReq); err != nil {
+			s.logger.Warnw("Invalid Gemini embedContent request JSON", "reason", classifyDecodeError(err))
+			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid request body")
+			return
+		}
+		openAIReq, err := protocol.GeminiEmbedContentToOpenAI(model, &embedReq)
+		if err != nil {
+			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", sanitizePublicErrorMessage(err.Error(), "Invalid request"))
+			return
+		}
+		embedResp, meta, err := s.generateEmbedding(r.Context(), openAIReq)
+		if err != nil {
+			handleGeminiError(w, err)
+			return
+		}
+		writeAttributionHeaders(w, meta)
+		if err := writeJSON(w, protocol.OpenAIEmbeddingToGeminiSingle(embedResp)); err != nil {
+			s.logger.Errorw("Failed to encode Gemini embedContent response", "error", err)
+		}
+
+	case "batchEmbedContents":
+		var batchReq protocol.GeminiBatchEmbedContentsRequest
+		if err := json.Unmarshal(bodyBytes, &batchReq); err != nil {
+			s.logger.Warnw("Invalid Gemini batchEmbedContents request JSON", "reason", classifyDecodeError(err))
+			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid request body")
+			return
+		}
+		openAIReq, err := protocol.GeminiBatchEmbedContentsToOpenAI(model, &batchReq)
+		if err != nil {
+			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", sanitizePublicErrorMessage(err.Error(), "Invalid request"))
+			return
+		}
+		embedResp, meta, err := s.generateEmbedding(r.Context(), openAIReq)
+		if err != nil {
+			handleGeminiError(w, err)
+			return
+		}
+		writeAttributionHeaders(w, meta)
+		if err := writeJSON(w, protocol.OpenAIEmbeddingToGeminiBatch(embedResp)); err != nil {
+			s.logger.Errorw("Failed to encode Gemini batchEmbedContents response", "error", err)
+		}
+
+	case "predict":
+		var predReq protocol.GeminiPredictRequest
+		if err := json.Unmarshal(bodyBytes, &predReq); err != nil {
+			s.logger.Warnw("Invalid Gemini predict request JSON", "reason", classifyDecodeError(err))
+			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid request body")
+			return
+		}
+		imgReq, err := protocol.GeminiPredictToOpenAI(model, &predReq)
+		if err != nil {
+			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", sanitizePublicErrorMessage(err.Error(), "Invalid request"))
+			return
+		}
+		imgResp, meta, err := s.generateImage(r.Context(), imgReq)
+		if err != nil {
+			handleGeminiError(w, err)
+			return
+		}
+		writeAttributionHeaders(w, meta)
+		if err := writeJSON(w, protocol.OpenAIImageToGeminiPredict(imgResp)); err != nil {
+			s.logger.Errorw("Failed to encode Gemini predict response", "error", err)
 		}
 
 	case "generateContent":
@@ -832,6 +1221,18 @@ func (s *ModelProxy) HandleGeminiModelAction(w http.ResponseWriter, r *http.Requ
 		}
 
 	case "streamGenerateContent":
+		alt := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("alt")))
+		var useSSE bool
+		switch alt {
+		case "sse":
+			useSSE = true
+		case "", "json":
+			useSSE = false
+		default:
+			protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Unsupported alt query parameter; expected sse or json")
+			return
+		}
+
 		var genReq protocol.GeminiGenerateContentRequest
 		if err := json.Unmarshal(bodyBytes, &genReq); err != nil {
 			s.logger.Warnw("Invalid Gemini streamGenerateContent request JSON", "reason", classifyDecodeError(err))
@@ -855,6 +1256,7 @@ func (s *ModelProxy) HandleGeminiModelAction(w http.ResponseWriter, r *http.Requ
 			w:          w,
 			flusher:    flusher,
 			translator: protocol.NewGeminiStreamTranslator(model),
+			sse:        useSSE,
 		}
 		committed, streamErr := s.executeChatStream(r.Context(), chatReq, "/v1beta/models/streamGenerateContent", sink)
 		if streamErr != nil && !committed {
