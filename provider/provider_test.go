@@ -28,8 +28,26 @@ func TestToGeminiRole(t *testing.T) {
 }
 
 func TestToGeminiResponseMimeType_SuccessCases(t *testing.T) {
+	t.Run("nil request", func(t *testing.T) {
+		mimeType, schema, err := ToGeminiResponseMimeType(nil)
+		assert.NoError(t, err)
+		assert.Equal(t, "", mimeType)
+		assert.Nil(t, schema)
+	})
+
 	t.Run("no format specified", func(t *testing.T) {
 		mimeType, schema, err := ToGeminiResponseMimeType(&openai.ChatCompletionRequest{})
+		assert.NoError(t, err)
+		assert.Equal(t, "", mimeType)
+		assert.Nil(t, schema)
+	})
+
+	t.Run("text format", func(t *testing.T) {
+		mimeType, schema, err := ToGeminiResponseMimeType(&openai.ChatCompletionRequest{
+			ResponseFormat: &openai.ResponseFormat{
+				Type: "text",
+			},
+		})
 		assert.NoError(t, err)
 		assert.Equal(t, "text/plain", mimeType)
 		assert.Nil(t, schema)

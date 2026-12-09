@@ -1,10 +1,15 @@
 package vclaude
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"mime"
+	"net/http"
 	"strings"
 	"time"
 
@@ -36,6 +41,9 @@ type anthropicClient interface {
 
 type Endpoint struct {
 	client          anthropicClient
+	streamClient    anthropicClient
+	httpClient      *http.Client
+	streamHTTP      *http.Client
 	region          string
 	imageDownloader *image.Downloader
 }
@@ -47,10 +55,25 @@ func NewEndpoint(projectId string, region string) (*Endpoint, error) {
 	if strings.TrimSpace(region) == "" {
 		return nil, fmt.Errorf("vertex region is required")
 	}
-	client := anthropic.NewClient(vertex.WithGoogleAuth(context.Background(), region, projectId))
+	httpClient := provider.NewHTTPClient()
+	streamHTTP := provider.NewStreamHTTPClient()
+	// Pass custom HTTP clients BEFORE vertex.WithGoogleAuth so Vertex wraps their
+	// transports with Google OAuth while preserving redirect/TLS/timeout hardening.
+	authOpt := vertex.WithGoogleAuth(context.Background(), region, projectId)
+	syncClient := anthropic.NewClient(
+		option.WithHTTPClient(httpClient),
+		authOpt,
+	)
+	streamClient := anthropic.NewClient(
+		option.WithHTTPClient(streamHTTP),
+		authOpt,
+	)
 	return &Endpoint{
-		client: &client.Messages,
-		region: region,
+		client:       &syncClient.Messages,
+		streamClient: &streamClient.Messages,
+		httpClient:   httpClient,
+		streamHTTP:   streamHTTP,
+		region:       region,
 	}, nil
 }
 
@@ -65,8 +88,146 @@ func (ep *Endpoint) withImageBudget(ctx context.Context) context.Context {
 	return ctx
 }
 
-func isEphemeralCacheControl(cc *openai.CacheControl) bool {
-	return cc != nil && strings.EqualFold(cc.Type, "ephemeral")
+func toAnthropicCacheControl(cc *openai.CacheControl) (anthropic.CacheControlEphemeralParam, bool) {
+	if cc == nil || !strings.EqualFold(strings.TrimSpace(cc.Type), "ephemeral") {
+		return anthropic.CacheControlEphemeralParam{}, false
+	}
+	param := anthropic.NewCacheControlEphemeralParam()
+	if cc.TTL != nil {
+		switch strings.ToLower(strings.TrimSpace(*cc.TTL)) {
+		case "5m":
+			param.TTL = anthropic.CacheControlEphemeralTTLTTL5m
+		case "1h":
+			param.TTL = anthropic.CacheControlEphemeralTTLTTL1h
+		}
+	}
+	return param, true
+}
+
+func sanitizeHeaderValue(v string) string {
+	return strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(v))
+}
+
+func isVertexUnsupportedBeta(token string) bool {
+	lower := strings.ToLower(strings.TrimSpace(token))
+	for _, blockedPrefix := range []string{
+		"files-api-",
+		"mcp-client-",
+		"message-batches-",
+		"skills-",
+		"user-profiles-",
+	} {
+		if strings.HasPrefix(lower, blockedPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterVertexSafeBetas(raw string) string {
+	cleaned := sanitizeHeaderValue(raw)
+	if cleaned == "" {
+		return ""
+	}
+	parts := strings.Split(cleaned, ",")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" || isVertexUnsupportedBeta(token) {
+			continue
+		}
+		kept = append(kept, token)
+	}
+	return strings.Join(kept, ",")
+}
+
+func buildRequestOptions(req *openai.ChatCompletionRequest) []option.RequestOption {
+	if req == nil {
+		return nil
+	}
+	var opts []option.RequestOption
+	if beta := filterVertexSafeBetas(req.AnthropicBeta); beta != "" {
+		opts = append(opts, option.WithHeader("anthropic-beta", beta))
+	}
+	if version := sanitizeHeaderValue(req.AnthropicVersion); version != "" {
+		opts = append(opts, option.WithHeader("anthropic-version", version))
+	}
+	if req.AnthropicExtra != nil {
+		if len(bytes.TrimSpace(req.AnthropicExtra.Container)) > 0 {
+			opts = append(opts, option.WithJSONSet("container", req.AnthropicExtra.Container))
+		}
+		if len(bytes.TrimSpace(req.AnthropicExtra.ContextManagement)) > 0 {
+			opts = append(opts, option.WithJSONSet("context_management", req.AnthropicExtra.ContextManagement))
+		}
+		for k, v := range req.AnthropicExtra.RawExtra {
+			if strings.TrimSpace(k) != "" && len(bytes.TrimSpace(v)) > 0 {
+				opts = append(opts, option.WithJSONSet(k, v))
+			}
+		}
+	}
+	return opts
+}
+
+func wrapAnthropicError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var statusErr *provider.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return err
+	}
+	var apiErr *anthropic.Error
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return err
+	}
+
+	statusCode := apiErr.StatusCode
+	if statusCode == 0 && apiErr.Response != nil {
+		statusCode = apiErr.Response.StatusCode
+	}
+
+	errType := string(apiErr.Type())
+	var msg string
+	raw := strings.TrimSpace(apiErr.RawJSON())
+	if raw != "" {
+		var envelope struct {
+			Error struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(raw), &envelope) == nil {
+			if errType == "" {
+				errType = strings.TrimSpace(envelope.Error.Type)
+			}
+			msg = strings.TrimSpace(envelope.Error.Message)
+			if msg == "" {
+				msg = strings.TrimSpace(envelope.Message)
+			}
+		}
+		if msg == "" {
+			msg = strings.ReplaceAll(strings.ReplaceAll(raw, "\r", " "), "\n", " ")
+			if len(msg) > provider.MaxErrorSnippetBytes {
+				msg = msg[:provider.MaxErrorSnippetBytes] + "..."
+			}
+		}
+	}
+	if msg == "" && statusCode > 0 {
+		msg = http.StatusText(statusCode)
+	}
+
+	var retryAfter time.Duration
+	if apiErr.Response != nil && apiErr.Response.Header != nil {
+		retryAfter = provider.ParseRetryAfter(apiErr.Response.Header.Get("Retry-After"), time.Now())
+	}
+
+	return &provider.HTTPStatusError{
+		StatusCode: statusCode,
+		Type:       errType,
+		Message:    msg,
+		RetryAfter: retryAfter,
+	}
 }
 
 func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
@@ -75,9 +236,10 @@ func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *o
 		return nil, err
 	}
 
-	claudeResponse, err := ep.client.New(ctx, *claudeParams)
+	opts := buildRequestOptions(openaiRequest)
+	claudeResponse, err := ep.client.New(ctx, *claudeParams, opts...)
 	if err != nil {
-		return nil, err
+		return nil, wrapAnthropicError(err)
 	}
 
 	openaiResponse, err := toOpenAiResponse(claudeResponse)
@@ -85,7 +247,11 @@ func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *o
 		return nil, err
 	}
 
-	return openai.FinalizeResponse(ep.Provider(), ep.Region(), openaiRequest.Model, openaiResponse), nil
+	finalized := openai.FinalizeResponse(ep.Provider(), ep.Region(), openaiRequest.Model, openaiResponse)
+	if claudeResponse.ID != "" {
+		finalized.Id = claudeResponse.ID
+	}
+	return finalized, nil
 }
 
 func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
@@ -102,7 +268,12 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 			return
 		}
 
-		stream := ep.client.NewStreaming(ctx, *claudeParams)
+		streamAPI := ep.streamClient
+		if streamAPI == nil {
+			streamAPI = ep.client
+		}
+		opts := buildRequestOptions(openaiRequest)
+		stream := streamAPI.NewStreaming(ctx, *claudeParams, opts...)
 		if stream == nil {
 			errorCh <- fmt.Errorf("failed to initialize vClaude stream")
 			return
@@ -111,7 +282,8 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 
 		streamID := ""
 		created := time.Now().Unix()
-		var inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens int64
+		var inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, cacheCreation5mTokens, cacheCreation1hTokens int64
+		var sawMessageStop, sawMessageDelta bool
 		toolBlockToCallIdx := make(map[int64]int32)
 		var nextToolIdx int32
 
@@ -145,6 +317,16 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				inputTokens = variant.Message.Usage.InputTokens
 				cacheReadTokens = variant.Message.Usage.CacheReadInputTokens
 				cacheCreationTokens = variant.Message.Usage.CacheCreationInputTokens
+				cacheCreation5mTokens = variant.Message.Usage.CacheCreation.Ephemeral5mInputTokens
+				cacheCreation1hTokens = variant.Message.Usage.CacheCreation.Ephemeral1hInputTokens
+				initialUsage := buildOpenAIUsage(
+					inputTokens,
+					variant.Message.Usage.OutputTokens,
+					cacheReadTokens,
+					cacheCreationTokens,
+					cacheCreation5mTokens,
+					cacheCreation1hTokens,
+				)
 				role := "assistant"
 				if !emit(&openai.ChatCompletionStreamResponse{
 					Choices: []openai.ChoiceDelta{
@@ -153,12 +335,14 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 							Delta: openai.MessageDelta{Role: &role},
 						},
 					},
+					Usage: &initialUsage,
 				}) {
 					return
 				}
 
 			case anthropic.ContentBlockStartEvent:
-				if variant.ContentBlock.Type == "tool_use" {
+				switch variant.ContentBlock.Type {
+				case "tool_use":
 					callIdx := nextToolIdx
 					nextToolIdx++
 					toolBlockToCallIdx[variant.Index] = callIdx
@@ -184,6 +368,20 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 						},
 					}) {
 						return
+					}
+				case "redacted_thinking":
+					if variant.ContentBlock.Data != "" {
+						redacted := variant.ContentBlock.Data
+						if !emit(&openai.ChatCompletionStreamResponse{
+							Choices: []openai.ChoiceDelta{
+								{
+									Index: 0,
+									Delta: openai.MessageDelta{RedactedThinkingData: &redacted},
+								},
+							},
+						}) {
+							return
+						}
 					}
 				}
 
@@ -215,6 +413,22 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 							{
 								Index: 0,
 								Delta: openai.MessageDelta{ReasoningContent: &thinking},
+							},
+						},
+					}) {
+						return
+					}
+
+				case anthropic.SignatureDelta:
+					if delta.Signature == "" {
+						continue
+					}
+					sig := delta.Signature
+					if !emit(&openai.ChatCompletionStreamResponse{
+						Choices: []openai.ChoiceDelta{
+							{
+								Index: 0,
+								Delta: openai.MessageDelta{ThoughtSignature: &sig},
 							},
 						},
 					}) {
@@ -253,6 +467,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				}
 
 			case anthropic.MessageDeltaEvent:
+				sawMessageDelta = true
 				if variant.Usage.InputTokens > 0 {
 					inputTokens = variant.Usage.InputTokens
 				}
@@ -265,24 +480,45 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 				outputTokens = variant.Usage.OutputTokens
 
 				finishReason := toOpenAiFinishReason(variant.Delta.StopReason)
-				usage := buildOpenAIUsage(inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens)
+				usage := buildOpenAIUsage(
+					inputTokens,
+					outputTokens,
+					cacheReadTokens,
+					cacheCreationTokens,
+					cacheCreation5mTokens,
+					cacheCreation1hTokens,
+				)
+				choiceDelta := openai.ChoiceDelta{
+					Index:         0,
+					Delta:         openai.MessageDelta{},
+					FinishReason:  &finishReason,
+					RawStopReason: string(variant.Delta.StopReason),
+				}
+				if variant.Delta.StopSequence != "" {
+					ss := variant.Delta.StopSequence
+					choiceDelta.StopSequence = &ss
+				}
 				if !emit(&openai.ChatCompletionStreamResponse{
-					Choices: []openai.ChoiceDelta{
-						{
-							Index:        0,
-							Delta:        openai.MessageDelta{},
-							FinishReason: &finishReason,
-						},
-					},
-					Usage: &usage,
+					Choices: []openai.ChoiceDelta{choiceDelta},
+					Usage:   &usage,
 				}) {
 					return
 				}
+
+			case anthropic.MessageStopEvent:
+				sawMessageStop = true
 			}
 		}
 
-		if err := stream.Err(); err != nil && ctx.Err() == nil {
-			errorCh <- err
+		if ctx.Err() != nil {
+			return
+		}
+		if err := stream.Err(); err != nil {
+			errorCh <- wrapAnthropicError(err)
+			return
+		}
+		if !sawMessageStop && !sawMessageDelta {
+			errorCh <- fmt.Errorf("%w: vClaude stream ended without message_stop or message_delta", provider.ErrStreamTruncated)
 		}
 	}()
 
@@ -347,12 +583,97 @@ func (ep *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 		},
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapAnthropicError(err)
 	}
 	return time.Since(start), nil
 }
 
 func (ep *Endpoint) Shutdown() error {
+	if ep.httpClient != nil {
+		ep.httpClient.CloseIdleConnections()
+	}
+	if ep.streamHTTP != nil {
+		ep.streamHTTP.CloseIdleConnections()
+	}
+	return nil
+}
+
+func orderedMapToMap(om *orderedmap.Map) (map[string]any, error) {
+	if om == nil {
+		return nil, fmt.Errorf("schema is required")
+	}
+	raw, err := json.Marshal(om)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal json_schema: %w", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("failed to decode json_schema as object: %w", err)
+	}
+	return out, nil
+}
+
+func mapOutputEffort(raw string) anthropic.OutputConfigEffort {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "low":
+		return anthropic.OutputConfigEffortLow
+	case "medium":
+		return anthropic.OutputConfigEffortMedium
+	case "high":
+		return anthropic.OutputConfigEffortHigh
+	case "xhigh":
+		return anthropic.OutputConfigEffortXhigh
+	case "max":
+		return anthropic.OutputConfigEffortMax
+	default:
+		return ""
+	}
+}
+
+func applyOutputConfig(params *anthropic.MessageNewParams, req *openai.ChatCompletionRequest) error {
+	if req.AnthropicExtra != nil {
+		if trimmed := bytes.TrimSpace(req.AnthropicExtra.OutputConfig); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			if err := json.Unmarshal(trimmed, &params.OutputConfig); err != nil {
+				return fmt.Errorf("invalid output_config: %w", err)
+			}
+		}
+		if effort := mapOutputEffort(req.AnthropicExtra.Effort); effort != "" {
+			params.OutputConfig.Effort = effort
+		}
+		if geo := strings.TrimSpace(req.AnthropicExtra.InferenceGeo); geo != "" {
+			params.InferenceGeo = anthropic.String(geo)
+		}
+		if speed := strings.ToLower(strings.TrimSpace(req.AnthropicExtra.Speed)); speed != "" {
+			params.Speed = anthropic.MessageNewParamsSpeed(speed)
+		}
+	}
+
+	if params.OutputConfig.Effort == "" && req.ReasoningEffort != nil {
+		if effort := mapOutputEffort(*req.ReasoningEffort); effort != "" {
+			params.OutputConfig.Effort = effort
+		}
+	}
+
+	if req.ResponseFormat != nil {
+		switch strings.ToLower(strings.TrimSpace(req.ResponseFormat.Type)) {
+		case "json_schema":
+			if req.ResponseFormat.JsonSchema == nil || req.ResponseFormat.JsonSchema.Schema == nil {
+				return fmt.Errorf("missing json_schema in response_format")
+			}
+			schemaMap, err := orderedMapToMap(req.ResponseFormat.JsonSchema.Schema)
+			if err != nil {
+				return err
+			}
+			params.OutputConfig.Format = anthropic.JSONOutputFormatParam{
+				Schema: schemaMap,
+			}
+		case "text", "plain_text", "":
+			// Default text output; no format override needed.
+		default:
+			return fmt.Errorf("response_format is not supported with Claude")
+		}
+	}
+
 	return nil
 }
 
@@ -396,6 +717,36 @@ func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.Ch
 	if err := applyThinkingConfig(params, openaiRequest, stdModel, hasExplicitCap); err != nil {
 		return nil, err
 	}
+	if err := applyOutputConfig(params, openaiRequest); err != nil {
+		return nil, err
+	}
+
+	thinkingActive := params.Thinking.OfEnabled != nil || params.Thinking.OfAdaptive != nil
+	if !thinkingActive {
+		if openaiRequest.Temperature != nil {
+			params.Temperature = anthropic.Opt(float64(*openaiRequest.Temperature))
+		}
+		if openaiRequest.TopK != nil && *openaiRequest.TopK > 0 {
+			params.TopK = anthropic.Int(int64(*openaiRequest.TopK))
+		}
+	}
+	if openaiRequest.TopP != nil {
+		params.TopP = anthropic.Opt(float64(*openaiRequest.TopP))
+	}
+
+	if openaiRequest.User != nil && strings.TrimSpace(*openaiRequest.User) != "" {
+		params.Metadata = anthropic.MetadataParam{
+			UserID: anthropic.String(strings.TrimSpace(*openaiRequest.User)),
+		}
+	}
+	if openaiRequest.ServiceTier != nil {
+		switch strings.ToLower(strings.TrimSpace(*openaiRequest.ServiceTier)) {
+		case "auto":
+			params.ServiceTier = anthropic.MessageNewParamsServiceTierAuto
+		case "standard_only", "default":
+			params.ServiceTier = anthropic.MessageNewParamsServiceTierStandardOnly
+		}
+	}
 
 	systemMessage, err := ep.toClaudeSystemMessage(ctx, openaiRequest)
 	if err != nil {
@@ -405,31 +756,28 @@ func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.Ch
 		params.System = systemMessage
 	}
 
-	if isEphemeralCacheControl(openaiRequest.CacheControl) {
+	if ccParam, ok := toAnthropicCacheControl(openaiRequest.CacheControl); ok {
+		params.CacheControl = ccParam
 		if len(params.System) > 0 {
-			params.System[len(params.System)-1].CacheControl = anthropic.NewCacheControlEphemeralParam()
+			params.System[len(params.System)-1].CacheControl = ccParam
 		}
 		if len(params.Messages) > 0 {
 			lastMsg := &params.Messages[len(params.Messages)-1]
 			if len(lastMsg.Content) > 0 {
-				lastBlock := &lastMsg.Content[len(lastMsg.Content)-1]
-				if lastBlock.OfText != nil {
-					lastBlock.OfText.CacheControl = anthropic.NewCacheControlEphemeralParam()
-				} else if lastBlock.OfImage != nil {
-					lastBlock.OfImage.CacheControl = anthropic.NewCacheControlEphemeralParam()
-				}
+				applyBlockCacheControl(&lastMsg.Content[len(lastMsg.Content)-1], ccParam)
 			}
 		}
 	}
 
-	if openaiRequest.Temperature != nil {
-		params.Temperature = anthropic.Opt(float64(*openaiRequest.Temperature))
-	}
-	if openaiRequest.TopP != nil {
-		params.TopP = anthropic.Opt(float64(*openaiRequest.TopP))
-	}
 	if openaiRequest.Tools != nil {
 		tools, err := toClaudeToolParams(openaiRequest.Tools)
+		if err != nil {
+			return nil, err
+		}
+		params.Tools = tools
+	}
+	if openaiRequest.Functions != nil {
+		tools, err := toClaudeToolParamsFromFunctions(openaiRequest.Functions)
 		if err != nil {
 			return nil, err
 		}
@@ -442,11 +790,45 @@ func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.Ch
 		}
 		params.ToolChoice = toolChoice
 	}
-	if openaiRequest.ResponseFormat != nil {
-		return nil, fmt.Errorf("response_format is not supported with Claude")
-	}
+	applyParallelToolCalls(params, openaiRequest.ParallelToolCalls)
 
 	return params, nil
+}
+
+func applyBlockCacheControl(block *anthropic.ContentBlockParamUnion, cc anthropic.CacheControlEphemeralParam) {
+	switch {
+	case block.OfText != nil:
+		block.OfText.CacheControl = cc
+	case block.OfImage != nil:
+		block.OfImage.CacheControl = cc
+	case block.OfDocument != nil:
+		block.OfDocument.CacheControl = cc
+	case block.OfToolResult != nil:
+		block.OfToolResult.CacheControl = cc
+	}
+}
+
+func applyParallelToolCalls(params *anthropic.MessageNewParams, parallelToolCalls *bool) {
+	if parallelToolCalls == nil {
+		return
+	}
+	disableParallel := !*parallelToolCalls
+	switch {
+	case params.ToolChoice.OfAuto != nil:
+		params.ToolChoice.OfAuto.DisableParallelToolUse = anthropic.Bool(disableParallel)
+	case params.ToolChoice.OfAny != nil:
+		params.ToolChoice.OfAny.DisableParallelToolUse = anthropic.Bool(disableParallel)
+	case params.ToolChoice.OfTool != nil:
+		params.ToolChoice.OfTool.DisableParallelToolUse = anthropic.Bool(disableParallel)
+	case params.ToolChoice.OfNone != nil:
+		// tool_choice=none cannot carry disable_parallel_tool_use.
+	case disableParallel && len(params.Tools) > 0:
+		params.ToolChoice = anthropic.ToolChoiceUnionParam{
+			OfAuto: &anthropic.ToolChoiceAutoParam{
+				DisableParallelToolUse: anthropic.Bool(true),
+			},
+		}
+	}
 }
 
 func defaultMaxTokensForModel(model string) int64 {
@@ -472,9 +854,22 @@ func maxOutputTokensForModel(model string) int64 {
 
 func applyThinkingConfig(params *anthropic.MessageNewParams, req *openai.ChatCompletionRequest, model string, hasExplicitCap bool) error {
 	if req.Thinking != nil {
-		switch strings.ToLower(req.Thinking.Type) {
+		switch strings.ToLower(strings.TrimSpace(req.Thinking.Type)) {
 		case "enabled":
-			return applyEnabledThinking(params, req.Thinking.BudgetTokens, model, hasExplicitCap)
+			if err := applyEnabledThinking(params, req.Thinking.BudgetTokens, model, hasExplicitCap); err != nil {
+				return err
+			}
+			if d := strings.ToLower(strings.TrimSpace(req.Thinking.Display)); d != "" && params.Thinking.OfEnabled != nil {
+				params.Thinking.OfEnabled.Display = anthropic.ThinkingConfigEnabledDisplay(d)
+			}
+		case "adaptive":
+			adaptive := &anthropic.ThinkingConfigAdaptiveParam{}
+			if d := strings.ToLower(strings.TrimSpace(req.Thinking.Display)); d != "" {
+				adaptive.Display = anthropic.ThinkingConfigAdaptiveDisplay(d)
+			}
+			params.Thinking = anthropic.ThinkingConfigParamUnion{
+				OfAdaptive: adaptive,
+			}
 		case "disabled":
 			params.Thinking = anthropic.ThinkingConfigParamUnion{
 				OfDisabled: &anthropic.ThinkingConfigDisabledParam{},
@@ -548,6 +943,55 @@ func applyClampedThinkingBudget(params *anthropic.MessageNewParams, desiredBudge
 	return nil
 }
 
+func coalesceClaudeMessages(messages []anthropic.MessageParam) []anthropic.MessageParam {
+	if len(messages) <= 1 {
+		return messages
+	}
+	merged := make([]anthropic.MessageParam, 0, len(messages))
+	for _, msg := range messages {
+		if len(merged) == 0 || merged[len(merged)-1].Role != msg.Role {
+			merged = append(merged, msg)
+			continue
+		}
+		last := &merged[len(merged)-1]
+		combined := make([]anthropic.ContentBlockParamUnion, 0, len(last.Content)+len(msg.Content))
+		combined = append(combined, last.Content...)
+		combined = append(combined, msg.Content...)
+		if last.Role == anthropic.MessageParamRoleUser {
+			last.Content = orderUserBlocks(combined)
+		} else {
+			last.Content = orderAssistantBlocks(combined)
+		}
+	}
+	return merged
+}
+
+func orderUserBlocks(blocks []anthropic.ContentBlockParamUnion) []anthropic.ContentBlockParamUnion {
+	toolResults := make([]anthropic.ContentBlockParamUnion, 0, len(blocks))
+	other := make([]anthropic.ContentBlockParamUnion, 0, len(blocks))
+	for _, b := range blocks {
+		if b.OfToolResult != nil {
+			toolResults = append(toolResults, b)
+		} else {
+			other = append(other, b)
+		}
+	}
+	return append(toolResults, other...)
+}
+
+func orderAssistantBlocks(blocks []anthropic.ContentBlockParamUnion) []anthropic.ContentBlockParamUnion {
+	thinking := make([]anthropic.ContentBlockParamUnion, 0, len(blocks))
+	other := make([]anthropic.ContentBlockParamUnion, 0, len(blocks))
+	for _, b := range blocks {
+		if b.OfThinking != nil || b.OfRedactedThinking != nil {
+			thinking = append(thinking, b)
+		} else {
+			other = append(other, b)
+		}
+	}
+	return append(thinking, other...)
+}
+
 func (ep *Endpoint) toClaudeMessages(ctx context.Context, openaiMessages []openai.Message) ([]anthropic.MessageParam, error) {
 	if len(openaiMessages) == 0 {
 		return nil, fmt.Errorf("at least one message is required")
@@ -573,7 +1017,7 @@ func (ep *Endpoint) toClaudeMessages(ctx context.Context, openaiMessages []opena
 	if len(claudeMessages) == 0 {
 		return nil, fmt.Errorf("at least one non-system message is required")
 	}
-	return claudeMessages, nil
+	return coalesceClaudeMessages(claudeMessages), nil
 }
 
 func (ep *Endpoint) toClaudeMessage(ctx context.Context, openaiMessage openai.Message, toolMap map[string]string) (*anthropic.MessageParam, error) {
@@ -616,21 +1060,257 @@ func (ep *Endpoint) toClaudeSystemMessage(ctx context.Context, openAiRequest *op
 	return textBlocks, nil
 }
 
+func decodeInlineDataImage(ctx context.Context, dataURL string) (*image.ImageData, error) {
+	budget := image.BudgetFromContext(ctx)
+	if budget != nil {
+		if remImages, _ := budget.Remaining(); remImages <= 0 {
+			return nil, fmt.Errorf("%w: image count limit exceeded", image.ErrImageBudgetExceeded)
+		}
+	}
+
+	parts := strings.SplitN(dataURL, ",", 2)
+	if len(parts) != 2 {
+		return nil, fmt.Errorf("invalid data URL format")
+	}
+
+	header := parts[0]
+	payload := parts[1]
+
+	rawMime := strings.TrimPrefix(header, "data:")
+	isBase64 := false
+	if semiIdx := strings.Index(rawMime, ";"); semiIdx >= 0 {
+		paramsPart := strings.ToLower(rawMime[semiIdx+1:])
+		isBase64 = strings.Contains(paramsPart, "base64")
+		rawMime = rawMime[:semiIdx]
+	}
+
+	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(rawMime))
+	if err != nil {
+		return nil, fmt.Errorf("invalid image format: %s", rawMime)
+	}
+	mediaType = strings.ToLower(mediaType)
+	if !image.IsImageMimeType(mediaType) {
+		return nil, fmt.Errorf("invalid image format: %s", mediaType)
+	}
+
+	maxBytes := image.DefaultMaxImageBytes
+	var decoded []byte
+	if isBase64 {
+		if int64(base64.StdEncoding.DecodedLen(len(payload))) > maxBytes+3 {
+			return nil, fmt.Errorf("%w: limit is %d bytes", image.ErrImageTooLarge, maxBytes)
+		}
+		decoded, err = base64.StdEncoding.DecodeString(payload)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode base64 image data: %w", err)
+		}
+	} else {
+		if int64(len(payload)) > maxBytes {
+			return nil, fmt.Errorf("%w: limit is %d bytes", image.ErrImageTooLarge, maxBytes)
+		}
+		decoded = []byte(payload)
+	}
+
+	if int64(len(decoded)) > maxBytes {
+		return nil, fmt.Errorf("%w: limit is %d bytes", image.ErrImageTooLarge, maxBytes)
+	}
+	if budget != nil {
+		if err := budget.Consume(int64(len(decoded))); err != nil {
+			return nil, err
+		}
+	}
+
+	return &image.ImageData{
+		Data:     decoded,
+		MimeType: mediaType,
+		Size:     int64(len(decoded)),
+	}, nil
+}
+
+func (ep *Endpoint) processImageURL(ctx context.Context, imageURL *openai.ImageURL, cacheControl *openai.CacheControl) (anthropic.ContentBlockParamUnion, error) {
+	if imageURL == nil || strings.TrimSpace(imageURL.URL) == "" {
+		return anthropic.ContentBlockParamUnion{}, fmt.Errorf("image url is required")
+	}
+
+	rawURL := strings.TrimSpace(imageURL.URL)
+	var (
+		imageData *image.ImageData
+		err       error
+	)
+	if ep.imageDownloader != nil {
+		imageData, err = ep.imageDownloader.Download(ctx, rawURL)
+		if err != nil {
+			return anthropic.ContentBlockParamUnion{}, fmt.Errorf("failed to process image: %w", err)
+		}
+	} else if strings.HasPrefix(strings.ToLower(rawURL), "data:") {
+		imageData, err = decodeInlineDataImage(ctx, rawURL)
+		if err != nil {
+			return anthropic.ContentBlockParamUnion{}, fmt.Errorf("failed to process image: %w", err)
+		}
+	} else {
+		return anthropic.ContentBlockParamUnion{}, fmt.Errorf("image downloader is not configured")
+	}
+
+	if !image.IsImageMimeType(imageData.MimeType) {
+		return anthropic.ContentBlockParamUnion{}, fmt.Errorf("invalid image format: %s", imageData.MimeType)
+	}
+
+	base64Data := base64.StdEncoding.EncodeToString(imageData.Data)
+	imageBlock := anthropic.NewImageBlockBase64(imageData.MimeType, base64Data)
+	if ccParam, ok := toAnthropicCacheControl(cacheControl); ok && imageBlock.OfImage != nil {
+		imageBlock.OfImage.CacheControl = ccParam
+	}
+	return imageBlock, nil
+}
+
+func toAnthropicDocumentBlock(doc *openai.DocumentPart, cacheControl *openai.CacheControl) (anthropic.DocumentBlockParam, error) {
+	if doc == nil {
+		return anthropic.DocumentBlockParam{}, fmt.Errorf("document part is required")
+	}
+
+	sourceType := strings.ToLower(strings.TrimSpace(doc.SourceType))
+	if sourceType == "" {
+		switch {
+		case strings.TrimSpace(doc.Data) != "":
+			sourceType = "base64"
+		case strings.TrimSpace(doc.URL) != "":
+			sourceType = "url"
+		case strings.TrimSpace(doc.Text) != "":
+			sourceType = "text"
+		case strings.TrimSpace(doc.FileID) != "":
+			sourceType = "file"
+		}
+	}
+
+	var block anthropic.DocumentBlockParam
+	switch sourceType {
+	case "base64":
+		if strings.TrimSpace(doc.Data) == "" {
+			return anthropic.DocumentBlockParam{}, fmt.Errorf("base64 document requires data")
+		}
+		block.Source = anthropic.DocumentBlockParamSourceUnion{
+			OfBase64: &anthropic.Base64PDFSourceParam{
+				Data: doc.Data,
+			},
+		}
+	case "url":
+		if strings.TrimSpace(doc.URL) == "" {
+			return anthropic.DocumentBlockParam{}, fmt.Errorf("url document requires url")
+		}
+		block.Source = anthropic.DocumentBlockParamSourceUnion{
+			OfURL: &anthropic.URLPDFSourceParam{
+				URL: doc.URL,
+			},
+		}
+	case "text":
+		if doc.Text == "" {
+			return anthropic.DocumentBlockParam{}, fmt.Errorf("text document requires text")
+		}
+		block.Source = anthropic.DocumentBlockParamSourceUnion{
+			OfText: &anthropic.PlainTextSourceParam{
+				Data: doc.Text,
+			},
+		}
+	case "file":
+		if strings.TrimSpace(doc.FileID) == "" {
+			return anthropic.DocumentBlockParam{}, fmt.Errorf("file document requires file_id")
+		}
+		block.Source = anthropic.DocumentBlockParamSourceUnion{
+			OfFile: &anthropic.FileDocumentSourceParam{
+				FileID: doc.FileID,
+			},
+		}
+	default:
+		return anthropic.DocumentBlockParam{}, fmt.Errorf("unsupported document source type: %s", doc.SourceType)
+	}
+
+	if doc.Title != "" {
+		block.Title = anthropic.String(doc.Title)
+	}
+	if doc.Context != "" {
+		block.Context = anthropic.String(doc.Context)
+	}
+	if doc.CitationsEnabled != nil {
+		block.Citations = anthropic.CitationsConfigParam{
+			Enabled: anthropic.Bool(*doc.CitationsEnabled),
+		}
+	}
+	if ccParam, ok := toAnthropicCacheControl(cacheControl); ok {
+		block.CacheControl = ccParam
+	}
+	return block, nil
+}
+
+func (ep *Endpoint) buildToolResultBlock(ctx context.Context, toolUseID string, message openai.Message) (anthropic.ContentBlockParamUnion, error) {
+	tr := &anthropic.ToolResultBlockParam{
+		ToolUseID: toolUseID,
+	}
+	if message.IsError != nil {
+		tr.IsError = anthropic.Bool(*message.IsError)
+	}
+	if ccParam, ok := toAnthropicCacheControl(message.CacheControl); ok {
+		tr.CacheControl = ccParam
+	}
+
+	if message.Content.String != nil {
+		tr.Content = []anthropic.ToolResultBlockParamContentUnion{
+			{OfText: &anthropic.TextBlockParam{Text: *message.Content.String}},
+		}
+		return anthropic.ContentBlockParamUnion{OfToolResult: tr}, nil
+	}
+
+	content := make([]anthropic.ToolResultBlockParamContentUnion, 0, len(message.Content.Parts))
+	for _, part := range message.Content.Parts {
+		switch {
+		case part.HasText():
+			tb := &anthropic.TextBlockParam{Text: part.GetText()}
+			if ccParam, ok := toAnthropicCacheControl(part.CacheControl); ok {
+				tb.CacheControl = ccParam
+			}
+			content = append(content, anthropic.ToolResultBlockParamContentUnion{OfText: tb})
+		case part.GetImageURL() != nil:
+			imgBlock, err := ep.processImageURL(ctx, part.GetImageURL(), part.CacheControl)
+			if err != nil {
+				return anthropic.ContentBlockParamUnion{}, err
+			}
+			content = append(content, anthropic.ToolResultBlockParamContentUnion{OfImage: imgBlock.OfImage})
+		case part.Document != nil:
+			docBlock, err := toAnthropicDocumentBlock(part.Document, part.CacheControl)
+			if err != nil {
+				return anthropic.ContentBlockParamUnion{}, err
+			}
+			content = append(content, anthropic.ToolResultBlockParamContentUnion{OfDocument: &docBlock})
+		default:
+			return anthropic.ContentBlockParamUnion{}, fmt.Errorf("unsupported tool_result content part type: %s", part.Type)
+		}
+	}
+	tr.Content = content
+	return anthropic.ContentBlockParamUnion{OfToolResult: tr}, nil
+}
+
+func parseToolArguments(raw string) (map[string]any, error) {
+	if strings.TrimSpace(raw) == "" {
+		return map[string]any{}, nil
+	}
+	return utils.JsonToMap(raw)
+}
+
 func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Message, toolMap map[string]string) ([]anthropic.ContentBlockParamUnion, error) {
 	if message.Role == "tool" {
-		if message.Content == nil || message.Content.String == nil {
-			return nil, fmt.Errorf("tool message must contain a string content")
+		if message.Content == nil || (message.Content.String == nil && len(message.Content.Parts) == 0) {
+			return nil, fmt.Errorf("tool message must contain a string content or content parts")
 		}
 		if message.ToolCallId == nil {
 			return nil, fmt.Errorf("tool message must contain the corresponding tool call ID")
 		}
-		return []anthropic.ContentBlockParamUnion{
-			anthropic.NewToolResultBlock(*message.ToolCallId, *message.Content.String, false),
-		}, nil
+		block, err := ep.buildToolResultBlock(ctx, *message.ToolCallId, message)
+		if err != nil {
+			return nil, err
+		}
+		return []anthropic.ContentBlockParamUnion{block}, nil
 	}
 	if message.Role == "function" {
-		if message.Content == nil || message.Content.String == nil {
-			return nil, fmt.Errorf("function message must contain a string content")
+		if message.Content == nil || (message.Content.String == nil && len(message.Content.Parts) == 0) {
+			return nil, fmt.Errorf("function message must contain a string content or content parts")
 		}
 		if message.Name == nil {
 			return nil, fmt.Errorf("function message must contain the corresponding function name")
@@ -639,54 +1319,89 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 		if !exists {
 			return nil, fmt.Errorf("function message must contain the corresponding function name")
 		}
-		return []anthropic.ContentBlockParamUnion{
-			anthropic.NewToolResultBlock(toolId, *message.Content.String, false),
-		}, nil
-	}
-	if message.Content != nil {
-		if message.Content.String != nil {
-			return []anthropic.ContentBlockParamUnion{
-				anthropic.NewTextBlock(*message.Content.String),
-			}, nil
+		block, err := ep.buildToolResultBlock(ctx, toolId, message)
+		if err != nil {
+			return nil, err
 		}
-		blocks := make([]anthropic.ContentBlockParamUnion, 0, len(message.Content.Parts))
-		for _, part := range message.Content.Parts {
-			if part.HasText() {
-				tb := anthropic.NewTextBlock(part.GetText())
-				if isEphemeralCacheControl(part.CacheControl) && tb.OfText != nil {
-					tb.OfText.CacheControl = anthropic.NewCacheControlEphemeralParam()
-				}
-				blocks = append(blocks, tb)
-			} else if imgURL := part.GetImageURL(); imgURL != nil {
-				if ep.imageDownloader == nil {
-					return nil, fmt.Errorf("image downloader is not configured")
-				}
-				imageData, err := ep.imageDownloader.Download(ctx, imgURL.URL)
-				if err != nil {
-					return nil, fmt.Errorf("failed to process image: %w", err)
-				}
-				if !image.IsImageMimeType(imageData.MimeType) {
-					return nil, fmt.Errorf("invalid image format: %s", imageData.MimeType)
-				}
-				base64Data := base64.StdEncoding.EncodeToString(imageData.Data)
-				imageBlock := anthropic.NewImageBlockBase64(imageData.MimeType, base64Data)
-				if isEphemeralCacheControl(part.CacheControl) && imageBlock.OfImage != nil {
-					imageBlock.OfImage.CacheControl = anthropic.NewCacheControlEphemeralParam()
-				}
-				blocks = append(blocks, imageBlock)
-			} else {
-				return nil, fmt.Errorf("unsupported content part type: %s", part.Type)
+		return []anthropic.ContentBlockParamUnion{block}, nil
+	}
+
+	var blocks []anthropic.ContentBlockParamUnion
+
+	// Emit extended thinking & redacted thinking blocks FIRST in assistant turns.
+	for _, tb := range message.ThinkingBlocks {
+		switch strings.ToLower(strings.TrimSpace(tb.Type)) {
+		case "redacted_thinking":
+			if tb.Data != "" {
+				blocks = append(blocks, anthropic.NewRedactedThinkingBlock(tb.Data))
+			}
+		case "thinking", "":
+			if tb.Thinking != "" || tb.Signature != "" {
+				blocks = append(blocks, anthropic.NewThinkingBlock(tb.Signature, tb.Thinking))
 			}
 		}
-		return blocks, nil
 	}
-	if message.Refusal != nil {
-		return []anthropic.ContentBlockParamUnion{
-			anthropic.NewTextBlock(*message.Refusal),
-		}, nil
+
+	if message.Content != nil {
+		if message.Content.String != nil {
+			if *message.Content.String != "" || (len(message.ToolCalls) == 0 && message.FunctionCall == nil && len(blocks) == 0) {
+				tb := anthropic.NewTextBlock(*message.Content.String)
+				if ccParam, ok := toAnthropicCacheControl(message.CacheControl); ok && tb.OfText != nil {
+					tb.OfText.CacheControl = ccParam
+				}
+				blocks = append(blocks, tb)
+			}
+		} else if len(message.Content.Parts) > 0 {
+			for _, part := range message.Content.Parts {
+				if part.HasText() {
+					tb := anthropic.NewTextBlock(part.GetText())
+					if ccParam, ok := toAnthropicCacheControl(part.CacheControl); ok && tb.OfText != nil {
+						tb.OfText.CacheControl = ccParam
+					}
+					blocks = append(blocks, tb)
+				} else if imgURL := part.GetImageURL(); imgURL != nil {
+					imageBlock, err := ep.processImageURL(ctx, imgURL, part.CacheControl)
+					if err != nil {
+						return nil, err
+					}
+					blocks = append(blocks, imageBlock)
+				} else if part.Document != nil {
+					docBlock, err := toAnthropicDocumentBlock(part.Document, part.CacheControl)
+					if err != nil {
+						return nil, err
+					}
+					blocks = append(blocks, anthropic.ContentBlockParamUnion{OfDocument: &docBlock})
+				} else {
+					return nil, fmt.Errorf("unsupported content part type: %s", part.Type)
+				}
+			}
+		}
 	}
+
+	if len(message.ToolCalls) > 0 {
+		for _, toolCall := range message.ToolCalls {
+			if toolCall.Type != "" && toolCall.Type != "function" {
+				return nil, fmt.Errorf("unsupported tool call type: %s", toolCall.Type)
+			}
+			if toolCall.Function == nil {
+				return nil, fmt.Errorf("tool call %s missing function definition", toolCall.Id)
+			}
+			arguments, err := parseToolArguments(toolCall.Function.Arguments)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse tool arguments: %w", err)
+			}
+			blocks = append(blocks, anthropic.ContentBlockParamUnion{
+				OfToolUse: &anthropic.ToolUseBlockParam{
+					ID:    toolCall.Id,
+					Name:  toolCall.Function.Name,
+					Input: arguments,
+				},
+			})
+		}
+	}
+
 	if message.FunctionCall != nil {
-		arguments, err := utils.JsonToMap(message.FunctionCall.Arguments)
+		arguments, err := parseToolArguments(message.FunctionCall.Arguments)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse function arguments: %w", err)
 		}
@@ -694,40 +1409,23 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 		if !exists {
 			return nil, fmt.Errorf("function message must contain the corresponding function name")
 		}
-		return []anthropic.ContentBlockParamUnion{
-			{
-				OfToolUse: &anthropic.ToolUseBlockParam{
-					ID:    toolId,
-					Name:  message.FunctionCall.Name,
-					Input: arguments,
-				},
+		blocks = append(blocks, anthropic.ContentBlockParamUnion{
+			OfToolUse: &anthropic.ToolUseBlockParam{
+				ID:    toolId,
+				Name:  message.FunctionCall.Name,
+				Input: arguments,
 			},
-		}, nil
+		})
 	}
-	if len(message.ToolCalls) > 0 {
-		toolCalls := make([]anthropic.ContentBlockParamUnion, len(message.ToolCalls))
-		for index, toolCall := range message.ToolCalls {
-			if toolCall.Type != "function" {
-				return nil, fmt.Errorf("unsupported tool call type: %s", toolCall.Type)
-			}
-			if toolCall.Function == nil {
-				return nil, fmt.Errorf("tool call %s missing function definition", toolCall.Id)
-			}
-			arguments, err := utils.JsonToMap(toolCall.Function.Arguments)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse tool arguments: %w", err)
-			}
-			toolCalls[index] = anthropic.ContentBlockParamUnion{
-				OfToolUse: &anthropic.ToolUseBlockParam{
-					ID:    toolCall.Id,
-					Name:  toolCall.Function.Name,
-					Input: arguments,
-				},
-			}
-		}
-		return toolCalls, nil
+
+	if len(blocks) == 0 && message.Refusal != nil {
+		blocks = append(blocks, anthropic.NewTextBlock(*message.Refusal))
 	}
-	return nil, fmt.Errorf("message must have content, refusal, function_call, or tool_calls")
+
+	if len(blocks) == 0 {
+		return nil, fmt.Errorf("message must have content, refusal, function_call, or tool_calls")
+	}
+	return blocks, nil
 }
 
 func isRootJSONSchema(params *orderedmap.Map) bool {
@@ -830,26 +1528,54 @@ func toClaudeToolInputSchema(params *orderedmap.Map) (anthropic.ToolInputSchemaP
 func toClaudeToolParams(openaiTools []openai.Tool) ([]anthropic.ToolUnionParam, error) {
 	claudeTools := make([]anthropic.ToolUnionParam, len(openaiTools))
 	for i, tool := range openaiTools {
+		if len(bytes.TrimSpace(tool.RawAnthropic)) > 0 {
+			var tu anthropic.ToolUnionParam
+			if err := json.Unmarshal(tool.RawAnthropic, &tu); err != nil {
+				return nil, fmt.Errorf("invalid raw anthropic tool: %w", err)
+			}
+			claudeTools[i] = tu
+			continue
+		}
 		if tool.Type != "function" {
 			return nil, fmt.Errorf("unsupported tool type: %s", tool.Type)
-		}
-		var description string
-		if tool.Function.Description == nil {
-			description = strings.TrimSpace(fmt.Sprintf("Tool %s", tool.Function.Name))
-		} else {
-			description = *tool.Function.Description
 		}
 		inputSchema, err := toClaudeToolInputSchema(tool.Function.Parameters)
 		if err != nil {
 			return nil, fmt.Errorf("invalid schema for tool %s: %w", tool.Function.Name, err)
 		}
-		claudeTools[i] = anthropic.ToolUnionParam{
-			OfTool: &anthropic.ToolParam{
-				Name:        tool.Function.Name,
-				Description: anthropic.String(description),
-				InputSchema: inputSchema,
-			},
+		tp := &anthropic.ToolParam{
+			Name:        tool.Function.Name,
+			InputSchema: inputSchema,
 		}
+		if tool.Function.Description != nil {
+			tp.Description = anthropic.String(*tool.Function.Description)
+		}
+		if tool.Function.Strict != nil {
+			tp.Strict = anthropic.Bool(*tool.Function.Strict)
+		}
+		if ccParam, ok := toAnthropicCacheControl(tool.CacheControl); ok {
+			tp.CacheControl = ccParam
+		}
+		claudeTools[i] = anthropic.ToolUnionParam{OfTool: tp}
+	}
+	return claudeTools, nil
+}
+
+func toClaudeToolParamsFromFunctions(openaiFunctions []openai.LegacyFunction) ([]anthropic.ToolUnionParam, error) {
+	claudeTools := make([]anthropic.ToolUnionParam, len(openaiFunctions))
+	for i, function := range openaiFunctions {
+		inputSchema, err := toClaudeToolInputSchema(function.Parameters)
+		if err != nil {
+			return nil, fmt.Errorf("invalid schema for function %s: %w", function.Name, err)
+		}
+		tool := anthropic.ToolParam{
+			Name:        function.Name,
+			InputSchema: inputSchema,
+		}
+		if function.Description != nil {
+			tool.Description = anthropic.String(*function.Description)
+		}
+		claudeTools[i] = anthropic.ToolUnionParam{OfTool: &tool}
 	}
 	return claudeTools, nil
 }
@@ -894,7 +1620,7 @@ func saturatingAddInt64(a, b int64) int64 {
 	return a + b
 }
 
-func buildOpenAIUsage(uncachedInputTokens, outputTokens, cacheReadTokens, cacheCreationTokens int64) openai.Usage {
+func buildOpenAIUsage(uncachedInputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, cacheCreation5mTokens, cacheCreation1hTokens int64) openai.Usage {
 	if uncachedInputTokens < 0 {
 		uncachedInputTokens = 0
 	}
@@ -907,6 +1633,15 @@ func buildOpenAIUsage(uncachedInputTokens, outputTokens, cacheReadTokens, cacheC
 	if cacheCreationTokens < 0 {
 		cacheCreationTokens = 0
 	}
+	if cacheCreation5mTokens < 0 {
+		cacheCreation5mTokens = 0
+	}
+	if cacheCreation1hTokens < 0 {
+		cacheCreation1hTokens = 0
+	}
+	if cacheCreationTokens == 0 && (cacheCreation5mTokens > 0 || cacheCreation1hTokens > 0) {
+		cacheCreationTokens = saturatingAddInt64(cacheCreation5mTokens, cacheCreation1hTokens)
+	}
 
 	totalPromptTokens := saturatingAddInt64(saturatingAddInt64(uncachedInputTokens, cacheReadTokens), cacheCreationTokens)
 	usage := openai.Usage{
@@ -914,10 +1649,12 @@ func buildOpenAIUsage(uncachedInputTokens, outputTokens, cacheReadTokens, cacheC
 		CompletionTokens: clampInt64ToInt32(outputTokens),
 		TotalTokens:      clampInt64ToInt32(saturatingAddInt64(totalPromptTokens, outputTokens)),
 	}
-	if cacheReadTokens > 0 || cacheCreationTokens > 0 {
+	if cacheReadTokens > 0 || cacheCreationTokens > 0 || cacheCreation5mTokens > 0 || cacheCreation1hTokens > 0 {
 		usage.PromptTokensDetails = &openai.PromptTokensDetails{
-			CachedTokens:        clampInt64ToInt32(cacheReadTokens),
-			CacheCreationTokens: clampInt64ToInt32(cacheCreationTokens),
+			CachedTokens:          clampInt64ToInt32(cacheReadTokens),
+			CacheCreationTokens:   clampInt64ToInt32(cacheCreationTokens),
+			CacheCreation5mTokens: clampInt64ToInt32(cacheCreation5mTokens),
+			CacheCreation1hTokens: clampInt64ToInt32(cacheCreation1hTokens),
 		}
 	}
 	return usage
@@ -931,21 +1668,27 @@ func toOpenAiResponse(claudeResponse *anthropic.Message) (*openai.ChatCompletion
 	if err != nil {
 		return nil, err
 	}
-	choices := []openai.Choice{
-		{
-			Index:        0,
-			Message:      *message,
-			FinishReason: toOpenAiFinishReason(claudeResponse.StopReason),
-		},
+	choice := openai.Choice{
+		Index:         0,
+		Message:       *message,
+		FinishReason:  toOpenAiFinishReason(claudeResponse.StopReason),
+		RawStopReason: string(claudeResponse.StopReason),
+	}
+	if claudeResponse.StopSequence != "" {
+		ss := claudeResponse.StopSequence
+		choice.StopSequence = &ss
 	}
 
 	return &openai.ChatCompletionResponse{
-		Choices: choices,
+		Id:      claudeResponse.ID,
+		Choices: []openai.Choice{choice},
 		Usage: buildOpenAIUsage(
 			claudeResponse.Usage.InputTokens,
 			claudeResponse.Usage.OutputTokens,
 			claudeResponse.Usage.CacheReadInputTokens,
 			claudeResponse.Usage.CacheCreationInputTokens,
+			claudeResponse.Usage.CacheCreation.Ephemeral5mInputTokens,
+			claudeResponse.Usage.CacheCreation.Ephemeral1hInputTokens,
 		),
 	}, nil
 }
@@ -967,6 +1710,7 @@ func toOpenAiMessage(claudeMessage *anthropic.Message) (*openai.Message, error) 
 
 	var content strings.Builder
 	var thinking strings.Builder
+	var thinkingBlocks []openai.ThinkingBlock
 	toolCalls := make([]openai.ToolCall, 0)
 
 	for _, block := range claudeMessage.Content {
@@ -975,13 +1719,27 @@ func toOpenAiMessage(claudeMessage *anthropic.Message) (*openai.Message, error) 
 			content.WriteString(block.Text)
 		case "thinking":
 			thinking.WriteString(block.Thinking)
+			thinkingBlocks = append(thinkingBlocks, openai.ThinkingBlock{
+				Type:      "thinking",
+				Thinking:  block.Thinking,
+				Signature: block.Signature,
+			})
+		case "redacted_thinking":
+			thinkingBlocks = append(thinkingBlocks, openai.ThinkingBlock{
+				Type: "redacted_thinking",
+				Data: block.Data,
+			})
 		case "tool_use":
+			args := string(block.Input)
+			if strings.TrimSpace(args) == "" {
+				args = "{}"
+			}
 			toolCalls = append(toolCalls, openai.ToolCall{
 				Id:   block.ID,
 				Type: "function",
 				Function: &openai.FunctionCall{
 					Name:      block.Name,
-					Arguments: string(block.Input),
+					Arguments: args,
 				},
 			})
 		}
@@ -994,6 +1752,9 @@ func toOpenAiMessage(claudeMessage *anthropic.Message) (*openai.Message, error) 
 	if thinking.Len() > 0 {
 		thinkingStr := thinking.String()
 		message.ReasoningContent = &thinkingStr
+	}
+	if len(thinkingBlocks) > 0 {
+		message.ThinkingBlocks = thinkingBlocks
 	}
 	if len(toolCalls) > 0 {
 		message.ToolCalls = toolCalls
@@ -1010,7 +1771,7 @@ func toOpenAiFinishReason(claudeStopReason anthropic.StopReason) string {
 		return "tool_calls"
 	case anthropic.StopReasonRefusal:
 		return "content_filter"
-	case anthropic.StopReasonEndTurn, anthropic.StopReasonStopSequence:
+	case anthropic.StopReasonEndTurn, anthropic.StopReasonStopSequence, anthropic.StopReasonPauseTurn:
 		return "stop"
 	default:
 		return "stop"
