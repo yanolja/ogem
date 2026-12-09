@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yanolja/ogem/openai"
@@ -20,6 +24,7 @@ const (
 	pingModel      = "command-a-03-2025"
 	defaultRerank  = "rerank-v4.0-fast"
 	defaultEmbed   = "embed-v4.0"
+	clientName     = "ogem"
 )
 
 var (
@@ -28,11 +33,12 @@ var (
 )
 
 type Endpoint struct {
-	apiKey       string
-	baseUrl      *url.URL
-	client       *http.Client
-	streamClient *http.Client
-	region       string
+	apiKey            string
+	baseUrl           *url.URL
+	client            *http.Client
+	streamClient      *http.Client
+	streamIdleTimeout time.Duration
+	region            string
 }
 
 // Cohere v2 Chat API structures.
@@ -40,6 +46,8 @@ type cohereV2ChatRequest struct {
 	Model            string              `json:"model"`
 	Messages         []cohereV2Message   `json:"messages"`
 	Tools            []cohereV2Tool      `json:"tools,omitempty"`
+	ToolChoice       string              `json:"tool_choice,omitempty"`
+	Thinking         *cohereV2Thinking   `json:"thinking,omitempty"`
 	Stream           bool                `json:"stream,omitempty"`
 	Temperature      *float32            `json:"temperature,omitempty"`
 	MaxTokens        *int32              `json:"max_tokens,omitempty"`
@@ -51,8 +59,14 @@ type cohereV2ChatRequest struct {
 	ResponseFormat   *cohereV2RespFormat `json:"response_format,omitempty"`
 }
 
+type cohereV2Thinking struct {
+	Type        string `json:"type"`
+	TokenBudget *int32 `json:"token_budget,omitempty"`
+}
+
 type cohereV2RespFormat struct {
-	Type string `json:"type"`
+	Type   string `json:"type"`
+	Schema any    `json:"schema,omitempty"`
 }
 
 type cohereV2Message struct {
@@ -112,10 +126,12 @@ type cohereV2ChatResponse struct {
 }
 
 type cohereV2StreamEvent struct {
-	Type  string `json:"type"`
-	ID    string `json:"id,omitempty"`
-	Index int32  `json:"index,omitempty"`
-	Delta struct {
+	Type    string          `json:"type"`
+	ID      string          `json:"id,omitempty"`
+	Index   int32           `json:"index,omitempty"`
+	Message string          `json:"message,omitempty"`
+	Error   json.RawMessage `json:"error,omitempty"`
+	Delta   struct {
 		FinishReason string         `json:"finish_reason,omitempty"`
 		Usage        *cohereV2Usage `json:"usage,omitempty"`
 		Message      *struct {
@@ -195,17 +211,33 @@ func NewEndpoint(region string, baseUrl string, apiKey string) (*Endpoint, error
 	}
 
 	return &Endpoint{
-		region:       region,
-		apiKey:       apiKey,
-		baseUrl:      parsedBaseUrl,
-		client:       provider.NewHTTPClient(),
-		streamClient: provider.NewStreamHTTPClient(),
+		region:            region,
+		apiKey:            apiKey,
+		baseUrl:           parsedBaseUrl,
+		client:            provider.NewHTTPClient(),
+		streamClient:      provider.NewStreamHTTPClient(),
+		streamIdleTimeout: provider.DefaultStreamIdleTimeout,
 	}, nil
 }
 
 func (p *Endpoint) endpointURL(elem ...string) (string, error) {
-	base := strings.TrimRight(p.baseUrl.String(), "/")
-	return url.JoinPath(base, elem...)
+	u := *p.baseUrl
+	trimmedPath := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(trimmedPath, "/v2") {
+		trimmedPath += "/v2"
+	}
+	u.Path = trimmedPath
+	u.RawPath = ""
+	return url.JoinPath(u.String(), elem...)
+}
+
+func (p *Endpoint) setHeaders(req *http.Request, accept string) {
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	req.Header.Set("X-Client-Name", clientName)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
 }
 
 func buildCohereV2ChatRequest(openaiRequest *openai.ChatCompletionRequest, stream bool) *cohereV2ChatRequest {
@@ -230,8 +262,44 @@ func buildCohereV2ChatRequest(openaiRequest *openai.ChatCompletionRequest, strea
 		req.StopSequences = openaiRequest.StopSequences.Sequences
 	}
 
-	if openaiRequest.ResponseFormat != nil && openaiRequest.ResponseFormat.Type == "json_object" {
-		req.ResponseFormat = &cohereV2RespFormat{Type: "json_object"}
+	if openaiRequest.Thinking != nil {
+		switch strings.ToLower(strings.TrimSpace(openaiRequest.Thinking.Type)) {
+		case "enabled", "adaptive":
+			th := &cohereV2Thinking{Type: "enabled"}
+			if openaiRequest.Thinking.BudgetTokens != nil && *openaiRequest.Thinking.BudgetTokens > 0 {
+				budget := *openaiRequest.Thinking.BudgetTokens
+				th.TokenBudget = &budget
+			}
+			req.Thinking = th
+		case "disabled":
+			req.Thinking = &cohereV2Thinking{Type: "disabled"}
+		}
+	}
+
+	if openaiRequest.ToolChoice != nil {
+		if openaiRequest.ToolChoice.Value != nil {
+			switch strings.ToLower(strings.TrimSpace(string(*openaiRequest.ToolChoice.Value))) {
+			case "required":
+				req.ToolChoice = "REQUIRED"
+			case "none":
+				req.ToolChoice = "NONE"
+			}
+		} else if openaiRequest.ToolChoice.Struct != nil && openaiRequest.ToolChoice.Struct.Function != nil && strings.TrimSpace(openaiRequest.ToolChoice.Struct.Function.Name) != "" {
+			req.ToolChoice = "REQUIRED"
+		}
+	}
+
+	if openaiRequest.ResponseFormat != nil {
+		switch openaiRequest.ResponseFormat.Type {
+		case "json_object":
+			req.ResponseFormat = &cohereV2RespFormat{Type: "json_object"}
+		case "json_schema":
+			rf := &cohereV2RespFormat{Type: "json_object"}
+			if openaiRequest.ResponseFormat.JsonSchema != nil && openaiRequest.ResponseFormat.JsonSchema.Schema != nil {
+				rf.Schema = openaiRequest.ResponseFormat.JsonSchema.Schema
+			}
+			req.ResponseFormat = rf
+		}
 	}
 
 	for _, msg := range openaiRequest.Messages {
@@ -243,13 +311,43 @@ func buildCohereV2ChatRequest(openaiRequest *openai.ChatCompletionRequest, strea
 			if msg.Content.String != nil {
 				cMsg.Content = *msg.Content.String
 			} else if len(msg.Content.Parts) > 0 {
-				var sb strings.Builder
+				hasImage := false
 				for _, part := range msg.Content.Parts {
-					if part.HasText() {
-						sb.WriteString(part.GetText())
+					if (part.Type == "image_url" || part.Type == "image") && part.GetImageURL() != nil {
+						hasImage = true
+						break
 					}
 				}
-				cMsg.Content = sb.String()
+				if hasImage {
+					blocks := make([]map[string]any, 0, len(msg.Content.Parts))
+					for _, part := range msg.Content.Parts {
+						if (part.Type == "image_url" || part.Type == "image") && part.GetImageURL() != nil {
+							img := part.GetImageURL()
+							imgObj := map[string]any{"url": img.URL}
+							if img.Detail != "" {
+								imgObj["detail"] = img.Detail
+							}
+							blocks = append(blocks, map[string]any{
+								"type":      "image_url",
+								"image_url": imgObj,
+							})
+						} else if part.HasText() {
+							blocks = append(blocks, map[string]any{
+								"type": "text",
+								"text": part.GetText(),
+							})
+						}
+					}
+					cMsg.Content = blocks
+				} else {
+					var sb strings.Builder
+					for _, part := range msg.Content.Parts {
+						if part.HasText() {
+							sb.WriteString(part.GetText())
+						}
+					}
+					cMsg.Content = sb.String()
+				}
 			}
 		}
 		if len(msg.ToolCalls) > 0 {
@@ -258,9 +356,13 @@ func buildCohereV2ChatRequest(openaiRequest *openai.ChatCompletionRequest, strea
 				if tc.Function == nil {
 					continue
 				}
+				tcType := tc.Type
+				if tcType == "" {
+					tcType = "function"
+				}
 				cMsg.ToolCalls = append(cMsg.ToolCalls, cohereV2ToolCall{
 					ID:   tc.Id,
-					Type: tc.Type,
+					Type: tcType,
 					Function: cohereV2FunctionCall{
 						Name:      tc.Function.Name,
 						Arguments: tc.Function.Arguments,
@@ -274,8 +376,12 @@ func buildCohereV2ChatRequest(openaiRequest *openai.ChatCompletionRequest, strea
 	if len(openaiRequest.Tools) > 0 {
 		req.Tools = make([]cohereV2Tool, len(openaiRequest.Tools))
 		for i, tool := range openaiRequest.Tools {
+			toolType := tool.Type
+			if toolType == "" {
+				toolType = "function"
+			}
 			req.Tools[i] = cohereV2Tool{
-				Type: tool.Type,
+				Type: toolType,
 				Function: cohereV2FunctionDef{
 					Name:        tool.Function.Name,
 					Description: tool.Function.Description,
@@ -322,8 +428,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
+	p.setHeaders(httpRequest, "")
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
@@ -373,9 +478,13 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 	if len(cohereResponse.Message.ToolCalls) > 0 {
 		msg.ToolCalls = make([]openai.ToolCall, len(cohereResponse.Message.ToolCalls))
 		for i, tc := range cohereResponse.Message.ToolCalls {
+			tcType := tc.Type
+			if tcType == "" {
+				tcType = "function"
+			}
 			msg.ToolCalls[i] = openai.ToolCall{
 				Id:   tc.ID,
-				Type: tc.Type,
+				Type: tcType,
 				Function: &openai.FunctionCall{
 					Name:      tc.Function.Name,
 					Arguments: tc.Function.Arguments,
@@ -431,9 +540,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 			errorCh <- fmt.Errorf("failed to create request: %w", err)
 			return
 		}
-		httpRequest.Header.Set("Content-Type", "application/json")
-		httpRequest.Header.Set("Accept", "text/event-stream")
-		httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
+		p.setHeaders(httpRequest, "text/event-stream")
 
 		httpResponse, err := p.streamClient.Do(httpRequest)
 		if err != nil {
@@ -443,6 +550,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 		defer func() { _ = httpResponse.Body.Close() }()
 
 		if err := provider.CheckHTTPStatus(httpResponse); err != nil {
+			provider.DrainAndClose(httpResponse.Body)
 			errorCh <- err
 			return
 		}
@@ -453,6 +561,117 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 	return responseCh, errorCh
 }
 
+type cohereIdleReadCloser struct {
+	ctx       context.Context
+	rc        io.ReadCloser
+	timeout   time.Duration
+	closeOnce sync.Once
+	timedOut  atomic.Bool
+}
+
+func newCohereIdleReadCloser(ctx context.Context, rc io.ReadCloser, timeout time.Duration) *cohereIdleReadCloser {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return &cohereIdleReadCloser{
+		ctx:     ctx,
+		rc:      rc,
+		timeout: timeout,
+	}
+}
+
+func (r *cohereIdleReadCloser) Close() error {
+	var err error
+	r.closeOnce.Do(func() {
+		err = r.rc.Close()
+	})
+	return err
+}
+
+func (r *cohereIdleReadCloser) Read(p []byte) (int, error) {
+	if r.timedOut.Load() {
+		return 0, provider.ErrStreamIdleTimeout
+	}
+	if err := r.ctx.Err(); err != nil {
+		_ = r.Close()
+		return 0, err
+	}
+
+	var (
+		mu       sync.Mutex
+		finished bool
+		fired    = make(chan struct{})
+	)
+	timer := time.AfterFunc(r.timeout, func() {
+		defer close(fired)
+		mu.Lock()
+		if finished {
+			mu.Unlock()
+			return
+		}
+		r.timedOut.Store(true)
+		mu.Unlock()
+		_ = r.Close()
+	})
+
+	var (
+		ctxFired chan struct{}
+		stopCtx  func() bool
+	)
+	if r.ctx.Done() != nil {
+		ctxFired = make(chan struct{})
+		stopCtx = context.AfterFunc(r.ctx, func() {
+			defer close(ctxFired)
+			mu.Lock()
+			if finished {
+				mu.Unlock()
+				return
+			}
+			mu.Unlock()
+			_ = r.Close()
+		})
+	}
+
+	n, err := r.rc.Read(p)
+
+	mu.Lock()
+	finished = true
+	mu.Unlock()
+
+	if !timer.Stop() {
+		<-fired
+	}
+	if stopCtx != nil && !stopCtx() {
+		<-ctxFired
+	}
+
+	if r.timedOut.Load() && (err != nil || n == 0) {
+		return n, provider.ErrStreamIdleTimeout
+	}
+	return n, err
+}
+
+func extractCohereInlineError(ev cohereV2StreamEvent) string {
+	trimmedErr := bytes.TrimSpace(ev.Error)
+	if len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, []byte("null")) {
+		var errObj struct {
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(trimmedErr, &errObj); err == nil && strings.TrimSpace(errObj.Message) != "" {
+			return strings.TrimSpace(errObj.Message)
+		}
+		var errStr string
+		if err := json.Unmarshal(trimmedErr, &errStr); err == nil && strings.TrimSpace(errStr) != "" {
+			return strings.TrimSpace(errStr)
+		}
+		return string(trimmedErr)
+	}
+	if strings.TrimSpace(ev.Message) != "" {
+		return strings.TrimSpace(ev.Message)
+	}
+	return "unknown stream error"
+}
+
 func (p *Endpoint) streamCohereV2SSE(
 	ctx context.Context,
 	httpResponse *http.Response,
@@ -460,9 +679,26 @@ func (p *Endpoint) streamCohereV2SSE(
 	responseCh chan<- *openai.ChatCompletionStreamResponse,
 	errorCh chan<- error,
 ) {
-	scanner := provider.NewSSEScanner(httpResponse.Body)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	idleTimeout := p.streamIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = provider.DefaultStreamIdleTimeout
+	}
+	idleReader := newCohereIdleReadCloser(ctx, httpResponse.Body, idleTimeout)
+	defer func() { _ = idleReader.Close() }()
+
+	scanner := provider.NewSSEScanner(idleReader)
 	streamID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	created := time.Now().Unix()
+
+	var (
+		currentEvent  string
+		sawMessageEnd bool
+		toolCallIdx   int32
+		blockToTCIdx  = make(map[int32]int32)
+	)
 
 	send := func(chunk *openai.ChatCompletionStreamResponse) bool {
 		select {
@@ -478,7 +714,15 @@ func (p *Endpoint) streamCohereV2SSE(
 			return
 		}
 		line := strings.TrimRight(scanner.Text(), "\r")
-		if line == "" || strings.HasPrefix(line, ":") {
+		if line == "" {
+			currentEvent = ""
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 			continue
 		}
 
@@ -492,16 +736,26 @@ func (p *Endpoint) streamCohereV2SSE(
 			continue
 		}
 		data = strings.TrimSpace(data)
-		if data == "" || data == "[DONE]" {
-			if data == "[DONE]" {
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			break
+		}
+
+		var ev cohereV2StreamEvent
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			if strings.EqualFold(currentEvent, "error") {
+				errorCh <- fmt.Errorf("cohere stream error: %s", data)
 				return
 			}
 			continue
 		}
 
-		var ev cohereV2StreamEvent
-		if err := json.Unmarshal([]byte(data), &ev); err != nil {
-			continue
+		hasErrField := len(bytes.TrimSpace(ev.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(ev.Error), []byte("null"))
+		if ev.Type == "error" || strings.EqualFold(currentEvent, "error") || hasErrField {
+			errorCh <- fmt.Errorf("cohere stream error: %s", extractCohereInlineError(ev))
+			return
 		}
 
 		switch ev.Type {
@@ -559,7 +813,9 @@ func (p *Endpoint) streamCohereV2SSE(
 				continue
 			}
 			tc := ev.Delta.Message.ToolCalls
-			idx := ev.Index
+			idx := toolCallIdx
+			toolCallIdx++
+			blockToTCIdx[ev.Index] = idx
 			tcType := tc.Type
 			if tcType == "" {
 				tcType = "function"
@@ -599,7 +855,14 @@ func (p *Endpoint) streamCohereV2SSE(
 			if ev.Delta.Message == nil || ev.Delta.Message.ToolCalls == nil || ev.Delta.Message.ToolCalls.Function == nil {
 				continue
 			}
-			idx := ev.Index
+			idx, ok := blockToTCIdx[ev.Index]
+			if !ok {
+				if toolCallIdx > 0 {
+					idx = toolCallIdx - 1
+				} else {
+					idx = 0
+				}
+			}
 			if !send(&openai.ChatCompletionStreamResponse{
 				Id:      streamID,
 				Object:  "chat.completion.chunk",
@@ -624,6 +887,7 @@ func (p *Endpoint) streamCohereV2SSE(
 				return
 			}
 		case "message-end":
+			sawMessageEnd = true
 			finishReason := convertCohereFinishReason(ev.Delta.FinishReason)
 			var usage *openai.Usage
 			if ev.Delta.Usage != nil {
@@ -649,8 +913,19 @@ func (p *Endpoint) streamCohereV2SSE(
 		}
 	}
 
-	if err := scanner.Err(); err != nil && ctx.Err() == nil {
-		errorCh <- fmt.Errorf("error reading stream: %w", err)
+	if ctx.Err() != nil {
+		return
+	}
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, provider.ErrStreamIdleTimeout) {
+			errorCh <- fmt.Errorf("%w: no data received for %s", provider.ErrStreamIdleTimeout, idleTimeout)
+		} else {
+			errorCh <- fmt.Errorf("error reading stream: %w", err)
+		}
+		return
+	}
+	if !sawMessageEnd {
+		errorCh <- fmt.Errorf("%w: Cohere stream ended without message-end", provider.ErrStreamTruncated)
 	}
 }
 
@@ -686,8 +961,7 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
+	p.setHeaders(httpRequest, "")
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
@@ -731,7 +1005,7 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 		inputTokens = cohereResponse.Meta.BilledUnits.InputTokens
 	}
 
-	return &openai.EmbeddingResponse{
+	out := &openai.EmbeddingResponse{
 		Object: "list",
 		Data:   embeddingObjects,
 		Model:  model,
@@ -739,7 +1013,11 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 			PromptTokens: inputTokens,
 			TotalTokens:  inputTokens,
 		},
-	}, nil
+	}
+	if embeddingRequest.EncodingFormat != nil && strings.TrimSpace(*embeddingRequest.EncodingFormat) != "" {
+		out.ApplyEncodingFormat(*embeddingRequest.EncodingFormat)
+	}
+	return out, nil
 }
 
 func parseCohereEmbeddings(raw json.RawMessage) ([][]float32, error) {
@@ -778,7 +1056,7 @@ func (p *Endpoint) Rerank(ctx context.Context, req *openai.RerankRequest) (*open
 		Query:           req.Query,
 		Documents:       docs,
 		TopN:            req.TopN,
-		MaxTokensPerDoc: req.MaxChunksPerDoc,
+		MaxTokensPerDoc: req.MaxTokensPerDoc,
 	}
 
 	jsonData, err := json.Marshal(cohereReq)
@@ -795,8 +1073,7 @@ func (p *Endpoint) Rerank(ctx context.Context, req *openai.RerankRequest) (*open
 	if err != nil {
 		return nil, fmt.Errorf("failed to create rerank request: %w", err)
 	}
-	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
+	p.setHeaders(httpRequest, "")
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
@@ -835,11 +1112,21 @@ func (p *Endpoint) Rerank(ctx context.Context, req *openai.RerankRequest) (*open
 		results[i] = res
 	}
 
+	var usage *openai.Usage
+	if cohereResp.Meta.BilledUnits.SearchUnits > 0 {
+		su := cohereResp.Meta.BilledUnits.SearchUnits
+		usage = &openai.Usage{
+			PromptTokens: su,
+			TotalTokens:  su,
+		}
+	}
+
 	return &openai.RerankResponse{
 		ID:      cohereResp.ID,
 		Object:  "list",
 		Model:   model,
 		Results: results,
+		Usage:   usage,
 	}, nil
 }
 
@@ -909,8 +1196,7 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	if err != nil {
 		return 0, fmt.Errorf("failed to create request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	p.setHeaders(req, "")
 
 	resp, err := p.client.Do(req)
 	if err != nil {

@@ -1,10 +1,13 @@
 package watsonx
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -34,6 +37,7 @@ type Config struct {
 	IAMURL       string
 	APIKey       string
 	ProjectID    string
+	SpaceID      string
 	APIVersion   string
 	HTTPClient   *http.Client
 	StreamClient *http.Client
@@ -46,6 +50,7 @@ type Endpoint struct {
 	iamURL           *url.URL
 	apiKey           string
 	projectID        string
+	spaceID          string
 	apiVersion       string
 	httpClient       *http.Client
 	streamClient     *http.Client
@@ -65,22 +70,26 @@ type iamTokenResponse struct {
 }
 
 type chatRequest struct {
-	ProjectID        string                 `json:"project_id"`
-	ModelID          string                 `json:"model_id"`
-	Messages         []openai.Message       `json:"messages"`
-	Tools            []openai.Tool          `json:"tools,omitempty"`
-	ToolChoice       *openai.ToolChoice     `json:"tool_choice,omitempty"`
-	ResponseFormat   *openai.ResponseFormat `json:"response_format,omitempty"`
-	Temperature      *float32               `json:"temperature,omitempty"`
-	TopP             *float32               `json:"top_p,omitempty"`
-	MaxTokens        *int32                 `json:"max_tokens,omitempty"`
-	CandidateCount   *int32                 `json:"n,omitempty"`
-	Seed             *int32                 `json:"seed,omitempty"`
-	FrequencyPenalty *float32               `json:"frequency_penalty,omitempty"`
-	PresencePenalty  *float32               `json:"presence_penalty,omitempty"`
-	Stop             []string               `json:"stop,omitempty"`
-	Logprobs         *bool                  `json:"logprobs,omitempty"`
-	TopLogprobs      *int32                 `json:"top_logprobs,omitempty"`
+	ProjectID           string                 `json:"project_id,omitempty"`
+	SpaceID             string                 `json:"space_id,omitempty"`
+	ModelID             string                 `json:"model_id"`
+	Messages            []openai.Message       `json:"messages"`
+	Tools               []openai.Tool          `json:"tools,omitempty"`
+	ToolChoice          *openai.ToolChoice     `json:"tool_choice,omitempty"`
+	ParallelToolCalls   *bool                  `json:"parallel_tool_calls,omitempty"`
+	ResponseFormat      *openai.ResponseFormat `json:"response_format,omitempty"`
+	Temperature         *float32               `json:"temperature,omitempty"`
+	TopP                *float32               `json:"top_p,omitempty"`
+	MaxTokens           *int32                 `json:"max_tokens,omitempty"`
+	MaxCompletionTokens *int32                 `json:"max_completion_tokens,omitempty"`
+	CandidateCount      *int32                 `json:"n,omitempty"`
+	Seed                *int32                 `json:"seed,omitempty"`
+	FrequencyPenalty    *float32               `json:"frequency_penalty,omitempty"`
+	PresencePenalty     *float32               `json:"presence_penalty,omitempty"`
+	Stop                []string               `json:"stop,omitempty"`
+	StreamOptions       *openai.StreamOptions  `json:"stream_options,omitempty"`
+	Logprobs            *bool                  `json:"logprobs,omitempty"`
+	TopLogprobs         *int32                 `json:"top_logprobs,omitempty"`
 }
 
 type chatResponse struct {
@@ -90,7 +99,8 @@ type chatResponse struct {
 
 type embeddingRequest struct {
 	ModelID   string   `json:"model_id"`
-	ProjectID string   `json:"project_id"`
+	ProjectID string   `json:"project_id,omitempty"`
+	SpaceID   string   `json:"space_id,omitempty"`
 	Inputs    []string `json:"inputs"`
 }
 
@@ -112,8 +122,18 @@ func NewEndpoint(region, baseURL, apiKey, projectID string) (*Endpoint, error) {
 	})
 }
 
+func defaultBaseURLForRegion(region string) string {
+	switch strings.ToLower(strings.TrimSpace(region)) {
+	case "us-south", "eu-de", "eu-gb", "jp-tok", "ca-tor", "au-syd":
+		return fmt.Sprintf("https://%s.ml.cloud.ibm.com", strings.ToLower(strings.TrimSpace(region)))
+	default:
+		return defaultBaseURL
+	}
+}
+
 // NewEndpointWithConfig creates a watsonx.ai endpoint from explicit configuration.
-// It fails closed if APIKey or ProjectID is empty, or if BaseURL or IAMURL is invalid.
+// It fails closed if APIKey is empty, if both ProjectID and SpaceID are empty,
+// or if BaseURL or IAMURL is invalid.
 func NewEndpointWithConfig(cfg Config) (*Endpoint, error) {
 	apiKey := strings.TrimSpace(cfg.APIKey)
 	if apiKey == "" {
@@ -121,11 +141,17 @@ func NewEndpointWithConfig(cfg Config) (*Endpoint, error) {
 	}
 
 	projectID := strings.TrimSpace(cfg.ProjectID)
-	if projectID == "" {
-		return nil, fmt.Errorf("watsonx project_id is required")
+	spaceID := strings.TrimSpace(cfg.SpaceID)
+	if projectID == "" && spaceID == "" {
+		return nil, fmt.Errorf("watsonx project_id or space_id is required")
 	}
 
-	parsedBase, err := parseURL(cfg.BaseURL, defaultBaseURL)
+	region := strings.TrimSpace(cfg.Region)
+	if region == "" {
+		region = REGION
+	}
+
+	parsedBase, err := parseURL(cfg.BaseURL, defaultBaseURLForRegion(region))
 	if err != nil {
 		return nil, fmt.Errorf("invalid watsonx base URL: %w", err)
 	}
@@ -133,11 +159,6 @@ func NewEndpointWithConfig(cfg Config) (*Endpoint, error) {
 	parsedIAM, err := parseURL(cfg.IAMURL, defaultIAMURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid watsonx IAM URL: %w", err)
-	}
-
-	region := strings.TrimSpace(cfg.Region)
-	if region == "" {
-		region = REGION
 	}
 
 	apiVersion := strings.TrimSpace(cfg.APIVersion)
@@ -165,6 +186,7 @@ func NewEndpointWithConfig(cfg Config) (*Endpoint, error) {
 		iamURL:           parsedIAM,
 		apiKey:           apiKey,
 		projectID:        projectID,
+		spaceID:          spaceID,
 		apiVersion:       apiVersion,
 		httpClient:       httpClient,
 		streamClient:     streamClient,
@@ -210,6 +232,15 @@ func (e *Endpoint) buildURL(relPath string, extraQuery url.Values) string {
 	}
 	u.RawQuery = q.Encode()
 	return u.String()
+}
+
+func (e *Endpoint) invalidateAccessToken(failedToken string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if failedToken == "" || e.cachedToken == failedToken {
+		e.cachedToken = ""
+		e.tokenExpiry = time.Time{}
+	}
 }
 
 func (e *Endpoint) getAccessToken(ctx context.Context) (string, error) {
@@ -276,7 +307,57 @@ func (e *Endpoint) getAccessToken(ctx context.Context) (string, error) {
 	return token, nil
 }
 
-func (e *Endpoint) buildChatRequest(request *openai.ChatCompletionRequest) chatRequest {
+// doAuthenticatedRequest executes an authenticated watsonx HTTP request and, on an initial HTTP 401,
+// invalidates the cached IAM token, refreshes once, and retries once.
+func (e *Endpoint) doAuthenticatedRequest(
+	ctx context.Context,
+	client *http.Client,
+	method string,
+	targetURL string,
+	bodyBytes []byte,
+	accept string,
+) (*http.Response, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		token, err := e.getAccessToken(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		var bodyReader io.Reader
+		if bodyBytes != nil {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create request: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if bodyBytes != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+
+		// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host).
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("failed to send request: %w", err)
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			provider.DrainAndClose(resp.Body)
+			_ = resp.Body.Close()
+			e.invalidateAccessToken(token)
+			continue
+		}
+
+		return resp, nil
+	}
+	return nil, fmt.Errorf("unexpected retry loop termination")
+}
+
+func (e *Endpoint) buildChatRequest(request *openai.ChatCompletionRequest, stream bool) chatRequest {
 	maxTokens := request.MaxTokens
 	if request.MaxCompletionTokens != nil {
 		maxTokens = request.MaxCompletionTokens
@@ -286,24 +367,153 @@ func (e *Endpoint) buildChatRequest(request *openai.ChatCompletionRequest) chatR
 		stop = request.StopSequences.Sequences
 	}
 
-	return chatRequest{
-		ProjectID:        e.projectID,
-		ModelID:          strings.TrimSpace(request.Model),
-		Messages:         request.Messages,
-		Tools:            request.Tools,
-		ToolChoice:       request.ToolChoice,
-		ResponseFormat:   request.ResponseFormat,
-		Temperature:      request.Temperature,
-		TopP:             request.TopP,
-		MaxTokens:        maxTokens,
-		CandidateCount:   request.CandidateCount,
-		Seed:             request.Seed,
-		FrequencyPenalty: request.FrequencyPenalty,
-		PresencePenalty:  request.PresencePenalty,
-		Stop:             stop,
-		Logprobs:         request.Logprobs,
-		TopLogprobs:      request.TopLogprobs,
+	cr := chatRequest{
+		ModelID:             strings.TrimSpace(request.Model),
+		Messages:            request.Messages,
+		Tools:               request.Tools,
+		ToolChoice:          request.ToolChoice,
+		ParallelToolCalls:   request.ParallelToolCalls,
+		ResponseFormat:      request.ResponseFormat,
+		Temperature:         request.Temperature,
+		TopP:                request.TopP,
+		MaxTokens:           maxTokens,
+		MaxCompletionTokens: maxTokens,
+		CandidateCount:      request.CandidateCount,
+		Seed:                request.Seed,
+		FrequencyPenalty:    request.FrequencyPenalty,
+		PresencePenalty:     request.PresencePenalty,
+		Stop:                stop,
+		Logprobs:            request.Logprobs,
+		TopLogprobs:         request.TopLogprobs,
 	}
+	if stream {
+		cr.StreamOptions = request.StreamOptions
+	}
+	if e.projectID != "" {
+		cr.ProjectID = e.projectID
+	} else {
+		cr.SpaceID = e.spaceID
+	}
+	return cr
+}
+
+type watsonxSSEReader struct {
+	rc            io.ReadCloser
+	br            *bufio.Reader
+	buf           []byte
+	eof           bool
+	fallbackModel string
+}
+
+func newWatsonxSSEReader(rc io.ReadCloser, fallbackModel string) *watsonxSSEReader {
+	return &watsonxSSEReader{
+		rc:            rc,
+		br:            bufio.NewReaderSize(rc, provider.InitialSSEScannerBytes),
+		fallbackModel: fallbackModel,
+	}
+}
+
+func (r *watsonxSSEReader) Close() error {
+	return r.rc.Close()
+}
+
+func (r *watsonxSSEReader) Read(p []byte) (int, error) {
+	for len(r.buf) == 0 {
+		if r.eof {
+			return 0, io.EOF
+		}
+		line, err := r.br.ReadBytes('\n')
+		if len(line) > 0 {
+			r.buf = normalizeWatsonxSSELine(line, r.fallbackModel)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				r.eof = true
+				if len(r.buf) == 0 {
+					return 0, io.EOF
+				}
+			} else {
+				return 0, err
+			}
+		}
+	}
+	n := copy(p, r.buf)
+	r.buf = r.buf[n:]
+	return n, nil
+}
+
+func normalizeWatsonxSSELine(line []byte, fallbackModel string) []byte {
+	trimmedRight := bytes.TrimRight(line, "\r\n")
+	ending := line[len(trimmedRight):]
+
+	var payload []byte
+	switch {
+	case bytes.HasPrefix(trimmedRight, []byte("data: ")):
+		payload = bytes.TrimSpace(trimmedRight[len("data: "):])
+	case bytes.HasPrefix(trimmedRight, []byte("data:")):
+		payload = bytes.TrimSpace(trimmedRight[len("data:"):])
+	default:
+		return line
+	}
+
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+		return line
+	}
+
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &obj); err != nil {
+		return line
+	}
+
+	// Preserve inline error frames unmodified for StreamOpenAICompatibleSSE's error-first probe.
+	if rawErr, hasErr := obj["error"]; hasErr {
+		trimmedErr := bytes.TrimSpace(rawErr)
+		if len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, []byte("null")) {
+			return line
+		}
+	}
+
+	modified := false
+
+	// Normalize empty/missing "object" -> "chat.completion.chunk".
+	var objStr string
+	if rawObj, ok := obj["object"]; !ok || json.Unmarshal(rawObj, &objStr) != nil || strings.TrimSpace(objStr) == "" {
+		b, _ := json.Marshal("chat.completion.chunk")
+		obj["object"] = b
+		modified = true
+	}
+
+	// Normalize empty/missing "model" from "model_id" (or fallbackModel).
+	var modelStr string
+	if rawModel, ok := obj["model"]; !ok || json.Unmarshal(rawModel, &modelStr) != nil || strings.TrimSpace(modelStr) == "" {
+		var modelID string
+		if rawModelID, hasID := obj["model_id"]; hasID {
+			_ = json.Unmarshal(rawModelID, &modelID)
+		}
+		resolved := strings.TrimSpace(modelID)
+		if resolved == "" {
+			resolved = strings.TrimSpace(fallbackModel)
+		}
+		if resolved != "" {
+			b, _ := json.Marshal(resolved)
+			obj["model"] = b
+			modified = true
+		}
+	}
+
+	if !modified {
+		return line
+	}
+
+	reEncoded, err := json.Marshal(obj)
+	if err != nil {
+		return line
+	}
+	out := make([]byte, 0, len("data: ")+len(reEncoded)+len(ending))
+	out = append(out, "data: "...)
+	out = append(out, reEncoded...)
+	out = append(out, ending...)
+	return out
 }
 
 // GenerateChatCompletion calls POST /ml/v1/text/chat?version={apiVersion}.
@@ -315,29 +525,15 @@ func (e *Endpoint) GenerateChatCompletion(ctx context.Context, request *openai.C
 		return nil, fmt.Errorf("chat completion model is required")
 	}
 
-	token, err := e.getAccessToken(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	jsonData, err := json.Marshal(e.buildChatRequest(request))
+	jsonData, err := json.Marshal(e.buildChatRequest(request, false))
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal chat request: %w", err)
 	}
 
 	targetURL := e.buildURL("/ml/v1/text/chat", nil)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(jsonData))
+	resp, err := e.doAuthenticatedRequest(ctx, e.httpClient, http.MethodPost, targetURL, jsonData, "application/json")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create chat request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host).
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to send chat request: %w", err)
+		return nil, err
 	}
 	defer func() {
 		provider.DrainAndClose(resp.Body)
@@ -390,7 +586,7 @@ func (e *Endpoint) GenerateChatCompletionStream(ctx context.Context, request *op
 		return respCh, errCh
 	}
 
-	jsonData, err := json.Marshal(e.buildChatRequest(request))
+	jsonData, err := json.Marshal(e.buildChatRequest(request, true))
 	if err != nil {
 		errCh <- fmt.Errorf("failed to marshal streaming chat request: %w", err)
 		close(respCh)
@@ -404,25 +600,9 @@ func (e *Endpoint) GenerateChatCompletionStream(ctx context.Context, request *op
 		defer close(respCh)
 		defer close(errCh)
 
-		token, err := e.getAccessToken(ctx)
+		resp, err := e.doAuthenticatedRequest(ctx, e.streamClient, http.MethodPost, targetURL, jsonData, "text/event-stream")
 		if err != nil {
 			errCh <- err
-			return
-		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(jsonData))
-		if err != nil {
-			errCh <- fmt.Errorf("failed to create streaming chat request: %w", err)
-			return
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "text/event-stream")
-
-		// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host).
-		resp, err := e.streamClient.Do(req)
-		if err != nil {
-			errCh <- fmt.Errorf("failed to send streaming chat request: %w", err)
 			return
 		}
 		defer func() { _ = resp.Body.Close() }()
@@ -433,7 +613,8 @@ func (e *Endpoint) GenerateChatCompletionStream(ctx context.Context, request *op
 			return
 		}
 
-		provider.StreamOpenAICompatibleSSE(ctx, resp.Body, respCh, errCh)
+		wrapped := newWatsonxSSEReader(resp.Body, request.Model)
+		provider.StreamOpenAICompatibleSSE(ctx, wrapped, respCh, errCh)
 	}()
 
 	return respCh, errCh
@@ -451,34 +632,25 @@ func (e *Endpoint) GenerateEmbedding(ctx context.Context, request *openai.Embedd
 		return nil, fmt.Errorf("embedding input is required")
 	}
 
-	token, err := e.getAccessToken(ctx)
-	if err != nil {
-		return nil, err
+	payload := embeddingRequest{
+		ModelID: strings.TrimSpace(request.Model),
+		Inputs:  request.Input,
+	}
+	if e.projectID != "" {
+		payload.ProjectID = e.projectID
+	} else {
+		payload.SpaceID = e.spaceID
 	}
 
-	payload := embeddingRequest{
-		ModelID:   strings.TrimSpace(request.Model),
-		ProjectID: e.projectID,
-		Inputs:    request.Input,
-	}
 	jsonData, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal embedding request: %w", err)
 	}
 
 	targetURL := e.buildURL("/ml/v1/text/embeddings", nil)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(jsonData))
+	resp, err := e.doAuthenticatedRequest(ctx, e.httpClient, http.MethodPost, targetURL, jsonData, "application/json")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create embedding request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host).
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to send embedding request: %w", err)
+		return nil, err
 	}
 	defer func() {
 		provider.DrainAndClose(resp.Body)
@@ -533,26 +705,14 @@ func (e *Endpoint) GenerateEmbedding(ctx context.Context, request *openai.Embedd
 // Ping verifies IAM token acquisition and watsonx.ai reachability via GET /ml/v1/foundation_model_specs.
 func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
-	token, err := e.getAccessToken(ctx)
-	if err != nil {
-		return 0, err
-	}
 
 	query := url.Values{}
 	query.Set("limit", "1")
 	targetURL := e.buildURL("/ml/v1/foundation_model_specs", query)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	resp, err := e.doAuthenticatedRequest(ctx, e.httpClient, http.MethodGet, targetURL, nil, "application/json")
 	if err != nil {
-		return 0, fmt.Errorf("failed to create ping request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-
-	// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host).
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("failed to send ping request: %w", err)
+		return 0, err
 	}
 	defer func() {
 		provider.DrainAndClose(resp.Body)

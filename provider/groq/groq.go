@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,10 +17,12 @@ import (
 )
 
 const (
-	REGION            = "groq"
-	defaultBaseURL    = "https://api.groq.com/openai/v1"
-	pingModel         = "openai/gpt-oss-20b"
-	defaultAudioModel = "whisper-large-v3-turbo"
+	REGION             = "groq"
+	defaultBaseURL     = "https://api.groq.com/openai/v1"
+	pingModel          = "llama-3.1-8b-instant"
+	defaultAudioModel  = "whisper-large-v3-turbo"
+	defaultSpeechModel = "canopylabs/orpheus-v1-english"
+	defaultSpeechVoice = "troy"
 )
 
 var _ provider.AiEndpoint = (*Endpoint)(nil)
@@ -30,6 +33,13 @@ type Endpoint struct {
 	client       *http.Client
 	streamClient *http.Client
 	region       string
+}
+
+type groqSpeechRequest struct {
+	Model          string  `json:"model"`
+	Input          string  `json:"input"`
+	Voice          string  `json:"voice"`
+	ResponseFormat *string `json:"response_format,omitempty"`
 }
 
 func NewEndpoint(region string, baseUrl string, apiKey string) (*Endpoint, error) {
@@ -59,16 +69,48 @@ func (p *Endpoint) endpointURL(elem ...string) (string, error) {
 	return url.JoinPath(base, elem...)
 }
 
+func sanitizeGroqChatRequest(openaiRequest *openai.ChatCompletionRequest, stream bool) *openai.ChatCompletionRequest {
+	cp := openaiRequest.StripOpenAIIncompatibleFields()
+	if openaiRequest.Thinking != nil &&
+		strings.EqualFold(strings.TrimSpace(openaiRequest.Thinking.Type), "disabled") &&
+		cp.ReasoningEffort == nil {
+		noneEffort := "none"
+		cp.ReasoningEffort = &noneEffort
+	}
+	cp.Thinking = nil
+	cp.CacheControl = nil
+	cp.WebSearchOptions = nil
+	cp.Stream = &stream
+	return cp
+}
+
+func isPlainTextAudioFormat(reqFormat *string) bool {
+	if reqFormat == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(*reqFormat)) {
+	case "text", "srt", "vtt":
+		return true
+	default:
+		return false
+	}
+}
+
+func defaultPlainTextAudioContentType(reqFormat *string) string {
+	if reqFormat != nil && strings.EqualFold(strings.TrimSpace(*reqFormat), "vtt") {
+		return "text/vtt; charset=utf-8"
+	}
+	return "text/plain; charset=utf-8"
+}
+
 func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 	if openaiRequest == nil {
 		return nil, fmt.Errorf("request is required")
 	}
 
-	reqCopy := *openaiRequest
-	streamingDisabled := false
-	reqCopy.Stream = &streamingDisabled
+	sanitized := sanitizeGroqChatRequest(openaiRequest, false)
 
-	jsonData, err := json.Marshal(reqCopy)
+	jsonData, err := json.Marshal(sanitized)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
@@ -123,9 +165,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 			return
 		}
 
-		streamRequest := *openaiRequest
-		streamingEnabled := true
-		streamRequest.Stream = &streamingEnabled
+		streamRequest := sanitizeGroqChatRequest(openaiRequest, true)
 
 		jsonData, err := json.Marshal(streamRequest)
 		if err != nil {
@@ -175,64 +215,45 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 	return nil, fmt.Errorf("image generation not supported by Groq provider")
 }
 
-func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {
-	if request == nil {
-		return nil, fmt.Errorf("request is required")
-	}
-
+func (p *Endpoint) doAudioMultipart(
+	ctx context.Context,
+	audioEndpoint string,
+	filename string,
+	fallbackFile string,
+	contentType string,
+	audioData []byte,
+	fields [][2]string,
+) ([]byte, string, error) {
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
 
-	if err := provider.WriteAudioFormFile(writer, "file", request.Filename, request.File, request.ContentType, request.AudioData); err != nil {
-		return nil, err
+	if err := provider.WriteAudioFormFile(writer, "file", filename, fallbackFile, contentType, audioData); err != nil {
+		return nil, "", err
 	}
-
-	model := request.Model
-	if model == "" {
-		model = defaultAudioModel
-	}
-	if err := writer.WriteField("model", model); err != nil {
-		return nil, fmt.Errorf("failed to write model field: %w", err)
-	}
-	if request.Language != nil {
-		if err := writer.WriteField("language", *request.Language); err != nil {
-			return nil, fmt.Errorf("failed to write language field: %w", err)
-		}
-	}
-	if request.Prompt != nil {
-		if err := writer.WriteField("prompt", *request.Prompt); err != nil {
-			return nil, fmt.Errorf("failed to write prompt field: %w", err)
-		}
-	}
-	if request.ResponseFormat != nil {
-		if err := writer.WriteField("response_format", *request.ResponseFormat); err != nil {
-			return nil, fmt.Errorf("failed to write response_format field: %w", err)
-		}
-	}
-	if request.Temperature != nil {
-		if err := writer.WriteField("temperature", fmt.Sprintf("%.2f", *request.Temperature)); err != nil {
-			return nil, fmt.Errorf("failed to write temperature field: %w", err)
+	for _, kv := range fields {
+		if err := writer.WriteField(kv[0], kv[1]); err != nil {
+			return nil, "", fmt.Errorf("failed to write %s field: %w", kv[0], err)
 		}
 	}
 	if err := writer.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close multipart writer: %w", err)
+		return nil, "", fmt.Errorf("failed to close multipart writer: %w", err)
 	}
 
-	endpointPath, err := p.endpointURL("audio", "transcriptions")
+	endpointPath, err := p.endpointURL("audio", audioEndpoint)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
+		return nil, "", fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
+		return nil, "", fmt.Errorf("failed to create request: %w", err)
 	}
 	httpRequest.Header.Set("Content-Type", writer.FormDataContentType())
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %w", err)
+		return nil, "", fmt.Errorf("failed to send request: %w", err)
 	}
 	defer func() {
 		provider.DrainAndClose(httpResponse.Body)
@@ -240,18 +261,65 @@ func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTra
 	}()
 
 	if err := provider.CheckHTTPStatus(httpResponse); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	responseBody, err := provider.ReadBoundedBody(httpResponse.Body, provider.MaxResponseBodyBytes)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
+		return nil, "", fmt.Errorf("failed to read response body: %w", err)
+	}
+	return responseBody, httpResponse.Header.Get("Content-Type"), nil
+}
+
+func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+
+	model := strings.TrimSpace(request.Model)
+	if model == "" {
+		model = defaultAudioModel
+	}
+	fields := [][2]string{{"model", model}}
+	if request.Language != nil {
+		fields = append(fields, [2]string{"language", *request.Language})
+	}
+	if request.Prompt != nil {
+		fields = append(fields, [2]string{"prompt", *request.Prompt})
+	}
+	if request.ResponseFormat != nil {
+		fields = append(fields, [2]string{"response_format", *request.ResponseFormat})
+	}
+	if request.Temperature != nil {
+		fields = append(fields, [2]string{"temperature", strconv.FormatFloat(float64(*request.Temperature), 'f', -1, 32)})
+	}
+	for _, g := range request.TimestampGranularities {
+		if strings.TrimSpace(g) != "" {
+			fields = append(fields, [2]string{"timestamp_granularities[]", g})
+		}
+	}
+
+	responseBody, respCT, err := p.doAudioMultipart(ctx, "transcriptions", request.Filename, request.File, request.ContentType, request.AudioData, fields)
+	if err != nil {
+		return nil, err
+	}
+
+	if isPlainTextAudioFormat(request.ResponseFormat) {
+		if respCT == "" {
+			respCT = defaultPlainTextAudioContentType(request.ResponseFormat)
+		}
+		return &openai.AudioTranscriptionResponse{
+			Text:        string(responseBody),
+			RawBody:     responseBody,
+			ContentType: respCT,
+		}, nil
 	}
 
 	var resp openai.AudioTranscriptionResponse
 	if err := json.Unmarshal(responseBody, &resp); err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
+	resp.ContentType = respCT
 	return &resp, nil
 }
 
@@ -260,49 +328,84 @@ func (p *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTran
 		return nil, fmt.Errorf("request is required")
 	}
 
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
-
-	if err := provider.WriteAudioFormFile(writer, "file", request.Filename, request.File, request.ContentType, request.AudioData); err != nil {
-		return nil, err
-	}
-
-	model := request.Model
+	model := strings.TrimSpace(request.Model)
 	if model == "" {
 		model = defaultAudioModel
 	}
-	if err := writer.WriteField("model", model); err != nil {
-		return nil, fmt.Errorf("failed to write model field: %w", err)
-	}
+	fields := [][2]string{{"model", model}}
 	if request.Prompt != nil {
-		if err := writer.WriteField("prompt", *request.Prompt); err != nil {
-			return nil, fmt.Errorf("failed to write prompt field: %w", err)
-		}
+		fields = append(fields, [2]string{"prompt", *request.Prompt})
 	}
 	if request.ResponseFormat != nil {
-		if err := writer.WriteField("response_format", *request.ResponseFormat); err != nil {
-			return nil, fmt.Errorf("failed to write response_format field: %w", err)
-		}
+		fields = append(fields, [2]string{"response_format", *request.ResponseFormat})
 	}
 	if request.Temperature != nil {
-		if err := writer.WriteField("temperature", fmt.Sprintf("%.2f", *request.Temperature)); err != nil {
-			return nil, fmt.Errorf("failed to write temperature field: %w", err)
-		}
-	}
-	if err := writer.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close multipart writer: %w", err)
+		fields = append(fields, [2]string{"temperature", strconv.FormatFloat(float64(*request.Temperature), 'f', -1, 32)})
 	}
 
-	endpointPath, err := p.endpointURL("audio", "translations")
+	responseBody, respCT, err := p.doAudioMultipart(ctx, "translations", request.Filename, request.File, request.ContentType, request.AudioData, fields)
+	if err != nil {
+		return nil, err
+	}
+
+	if isPlainTextAudioFormat(request.ResponseFormat) {
+		if respCT == "" {
+			respCT = defaultPlainTextAudioContentType(request.ResponseFormat)
+		}
+		return &openai.AudioTranslationResponse{
+			Text:        string(responseBody),
+			RawBody:     responseBody,
+			ContentType: respCT,
+		}, nil
+	}
+
+	var resp openai.AudioTranslationResponse
+	if err := json.Unmarshal(responseBody, &resp); err != nil {
+		return nil, fmt.Errorf("failed to decode response: %w", err)
+	}
+	resp.ContentType = respCT
+	return &resp, nil
+}
+
+func (p *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpeechRequest) (*openai.TextToSpeechResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	if strings.TrimSpace(request.Input) == "" {
+		return nil, fmt.Errorf("input text is required")
+	}
+
+	model := strings.TrimSpace(request.Model)
+	if model == "" {
+		model = defaultSpeechModel
+	}
+	voice := strings.TrimSpace(request.Voice)
+	if voice == "" {
+		voice = defaultSpeechVoice
+	}
+
+	payload := groqSpeechRequest{
+		Model:          model,
+		Input:          request.Input,
+		Voice:          voice,
+		ResponseFormat: request.ResponseFormat,
+	}
+
+	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal speech request: %w", err)
+	}
+
+	endpointPath, err := p.endpointURL("audio", "speech")
 	if err != nil {
 		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, body)
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-	httpRequest.Header.Set("Content-Type", writer.FormDataContentType())
+	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
 	httpResponse, err := p.client.Do(httpRequest)
@@ -318,20 +421,14 @@ func (p *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTran
 		return nil, err
 	}
 
-	responseBody, err := provider.ReadBoundedBody(httpResponse.Body, provider.MaxResponseBodyBytes)
+	audioData, err := provider.ReadBoundedBody(httpResponse.Body, provider.MaxResponseBodyBytes)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
+		return nil, fmt.Errorf("failed to read audio data: %w", err)
 	}
 
-	var resp openai.AudioTranslationResponse
-	if err := json.Unmarshal(responseBody, &resp); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-	return &resp, nil
-}
-
-func (p *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpeechRequest) (*openai.TextToSpeechResponse, error) {
-	return nil, fmt.Errorf("speech generation not supported by Groq provider")
+	return &openai.TextToSpeechResponse{
+		Data: audioData,
+	}, nil
 }
 
 func (p *Endpoint) ModerateContent(ctx context.Context, request *openai.ModerationRequest) (*openai.ModerationResponse, error) {
@@ -367,8 +464,8 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	maxTokens := int32(1)
 	pingText := "ping"
 	payload := &openai.ChatCompletionRequest{
-		Model:     pingModel,
-		MaxTokens: &maxTokens,
+		Model:               pingModel,
+		MaxCompletionTokens: &maxTokens,
 		Messages: []openai.Message{
 			{
 				Role:    "user",

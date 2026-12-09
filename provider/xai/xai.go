@@ -3,10 +3,12 @@ package xai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,12 +17,16 @@ import (
 )
 
 const (
-	REGION         = "xai"
-	defaultBaseURL = "https://api.x.ai/v1"
-	pingModel      = "grok-4.20-non-reasoning"
+	REGION            = "xai"
+	defaultBaseURL    = "https://api.x.ai/v1"
+	pingModel         = "grok-4.20-non-reasoning"
+	defaultImageModel = "grok-imagine-image"
 )
 
-var _ provider.AiEndpoint = (*Endpoint)(nil)
+var (
+	_ provider.AiEndpoint        = (*Endpoint)(nil)
+	_ provider.ImageEditEndpoint = (*Endpoint)(nil)
+)
 
 type Endpoint struct {
 	apiKey       string
@@ -28,6 +34,32 @@ type Endpoint struct {
 	client       *http.Client
 	streamClient *http.Client
 	region       string
+}
+
+type xaiImageRequest struct {
+	Model          string  `json:"model"`
+	Prompt         string  `json:"prompt"`
+	N              *int32  `json:"n,omitempty"`
+	ResponseFormat *string `json:"response_format,omitempty"`
+	AspectRatio    string  `json:"aspect_ratio,omitempty"`
+	Quality        *string `json:"quality,omitempty"`
+	User           *string `json:"user,omitempty"`
+}
+
+type xaiImageInput struct {
+	URL string `json:"url"`
+}
+
+type xaiImageEditRequest struct {
+	Model          string          `json:"model"`
+	Prompt         string          `json:"prompt"`
+	Image          *xaiImageInput  `json:"image,omitempty"`
+	Images         []xaiImageInput `json:"images,omitempty"`
+	N              *int32          `json:"n,omitempty"`
+	ResponseFormat *string         `json:"response_format,omitempty"`
+	AspectRatio    string          `json:"aspect_ratio,omitempty"`
+	Quality        *string         `json:"quality,omitempty"`
+	User           *string         `json:"user,omitempty"`
 }
 
 func NewEndpoint(region string, baseUrl string, apiKey string) (*Endpoint, error) {
@@ -57,35 +89,27 @@ func (p *Endpoint) endpointURL(elem ...string) (string, error) {
 	return url.JoinPath(base, elem...)
 }
 
-func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
-	if openaiRequest == nil {
-		return nil, fmt.Errorf("request is required")
+func (p *Endpoint) doJSONPost(ctx context.Context, pathElems []string, payload any, out any) error {
+	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	reqCopy := *openaiRequest
-	streamingDisabled := false
-	reqCopy.Stream = &streamingDisabled
-
-	jsonData, err := json.Marshal(reqCopy)
+	endpointPath, err := p.endpointURL(pathElems...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
-	}
-
-	endpointPath, err := p.endpointURL("chat", "completions")
-	if err != nil {
-		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
+		return fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
+		return fmt.Errorf("failed to create request: %w", err)
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
 
 	httpResponse, err := p.client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %w", err)
+		return fmt.Errorf("failed to send request: %w", err)
 	}
 	defer func() {
 		provider.DrainAndClose(httpResponse.Body)
@@ -93,17 +117,84 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 	}()
 
 	if err := provider.CheckHTTPStatus(httpResponse); err != nil {
-		return nil, err
+		return err
+	}
+
+	if out == nil {
+		return nil
 	}
 
 	body, err := provider.ReadBoundedBody(httpResponse.Body, provider.MaxResponseBodyBytes)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
+		return fmt.Errorf("failed to read response body: %w", err)
 	}
 
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("failed to decode response: %w", err)
+	}
+	return nil
+}
+
+func sanitizeXAIChatRequest(openaiRequest *openai.ChatCompletionRequest, stream bool) *openai.ChatCompletionRequest {
+	cp := openaiRequest.StripOpenAIIncompatibleFields()
+	cp.PresencePenalty = nil
+	cp.FrequencyPenalty = nil
+	cp.Thinking = nil
+	cp.CacheControl = nil
+	cp.WebSearchOptions = nil
+	cp.TopK = nil
+	cp.SafetySettings = nil
+	cp.Stream = &stream
+	return cp
+}
+
+func sizeToAspectRatio(size *string) string {
+	if size == nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(*size)) {
+	case "1024x1024", "512x512", "256x256":
+		return "1:1"
+	case "1792x1024":
+		return "16:9"
+	case "1024x1792":
+		return "9:16"
+	case "1536x1024":
+		return "3:2"
+	case "1024x1536":
+		return "2:3"
+	default:
+		return ""
+	}
+}
+
+func encodeImageDataURI(data []byte, filename string) string {
+	mimeType := http.DetectContentType(data)
+	if !strings.HasPrefix(mimeType, "image/") {
+		switch strings.ToLower(filepath.Ext(strings.TrimSpace(filename))) {
+		case ".jpg", ".jpeg":
+			mimeType = "image/jpeg"
+		case ".webp":
+			mimeType = "image/webp"
+		case ".gif":
+			mimeType = "image/gif"
+		default:
+			mimeType = "image/png"
+		}
+	}
+	return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
+
+func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+	if openaiRequest == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+
+	sanitized := sanitizeXAIChatRequest(openaiRequest, false)
+
 	var openaiResponse openai.ChatCompletionResponse
-	if err := json.Unmarshal(body, &openaiResponse); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+	if err := p.doJSONPost(ctx, []string{"chat", "completions"}, sanitized, &openaiResponse); err != nil {
+		return nil, err
 	}
 	return &openaiResponse, nil
 }
@@ -121,9 +212,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 			return
 		}
 
-		streamRequest := *openaiRequest
-		streamingEnabled := true
-		streamRequest.Stream = &streamingEnabled
+		streamRequest := sanitizeXAIChatRequest(openaiRequest, true)
 
 		jsonData, err := json.Marshal(streamRequest)
 		if err != nil {
@@ -166,11 +255,104 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 }
 
 func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
-	return nil, fmt.Errorf("embeddings not supported by xAI provider")
+	if embeddingRequest == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	if !embeddingRequest.HasInput() {
+		return nil, fmt.Errorf("embedding input is required")
+	}
+
+	var resp openai.EmbeddingResponse
+	if err := p.doJSONPost(ctx, []string{"embeddings"}, embeddingRequest, &resp); err != nil {
+		return nil, err
+	}
+	if embeddingRequest.EncodingFormat != nil && strings.TrimSpace(*embeddingRequest.EncodingFormat) != "" {
+		resp.ApplyEncodingFormat(*embeddingRequest.EncodingFormat)
+	}
+	return &resp, nil
 }
 
 func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.ImageGenerationRequest) (*openai.ImageGenerationResponse, error) {
-	return nil, fmt.Errorf("image generation not supported by xAI provider")
+	if imageRequest == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	if strings.TrimSpace(imageRequest.Prompt) == "" {
+		return nil, fmt.Errorf("prompt is required")
+	}
+
+	model := defaultImageModel
+	if imageRequest.Model != nil && strings.TrimSpace(*imageRequest.Model) != "" {
+		model = strings.TrimSpace(*imageRequest.Model)
+	}
+
+	payload := xaiImageRequest{
+		Model:          model,
+		Prompt:         imageRequest.Prompt,
+		N:              imageRequest.N,
+		ResponseFormat: imageRequest.ResponseFormat,
+		AspectRatio:    sizeToAspectRatio(imageRequest.Size),
+		Quality:        imageRequest.Quality,
+		User:           imageRequest.User,
+	}
+
+	var resp openai.ImageGenerationResponse
+	if err := p.doJSONPost(ctx, []string{"images", "generations"}, payload, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// EditImage implements provider.ImageEditEndpoint for xAI POST /v1/images/edits.
+func (p *Endpoint) EditImage(ctx context.Context, request *openai.ImageEditRequest) (*openai.ImageGenerationResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	if len(request.ImageData) == 0 {
+		return nil, fmt.Errorf("image data is required")
+	}
+	if strings.TrimSpace(request.Prompt) == "" {
+		return nil, fmt.Errorf("prompt is required")
+	}
+
+	model := strings.TrimSpace(request.Model)
+	if model == "" {
+		model = defaultImageModel
+	}
+
+	payload := xaiImageEditRequest{
+		Model:          model,
+		Prompt:         request.Prompt,
+		N:              request.N,
+		ResponseFormat: request.ResponseFormat,
+		AspectRatio:    sizeToAspectRatio(request.Size),
+		Quality:        request.Quality,
+		User:           request.User,
+	}
+
+	primaryURI := encodeImageDataURI(request.ImageData, request.ImageFilename)
+	if len(request.AdditionalImages) > 0 {
+		images := make([]xaiImageInput, 0, 1+len(request.AdditionalImages))
+		images = append(images, xaiImageInput{URL: primaryURI})
+		for i, extra := range request.AdditionalImages {
+			if len(extra) == 0 {
+				continue
+			}
+			extraName := ""
+			if i < len(request.AdditionalImageNames) {
+				extraName = request.AdditionalImageNames[i]
+			}
+			images = append(images, xaiImageInput{URL: encodeImageDataURI(extra, extraName)})
+		}
+		payload.Images = images
+	} else {
+		payload.Image = &xaiImageInput{URL: primaryURI}
+	}
+
+	var resp openai.ImageGenerationResponse
+	if err := p.doJSONPost(ctx, []string{"images", "edits"}, payload, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {
@@ -224,33 +406,8 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 			{Role: "user", Content: &openai.MessageContent{String: &pingText}},
 		},
 	}
-	jsonData, err := json.Marshal(payload)
-	if err != nil {
-		return 0, fmt.Errorf("failed to marshal ping request: %w", err)
-	}
 
-	endpointPath, err := p.endpointURL("chat", "completions")
-	if err != nil {
-		return 0, fmt.Errorf("failed to build endpoint path: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
-	if err != nil {
-		return 0, fmt.Errorf("failed to create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+p.apiKey)
-
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("failed to send request: %w", err)
-	}
-	defer func() {
-		provider.DrainAndClose(resp.Body)
-		_ = resp.Body.Close()
-	}()
-
-	if err := provider.CheckHTTPStatus(resp); err != nil {
+	if err := p.doJSONPost(ctx, []string{"chat", "completions"}, payload, nil); err != nil {
 		return 0, err
 	}
 	return time.Since(start), nil

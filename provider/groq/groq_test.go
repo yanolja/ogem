@@ -79,7 +79,10 @@ func TestGroqChatStreamAudioPingAndErrors(t *testing.T) {
 				assert.False(t, *req.Stream)
 				reply = "groq chat ok"
 			} else {
-				assert.Equal(t, "openai/gpt-oss-20b", req.Model)
+				assert.Equal(t, "llama-3.1-8b-instant", req.Model)
+				assert.Nil(t, req.MaxTokens)
+				require.NotNil(t, req.MaxCompletionTokens)
+				assert.Equal(t, int32(1), *req.MaxCompletionTokens)
 			}
 			_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
 				Id:     "grq-chat-1",
@@ -231,7 +234,7 @@ func TestGroqChatStreamAudioPingAndErrors(t *testing.T) {
 		assert.Equal(t, "en", lastAudioFields["language"])
 		assert.Equal(t, "podcast", lastAudioFields["prompt"])
 		assert.Equal(t, "json", lastAudioFields["response_format"])
-		assert.Equal(t, "0.10", lastAudioFields["temperature"])
+		assert.Equal(t, "0.1", lastAudioFields["temperature"])
 
 		statusCode = http.StatusTooManyRequests
 		bodyOverride = `{"error":{"message":"audio quota"}}`
@@ -275,7 +278,7 @@ func TestGroqChatStreamAudioPingAndErrors(t *testing.T) {
 		assert.Equal(t, "whisper-large-v3-turbo", lastAudioFields["model"])
 		assert.Equal(t, "translate", lastAudioFields["prompt"])
 		assert.Equal(t, "json", lastAudioFields["response_format"])
-		assert.Equal(t, "0.20", lastAudioFields["temperature"])
+		assert.Equal(t, "0.2", lastAudioFields["temperature"])
 
 		statusCode = http.StatusBadRequest
 		bodyOverride = `{"error":{"message":"invalid audio"}}`
@@ -323,9 +326,6 @@ func TestGroqChatStreamAudioPingAndErrors(t *testing.T) {
 		_, err = ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{})
 		require.Error(t, err)
 
-		_, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{})
-		require.Error(t, err)
-
 		_, err = ep.ModerateContent(context.Background(), &openai.ModerationRequest{})
 		require.Error(t, err)
 
@@ -339,6 +339,256 @@ func TestGroqChatStreamAudioPingAndErrors(t *testing.T) {
 		require.Error(t, err)
 
 		_, err = ep.CancelFineTuningJob(context.Background(), "job-1")
+		require.Error(t, err)
+	})
+}
+
+func TestGroqReasoningSanitizationPlainTextAudioAndTTS(t *testing.T) {
+	audioPayload := []byte{0x49, 0x44, 0x33, 0x03, 0x00, 0x01}
+	wavBytes := []byte("RIFF\x24\x00\x00\x00WAVEfmt ")
+
+	t.Run("chat and stream decode Groq reasoning field and strip unsupported extensions", func(t *testing.T) {
+		var capturedBodies []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var raw map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&raw))
+			capturedBodies = append(capturedBodies, raw)
+			if isStream, _ := raw["stream"].(bool); isStream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(
+					"data: {\"id\":\"grq-r1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qwen/qwen3-32b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":\"step 1 \"}}]}\n\n" +
+						"data: {\"id\":\"grq-r1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"qwen/qwen3-32b\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"step 2\",\"content\":\"42\"},\"finish_reason\":\"stop\"}]}\n\n" +
+						"data: [DONE]\n\n",
+				))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id":"grq-r0",
+				"object":"chat.completion",
+				"model":"qwen/qwen3-32b",
+				"choices":[{"index":0,"message":{"role":"assistant","content":"42","reasoning":"internal thoughts"},"finish_reason":"stop"}]
+			}`))
+		}))
+		defer srv.Close()
+
+		ep, err := NewEndpoint("groq", srv.URL, "groq-key")
+		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
+
+		hi := "6 * 7?"
+		ctxSize := "medium"
+		origReq := &openai.ChatCompletionRequest{
+			Model:            "qwen/qwen3-32b",
+			Messages:         []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &hi}}},
+			Thinking:         &openai.ThinkingConfig{Type: "disabled"},
+			CacheControl:     &openai.CacheControl{Type: "ephemeral"},
+			WebSearchOptions: &openai.WebSearchOptions{SearchContextSize: &ctxSize},
+		}
+
+		resp, err := ep.GenerateChatCompletion(context.Background(), origReq)
+		require.NoError(t, err)
+		require.NotNil(t, resp.Choices[0].Message.ReasoningContent)
+		assert.Equal(t, "internal thoughts", *resp.Choices[0].Message.ReasoningContent)
+		assert.Equal(t, "42", *resp.Choices[0].Message.Content.String)
+
+		// Original request must not be mutated.
+		assert.NotNil(t, origReq.Thinking)
+		assert.NotNil(t, origReq.CacheControl)
+		assert.NotNil(t, origReq.WebSearchOptions)
+		assert.Nil(t, origReq.ReasoningEffort)
+
+		// Wire payload must strip non-Groq fields and map Thinking.disabled -> reasoning_effort=none.
+		require.Len(t, capturedBodies, 1)
+		assert.NotContains(t, capturedBodies[0], "thinking")
+		assert.NotContains(t, capturedBodies[0], "cache_control")
+		assert.NotContains(t, capturedBodies[0], "web_search_options")
+		assert.Equal(t, "none", capturedBodies[0]["reasoning_effort"])
+
+		// Stream reasoning fallback decode + preserve explicit ReasoningEffort.
+		highEffort := "high"
+		streamReq := &openai.ChatCompletionRequest{
+			Model:           "qwen/qwen3-32b",
+			Messages:        []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &hi}}},
+			Thinking:        &openai.ThinkingConfig{Type: "disabled"},
+			ReasoningEffort: &highEffort,
+		}
+		respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), streamReq)
+		var reasoning, content strings.Builder
+		for c := range respCh {
+			if len(c.Choices) > 0 {
+				if c.Choices[0].Delta.ReasoningContent != nil {
+					reasoning.WriteString(*c.Choices[0].Delta.ReasoningContent)
+				}
+				if c.Choices[0].Delta.Content != nil {
+					content.WriteString(*c.Choices[0].Delta.Content)
+				}
+			}
+		}
+		require.NoError(t, <-errCh)
+		assert.Equal(t, "step 1 step 2", reasoning.String())
+		assert.Equal(t, "42", content.String())
+		assert.Equal(t, "high", capturedBodies[1]["reasoning_effort"])
+	})
+
+	t.Run("audio transcription and translation support text, srt, vtt, and verbose_json", func(t *testing.T) {
+		var sawGranularity string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mr, err := r.MultipartReader()
+			require.NoError(t, err)
+			fields := map[string]string{}
+			for {
+				p, err := mr.NextPart()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				require.NoError(t, err)
+				data, err := io.ReadAll(p)
+				require.NoError(t, err)
+				if p.FormName() == "timestamp_granularities[]" {
+					sawGranularity = string(data)
+				} else if p.FormName() != "file" {
+					fields[p.FormName()] = string(data)
+				}
+			}
+
+			switch fields["response_format"] {
+			case "text":
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				_, _ = w.Write([]byte("plain transcript\n"))
+			case "srt":
+				// Omit Content-Type to verify format-driven plain text fallback.
+				w.Header()["Content-Type"] = nil
+				_, _ = w.Write([]byte("1\n00:00:00,000 --> 00:00:02,000\nHello SRT\n"))
+			case "vtt":
+				w.Header()["Content-Type"] = nil
+				_, _ = w.Write([]byte("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello VTT\n"))
+			case "verbose_json":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"task":"transcribe","language":"english","duration":2.5,"text":"hello verbose","segments":[{"id":0,"text":"hello verbose"}]}`))
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"text":"default json"}`))
+			}
+		}))
+		defer srv.Close()
+
+		ep, err := NewEndpoint("groq", srv.URL, "groq-key")
+		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
+
+		for _, tc := range []struct {
+			format   string
+			wantText string
+			wantCT   string
+		}{
+			{"text", "plain transcript\n", "text/plain; charset=utf-8"},
+			{"srt", "1\n00:00:00,000 --> 00:00:02,000\nHello SRT\n", "text/plain; charset=utf-8"},
+			{"vtt", "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello VTT\n", "text/vtt"},
+		} {
+			fmtVal := tc.format
+			tr, err := ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+				AudioData:      audioPayload,
+				ResponseFormat: &fmtVal,
+			})
+			require.NoError(t, err, tc.format)
+			assert.Equal(t, tc.wantText, tr.Text)
+			assert.Equal(t, []byte(tc.wantText), tr.RawBody)
+			assert.Contains(t, tr.ContentType, strings.Split(tc.wantCT, ";")[0])
+
+			tl, err := ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{
+				AudioData:      audioPayload,
+				ResponseFormat: &fmtVal,
+			})
+			require.NoError(t, err, tc.format)
+			assert.Equal(t, tc.wantText, tl.Text)
+			assert.Equal(t, []byte(tc.wantText), tl.RawBody)
+		}
+
+		vFmt := "verbose_json"
+		tr, err := ep.TranscribeAudio(context.Background(), &openai.AudioTranscriptionRequest{
+			AudioData:              audioPayload,
+			ResponseFormat:         &vFmt,
+			TimestampGranularities: []string{"segment"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "segment", sawGranularity)
+		assert.Equal(t, "hello verbose", tr.Text)
+		assert.Equal(t, "english", tr.Language)
+		require.NotNil(t, tr.Duration)
+		assert.InDelta(t, 2.5, *tr.Duration, 1e-6)
+		assert.NotEmpty(t, tr.Segments)
+
+		tl, err := ep.TranslateAudio(context.Background(), &openai.AudioTranslationRequest{
+			AudioData:      audioPayload,
+			ResponseFormat: &vFmt,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "hello verbose", tl.Text)
+		assert.Equal(t, "transcribe", tl.Task)
+	})
+
+	t.Run("GenerateSpeech calls POST /audio/speech for Orpheus TTS", func(t *testing.T) {
+		var seenReq groqSpeechRequest
+		status := http.StatusOK
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodPost, r.Method)
+			assert.Equal(t, "/audio/speech", r.URL.Path)
+			assert.Equal(t, "Bearer groq-key", r.Header.Get("Authorization"))
+			seenReq = groqSpeechRequest{}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&seenReq))
+			if status != http.StatusOK {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":{"message":"tts quota exceeded"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(wavBytes)
+		}))
+		defer srv.Close()
+
+		ep, err := NewEndpoint("groq", srv.URL, "groq-key")
+		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
+
+		_, err = ep.GenerateSpeech(context.Background(), nil)
+		require.Error(t, err)
+		_, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{Input: "   "})
+		require.Error(t, err)
+
+		// Default model and voice.
+		tts, err := ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{
+			Input: "Hello Orpheus!",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, wavBytes, tts.Data)
+		assert.Equal(t, defaultSpeechModel, seenReq.Model)
+		assert.Equal(t, defaultSpeechVoice, seenReq.Voice)
+
+		// Explicit model, voice, and response_format.
+		wavFmt := "wav"
+		tts, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{
+			Model:          "canopylabs/orpheus-arabic-saudi",
+			Input:          "مرحبا",
+			Voice:          "fahad",
+			ResponseFormat: &wavFmt,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, wavBytes, tts.Data)
+		assert.Equal(t, "canopylabs/orpheus-arabic-saudi", seenReq.Model)
+		assert.Equal(t, "fahad", seenReq.Voice)
+		require.NotNil(t, seenReq.ResponseFormat)
+		assert.Equal(t, "wav", *seenReq.ResponseFormat)
+
+		status = http.StatusTooManyRequests
+		_, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{Input: "fail"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "quota")
+		status = http.StatusOK
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = ep.GenerateSpeech(ctx, &openai.TextToSpeechRequest{Input: "cancelled"})
 		require.Error(t, err)
 	})
 }
@@ -373,4 +623,10 @@ func TestGroqTruncatedBodyReadErrors(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to read response body")
+
+	_, err = ep.GenerateSpeech(context.Background(), &openai.TextToSpeechRequest{
+		Input: "hello",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to read audio data")
 }

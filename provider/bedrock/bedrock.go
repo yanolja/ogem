@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 	"unicode"
@@ -21,7 +22,8 @@ import (
 
 const (
 	REGION               = "bedrock"
-	pingModelID          = "anthropic.claude-haiku-5-5-v1:0"
+	pingModelSuffix      = "anthropic.claude-haiku-5-5"
+	defaultModelSuffix   = "anthropic.claude-sonnet-4-6"
 	defaultModelID       = "us.anthropic.claude-sonnet-4-6"
 	defaultEmbedModelID  = "amazon.titan-embed-text-v2:0"
 	defaultImageModelID  = "amazon.nova-canvas-v1:0"
@@ -58,8 +60,16 @@ func (a *awsBedrockClientAdapter) InvokeModelStream(ctx context.Context, params 
 }
 
 type Endpoint struct {
-	region string
-	client bedrockRuntimeClient
+	region     string
+	client     bedrockRuntimeClient
+	httpClient *http.Client
+}
+
+type bedrockStreamState struct {
+	nextToolCallIdx  int32
+	blockToToolIdx   map[int32]int32
+	seenPromptTokens int32
+	seenPromptDetail *openai.PromptTokensDetails
 }
 
 func NewEndpoint(region string, accessKey string, secretKey string, sessionToken string) (*Endpoint, error) {
@@ -67,11 +77,13 @@ func NewEndpoint(region string, accessKey string, secretKey string, sessionToken
 		region = "us-east-1"
 	}
 
+	httpClient := provider.NewStreamHTTPClient()
 	cfg, err := config.LoadDefaultConfig(context.Background(),
 		config.WithRegion(region),
-		config.WithHTTPClient(provider.NewHTTPClient()),
+		config.WithHTTPClient(httpClient),
 	)
 	if err != nil {
+		httpClient.CloseIdleConnections()
 		return nil, fmt.Errorf("failed to load AWS config: %w", err)
 	}
 
@@ -81,8 +93,9 @@ func NewEndpoint(region string, accessKey string, secretKey string, sessionToken
 
 	client := bedrockruntime.NewFromConfig(cfg)
 	return &Endpoint{
-		region: region,
-		client: &awsBedrockClientAdapter{client: client},
+		region:     region,
+		client:     &awsBedrockClientAdapter{client: client},
+		httpClient: httpClient,
 	}, nil
 }
 
@@ -91,7 +104,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 		return nil, fmt.Errorf("request is required")
 	}
 
-	modelId := mapModelName(openaiRequest.Model)
+	modelId := mapModelNameForRegion(openaiRequest.Model, p.region)
 	payload, err := createBedrockPayload(openaiRequest, modelId)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create bedrock payload: %w", err)
@@ -130,7 +143,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 			return
 		}
 
-		modelId := mapModelName(openaiRequest.Model)
+		modelId := mapModelNameForRegion(openaiRequest.Model, p.region)
 		payload, err := createBedrockStreamPayload(openaiRequest, modelId)
 		if err != nil {
 			errorCh <- fmt.Errorf("failed to create bedrock payload: %w", err)
@@ -157,7 +170,9 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 
 		streamID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 		created := time.Now().Unix()
-		var seenPromptTokens int32
+		state := &bedrockStreamState{
+			blockToToolIdx: make(map[int32]int32),
+		}
 
 		for event := range stream.Events() {
 			if ctx.Err() != nil {
@@ -165,7 +180,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 			}
 			switch e := event.(type) {
 			case *types.ResponseStreamMemberChunk:
-				chunk, err := parseBedrockStreamChunk(e.Value.Bytes, modelId, openaiRequest.Model, streamID, created)
+				chunk, err := parseBedrockStreamChunkWithState(e.Value.Bytes, modelId, openaiRequest.Model, streamID, created, state)
 				if err != nil {
 					errorCh <- err
 					return
@@ -173,10 +188,17 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 				if chunk != nil {
 					if chunk.Usage != nil {
 						if chunk.Usage.PromptTokens > 0 {
-							seenPromptTokens = chunk.Usage.PromptTokens
-						} else if seenPromptTokens > 0 && chunk.Usage.CompletionTokens > 0 {
-							chunk.Usage.PromptTokens = seenPromptTokens
-							chunk.Usage.TotalTokens = seenPromptTokens + chunk.Usage.CompletionTokens
+							state.seenPromptTokens = chunk.Usage.PromptTokens
+						}
+						if chunk.Usage.PromptTokensDetails != nil {
+							state.seenPromptDetail = chunk.Usage.PromptTokensDetails
+						}
+						if chunk.Usage.PromptTokens == 0 && state.seenPromptTokens > 0 {
+							chunk.Usage.PromptTokens = state.seenPromptTokens
+							chunk.Usage.TotalTokens = state.seenPromptTokens + chunk.Usage.CompletionTokens
+						}
+						if chunk.Usage.PromptTokensDetails == nil && state.seenPromptDetail != nil {
+							chunk.Usage.PromptTokensDetails = state.seenPromptDetail
 						}
 					}
 					select {
@@ -205,56 +227,69 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 
 	modelId := defaultEmbedModelID
 	if strings.TrimSpace(embeddingRequest.Model) != "" {
-		modelId = embeddingRequest.Model
+		modelId = strings.TrimSpace(embeddingRequest.Model)
 	}
 
-	embeddingObjects := make([]openai.EmbeddingObject, len(embeddingRequest.Input))
-	totalTokens := int32(0)
+	var (
+		embeddingObjects []openai.EmbeddingObject
+		totalTokens      int32
+	)
 
-	for i, input := range embeddingRequest.Input {
-		payload := map[string]any{
-			"inputText": input,
-		}
-		if embeddingRequest.Dimensions != nil {
-			payload["dimensions"] = *embeddingRequest.Dimensions
-		}
-
-		payloadBytes, err := json.Marshal(payload)
+	if strings.Contains(modelId, "cohere.embed") {
+		var err error
+		embeddingObjects, totalTokens, err = p.generateCohereEmbeddings(ctx, modelId, embeddingRequest)
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal embedding payload: %w", err)
+			return nil, err
 		}
+	} else {
+		isTitanV1 := strings.Contains(modelId, "titan-embed-text-v1")
+		embeddingObjects = make([]openai.EmbeddingObject, len(embeddingRequest.Input))
 
-		request := &bedrockruntime.InvokeModelInput{
-			ModelId:     aws.String(modelId),
-			Body:        payloadBytes,
-			ContentType: aws.String("application/json"),
-			Accept:      aws.String("application/json"),
+		for i, input := range embeddingRequest.Input {
+			payload := map[string]any{
+				"inputText": input,
+			}
+			if embeddingRequest.Dimensions != nil && !isTitanV1 {
+				payload["dimensions"] = *embeddingRequest.Dimensions
+			}
+
+			payloadBytes, err := json.Marshal(payload)
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal embedding payload: %w", err)
+			}
+
+			request := &bedrockruntime.InvokeModelInput{
+				ModelId:     aws.String(modelId),
+				Body:        payloadBytes,
+				ContentType: aws.String("application/json"),
+				Accept:      aws.String("application/json"),
+			}
+
+			response, err := p.client.InvokeModel(ctx, request)
+			if err != nil {
+				return nil, fmt.Errorf("failed to invoke embedding model: %w", err)
+			}
+
+			var embeddingResponse struct {
+				Embedding           []float32 `json:"embedding"`
+				InputTextTokenCount int32     `json:"inputTextTokenCount"`
+			}
+
+			if err := json.Unmarshal(response.Body, &embeddingResponse); err != nil {
+				return nil, fmt.Errorf("failed to parse embedding response: %w", err)
+			}
+
+			embeddingObjects[i] = openai.EmbeddingObject{
+				Object:    "embedding",
+				Embedding: embeddingResponse.Embedding,
+				Index:     int32(i),
+			}
+
+			totalTokens += embeddingResponse.InputTextTokenCount
 		}
-
-		response, err := p.client.InvokeModel(ctx, request)
-		if err != nil {
-			return nil, fmt.Errorf("failed to invoke embedding model: %w", err)
-		}
-
-		var embeddingResponse struct {
-			Embedding           []float32 `json:"embedding"`
-			InputTextTokenCount int32     `json:"inputTextTokenCount"`
-		}
-
-		if err := json.Unmarshal(response.Body, &embeddingResponse); err != nil {
-			return nil, fmt.Errorf("failed to parse embedding response: %w", err)
-		}
-
-		embeddingObjects[i] = openai.EmbeddingObject{
-			Object:    "embedding",
-			Embedding: embeddingResponse.Embedding,
-			Index:     int32(i),
-		}
-
-		totalTokens += embeddingResponse.InputTextTokenCount
 	}
 
-	return &openai.EmbeddingResponse{
+	out := &openai.EmbeddingResponse{
 		Object: "list",
 		Data:   embeddingObjects,
 		Model:  modelId,
@@ -262,7 +297,72 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 			PromptTokens: totalTokens,
 			TotalTokens:  totalTokens,
 		},
-	}, nil
+	}
+	if embeddingRequest.EncodingFormat != nil && strings.TrimSpace(*embeddingRequest.EncodingFormat) != "" {
+		out.ApplyEncodingFormat(*embeddingRequest.EncodingFormat)
+	}
+	return out, nil
+}
+
+func (p *Endpoint) generateCohereEmbeddings(ctx context.Context, modelId string, embeddingRequest *openai.EmbeddingRequest) ([]openai.EmbeddingObject, int32, error) {
+	if len(embeddingRequest.Input) == 0 {
+		return []openai.EmbeddingObject{}, 0, nil
+	}
+
+	payload := map[string]any{
+		"texts":      embeddingRequest.Input,
+		"input_type": "search_document",
+	}
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to marshal cohere embedding payload: %w", err)
+	}
+
+	response, err := p.client.InvokeModel(ctx, &bedrockruntime.InvokeModelInput{
+		ModelId:     aws.String(modelId),
+		Body:        payloadBytes,
+		ContentType: aws.String("application/json"),
+		Accept:      aws.String("application/json"),
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to invoke embedding model: %w", err)
+	}
+
+	var cohereResp struct {
+		Embeddings json.RawMessage `json:"embeddings"`
+	}
+	if err := json.Unmarshal(response.Body, &cohereResp); err != nil {
+		return nil, 0, fmt.Errorf("failed to parse embedding response: %w", err)
+	}
+
+	vectors, err := parseBedrockCohereEmbeddings(cohereResp.Embeddings)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to parse embedding response: %w", err)
+	}
+
+	objects := make([]openai.EmbeddingObject, len(vectors))
+	for i, vec := range vectors {
+		objects[i] = openai.EmbeddingObject{
+			Object:    "embedding",
+			Embedding: vec,
+			Index:     int32(i),
+		}
+	}
+	return objects, 0, nil
+}
+
+func parseBedrockCohereEmbeddings(raw json.RawMessage) ([][]float32, error) {
+	var typed struct {
+		Float [][]float32 `json:"float"`
+	}
+	if err := json.Unmarshal(raw, &typed); err == nil && typed.Float != nil {
+		return typed.Float, nil
+	}
+	var flat [][]float32
+	if err := json.Unmarshal(raw, &flat); err != nil {
+		return nil, err
+	}
+	return flat, nil
 }
 
 func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.ImageGenerationRequest) (*openai.ImageGenerationResponse, error) {
@@ -272,7 +372,7 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 
 	modelId := defaultImageModelID
 	if imageRequest.Model != nil && strings.TrimSpace(*imageRequest.Model) != "" {
-		modelId = *imageRequest.Model
+		modelId = strings.TrimSpace(*imageRequest.Model)
 	}
 
 	width, height := 1024, 1024
@@ -280,20 +380,45 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 		width, height = parseImageSize(*imageRequest.Size)
 	}
 
+	numImages := int32(1)
+	if imageRequest.N != nil && *imageRequest.N > 0 {
+		numImages = *imageRequest.N
+	}
+
 	var payload map[string]any
-	if strings.Contains(modelId, "amazon.nova-canvas") || strings.Contains(modelId, "amazon.titan-image") {
+	switch {
+	case strings.Contains(modelId, "amazon.nova-canvas") || strings.Contains(modelId, "amazon.titan-image"):
+		imgConfig := map[string]any{
+			"numberOfImages": numImages,
+			"width":          width,
+			"height":         height,
+		}
+		if imageRequest.Quality != nil && strings.TrimSpace(*imageRequest.Quality) != "" {
+			imgConfig["quality"] = mapBedrockImageQuality(*imageRequest.Quality)
+		}
 		payload = map[string]any{
 			"taskType": "TEXT_IMAGE",
 			"textToImageParams": map[string]any{
 				"text": imageRequest.Prompt,
 			},
-			"imageGenerationConfig": map[string]any{
-				"numberOfImages": 1,
-				"width":          width,
-				"height":         height,
-			},
+			"imageGenerationConfig": imgConfig,
 		}
-	} else {
+	case strings.Contains(modelId, "stability.sd3") || strings.Contains(modelId, "stability.stable-image"):
+		outputFormat := "png"
+		if imageRequest.OutputFormat != nil {
+			switch strings.ToLower(strings.TrimSpace(*imageRequest.OutputFormat)) {
+			case "png", "jpeg", "webp":
+				outputFormat = strings.ToLower(strings.TrimSpace(*imageRequest.OutputFormat))
+			case "jpg":
+				outputFormat = "jpeg"
+			}
+		}
+		payload = map[string]any{
+			"prompt":        imageRequest.Prompt,
+			"aspect_ratio":  sizeToAspectRatio(width, height),
+			"output_format": outputFormat,
+		}
+	default:
 		payload = map[string]any{
 			"text_prompts": []map[string]any{
 				{"text": imageRequest.Prompt},
@@ -303,6 +428,9 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 			"steps":     50,
 			"width":     width,
 			"height":    height,
+		}
+		if numImages > 1 {
+			payload["samples"] = numImages
 		}
 	}
 
@@ -335,24 +463,49 @@ func (p *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.Image
 		return nil, fmt.Errorf("failed to parse image response: %w", err)
 	}
 
-	var b64 string
-	switch {
-	case len(imageResponse.Images) > 0:
-		b64 = imageResponse.Images[0]
-	case len(imageResponse.Artifacts) > 0:
-		b64 = imageResponse.Artifacts[0].Base64
-	default:
+	data := make([]openai.ImageData, 0, max(len(imageResponse.Images), len(imageResponse.Artifacts)))
+	for _, img := range imageResponse.Images {
+		b64 := img
+		data = append(data, openai.ImageData{B64JSON: &b64})
+	}
+	if len(data) == 0 {
+		for _, art := range imageResponse.Artifacts {
+			b64 := art.Base64
+			data = append(data, openai.ImageData{B64JSON: &b64})
+		}
+	}
+	if len(data) == 0 {
 		return nil, fmt.Errorf("no images generated")
 	}
 
 	return &openai.ImageGenerationResponse{
 		Created: time.Now().Unix(),
-		Data: []openai.ImageData{
-			{
-				B64JSON: &b64,
-			},
-		},
+		Data:    data,
 	}, nil
+}
+
+func mapBedrockImageQuality(quality string) string {
+	switch strings.ToLower(strings.TrimSpace(quality)) {
+	case "hd", "high", "premium":
+		return "premium"
+	default:
+		return "standard"
+	}
+}
+
+func sizeToAspectRatio(width, height int) string {
+	switch {
+	case width == 1792 && height == 1024:
+		return "16:9"
+	case width == 1024 && height == 1792:
+		return "9:16"
+	case width > height:
+		return "3:2"
+	case height > width:
+		return "2:3"
+	default:
+		return "1:1"
+	}
 }
 
 func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {
@@ -409,7 +562,7 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	}
 
 	_, err = p.client.InvokeModel(ctx, &bedrockruntime.InvokeModelInput{
-		ModelId:     aws.String(pingModelID),
+		ModelId:     aws.String(pingModelIDForRegion(p.region)),
 		Body:        payload,
 		ContentType: aws.String("application/json"),
 		Accept:      aws.String("application/json"),
@@ -422,15 +575,41 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 }
 
 func (p *Endpoint) Shutdown() error {
+	if p.httpClient != nil {
+		p.httpClient.CloseIdleConnections()
+	}
 	return nil
 }
 
+func regionInferencePrefix(region string) string {
+	r := strings.ToLower(strings.TrimSpace(region))
+	switch {
+	case strings.HasPrefix(r, "eu-"):
+		return "eu."
+	case strings.HasPrefix(r, "ap-"):
+		return "apac."
+	case strings.HasPrefix(r, "us-"):
+		return "us."
+	default:
+		return "global."
+	}
+}
+
+func pingModelIDForRegion(region string) string {
+	return regionInferencePrefix(region) + pingModelSuffix
+}
+
 func isExplicitBedrockID(model string) bool {
+	if strings.HasPrefix(model, "arn:aws:bedrock:") {
+		return true
+	}
 	prefixes := []string{
-		"anthropic.", "us.anthropic.", "eu.anthropic.", "apac.anthropic.",
-		"amazon.", "us.amazon.", "eu.amazon.", "apac.amazon.",
-		"meta.", "us.meta.", "eu.meta.",
-		"mistral.", "cohere.",
+		"anthropic.", "us.anthropic.", "eu.anthropic.", "apac.anthropic.", "global.anthropic.",
+		"amazon.", "us.amazon.", "eu.amazon.", "apac.amazon.", "global.amazon.",
+		"meta.", "us.meta.", "eu.meta.", "apac.meta.", "global.meta.",
+		"mistral.", "us.mistral.", "eu.mistral.", "apac.mistral.", "global.mistral.",
+		"cohere.", "us.cohere.", "eu.cohere.", "apac.cohere.", "global.cohere.",
+		"stability.",
 	}
 	for _, prefix := range prefixes {
 		if strings.HasPrefix(model, prefix) {
@@ -441,43 +620,54 @@ func isExplicitBedrockID(model string) bool {
 }
 
 func mapModelName(openaiModel string) string {
+	return mapModelNameForRegion(openaiModel, "us-east-1")
+}
+
+func mapModelNameForRegion(openaiModel, region string) string {
 	trimmed := strings.TrimSpace(openaiModel)
 	if isExplicitBedrockID(trimmed) {
 		return trimmed
 	}
 
+	prefix := regionInferencePrefix(region)
 	lower := strings.ToLower(trimmed)
 	switch {
 	case strings.Contains(lower, "claude"):
 		switch {
 		case strings.Contains(lower, "opus-5-5") || strings.Contains(lower, "opus-5.5"):
-			return "anthropic.claude-opus-5-5-v1:0"
+			return prefix + "anthropic.claude-opus-5-5"
 		case strings.Contains(lower, "sonnet-5-5") || strings.Contains(lower, "sonnet-5.5"):
-			return "anthropic.claude-sonnet-5-5-v1:0"
+			return prefix + "anthropic.claude-sonnet-5-5"
 		case strings.Contains(lower, "haiku-5-5") || strings.Contains(lower, "haiku-5.5"):
-			return "anthropic.claude-haiku-5-5-v1:0"
+			return prefix + "anthropic.claude-haiku-5-5"
+		case strings.Contains(lower, "opus-4-6") || strings.Contains(lower, "opus-4.6"):
+			return prefix + "anthropic.claude-opus-4-6"
 		case strings.Contains(lower, "sonnet-4-6") || strings.Contains(lower, "sonnet-4.6"):
-			return "us.anthropic.claude-sonnet-4-6"
+			return prefix + "anthropic.claude-sonnet-4-6"
 		case strings.Contains(lower, "haiku-4-5") || strings.Contains(lower, "haiku-4.5"):
-			return "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+			return prefix + "anthropic.claude-haiku-4-5-20251001-v1:0"
 		default:
-			return defaultModelID
+			return prefix + defaultModelSuffix
 		}
 	case strings.Contains(lower, "nova"):
 		switch {
 		case strings.Contains(lower, "lite"):
-			return "us.amazon.nova-lite-v1:0"
+			return prefix + "amazon.nova-lite-v1:0"
 		case strings.Contains(lower, "micro"):
-			return "us.amazon.nova-micro-v1:0"
+			return prefix + "amazon.nova-micro-v1:0"
 		default:
-			return "us.amazon.nova-pro-v1:0"
+			return prefix + "amazon.nova-pro-v1:0"
 		}
 	case strings.Contains(lower, "llama"):
-		return "us.meta.llama3-3-70b-instruct-v1:0"
+		return prefix + "meta.llama3-3-70b-instruct-v1:0"
 	case strings.Contains(lower, "titan"):
 		return "amazon.titan-text-express-v1"
+	case strings.Contains(lower, "mistral"):
+		return "mistral.mistral-large-2407-v1:0"
+	case strings.Contains(lower, "cohere") || strings.Contains(lower, "command"):
+		return "cohere.command-r-plus-v1:0"
 	default:
-		return defaultModelID
+		return prefix + defaultModelSuffix
 	}
 }
 
@@ -507,6 +697,10 @@ func createBedrockPayload(openaiRequest *openai.ChatCompletionRequest, modelId s
 		return createLlamaPayload(openaiRequest)
 	case strings.Contains(modelId, "amazon.titan"):
 		return createTitanPayload(openaiRequest)
+	case strings.Contains(modelId, "mistral."):
+		return createMistralPayload(openaiRequest)
+	case strings.Contains(modelId, "cohere."):
+		return createCoherePayload(openaiRequest)
 	default:
 		return nil, fmt.Errorf("unsupported model: %s", modelId)
 	}
@@ -516,7 +710,9 @@ func supportsBedrockStreaming(modelId string) bool {
 	return strings.Contains(modelId, "anthropic.claude") ||
 		strings.Contains(modelId, "amazon.nova") ||
 		strings.Contains(modelId, "meta.llama") ||
-		strings.Contains(modelId, "amazon.titan")
+		strings.Contains(modelId, "amazon.titan") ||
+		strings.Contains(modelId, "mistral.") ||
+		strings.Contains(modelId, "cohere.")
 }
 
 func createBedrockStreamPayload(openaiRequest *openai.ChatCompletionRequest, modelId string) ([]byte, error) {
@@ -526,29 +722,179 @@ func createBedrockStreamPayload(openaiRequest *openai.ChatCompletionRequest, mod
 	return createBedrockPayload(openaiRequest, modelId)
 }
 
+func buildClaudeImageBlock(img *openai.ImageURL) (map[string]any, error) {
+	if img == nil || strings.TrimSpace(img.URL) == "" {
+		return nil, fmt.Errorf("image_url is required")
+	}
+	rawURL := strings.TrimSpace(img.URL)
+	if strings.HasPrefix(rawURL, "data:") {
+		commaIdx := strings.IndexByte(rawURL, ',')
+		if commaIdx < 0 {
+			return nil, fmt.Errorf("invalid image data URI: missing comma separator")
+		}
+		meta := rawURL[len("data:"):commaIdx]
+		data := strings.TrimSpace(rawURL[commaIdx+1:])
+		if data == "" || !strings.Contains(meta, ";base64") {
+			return nil, fmt.Errorf("invalid image data URI: expected base64 encoding and non-empty data")
+		}
+		mediaType := strings.TrimSpace(strings.Split(meta, ";")[0])
+		if mediaType == "" {
+			mediaType = "image/png"
+		}
+		return map[string]any{
+			"type": "image",
+			"source": map[string]any{
+				"type":       "base64",
+				"media_type": mediaType,
+				"data":       data,
+			},
+		}, nil
+	}
+	if strings.HasPrefix(rawURL, "http://") || strings.HasPrefix(rawURL, "https://") {
+		return map[string]any{
+			"type": "image",
+			"source": map[string]any{
+				"type": "url",
+				"url":  rawURL,
+			},
+		}, nil
+	}
+	return nil, fmt.Errorf("unsupported image URL scheme for Bedrock Claude")
+}
+
+func parseToolCallInput(rawArgs string) map[string]any {
+	trimmed := strings.TrimSpace(rawArgs)
+	if trimmed == "" {
+		return map[string]any{}
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || obj == nil {
+		return map[string]any{}
+	}
+	return obj
+}
+
 func createClaudePayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, error) {
 	messages := make([]map[string]any, 0, len(openaiRequest.Messages))
 	var systemParts []string
+	var pendingToolResults []map[string]any
+
+	flushToolResults := func() {
+		if len(pendingToolResults) == 0 {
+			return
+		}
+		messages = append(messages, map[string]any{
+			"role":    "user",
+			"content": pendingToolResults,
+		})
+		pendingToolResults = nil
+	}
 
 	for _, msg := range openaiRequest.Messages {
-		text := extractMessageText(msg)
-		if msg.Role == "system" {
-			if text != "" {
+		roleLower := strings.ToLower(strings.TrimSpace(msg.Role))
+		if roleLower == "system" || roleLower == "developer" {
+			if text := extractMessageText(msg); text != "" {
 				systemParts = append(systemParts, text)
 			}
 			continue
 		}
 
-		role := "user"
-		if strings.EqualFold(msg.Role, "assistant") {
-			role = "assistant"
+		if roleLower == "tool" {
+			toolUseID := ""
+			if msg.ToolCallId != nil {
+				toolUseID = *msg.ToolCallId
+			}
+			trBlock := map[string]any{
+				"type":        "tool_result",
+				"tool_use_id": toolUseID,
+				"content":     extractMessageText(msg),
+			}
+			if msg.IsError != nil && *msg.IsError {
+				trBlock["is_error"] = true
+			}
+			pendingToolResults = append(pendingToolResults, trBlock)
+			continue
+		}
+
+		flushToolResults()
+
+		if roleLower == "assistant" {
+			text := extractMessageText(msg)
+			if len(msg.ToolCalls) > 0 {
+				blocks := make([]map[string]any, 0, len(msg.ToolCalls)+1)
+				if text != "" {
+					blocks = append(blocks, map[string]any{
+						"type": "text",
+						"text": text,
+					})
+				}
+				for _, tc := range msg.ToolCalls {
+					if tc.Function == nil {
+						continue
+					}
+					blocks = append(blocks, map[string]any{
+						"type":  "tool_use",
+						"id":    tc.Id,
+						"name":  tc.Function.Name,
+						"input": parseToolCallInput(tc.Function.Arguments),
+					})
+				}
+				messages = append(messages, map[string]any{
+					"role":    "assistant",
+					"content": blocks,
+				})
+				continue
+			}
+			messages = append(messages, map[string]any{
+				"role":    "assistant",
+				"content": text,
+			})
+			continue
+		}
+
+		// User message (check for multimodal image parts).
+		hasImage := false
+		if msg.Content != nil {
+			for _, part := range msg.Content.Parts {
+				if part.Type == "image_url" || part.Type == "image" {
+					hasImage = true
+					break
+				}
+			}
+		}
+
+		if hasImage {
+			blocks := make([]map[string]any, 0, len(msg.Content.Parts))
+			for _, part := range msg.Content.Parts {
+				switch part.Type {
+				case "image_url", "image":
+					imgBlock, err := buildClaudeImageBlock(part.GetImageURL())
+					if err != nil {
+						return nil, err
+					}
+					blocks = append(blocks, imgBlock)
+				default:
+					if part.HasText() {
+						blocks = append(blocks, map[string]any{
+							"type": "text",
+							"text": part.GetText(),
+						})
+					}
+				}
+			}
+			messages = append(messages, map[string]any{
+				"role":    "user",
+				"content": blocks,
+			})
+			continue
 		}
 
 		messages = append(messages, map[string]any{
-			"role":    role,
-			"content": text,
+			"role":    "user",
+			"content": extractMessageText(msg),
 		})
 	}
+	flushToolResults()
 
 	maxTokens := int32(4096)
 	if openaiRequest.MaxTokens != nil {
@@ -567,16 +913,9 @@ func createClaudePayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, e
 	if len(systemParts) > 0 {
 		payload["system"] = strings.Join(systemParts, "\n")
 	}
-	if openaiRequest.Temperature != nil {
-		payload["temperature"] = *openaiRequest.Temperature
-	}
-	if openaiRequest.TopP != nil {
-		payload["top_p"] = *openaiRequest.TopP
-	}
-	if openaiRequest.StopSequences != nil {
-		payload["stop_sequences"] = openaiRequest.StopSequences.Sequences
-	}
-	if openaiRequest.Thinking != nil && strings.EqualFold(openaiRequest.Thinking.Type, "enabled") {
+
+	thinkingEnabled := openaiRequest.Thinking != nil && strings.EqualFold(openaiRequest.Thinking.Type, "enabled")
+	if thinkingEnabled {
 		budget := int32(4096)
 		if openaiRequest.Thinking.BudgetTokens != nil && *openaiRequest.Thinking.BudgetTokens >= 1024 {
 			budget = *openaiRequest.Thinking.BudgetTokens
@@ -587,6 +926,73 @@ func createClaudePayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, e
 		}
 		if maxTokens <= budget {
 			payload["max_tokens"] = budget + 4096
+		}
+		// Bedrock Claude with extended thinking rejects top_p and any temperature != 1.0.
+		if openaiRequest.Temperature != nil && *openaiRequest.Temperature == 1.0 {
+			payload["temperature"] = *openaiRequest.Temperature
+		}
+	} else {
+		if openaiRequest.Temperature != nil {
+			payload["temperature"] = *openaiRequest.Temperature
+		}
+		if openaiRequest.TopP != nil {
+			payload["top_p"] = *openaiRequest.TopP
+		}
+	}
+
+	if openaiRequest.StopSequences != nil {
+		payload["stop_sequences"] = openaiRequest.StopSequences.Sequences
+	}
+
+	if len(openaiRequest.Tools) > 0 {
+		claudeTools := make([]map[string]any, 0, len(openaiRequest.Tools))
+		for _, tool := range openaiRequest.Tools {
+			if strings.TrimSpace(tool.Function.Name) == "" {
+				continue
+			}
+			var inputSchema any = map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			}
+			if tool.Function.Parameters != nil {
+				inputSchema = tool.Function.Parameters
+			}
+			t := map[string]any{
+				"name":         tool.Function.Name,
+				"input_schema": inputSchema,
+			}
+			if tool.Function.Description != nil && *tool.Function.Description != "" {
+				t["description"] = *tool.Function.Description
+			}
+			claudeTools = append(claudeTools, t)
+		}
+		if len(claudeTools) > 0 {
+			payload["tools"] = claudeTools
+		}
+	}
+
+	if openaiRequest.ToolChoice != nil {
+		var tc map[string]any
+		if openaiRequest.ToolChoice.Value != nil {
+			switch strings.ToLower(strings.TrimSpace(string(*openaiRequest.ToolChoice.Value))) {
+			case "auto":
+				tc = map[string]any{"type": "auto"}
+			case "required":
+				tc = map[string]any{"type": "any"}
+			case "none":
+				tc = map[string]any{"type": "none"}
+			}
+		} else if openaiRequest.ToolChoice.Struct != nil && openaiRequest.ToolChoice.Struct.Function != nil && strings.TrimSpace(openaiRequest.ToolChoice.Struct.Function.Name) != "" {
+			tc = map[string]any{
+				"type": "tool",
+				"name": openaiRequest.ToolChoice.Struct.Function.Name,
+			}
+		}
+		if tc != nil {
+			if openaiRequest.ParallelToolCalls != nil && !*openaiRequest.ParallelToolCalls && tc["type"] != "none" {
+				tc["disable_parallel_tool_use"] = true
+			}
+			payload["tool_choice"] = tc
 		}
 	}
 
@@ -647,12 +1053,17 @@ func createNovaPayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, err
 
 func createLlamaPayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, error) {
 	var prompt strings.Builder
+	prompt.WriteString("<|begin_of_text|>")
 	for _, msg := range openaiRequest.Messages {
 		if text := extractMessageText(msg); text != "" {
-			role := capitalizeRole(msg.Role)
-			fmt.Fprintf(&prompt, "<%s>%s</%s>", role, text, role)
+			role := strings.ToLower(strings.TrimSpace(msg.Role))
+			if role == "" {
+				role = "user"
+			}
+			fmt.Fprintf(&prompt, "<|start_header_id|>%s<|end_header_id|>\n\n%s<|eot_id|>", role, text)
 		}
 	}
+	prompt.WriteString("<|start_header_id|>assistant<|end_header_id|>\n\n")
 
 	payload := map[string]any{
 		"prompt":      prompt.String(),
@@ -664,8 +1075,14 @@ func createLlamaPayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, er
 	if openaiRequest.MaxTokens != nil {
 		payload["max_gen_len"] = *openaiRequest.MaxTokens
 	}
+	if openaiRequest.MaxCompletionTokens != nil {
+		payload["max_gen_len"] = *openaiRequest.MaxCompletionTokens
+	}
 	if openaiRequest.Temperature != nil {
 		payload["temperature"] = *openaiRequest.Temperature
+	}
+	if openaiRequest.TopP != nil {
+		payload["top_p"] = *openaiRequest.TopP
 	}
 
 	return json.Marshal(payload)
@@ -688,14 +1105,148 @@ func createTitanPayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, er
 	if openaiRequest.MaxTokens != nil {
 		genConfig["maxTokenCount"] = *openaiRequest.MaxTokens
 	}
+	if openaiRequest.MaxCompletionTokens != nil {
+		genConfig["maxTokenCount"] = *openaiRequest.MaxCompletionTokens
+	}
 	if openaiRequest.Temperature != nil {
 		genConfig["temperature"] = *openaiRequest.Temperature
+	}
+	if openaiRequest.TopP != nil {
+		genConfig["topP"] = *openaiRequest.TopP
+	}
+	if openaiRequest.StopSequences != nil && len(openaiRequest.StopSequences.Sequences) > 0 {
+		genConfig["stopSequences"] = openaiRequest.StopSequences.Sequences
 	}
 
 	payload := map[string]any{
 		"inputText":            prompt.String(),
 		"textGenerationConfig": genConfig,
 	}
+	return json.Marshal(payload)
+}
+
+func createMistralPayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, error) {
+	var systemParts []string
+	var prompt strings.Builder
+	prompt.WriteString("<s>")
+
+	for _, msg := range openaiRequest.Messages {
+		text := extractMessageText(msg)
+		if text == "" {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(msg.Role))
+		switch role {
+		case "system", "developer":
+			systemParts = append(systemParts, text)
+		case "assistant":
+			fmt.Fprintf(&prompt, " %s</s>", text)
+		default:
+			userText := text
+			if len(systemParts) > 0 {
+				userText = strings.Join(systemParts, "\n") + "\n\n" + userText
+				systemParts = nil
+			}
+			fmt.Fprintf(&prompt, "[INST] %s [/INST]", userText)
+		}
+	}
+	if len(systemParts) > 0 {
+		fmt.Fprintf(&prompt, "[INST] %s [/INST]", strings.Join(systemParts, "\n"))
+	}
+
+	payload := map[string]any{
+		"prompt":     prompt.String(),
+		"max_tokens": 512,
+	}
+	if openaiRequest.MaxTokens != nil {
+		payload["max_tokens"] = *openaiRequest.MaxTokens
+	}
+	if openaiRequest.MaxCompletionTokens != nil {
+		payload["max_tokens"] = *openaiRequest.MaxCompletionTokens
+	}
+	if openaiRequest.Temperature != nil {
+		payload["temperature"] = *openaiRequest.Temperature
+	}
+	if openaiRequest.TopP != nil {
+		payload["top_p"] = *openaiRequest.TopP
+	}
+	if openaiRequest.StopSequences != nil && len(openaiRequest.StopSequences.Sequences) > 0 {
+		payload["stop"] = openaiRequest.StopSequences.Sequences
+	}
+
+	return json.Marshal(payload)
+}
+
+func createCoherePayload(openaiRequest *openai.ChatCompletionRequest) ([]byte, error) {
+	var systemParts []string
+	type turn struct {
+		role string
+		text string
+	}
+	var turns []turn
+	for _, msg := range openaiRequest.Messages {
+		text := extractMessageText(msg)
+		if text == "" {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(msg.Role))
+		if role == "system" || role == "developer" {
+			systemParts = append(systemParts, text)
+			continue
+		}
+		cRole := "USER"
+		if role == "assistant" {
+			cRole = "CHATBOT"
+		}
+		turns = append(turns, turn{role: cRole, text: text})
+	}
+
+	message := ""
+	var history []map[string]any
+	if len(turns) > 0 {
+		message = turns[len(turns)-1].text
+		if len(turns) > 1 {
+			history = make([]map[string]any, 0, len(turns)-1)
+			for _, t := range turns[:len(turns)-1] {
+				history = append(history, map[string]any{
+					"role":    t.role,
+					"message": t.text,
+				})
+			}
+		}
+	}
+
+	payload := map[string]any{
+		"message": message,
+	}
+	if len(systemParts) > 0 {
+		payload["preamble"] = strings.Join(systemParts, "\n")
+	}
+	if len(history) > 0 {
+		payload["chat_history"] = history
+	}
+	if openaiRequest.MaxTokens != nil {
+		payload["max_tokens"] = *openaiRequest.MaxTokens
+	}
+	if openaiRequest.MaxCompletionTokens != nil {
+		payload["max_tokens"] = *openaiRequest.MaxCompletionTokens
+	}
+	if openaiRequest.Temperature != nil {
+		payload["temperature"] = *openaiRequest.Temperature
+	}
+	if openaiRequest.TopP != nil {
+		payload["p"] = *openaiRequest.TopP
+	}
+	if openaiRequest.StopSequences != nil && len(openaiRequest.StopSequences.Sequences) > 0 {
+		payload["stop_sequences"] = openaiRequest.StopSequences.Sequences
+	}
+	if openaiRequest.FrequencyPenalty != nil {
+		payload["frequency_penalty"] = *openaiRequest.FrequencyPenalty
+	}
+	if openaiRequest.PresencePenalty != nil {
+		payload["presence_penalty"] = *openaiRequest.PresencePenalty
+	}
+
 	return json.Marshal(payload)
 }
 
@@ -717,22 +1268,41 @@ func parseBedrockResponse(responseBody []byte, modelId, originalModel string) (*
 		return parseLlamaResponse(responseBody, originalModel)
 	case strings.Contains(modelId, "amazon.titan"):
 		return parseTitanResponse(responseBody, originalModel)
+	case strings.Contains(modelId, "mistral."):
+		return parseMistralResponse(responseBody, originalModel)
+	case strings.Contains(modelId, "cohere."):
+		return parseCohereResponse(responseBody, originalModel)
 	default:
 		return nil, fmt.Errorf("unsupported model: %s", modelId)
+	}
+}
+
+func mapClaudeStopReason(stopReason string) string {
+	switch stopReason {
+	case "max_tokens":
+		return "length"
+	case "tool_use":
+		return "tool_calls"
+	default:
+		return "stop"
 	}
 }
 
 func parseClaudeResponse(responseBody []byte, originalModel string) (*openai.ChatCompletionResponse, error) {
 	var claudeResp struct {
 		Content []struct {
-			Text     string `json:"text"`
-			Thinking string `json:"thinking"`
-			Type     string `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			Type     string          `json:"type"`
+			ID       string          `json:"id"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
 		} `json:"content"`
 		Usage struct {
-			InputTokens          int32 `json:"input_tokens"`
-			OutputTokens         int32 `json:"output_tokens"`
-			CacheReadInputTokens int32 `json:"cache_read_input_tokens"`
+			InputTokens              int32 `json:"input_tokens"`
+			OutputTokens             int32 `json:"output_tokens"`
+			CacheReadInputTokens     int32 `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int32 `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 		StopReason string `json:"stop_reason"`
 	}
@@ -743,24 +1313,38 @@ func parseClaudeResponse(responseBody []byte, originalModel string) (*openai.Cha
 
 	var content strings.Builder
 	var thinking strings.Builder
+	var toolCalls []openai.ToolCall
 	for _, c := range claudeResp.Content {
 		switch c.Type {
 		case "text":
 			content.WriteString(c.Text)
 		case "thinking":
 			thinking.WriteString(c.Thinking)
+		case "tool_use":
+			args := strings.TrimSpace(string(c.Input))
+			if args == "" || args == "null" {
+				args = "{}"
+			}
+			toolCalls = append(toolCalls, openai.ToolCall{
+				Id:   c.ID,
+				Type: "function",
+				Function: &openai.FunctionCall{
+					Name:      c.Name,
+					Arguments: args,
+				},
+			})
 		}
 	}
 
-	finishReason := "stop"
-	if claudeResp.StopReason == "max_tokens" {
-		finishReason = "length"
-	}
+	finishReason := mapClaudeStopReason(claudeResp.StopReason)
 
-	contentStr := content.String()
 	msg := openai.Message{
-		Role:    "assistant",
-		Content: &openai.MessageContent{String: &contentStr},
+		Role:      "assistant",
+		ToolCalls: toolCalls,
+	}
+	if content.Len() > 0 || len(toolCalls) == 0 {
+		contentStr := content.String()
+		msg.Content = &openai.MessageContent{String: &contentStr}
 	}
 	if thinking.Len() > 0 {
 		t := thinking.String()
@@ -772,9 +1356,10 @@ func parseClaudeResponse(responseBody []byte, originalModel string) (*openai.Cha
 		CompletionTokens: claudeResp.Usage.OutputTokens,
 		TotalTokens:      claudeResp.Usage.InputTokens + claudeResp.Usage.OutputTokens,
 	}
-	if claudeResp.Usage.CacheReadInputTokens > 0 {
+	if claudeResp.Usage.CacheReadInputTokens > 0 || claudeResp.Usage.CacheCreationInputTokens > 0 {
 		usage.PromptTokensDetails = &openai.PromptTokensDetails{
-			CachedTokens: claudeResp.Usage.CacheReadInputTokens,
+			CachedTokens:        claudeResp.Usage.CacheReadInputTokens,
+			CacheCreationTokens: claudeResp.Usage.CacheCreationInputTokens,
 		}
 	}
 
@@ -942,30 +1527,140 @@ func parseTitanResponse(responseBody []byte, originalModel string) (*openai.Chat
 	}, nil
 }
 
+func parseMistralResponse(responseBody []byte, originalModel string) (*openai.ChatCompletionResponse, error) {
+	var mistralResp struct {
+		Outputs []struct {
+			Text       string `json:"text"`
+			StopReason string `json:"stop_reason"`
+		} `json:"outputs"`
+	}
+
+	if err := json.Unmarshal(responseBody, &mistralResp); err != nil {
+		return nil, fmt.Errorf("failed to parse Mistral response: %w", err)
+	}
+	if len(mistralResp.Outputs) == 0 {
+		return nil, fmt.Errorf("no outputs in Mistral response")
+	}
+
+	out := mistralResp.Outputs[0]
+	finishReason := "stop"
+	if strings.EqualFold(out.StopReason, "length") {
+		finishReason = "length"
+	}
+
+	return &openai.ChatCompletionResponse{
+		Id:      fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()),
+		Object:  "chat.completion",
+		Created: time.Now().Unix(),
+		Model:   originalModel,
+		Choices: []openai.Choice{
+			{
+				Index: 0,
+				Message: openai.Message{
+					Role:    "assistant",
+					Content: &openai.MessageContent{String: &out.Text},
+				},
+				FinishReason: finishReason,
+			},
+		},
+	}, nil
+}
+
+func parseCohereResponse(responseBody []byte, originalModel string) (*openai.ChatCompletionResponse, error) {
+	var cohereResp struct {
+		Text         string `json:"text"`
+		FinishReason string `json:"finish_reason"`
+		Meta         struct {
+			BilledUnits struct {
+				InputTokens  int32 `json:"input_tokens"`
+				OutputTokens int32 `json:"output_tokens"`
+			} `json:"billed_units"`
+		} `json:"meta"`
+	}
+
+	if err := json.Unmarshal(responseBody, &cohereResp); err != nil {
+		return nil, fmt.Errorf("failed to parse Cohere response: %w", err)
+	}
+
+	finishReason := "stop"
+	switch strings.ToUpper(cohereResp.FinishReason) {
+	case "MAX_TOKENS":
+		finishReason = "length"
+	case "ERROR", "ERROR_TOXIC":
+		finishReason = "content_filter"
+	}
+
+	inTok := cohereResp.Meta.BilledUnits.InputTokens
+	outTok := cohereResp.Meta.BilledUnits.OutputTokens
+
+	return &openai.ChatCompletionResponse{
+		Id:      fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()),
+		Object:  "chat.completion",
+		Created: time.Now().Unix(),
+		Model:   originalModel,
+		Choices: []openai.Choice{
+			{
+				Index: 0,
+				Message: openai.Message{
+					Role:    "assistant",
+					Content: &openai.MessageContent{String: &cohereResp.Text},
+				},
+				FinishReason: finishReason,
+			},
+		},
+		Usage: openai.Usage{
+			PromptTokens:     inTok,
+			CompletionTokens: outTok,
+			TotalTokens:      inTok + outTok,
+		},
+	}, nil
+}
+
 func parseBedrockStreamChunk(chunkData []byte, modelId, originalModel, streamID string, created int64) (*openai.ChatCompletionStreamResponse, error) {
+	return parseBedrockStreamChunkWithState(chunkData, modelId, originalModel, streamID, created, nil)
+}
+
+func parseBedrockStreamChunkWithState(chunkData []byte, modelId, originalModel, streamID string, created int64, state *bedrockStreamState) (*openai.ChatCompletionStreamResponse, error) {
 	switch {
 	case strings.Contains(modelId, "anthropic.claude"):
-		return parseClaudeStreamChunk(chunkData, originalModel, streamID, created)
+		return parseClaudeStreamChunkWithState(chunkData, originalModel, streamID, created, state)
 	case strings.Contains(modelId, "amazon.nova"):
 		return parseNovaStreamChunk(chunkData, originalModel, streamID, created)
 	case strings.Contains(modelId, "meta.llama"):
 		return parseLlamaStreamChunk(chunkData, originalModel, streamID, created)
 	case strings.Contains(modelId, "amazon.titan"):
 		return parseTitanStreamChunk(chunkData, originalModel, streamID, created)
+	case strings.Contains(modelId, "mistral."):
+		return parseMistralStreamChunk(chunkData, originalModel, streamID, created)
+	case strings.Contains(modelId, "cohere."):
+		return parseCohereStreamChunk(chunkData, originalModel, streamID, created)
 	default:
 		return nil, fmt.Errorf("unsupported streaming model: %s", modelId)
 	}
 }
 
-func parseClaudeStreamChunk(chunkData []byte, originalModel, streamID string, created int64) (*openai.ChatCompletionStreamResponse, error) {
+func parseClaudeStreamChunkWithState(chunkData []byte, originalModel, streamID string, created int64, state *bedrockStreamState) (*openai.ChatCompletionStreamResponse, error) {
 	var chunk struct {
-		Type  string `json:"type"`
-		Index int32  `json:"index"`
+		Type    string `json:"type"`
+		Index   int32  `json:"index"`
+		Message *struct {
+			Usage *struct {
+				InputTokens              int32 `json:"input_tokens"`
+				CacheReadInputTokens     int32 `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int32 `json:"cache_creation_input_tokens"`
+			} `json:"usage"`
+		} `json:"message"`
+		ContentBlock *struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"content_block"`
 		Delta struct {
-			Type       string `json:"type"`
-			Text       string `json:"text"`
-			Thinking   string `json:"thinking"`
-			StopReason string `json:"stop_reason"`
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			Thinking    string `json:"thinking"`
+			PartialJSON string `json:"partial_json"`
+			StopReason  string `json:"stop_reason"`
 		} `json:"delta"`
 		Usage *struct {
 			OutputTokens int32 `json:"output_tokens"`
@@ -977,6 +1672,75 @@ func parseClaudeStreamChunk(chunkData []byte, originalModel, streamID string, cr
 	}
 
 	switch chunk.Type {
+	case "message_start":
+		role := "assistant"
+		var usage *openai.Usage
+		if chunk.Message != nil && chunk.Message.Usage != nil {
+			u := chunk.Message.Usage
+			if u.InputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0 {
+				usage = &openai.Usage{
+					PromptTokens: u.InputTokens,
+					TotalTokens:  u.InputTokens,
+				}
+				if u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0 {
+					usage.PromptTokensDetails = &openai.PromptTokensDetails{
+						CachedTokens:        u.CacheReadInputTokens,
+						CacheCreationTokens: u.CacheCreationInputTokens,
+					}
+				}
+			}
+		}
+		return &openai.ChatCompletionStreamResponse{
+			Id:      streamID,
+			Object:  "chat.completion.chunk",
+			Created: created,
+			Model:   originalModel,
+			Choices: []openai.ChoiceDelta{
+				{
+					Index: 0,
+					Delta: openai.MessageDelta{Role: &role},
+				},
+			},
+			Usage: usage,
+		}, nil
+	case "content_block_start":
+		if chunk.ContentBlock != nil && chunk.ContentBlock.Type == "tool_use" {
+			var tcIdx int32
+			if state != nil {
+				tcIdx = state.nextToolCallIdx
+				state.nextToolCallIdx++
+				if state.blockToToolIdx == nil {
+					state.blockToToolIdx = make(map[int32]int32)
+				}
+				state.blockToToolIdx[chunk.Index] = tcIdx
+			}
+			tcID := chunk.ContentBlock.ID
+			tcType := "function"
+			return &openai.ChatCompletionStreamResponse{
+				Id:      streamID,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   originalModel,
+				Choices: []openai.ChoiceDelta{
+					{
+						Index: 0,
+						Delta: openai.MessageDelta{
+							ToolCalls: []openai.ToolCallDelta{
+								{
+									Index: &tcIdx,
+									Id:    &tcID,
+									Type:  &tcType,
+									Function: &openai.FunctionCall{
+										Name:      chunk.ContentBlock.Name,
+										Arguments: "",
+									},
+								},
+							},
+						},
+					},
+				},
+			}, nil
+		}
 	case "content_block_delta":
 		switch chunk.Delta.Type {
 		case "text_delta":
@@ -1007,16 +1771,48 @@ func parseClaudeStreamChunk(chunkData []byte, originalModel, streamID string, cr
 					},
 				},
 			}, nil
+		case "input_json_delta":
+			var tcIdx int32
+			if state != nil && state.blockToToolIdx != nil {
+				if mapped, ok := state.blockToToolIdx[chunk.Index]; ok {
+					tcIdx = mapped
+				}
+			}
+			return &openai.ChatCompletionStreamResponse{
+				Id:      streamID,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   originalModel,
+				Choices: []openai.ChoiceDelta{
+					{
+						Index: 0,
+						Delta: openai.MessageDelta{
+							ToolCalls: []openai.ToolCallDelta{
+								{
+									Index: &tcIdx,
+									Function: &openai.FunctionCall{
+										Arguments: chunk.Delta.PartialJSON,
+									},
+								},
+							},
+						},
+					},
+				},
+			}, nil
 		}
 	case "message_delta":
-		if chunk.Delta.StopReason != "" {
-			fr := "stop"
-			if chunk.Delta.StopReason == "max_tokens" {
-				fr = "length"
+		if chunk.Delta.StopReason != "" || chunk.Usage != nil {
+			var fr *string
+			if chunk.Delta.StopReason != "" {
+				mapped := mapClaudeStopReason(chunk.Delta.StopReason)
+				fr = &mapped
 			}
 			var usage *openai.Usage
 			if chunk.Usage != nil {
-				usage = &openai.Usage{CompletionTokens: chunk.Usage.OutputTokens}
+				usage = &openai.Usage{
+					CompletionTokens: chunk.Usage.OutputTokens,
+					TotalTokens:      chunk.Usage.OutputTokens,
+				}
 			}
 			return &openai.ChatCompletionStreamResponse{
 				Id:      streamID,
@@ -1027,7 +1823,7 @@ func parseClaudeStreamChunk(chunkData []byte, originalModel, streamID string, cr
 					{
 						Index:        0,
 						Delta:        openai.MessageDelta{},
-						FinishReason: &fr,
+						FinishReason: fr,
 					},
 				},
 				Usage: usage,
@@ -1203,6 +1999,129 @@ func parseTitanStreamChunk(chunkData []byte, originalModel, streamID string, cre
 			PromptTokens:     promptTokens,
 			CompletionTokens: completionTokens,
 			TotalTokens:      promptTokens + completionTokens,
+		}
+	}
+
+	if !hasContent && finishReason == nil && usage == nil {
+		return nil, nil
+	}
+
+	return &openai.ChatCompletionStreamResponse{
+		Id:      streamID,
+		Object:  "chat.completion.chunk",
+		Created: created,
+		Model:   originalModel,
+		Choices: []openai.ChoiceDelta{
+			{
+				Index:        0,
+				Delta:        delta,
+				FinishReason: finishReason,
+			},
+		},
+		Usage: usage,
+	}, nil
+}
+
+func parseMistralStreamChunk(chunkData []byte, originalModel, streamID string, created int64) (*openai.ChatCompletionStreamResponse, error) {
+	var chunk struct {
+		Outputs []struct {
+			Text       string  `json:"text"`
+			StopReason *string `json:"stop_reason"`
+		} `json:"outputs"`
+	}
+
+	if err := json.Unmarshal(chunkData, &chunk); err != nil {
+		return nil, fmt.Errorf("failed to parse Mistral stream chunk: %w", err)
+	}
+	if len(chunk.Outputs) == 0 {
+		return nil, nil
+	}
+
+	out := chunk.Outputs[0]
+	var delta openai.MessageDelta
+	hasContent := out.Text != ""
+	if hasContent {
+		text := out.Text
+		delta.Content = &text
+	}
+
+	var finishReason *string
+	if out.StopReason != nil && strings.TrimSpace(*out.StopReason) != "" {
+		fr := "stop"
+		if strings.EqualFold(strings.TrimSpace(*out.StopReason), "length") {
+			fr = "length"
+		}
+		finishReason = &fr
+	}
+
+	if !hasContent && finishReason == nil {
+		return nil, nil
+	}
+
+	return &openai.ChatCompletionStreamResponse{
+		Id:      streamID,
+		Object:  "chat.completion.chunk",
+		Created: created,
+		Model:   originalModel,
+		Choices: []openai.ChoiceDelta{
+			{
+				Index:        0,
+				Delta:        delta,
+				FinishReason: finishReason,
+			},
+		},
+	}, nil
+}
+
+func parseCohereStreamChunk(chunkData []byte, originalModel, streamID string, created int64) (*openai.ChatCompletionStreamResponse, error) {
+	var chunk struct {
+		EventType    string `json:"event_type"`
+		Text         string `json:"text"`
+		IsFinished   bool   `json:"is_finished"`
+		FinishReason string `json:"finish_reason"`
+		Response     *struct {
+			Meta struct {
+				BilledUnits struct {
+					InputTokens  int32 `json:"input_tokens"`
+					OutputTokens int32 `json:"output_tokens"`
+				} `json:"billed_units"`
+			} `json:"meta"`
+		} `json:"response"`
+	}
+
+	if err := json.Unmarshal(chunkData, &chunk); err != nil {
+		return nil, fmt.Errorf("failed to parse Cohere stream chunk: %w", err)
+	}
+
+	var delta openai.MessageDelta
+	hasContent := chunk.Text != ""
+	if hasContent {
+		text := chunk.Text
+		delta.Content = &text
+	}
+
+	var finishReason *string
+	if chunk.FinishReason != "" || chunk.IsFinished || chunk.EventType == "stream-end" {
+		fr := "stop"
+		switch strings.ToUpper(chunk.FinishReason) {
+		case "MAX_TOKENS":
+			fr = "length"
+		case "ERROR", "ERROR_TOXIC":
+			fr = "content_filter"
+		}
+		finishReason = &fr
+	}
+
+	var usage *openai.Usage
+	if chunk.Response != nil {
+		inTok := chunk.Response.Meta.BilledUnits.InputTokens
+		outTok := chunk.Response.Meta.BilledUnits.OutputTokens
+		if inTok > 0 || outTok > 0 {
+			usage = &openai.Usage{
+				PromptTokens:     inTok,
+				CompletionTokens: outTok,
+				TotalTokens:      inTok + outTok,
+			}
 		}
 	}
 
