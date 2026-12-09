@@ -56,9 +56,17 @@ jobs:
         run: go build -o ogem -trimpath -ldflags="-s -w" ./cmd/
 
       - name: Run Tests in Parallel
-        run: go test -v -p=8 -race -coverprofile=coverage.out -json ./... > test-results.json
+        run: |
+          set +e
+          go test -v -p=8 -race -coverprofile=coverage.out -json ./... > test-results.json
+          status=$?
+          if [ $status -ne 0 ]; then
+            grep -E '"Action":"fail"|--- FAIL' test-results.json | tail -n 100 || true
+            exit $status
+          fi
 
       - name: Upload Test Results
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: go-test-results

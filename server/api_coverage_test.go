@@ -9,6 +9,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -761,6 +763,10 @@ func TestA3_CoreExecutionStreamingAndErrors(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.NotNil(t, epOAI)
+
+		adcPath := filepath.Join(t.TempDir(), "adc.json")
+		require.NoError(t, os.WriteFile(adcPath, []byte(`{"type":"authorized_user","client_id":"test-client","client_secret":"test-secret","refresh_token":"test-refresh"}`), 0o600))
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
 
 		epMG, err := newEndpoint("modelgarden", "us-central1", &config.Config{
 			GoogleCloudProject:    "proj-1",
