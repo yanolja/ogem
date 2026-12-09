@@ -5,9 +5,7 @@
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](../../LICENSE)
 
-Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリの AI ゲートウェイです（RAM 約 25 MB、コールドスタート 20 ms 未満）。**3系統の統合インバウンドプロトコル**（OpenAI + Anthropic Messages + Google Gemini v1beta）、内蔵 **MCP ゲートウェイ**、**138 の組み込みプロバイダー**（ネイティブ・エンタープライズ 18 + 宣言的プリセット 120 + 任意 OpenAI 互換）、複数アカウント **`KeyPool`** ローテーション、OpenRouter 相当のリクエスト単位ルーティングを、Python・Postgres・Prisma のオーバーヘッドなしで 1 つのバイナリに集約しています。
-
-セキュリティ、ルーティング、ガードレール、MCP、セマンティックキャッシュ、オブザーバビリティ、マルチテナンシーまで、**すべてのエンタープライズ機能を 100% Apache 2.0 ライセンスで完全無料（ペイウォールなし）**で提供します。
+Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリの AI ゲートウェイです（RAM 約 25 MB、コールドスタート 20 ms 未満）。**3系統の統合インバウンドプロトコル**（OpenAI + OpenRouter `/api/v1/*` エイリアス、Anthropic Messages、Google Gemini v1beta）、内蔵 **MCP ゲートウェイ**、**138 の組み込みプロバイダー**（ネイティブ 18 + 宣言的プリセット 120 + カスタム）、全プロバイダー共通の複数アカウント **`<PROVIDER>_API_KEYS` `KeyPool`**、OpenRouter 級ルーティング（`:nitro`/`:floor`/`:free`/`:thinking`/`:online`、`@preset/<name>`、`model_aliases`）、内蔵 4 タブ **`/admin`** コンソールを 1 バイナリに集約—**100% Apache 2.0・ペイウォールなし**です。
 
 ---
 
@@ -15,80 +13,70 @@ Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリの 
 
 | 機能・特性 | **Ogem (Go 1.26+)** | LiteLLM Proxy | OpenRouter | CLIProxyAPI |
 |---|---|---|---|---|
-| **デプロイ・フットプリント** | 単一静的バイナリ（約 25 MB RAM・<20 ms 起動）+ Docker Compose | Python ランタイム + Postgres + Prisma | ホスト型 SaaS（セルフホスト不可） | 軽量 Go バイナリ |
-| **3系統インバウンド API** | **OpenAI**（`/v1/chat/completions`, `/v1/responses`, `/v1/realtime` WS）+ **Anthropic** `/v1/messages` + **Gemini** `/v1beta/models/*` | OpenAI + 一部 Anthropic/Gemini アダプター | OpenAI + Anthropic ベータ | OpenAI + Claude + Gemini CLI 特化 |
-| **プロバイダーと `KeyPool`** | **138 の標準プロバイダー**（ネイティブ 18 + プリセット 120 + 任意互換、LiteLLM の約 110 を上回る）+ **`KeyPool`** 429 クールダウン切替 + `GET /v1/providers` | 約 110 の Python SDK ラッパー / 手動ルーター設定 | ホスト型カタログ | 個人向け CLI / OAuth ローテーション |
-| **スマートルーティング・ヘッジ** | **`ogem/auto`** 複雑度ルーター、`models`、`provider`（ZDR・価格上限・ソート）、`transforms: ["middle-out"]`、マルチリージョン投機的ヘッジング | 基本的なフォールバック・タグ | ネイティブ（`openrouter/auto`, `provider`）、ヘッジング非対応 | アカウント切替のみ |
-| **MCP と信頼性制御** | 内蔵 **MCP ゲートウェイ**（`/v1/mcp`、キー別ツール許可リスト）+ **3状態サーキットブレーカー** + ガードレール + SSE ストリーミング PII 秘匿 | ガードレール・PII・MCP の多くが有償 | 基本モデレーション | 非対応 |
-| **キャッシュ・監視・ホットリロード** | ベクトルセマンティックキャッシュ + Valkey HA + OTel `gen_ai.*`・Prometheus `/metrics`・`/v1/generation` + 無停止 `SIGHUP` リロード | 外部 Redis + 再起動 / DB 同期 | プロバイダーキャッシュ + ホスト型ダッシュボード | 基本ログ |
+| **デプロイ・フットプリント** | 単一静的バイナリ（約 25 MB RAM・<20 ms 起動）+ ゼロ設定自動起動 | Python + Postgres + Prisma | ホスト型 SaaS 専用 | 軽量 Go バイナリ |
+| **3系統インバウンド API** | **OpenAI**（`/v1/*`, `/api/v1/*`, `/v1/responses`, `/v1/realtime` WS）+ **Anthropic** `/v1/messages` + **Gemini** `/v1beta/models/*` | OpenAI + 一部アダプター | OpenAI + Anthropic ベータ | OpenAI + Claude/Gemini CLI |
+| **プロバイダーと `KeyPool`** | **138 の標準プロバイダー**（ネイティブ 18 + プリセット 120 + カスタム）+ 共通 `<PROVIDER>_API_KEYS` 429 切替 + `GET /v1/providers` | 約 110 の Python SDK ラッパー / 手動構成 | ホスト型カタログ | 個人向け CLI / OAuth プール |
+| **スマートルーティング・ヘッジ** | `ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online`、`@preset/*`、`model_aliases`、`provider`、`middle-out`、ヘッジング、3状態ブレーカー | 基本フォールバック・タグ | ネイティブ（`openrouter/auto`、バリアント、`provider`） | アカウント切替 + エイリアス |
+| **MCP・ガードレール・管理 UI** | 内蔵 **MCP**（`/v1/mcp`）、ガードレール、SSE PII 秘匿、依存ゼロの 4 タブ `/admin` コンソール | ガードレール・MCP・UI の多くが有償 | ホスト型 UI + 基本モデレーション | 非対応 |
+| **キャッシュ・監視・ホットリロード** | ポリシー版セマンティックキャッシュ + Valkey HA + OTel `gen_ai.*`・Prometheus `/metrics`・`/v1/generation`・`/v1/credits` + `SIGHUP` リロード | 外部 Redis; 監査ログは有償 | ホスト型 UI + `/v1/generation`, `/v1/credits` | 基本ログ |
 | **セキュリティ・ライセンス** | **100% Apache 2.0・ペイウォールなし**（フェイルクローズド `auth.Gate`、仮想キー、JWT/OAuth2、ソケットレベル SSRF 対策） | SSO・RBAC・監査ログは Enterprise 有償 | マネージド SaaS 手数料 | オープンソース |
 
 ---
 
 ## 主な特徴
 
-- **3系統の統合インバウンドプロトコル**: SDK コードを書き換えることなく、OpenAI（`/v1/chat/completions`、ステートフル `/v1/responses`、`/v1/realtime` WS）、Anthropic（`/v1/messages`）、Google Gemini（`/v1beta/models/*`）のリクエストを任意のバックエンドへ透過的にルーティングします。
-- **内蔵 MCP ゲートウェイ**: JSON-RPC 2.0 Streamable HTTP（`/v1/mcp`）と REST ツール一覧（`/v1/mcp/tools`）で上流 MCP サーバーを統合し、キー別ツール許可リストとソケットレベルの SSRF 対策を適用します。
-- **138 の組み込みプロバイダー & 複数アカウント `KeyPool`**: ネイティブ・エンタープライズ 18 種（ElevenLabs、Deepgram、Black Forest Labs FLUX、IBM watsonx.ai を含む）・宣言的プリセット 120 種・任意の OpenAI 互換エンドポイントに対応し（`/v1/models` とともに `GET /v1/providers` で検出可能）、複数キーでのラウンドロビン分散および HTTP 429/401/403 自動クールダウン切替を行います。
-- **OpenRouter 級ルーティング & 高信頼性**: `ogem/auto` 複雑度ルーター、`zdr`・`max_price`・`sort` 制約、`transforms: ["middle-out"]` コンテキスト圧縮、マルチリージョン投機的ヘッジング、エンドポイント単位の 3状態サーキットブレーカーを標準搭載しています。
-- **セマンティックキャッシュ・監視・無停止リロード**: ベクトル埋め込みセマンティックキャッシュ（インメモリまたは Valkey HA）、OpenTelemetry `gen_ai.*`、Prometheus `/metrics`、`/v1/generation` コスト照会、`SIGHUP` / `POST /admin/api/reload` による無停止ホットリロードを備えています。
-- **ゼロトラスト設計（完全無料）**: フェイルクローズド `auth.Gate`、永続化対応の仮想キー、JWT/OAuth2、プロンプトインジェクション対策ガードレール、SSE ストリーミング PII 秘匿、ソケットレベル SSRF 対策をすべて無料で利用できます。
+- **ゼロ設定起動 & ワンクリック移行**: `config.yaml` なしで環境変数のみから即起動（`--detect-local` で Ollama/LM Studio/vLLM/SGLang を自動検出）、`ogem migrate` で LiteLLM / CLIProxyAPI 設定を変換、`ogem env` 1 行でコーディングエージェントを接続し、内蔵 4 タブ `/admin` コンソールで一元管理できます。
+- **3系統の統合インバウンドプロトコル**: SDK コードを書き換えずに OpenAI（`/v1/*`・OpenRouter 互換 `/api/v1/*`・`/v1/responses`・`/v1/realtime` WS）、Anthropic（`/v1/messages`）、Google Gemini（`/v1beta/models/*`）を任意のバックエンドへ透過ルーティングします。
+- **138 の組み込みプロバイダー & 共通 `KeyPool`**: ネイティブ・エンタープライズ 18 種（ElevenLabs、Deepgram、BFL FLUX、IBM watsonx.ai 含む）・宣言的プリセット 120 種・カスタムエンドポイント（`GET /v1/providers` で検出）に対応し、429/401/403 クールダウン切替と ZDR 検証を備えます。
+- **OpenRouter 級ルーティング & ゼロトラスト運用**: `ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online`、`@preset/<name>`、グロブ `model_aliases`、`provider` 制約、`middle-out` 圧縮、マルチリージョン投機的ヘッジング、3状態サーキットブレーカー、`auth.Gate`、ガードレール、SSE PII 秘匿、SSRF 対策、セマンティックキャッシュ、`SIGHUP` 無停止リロードを完全無料で提供します。
 
 ---
 
-## 30 秒クイックスタート
+## クイックスタート — ワンクリック起動＆切り替え
 
-### 1. Docker Compose スタック（Ogem + Valkey + Prometheus）
-
-[`docker-compose.yml`](../../docker-compose.yml) と [`.env.template`](../../.env.template) を使って本番相当のスタックを即座に起動します。
+### 1. 1 行インストール & ゼロ設定即起動（`config.yaml` 不要）
 
 ```bash
-cp .env.template .env
-# .env を編集し、OPEN_GEMINI_API_KEY と 1 つ以上のプロバイダーキー（例: OPENAI_API_KEY）を設定
-docker compose up -d
+# SHA-256 検証済みの単一静的バイナリを導入（Linux/macOS amd64/arm64）
+curl -fsSL https://raw.githubusercontent.com/yanolja/ogem/main/scripts/install.sh | sh
 
-# ヘルスチェックを確認
-curl -fsS http://localhost:8080/healthz
+# 環境変数のみで即起動（ローカル Ollama/LM Studio/vLLM/SGLang 検出は --detect-local を追加）
+OPEN_GEMINI_API_KEY="ogem_secret" OPENAI_API_KEY="sk-..." CLAUDE_API_KEY="sk-ant-..." ogem
+# 内蔵 CLI ヘルパー: ogem init | ogem doctor | ogem providers
 ```
 
-### 2. 単一静的バイナリをソースからビルド（Go 1.26+）
+### 2. 1 コマンド移行 & コーディングエージェント接続
 
 ```bash
-go build -trimpath -ldflags="-s -w" -o ogem ./cmd/
-OPEN_GEMINI_API_KEY="ogem-master-secret" \
-OPENAI_API_KEY="sk-..." \
-./ogem
+# LiteLLM / CLIProxyAPI 設定を 1 コマンド変換（機密キーは .env へ分離し YAML に混入しない）
+ogem migrate --from litellm litellm_config.yaml --output config.yaml --env .env
+ogem migrate --from cliproxyapi config.yaml --output ogem.yaml --env .env
+
+# Claude Code / Codex / Gemini CLI / OpenRouter クライアントを 1 行で接続
+eval "$(ogem env --target claude-code)"   # codex | gemini-cli | openrouter | cursor | all 対応
 ```
 
-### 3. 最初のリクエスト（`curl`）
+### 3. 最初のリクエスト送信 & `/admin` コンソールを開く
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY" \
-  -d '{
-    "model": "gpt-6.2-sol",
-    "messages": [
-      {"role": "user", "content": "Ogem のマルチリージョン・ヘッジングを 1 文で説明してください。"}
-    ]
-  }'
+  -d '{"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "Ogem のマルチリージョン・ヘッジングを 1 文で説明してください。"}]}'
 ```
 
-### 4. Claude Code & Gemini CLI への即時接続
+ブラウザで **`http://localhost:8080/admin`** を開くと 4 タブ管理コンソール（Overview・アカウントプール健全性、仮想キー・Quick Connect、138 プロバイダー検索、API Playground）が利用できます。
 
-```bash
-# Claude Code / Anthropic SDK（/v1/messages → claude-sonnet-5-5 ほか任意バックエンド）
-export ANTHROPIC_BASE_URL="http://localhost:8080"
-export ANTHROPIC_API_KEY="$OPEN_GEMINI_API_KEY"
+> **ローカル開発時の注意:** Ogem はデフォルトで **フェイルクローズド** です（`ALLOW_UNAUTHENTICATED=false`）。認証なし実行はローカル検証時のみ `ALLOW_UNAUTHENTICATED=true` を明示設定してください。
 
-# Gemini CLI / Google GenAI SDK（/v1beta/models/* → gemini-3.8-flash ほか任意バックエンド）
-export GOOGLE_GEMINI_BASE_URL="http://localhost:8080"
-export GEMINI_API_KEY="$OPEN_GEMINI_API_KEY"
-```
+### 4. ワンクリック クラウド・Kubernetes・Docker デプロイ
 
-同じゲートウェイ上で `"model": "ogem/auto"` を指定すると、プロンプトの複雑度に応じた自動ルーティングもそのまま利用できます。
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/yanolja/ogem) [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/github?repo=https://github.com/yanolja/ogem)
 
-> **ローカル開発時の注意:** Ogem はデフォルトで **フェイルクローズド（Fail-Closed）** として動作します。ローカル環境で認証なし実行を行う場合のみ、明示的に `ALLOW_UNAUTHENTICATED=true` を設定してください（本番環境では必ず無効のままにしてください）。
+- **Render** ([`render.yaml`](../../render.yaml)) & **Railway** ([`railway.toml`](../../railway.toml)): `AUTO_DISCOVER=true`・`/healthz` 標準搭載のワンクリックデプロイ。
+- **Fly.io** ([`fly.toml`](../../fly.toml)): `fly launch --no-deploy && fly secrets set OPEN_GEMINI_API_KEY=... OPENAI_API_KEY=... && fly deploy`。
+- **Kubernetes Helm** ([`deploy/helm/ogem/`](../../deploy/helm/ogem/)): `helm install ogem ./deploy/helm/ogem --set secrets.OPEN_GEMINI_API_KEY=... --set secrets.OPENAI_API_KEY=...`。
+- **Docker Compose** ([`docker-compose.yml`](../../docker-compose.yml)): `cp .env.template .env && docker compose up -d`（Ogem + Valkey 8 AOF + Prometheus）。
 
 ---
 
@@ -98,17 +86,13 @@ export GEMINI_API_KEY="$OPEN_GEMINI_API_KEY"
 
 | ガイド（英語） | 内容 |
 |---|---|
-| [Protocols & APIs](../protocols-and-apis.md) | OpenAI 全エンドポイント（`/v1/chat/completions`, `/v1/responses`, `/v1/realtime`, `/v1/models`, `GET /v1/providers`）、Anthropic `/v1/messages`（Claude Code）、Gemini `/v1beta/models/*`（Gemini CLI）、MCP `/v1/mcp`、`/v1/generation` |
-| [Supported Providers](../providers.md) | ネイティブ・エンタープライズプロバイダー 18 種、5 カテゴリ宣言的プリセット 120 種、`GET /v1/providers` 検出、複数アカウント `KeyPool` ローテーション、カスタムプロバイダー設定 |
-| [Routing & Reliability](../routing-and-reliability.md) | `ogem/auto` 複雑度ルーター、`provider` 制約（ZDR・価格・ソート）、`middle-out` 圧縮、マルチリージョン投機的ヘッジング、3状態サーキットブレーカー、`@batch` |
+| **[1-Click Switch & Migration](../migration.md)** | ゼロ設定起動（`scripts/install.sh`、`--detect-local`、`ogem init`/`doctor`/`providers`）、OpenRouter（`/api/v1/*`）・LiteLLM・CLIProxyAPI からの 1 クリック移行（`ogem migrate`、`ogem env`）、クラウド/K8s デプロイ、4 タブ `/admin` |
+| [Protocols & APIs](../protocols-and-apis.md) | OpenAI 全エンドポイント（`/v1/*`, `/api/v1/*`, `/v1/responses`, `/v1/realtime`, `/v1/credits`, `GET /v1/providers`）、Anthropic `/v1/messages`、Gemini `/v1beta/*`、MCP `/v1/mcp`、`/v1/generation` |
+| [Supported Providers](../providers.md) | ネイティブ・エンタープライズ 18 種、5 カテゴリ宣言的プリセット 120 種、`GET /v1/providers` 検出、共通複数アカウント `KeyPool` ローテーション、カスタムプロバイダー |
+| [Routing & Reliability](../routing-and-reliability.md) | `ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online` バリアント、`@preset/<name>`、`model_aliases`、`provider` 制約、`middle-out` 圧縮、ヘッジング、3状態サーキットブレーカー、`@batch` |
 | [Security & Operations](../security-and-operations.md) | `auth.Gate`・仮想キー・JWT/OAuth2、ガードレール・SSE PII 秘匿、SSRF 対策、セマンティックキャッシュ・Valkey HA、OTel・Prometheus・`SIGHUP` ホットリロード |
-| [Configuration Reference](../configuration.md) | YAML 設定スキーマ全体、環境変数の優先順位、ホットリロードおよび本番運用チューニング |
+| [Configuration Reference](../configuration.md) | ゼロ設定自動検出、CLI サブコマンド、YAML 設定スキーマ全体、`<PROVIDER>_API_KEYS`、Render/Railway/Fly.io/Helm/Docker デプロイ |
 | [SDKs & Development](../sdks-and-development.md) | 公式 Go / Python / JS・TS SDK、`go test -race ./...`・Lint・セキュリティスキャン、マルチアーキテクチャ Docker ビルド |
-
-**主要な設定・デプロイファイル:**
-- [`config.yaml`](../../config.yaml) — プロバイダー、ルーティング、ヘッジング、サーキットブレーカー、ガードレール、MCP の設定例
-- [`.env.template`](../../.env.template) — 認証・セキュリティ・監視および 138 の組み込みプロバイダー向け環境変数テンプレート
-- [`docker-compose.yml`](../../docker-compose.yml) — Ogem + Valkey + Prometheus の構成定義
 
 ---
 

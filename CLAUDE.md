@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Ogem is a production-ready AI gateway written in **Go 1.26+** that compiles to a single static binary (~25 MB RAM, <20 ms startup, zero Python/Postgres/Prisma overhead). It provides a **3-way universal inbound API**—the full OpenAI API suite (including stateful `/v1/responses` and `/v1/realtime` WebSockets), native **Anthropic Messages API** (`/v1/messages`, `/v1/messages/count_tokens`), and native **Google Gemini v1beta API** (`/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, `GET /v1beta/models`)—plus a Streamable-HTTP **MCP Gateway** (`/v1/mcp`, `/v1/mcp/tools`) and OpenRouter-compatible attribution (`GET /v1/generation?id=...`, `GET /v1/auth/key`).
+Ogem is a production-ready AI gateway written in **Go 1.26+** that compiles to a single static binary (~25 MB RAM, <20 ms startup, zero Python/Postgres/Prisma overhead). It provides a **3-way universal inbound API**—the full OpenAI API suite (including `/api/v1/*` OpenRouter drop-in aliases, stateful `/v1/responses`, and `/v1/realtime` WebSockets), native **Anthropic Messages API** (`/v1/messages`, `/v1/messages/count_tokens`), and native **Google Gemini v1beta API** (`/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, `GET /v1beta/models`)—plus a Streamable-HTTP **MCP Gateway** (`/v1/mcp`, `/v1/mcp/tools`), OpenRouter-compatible routing & attribution (`:nitro`/`:floor`/`:free`/`:thinking`/`:online`, `@preset/<name>`, glob `model_aliases`, `GET /v1/generation?id=...`, `GET /v1/auth/key`, `GET /v1/credits`, `HTTP-Referer` / `X-Title`), and an embedded zero-dependency 4-tab **`/admin`** console.
 
-It routes across **138 built-in first-class providers** (18 native/enterprise providers + 120 declarative OpenAI-compatible presets with CLIProxyAPI-style multi-account `KeyPool` rotation + arbitrary custom endpoints), surpassing LiteLLM's ~110 distinct real providers, with runtime discovery via `GET /v1/providers`. All security, routing, guardrail, MCP, caching, observability, and multi-tenancy capabilities are **100% Apache 2.0 and never paywalled**.
+It routes across **138 built-in first-class providers** (18 native/enterprise providers + 120 declarative OpenAI-compatible presets + arbitrary custom endpoints) with **zero-config auto-discovery** (`AUTO_DISCOVER=true`, `--detect-local` for Ollama/LM Studio/vLLM/SGLang), universal multi-account `<PROVIDER>_API_KEYS` `KeyPool` rotation across all 138 providers, runtime discovery via `GET /v1/providers`, and 1-click CLI tooling (`ogem init`, `migrate`, `env`, `doctor`, `providers`, `version`). All security, routing, guardrail, MCP, caching, observability, and multi-tenancy capabilities are **100% Apache 2.0 and never paywalled**.
 
 ## Development Commands
 
@@ -15,11 +15,20 @@ It routes across **138 built-in first-class providers** (18 native/enterprise pr
 # Build static binary (Go 1.26+)
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ogem ./cmd/
 
-# Run locally (fail-closed by default: provide OPEN_GEMINI_API_KEY or ALLOW_UNAUTHENTICATED=true for dev)
-OPEN_GEMINI_API_KEY="dev-secret" go run ./cmd/main.go
+# Run locally (zero-config auto-discovery if config.yaml absent; add --detect-local for Ollama/LM Studio/vLLM/SGLang)
+OPEN_GEMINI_API_KEY="dev-secret" OPENAI_API_KEY="sk-..." go run ./cmd/ --detect-local
 
 # Run with custom config
-OPEN_GEMINI_API_KEY="dev-secret" CONFIG_SOURCE="path/to/config.yaml" go run ./cmd/main.go
+OPEN_GEMINI_API_KEY="dev-secret" CONFIG_SOURCE="path/to/config.yaml" go run ./cmd/
+
+# Built-in 1-click CLI subcommands
+./ogem init                                                           # Generate starter config.yaml + .env
+./ogem migrate --from litellm litellm_config.yaml --output config.yaml --env .env
+./ogem migrate --from cliproxyapi config.yaml --output ogem.yaml --env .env
+eval "$(./ogem env --target claude-code)"                             # claude-code|codex|gemini-cli|openrouter|cursor|openai|all
+./ogem doctor                                                         # Self-check config, auth, providers & pools
+./ogem providers                                                      # List all 138 built-in providers
+./ogem version                                                        # Print build version & commit
 
 # Atomic zero-downtime config hot-reload
 kill -HUP $(pgrep -f ogem)
@@ -40,7 +49,7 @@ docker run -p 8080:8080 -e OPEN_GEMINI_API_KEY="your-key" ogem:latest
 go test -race ./...
 
 # Run tests for core packages
-go test -race ./server ./auth ./routing ./protocol ./mcp ./guardrails ./provider/compat ./provider/modelgarden ./provider/elevenlabs ./provider/deepgram ./provider/bfl ./provider/watsonx ./security ./cache ./cost ./config ./sdk/go/...
+go test -race ./cmd ./server ./admin ./auth ./routing ./protocol ./mcp ./guardrails ./migrate ./provider/compat ./provider/modelgarden ./provider/elevenlabs ./provider/deepgram ./provider/bfl ./provider/watsonx ./security ./cache ./cost ./config ./sdk/go/...
 
 # Run comprehensive test coverage analysis
 ./scripts/test-coverage.sh
@@ -73,18 +82,27 @@ go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 ./...
 5. **3-Way Protocol Translation, Transforms & State (`protocol/`)**: Translates between canonical OpenAI schemas and Anthropic Messages (`/v1/messages`), Google Gemini v1beta (`/v1beta/models/*`), OpenAI Responses (`/v1/responses` with `ResponseStore` for `previous_response_id` & `GET/DELETE /v1/responses/{id}`), OpenRouter `transforms: ["middle-out"]` context compression, deterministic BPE token counting, and fail-closed Realtime WebSocket proxying (`/v1/realtime`).
 6. **MCP Gateway (`mcp/`)**: Aggregates upstream Streamable-HTTP MCP servers behind `/v1/mcp` (JSON-RPC 2.0) and `/v1/mcp/tools` (REST) with `<server>.<tool>` namespacing, fail-closed per-caller `ToolAuthorizer`/`ToolPolicy`, and socket-level SSRF protection.
 7. **Cache Layer (`cache/`)**: Exact, real embedding-backed semantic, token, hybrid, and adaptive caching with gzip compression and cache warming (in-memory or Valkey HA), plus optional `/cache/api/*`.
-8. **Router, Preferences, Auto-Router, Circuit Breakers & Hedging (`routing/`)**: Resolves `ogem/auto` (`openrouter/auto`, `auto`) complexity tiers, filters/ranks candidates via OpenRouter `ProviderPreferences`, enforces per-endpoint 3-state circuit breakers (`CircuitBreakerRegistry`), and executes optional speculative multi-region hedging (`HedgeExecutor` + `HedgeBudget` capped at `max_hedge_rate` with instant loser cancellation).
+8. **Router, Variants, Aliases, Presets, Auto-Router, Circuit Breakers & Hedging (`routing/`)**: Resolves single-hop exact/glob `model_aliases`, parses OpenRouter variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`) and `@preset/<name>` presets (`PresetRegistry`), resolves `ogem/auto` (`openrouter/auto`, `auto`) complexity tiers, filters/ranks candidates via OpenRouter `ProviderPreferences`, enforces per-endpoint 3-state circuit breakers (`CircuitBreakerRegistry`), and executes optional speculative multi-region hedging (`HedgeExecutor` + `HedgeBudget` capped at `max_hedge_rate` with instant loser cancellation).
 9. **Provider Execution (`provider/`)**: Dispatches requests to 18 native/enterprise endpoints (incl. ElevenLabs, Deepgram, Black Forest Labs FLUX, IBM watsonx.ai), 120 declarative `provider/compat` presets across 5 categories with multi-account `KeyPool` rotation, per-key 429 cooldown failover, `max_completion_tokens → max_tokens` mapping, and origin-bound ZDR attestation, Vertex AI Model Garden (`provider/modelgarden`), or custom OpenAI-compatible endpoints.
 10. **Attribution, Cost & Telemetry (`cost/`, `monitoring/`)**: Calculates real-time request cost across Dec 2026 catalogs, records `GenerationRecord` entries for `GET /v1/generation?id=...`, emits OpenTelemetry `gen_ai.*` distributed traces (`monitoring/tracing.go`), Prometheus `/metrics`, Datadog telemetry, and response headers (`X-Request-ID`, `X-Ogem-Provider`, `X-Ogem-Region`, `X-Ogem-Model`, `X-Ogem-Latency-Ms`, `X-Ogem-Overhead-Us`, `X-Ogem-Cost-USD`, `X-Ogem-Cache`, `X-Ogem-Hedged`).
 
 ### Core Packages
 
+- **`cmd/`**: Single-binary entrypoint and CLI subcommand dispatcher supporting default server mode (`--config`, `--detect-local`), `init`, `migrate`, `env`, `doctor`, `providers`, and `version`.
+- **`migrate/`**: Pure, secret-safe 1-click migration & onboarding package:
+  - `litellm.go` (`FromLiteLLM`): Translates LiteLLM `model_list`, `router_settings`/`litellm_settings` fallbacks, strategies, quotas, Azure deployments, and `os.environ/VAR` hints into Ogem `config.yaml` + secret-isolated `.env` draft with post-generation leak verification.
+  - `cliproxyapi.go` (`FromCLIProxyAPI`): Translates CLIProxyAPI multi-account key sections into universal `<PROVIDER>_API_KEYS` pools and converts `oauth-model-alias` to `model_aliases` (deliberately refusing to import ToS-violating consumer OAuth credentials).
+  - `envgen.go` (`GenerateClientEnv`, `GenerateStarterFiles`, `GenerateSecretToken`): Emits strictly single-quoted, shell-injection-safe client exports (`sh`, `fish`, `powershell`) for `claude-code`, `codex`, `gemini-cli`, `openai`, `openrouter`, `cursor`, and `all`, plus 256-bit starter tokens for `ogem init`.
+- **`admin/`**: Zero-dependency embedded 4-tab Admin Console (`admin.go`, `dashboard.go`) served at `/admin` (**Overview** + Account Pool Health, **Virtual Keys & Quick Connect**, **138 Providers Explorer**, **API Playground**) with strict CSP, memory-only master key handling, and master-key guarded JSON APIs (`/admin/api/stats`, `/admin/api/keys*`, `/admin/api/reload`, `/admin/api/providers`, `/admin/api/accounts`).
+- **`config/`**:
+  - `config.go`: YAML loader (`CONFIG_SOURCE` local or remote HTTPS up to `10 MiB`), env overlay, and `Config.Redacted()` secret masking.
+  - `autoconfig.go` (`DiscoverConfig`, `AutoDiscoverOptions`, `DetectedProvider`): Zero-config scanner across all 18 native/enterprise providers and 120 compat presets (with universal `<PROVIDER>_API_KEYS` multi-account detection), bounded `250ms` concurrent local engine prober (Ollama, LM Studio, vLLM, SGLang), and automatic synthesis of Dec 2026 catalogs, `auto_router`, and cross-provider `fallback_models`.
 - **`server/`**: Decomposed HTTP handlers and middleware covering:
-  - OpenAI APIs: `/v1/chat/completions`, `/v1/responses` (`POST`, `GET/DELETE /v1/responses/{id}`), `/v1/completions`, `/v1/embeddings`, `/v1/images/generations`, `/v1/images/edits`, `/v1/audio/{transcriptions,translations,speech}`, `/v1/moderations`, `/v1/files`, `/v1/fine_tuning/jobs`, `/v1/batches`, `/v1/models`, `/v1/providers` (`?category=...`, `?configured=true`), `/v1/rerank`, `/v1/tokens/count`, `/v1/realtime`
+  - OpenAI APIs (every `/v1/*` data-plane route also aliased at `/api/v1/*` for OpenRouter drop-in compatibility): `/v1/chat/completions`, `/v1/responses` (`POST`, `GET/DELETE /v1/responses/{id}`), `/v1/completions`, `/v1/embeddings`, `/v1/images/generations`, `/v1/images/edits`, `/v1/audio/{transcriptions,translations,speech}`, `/v1/moderations`, `/v1/files`, `/v1/fine_tuning/jobs`, `/v1/batches`, `/v1/models`, `/v1/providers` (`?category=...`, `?configured=true`), `/v1/rerank`, `/v1/tokens/count`, `/v1/realtime`
   - Native Anthropic APIs: `/v1/messages`, `/v1/messages/count_tokens`
   - Native Google Gemini v1beta APIs: `/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, `GET /v1beta/models`
-  - MCP Gateway & OpenRouter Attribution: `/v1/mcp`, `/v1/mcp/tools`, `/v1/generation`, `/v1/auth/key`
-  - Operational & Control-Plane APIs: `/healthz`, `/readyz`, `/health`, `/metrics`, `/admin/api/*` (incl. `/admin/api/reload`), `/routing/api/*`, optional `/tenancy/api/*`, `/cache/api/*`
+  - MCP Gateway & OpenRouter Attribution: `/v1/mcp`, `/v1/mcp/tools`, `/v1/generation`, `/v1/auth/key`, `/v1/credits` (plus `/api/v1/*` aliases and `HTTP-Referer` / `X-Title` headers)
+  - Operational & Control-Plane APIs: `/healthz`, `/readyz`, `/health`, `/metrics`, `/admin`, `/admin/api/*` (incl. `/admin/api/reload`, `/admin/api/providers`, `/admin/api/accounts`), `/v1/routing/*`, optional `/tenants*`, `/cache/*`
 - **`protocol/`**:
   - `anthropic.go`: Bidirectional Anthropic Messages API ↔ OpenAI translation, SSE stream conversion, thinking/tool mapping, and token counting.
   - `responses.go`: OpenAI `/v1/responses` polymorphic input (`string` or item array), tool calling, reasoning config, and streaming translation.
@@ -100,6 +118,8 @@ go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 ./...
   - `circuit_breaker.go`: Per-endpoint 3-state `CircuitBreakerRegistry` (`BreakerClosed`, `BreakerOpen`, `BreakerHalfOpen`) with configurable thresholds, `open_timeout`, `half_open_max_in_flight`, snapshots, and hot-reload.
   - `hedge.go`: Speculative multi-region `HedgeExecutor` and fractional token-bucket `HedgeBudget` enforcing `max_hedge_rate` cap and instant loser cancellation.
   - `preferences.go`: OpenRouter-grade `ProviderPreferences` (`order`, `only`, `ignore`, `allow_fallbacks`, `sort`, `zdr`, `data_collection`, `max_price`) with fail-closed `ErrNoMatchingProvider`.
+  - `variants.go`: OpenRouter model variant suffix parser (`ParseModelVariant`, `ApplyVariantToPreferences`, `VariantReasoningEffort`, `OnlinePreferredModels` for `:nitro`, `:floor`, `:free`, `:thinking`, `:online` while preserving Ollama/Bedrock tags and `@batch`) and thread-safe hot-reloadable `PresetRegistry` for `@preset/<slug>`.
+  - `aliases.go`: Thread-safe, single-hop, cycle-safe `ModelAliasResolver` supporting exact case-insensitive and deterministic `*` glob patterns while preserving variant suffixes.
   - `autorouter.go`: Dynamic 3-tier complexity classifier (`TierFast`, `TierBalanced`, `TierFrontier`) for `ogem/auto`, `openrouter/auto`, and `auto` with verified Dec 2026 default rankings.
 - **`provider/`** (`18 native + 120 compat presets = 138 built-in providers`):
   - 18 native/enterprise `AiEndpoint` implementations: `openai/`, `azure/`, `claude/`, `vclaude/`, `studio/`, `vertex/`, `bedrock/`, `modelgarden/` (`modelgarden.go`: Vertex AI Model Garden MaaS global/regional OpenAI-compat with GCP ADC OAuth2), `cohere/`, `groq/`, `mistral/`, `xai/`, `openrouter/`, `huggingface/`, `elevenlabs/` (`elevenlabs.go`: native TTS/STT with `xi-api-key` auth & OpenAI voice/model alias mapping), `deepgram/` (`deepgram.go`: native Nova-3 STT & Aura-2 TTS with `Token` auth), `bfl/` (`bfl.go`: native async Black Forest Labs FLUX image generation with `x-key` auth & same-origin polling), `watsonx/` (`watsonx.go`: native IBM watsonx.ai chat/stream/embeddings with cached IBM Cloud IAM OAuth tokens).
@@ -114,8 +134,10 @@ go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 ./...
 - **`state/`**: In-memory (single instance) and Valkey (multi-instance HA) state stores.
 - **`sdk/`**: Official client SDKs in Go (`sdk/go/`), Python (`sdk/python/`), and JavaScript/TypeScript (`sdk/javascript/`).
 
-### Docker Compose & CI Infrastructure
+### Packaging, Cloud Deploy & CI Infrastructure
 
+- **`scripts/install.sh` & `.goreleaser.yml`**: 1-line POSIX shell binary installer verifying SHA-256 against GoReleaser v2 `checksums.txt` across Linux/macOS (`x86_64`/`arm64`) and Windows archives.
+- **1-Click Cloud & Kubernetes**: `render.yaml` (Render Blueprint), `railway.toml` (Railway), `fly.toml` (Fly.io), and `deploy/helm/ogem/` (Helm v2 chart with non-root read-only rootfs `UID 10001`, `/healthz` + `/readyz`, Prometheus scrape annotations, `autoDiscover: true`).
 - **`Dockerfile`**: Multi-stage build using `golang:1.26-alpine` (`CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" ./cmd/`) onto minimal `alpine:3.22`, running as non-root `ogem` (UID `10001`) with built-in `/healthz` `HEALTHCHECK`.
 - **`docker-compose.yml`**: Ready-to-run 3-service stack combining `ogem`, `valkey/valkey:8-alpine` (`--appendonly yes` with healthcheck), and `prom/prometheus:latest` scraping `/metrics` via `deploy/prometheus.yml`.
 - **`.github/workflows/ci.yml`**: Uses modern GitHub Actions (`actions/checkout@v7`, `actions/setup-go@v7`, `actions/cache@v6`, `actions/upload-artifact@v7`) and `golangci/golangci-lint-action@v9` (`v2.15`), plus `gosec@v2.29.0`, `gofmt` check, static build, parallel `go test -p=8 -race -coverprofile=coverage.out`, and benchmark artifacts.
@@ -123,8 +145,8 @@ go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 ./...
 ### Configuration & Hot-Reload
 
 Top-level YAML keys in `config.yaml` (all overrideable via environment variables):
-- Core & Auth: `port`, `retry_interval`, `ping_interval`, `shutdown_timeout`, `request_timeout`, `allow_unauthenticated` (`ALLOW_UNAUTHENTICATED`), `enable_virtual_keys`, `key_store_path` (`KEY_STORE_PATH`), `valkey_endpoint` (`VALKEY_ENDPOINT`), `allowed_origins` (`CORS_ALLOWED_ORIGINS`), `pricing_file` (`PRICING_FILE`), `file_storage_dir` (`FILE_STORAGE_DIR`)
-- Multimodal & Providers: `image_timeout` (`IMAGE_TIMEOUT`), `image_cache_ttl` (`IMAGE_CACHE_TTL`), `model_garden_project` (`MODEL_GARDEN_PROJECT`), `model_garden_region` (`MODEL_GARDEN_REGION`), native media/enterprise env vars (`ELEVENLABS_*`, `DEEPGRAM_*`, `BFL_*`, `WATSONX_*`), 120-preset `<PROVIDER>_API_KEY`/`<PROVIDER>_API_KEYS`/`<PROVIDER>_BASE_URL` env convention, `provider_api_keys`, `provider_base_urls`, `providers`, `fallback_models`
+- Core, Discovery & Auth: `port`, `auto_discover` (`AUTO_DISCOVER`), `detect_local` (`DETECT_LOCAL`), `retry_interval`, `ping_interval`, `shutdown_timeout`, `request_timeout`, `allow_unauthenticated` (`ALLOW_UNAUTHENTICATED`), `enable_virtual_keys`, `key_store_path` (`KEY_STORE_PATH`), `valkey_endpoint` (`VALKEY_ENDPOINT`), `allowed_origins` (`CORS_ALLOWED_ORIGINS`), `pricing_file` (`PRICING_FILE`), `file_storage_dir` (`FILE_STORAGE_DIR`)
+- Multimodal & Providers: `image_timeout` (`IMAGE_TIMEOUT`), `image_cache_ttl` (`IMAGE_CACHE_TTL`), `model_garden_project` (`MODEL_GARDEN_PROJECT`), `model_garden_region` (`MODEL_GARDEN_REGION`), native media/enterprise env vars (`ELEVENLABS_*`, `DEEPGRAM_*`, `BFL_*`, `WATSONX_*`), universal `<PROVIDER>_API_KEY`/`<PROVIDER>_API_KEYS`/`<PROVIDER>_BASE_URL` multi-account `KeyPool` convention across all 138 providers, `provider_api_keys`, `provider_base_urls`, `providers`, `model_aliases`, `presets`, `fallback_models`
 - Routing & Resilience: `hedge` (`enabled`, `delay`, `max_hedge_rate`, `adaptive`), `circuit_breaker` (`enabled`, `failure_threshold`, `success_threshold`, `open_timeout`, `half_open_max_in_flight`), `auto_router` (`fast_models`, `balanced_models`, `frontier_models`)
 - Guardrails & MCP: `guardrails` (`enabled`, `block_prompt_injection`, `blocked_keywords`, `max_input_chars`, `max_output_chars`, `webhook_url`, `webhook_timeout`, `failure_mode`), `mcp_servers` (`name`, `url`, `headers`, `timeout`, `enabled`, `allow_private_networks`)
 - Realtime, OTel & APIs: `enable_realtime` (`ENABLE_REALTIME`), `realtime_upstream_url` (`REALTIME_UPSTREAM_URL`), `realtime_allowed_origins` (`REALTIME_ALLOWED_ORIGINS`), `enable_otel_tracing` (`ENABLE_OTEL_TRACING`), `otel_endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`), `otel_service_name` (`OTEL_SERVICE_NAME`), `otel_insecure` (`OTEL_INSECURE`), `enable_tenancy_api` (`ENABLE_TENANCY_API`), `enable_cache_api` (`ENABLE_CACHE_API`)
