@@ -464,7 +464,7 @@ export function DocsView({ activeBaseUrl, models, params, locale, t }: DocsViewP
             <div className="subsection__head">
               <div>
                 <h2 className="subsection__title">{t.docs.endpointsTitle}</h2>
-                <p className="params-hint">{t.docs.endpointsDesc}</p>
+                <p className="params-hint">{endpointMode === 'gateway' ? t.docs.endpointsDescGateway : t.docs.endpointsDesc}</p>
               </div>
             </div>
             <div className="table-scroll">

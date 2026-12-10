@@ -336,6 +336,7 @@ export interface TranslationStrings {
     colValue: string;
     endpointsTitle: string;
     endpointsDesc: string;
+    endpointsDescGateway: string;
     colMethod: string;
     colPath: string;
     colSummary: string;
@@ -718,6 +719,7 @@ const ko: TranslationStrings = {
     colValue: '값 예시',
     endpointsTitle: '지원 API 엔드포인트',
     endpointsDesc: 'OpenRouter 호환 /api/v1/* 및 표준 OpenAI·Anthropic 경로를 동일하게 제공합니다.',
+    endpointsDescGateway: 'NEXT Hub 게이트웨이로는 이 서비스에 등록된 오퍼레이션만 부를 수 있습니다.',
     colMethod: '메서드',
     colPath: '경로',
     colSummary: '설명',
@@ -1100,6 +1102,7 @@ const en: TranslationStrings = {
     colValue: 'Example',
     endpointsTitle: 'Supported Endpoints',
     endpointsDesc: 'Drop-in OpenRouter (/api/v1/*), OpenAI, Anthropic, and Gemini paths served by Ogem.',
+    endpointsDescGateway: 'Through the NEXT Hub gateway, only the operations registered for this service answer.',
     colMethod: 'Method',
     colPath: 'Path',
     colSummary: 'Description',

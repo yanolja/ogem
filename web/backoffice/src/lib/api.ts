@@ -109,6 +109,22 @@ async function authedFetch(
   return response;
 }
 
+// An upstream error can arrive as the provider's raw JSON body inside the message
+// (Vertex: [{"error": {"code": 429, "message": "Quota exceeded ..."}}]). Show its message.
+export function readableErrorMessage(raw: string): string {
+  const text = raw.trim();
+  if (!text.startsWith('{') && !text.startsWith('[')) return raw;
+  try {
+    let v: unknown = JSON.parse(text);
+    if (Array.isArray(v)) v = v[0];
+    const err = (v as { error?: unknown })?.error ?? v;
+    const msg = (err as { message?: unknown })?.message;
+    return typeof msg === 'string' && msg ? msg : raw;
+  } catch {
+    return raw;
+  }
+}
+
 async function parseErrorResponse(res: Response): Promise<ApiError> {
   let msg = `HTTP ${res.status} ${res.statusText}`;
   let code: string | undefined;
@@ -131,7 +147,7 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   if (res.status === 402 && !code) {
     code = 'BUDGET_LIMIT_EXCEEDED';
   }
-  return new ApiError(msg, res.status, code);
+  return new ApiError(readableErrorMessage(msg), res.status, code);
 }
 
 function hasExplicitPriceValue(value: unknown): boolean {
@@ -927,7 +943,7 @@ export async function streamChatCompletion(
         };
 
         if (parsed.error?.message) {
-          throw new ApiError(parsed.error.message, 500);
+          throw new ApiError(readableErrorMessage(parsed.error.message), 500);
         }
 
         const delta = parsed.choices?.[0]?.delta;
