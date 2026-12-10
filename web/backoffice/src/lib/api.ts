@@ -121,7 +121,15 @@ export function readableErrorMessage(raw: string): string {
     const msg = (err as { message?: unknown })?.message;
     return typeof msg === 'string' && msg ? msg : raw;
   } catch {
-    return raw;
+    // The gateway cuts long upstream bodies, so the JSON may not close: take the
+    // first "message" string as far as it goes.
+    const m = text.match(/"message"\s*:\s*"((?:[^"\\]|\\.)*)/);
+    if (!m) return raw;
+    try {
+      return JSON.parse(`"${m[1]}"`);
+    } catch {
+      return m[1];
+    }
   }
 }
 
