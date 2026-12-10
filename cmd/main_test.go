@@ -40,6 +40,7 @@ func newTestHandler(t *testing.T, allowedOrigins []string) http.Handler {
 		FileStorageDir:    t.TempDir(),
 		OgemApiKey:        "api-secret",
 		MasterApiKey:      "master-secret",
+		OpenAiApiKey:      "test-openai-key",
 		EnableVirtualKeys: true,
 		EnableMetrics:     true,
 		AllowedOrigins:    allowedOrigins,
@@ -381,6 +382,7 @@ func newFullTestHandler(t *testing.T, allowedOrigins []string) http.Handler {
 		FileStorageDir:    t.TempDir(),
 		OgemApiKey:        "api-secret",
 		MasterApiKey:      "master-secret",
+		OpenAiApiKey:      "test-openai-key",
 		EnableVirtualKeys: true,
 		EnableMetrics:     true,
 		EnableCache:       true,
@@ -698,6 +700,7 @@ providers:
 
 	t.Setenv("OPEN_GEMINI_API_KEY", "api-secret")
 	t.Setenv("MASTER_API_KEY", "master-secret")
+	t.Setenv("OPENAI_API_KEY", "test-openai-key")
 
 	cfg, err := config.LoadConfig(cfgPath, logger)
 	require.NoError(t, err)

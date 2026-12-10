@@ -89,6 +89,9 @@ func writeAttributionHeaders(w http.ResponseWriter, meta executionMeta) {
 	}
 	h.Set("X-Ogem-Overhead-Us", strconv.FormatInt(overheadUs, 10))
 	h.Set("X-Ogem-Cost-USD", fmt.Sprintf("%.6f", max(meta.CostUSD, 0)))
+	if meta.CostUSD > 0 && !math.IsNaN(meta.CostUSD) && !math.IsInf(meta.CostUSD, 0) {
+		h.Set("X-NEXTHUB-COST", strconv.FormatFloat(meta.CostUSD, 'f', 6, 64))
+	}
 
 	cacheDisp := meta.Cache
 	if cacheDisp == "" {

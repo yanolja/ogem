@@ -23,12 +23,31 @@ import (
 )
 
 const (
-	defaultHedgeDelay      = "150ms"
-	defaultMaxHedgeRate    = 0.10
-	defaultImageTimeout    = "30s"
-	defaultImageCacheTTL   = "1h"
-	defaultOTelServiceName = "ogem"
+	defaultHedgeDelay       = "150ms"
+	defaultMaxHedgeRate     = 0.10
+	defaultImageTimeout     = "30s"
+	defaultImageCacheTTL    = "1h"
+	defaultOTelServiceName  = "ogem"
+	defaultOIDCSessionTTL   = "8h"
+	defaultOIDCProviderName = "SSO"
 )
+
+// OIDCConfig configures generic OIDC Authorization Code + PKCE S256 browser SSO
+// with RS256 JWKS ID token verification, org/domain allowlists, and signed HttpOnly cookies.
+type OIDCConfig struct {
+	Enabled        bool     `yaml:"enabled" json:"enabled"`
+	Issuer         string   `yaml:"issuer,omitempty" json:"issuer,omitempty"`
+	ClientID       string   `yaml:"client_id,omitempty" json:"client_id,omitempty"`
+	ClientSecret   string   `yaml:"-" json:"-"`
+	RedirectURL    string   `yaml:"redirect_url,omitempty" json:"redirect_url,omitempty"`
+	Scopes         []string `yaml:"scopes,omitempty" json:"scopes,omitempty"`
+	AllowedOrgs    []string `yaml:"allowed_orgs,omitempty" json:"allowed_orgs,omitempty"`
+	AllowedDomains []string `yaml:"allowed_domains,omitempty" json:"allowed_domains,omitempty"`
+	SessionSecret  string   `yaml:"-" json:"-"`
+	SessionTTL     string   `yaml:"session_ttl,omitempty" json:"session_ttl,omitempty"`
+	ProviderName   string   `yaml:"provider_name,omitempty" json:"provider_name,omitempty"`
+	DiscoveryURL   string   `yaml:"discovery_url,omitempty" json:"discovery_url,omitempty"`
+}
 
 // HedgeConfig configures speculative request hedging for tail-latency reduction.
 type HedgeConfig struct {
@@ -123,7 +142,8 @@ type PassthroughRouteConfig struct {
 	PublicInNextHub      bool              `yaml:"public_in_nexthub,omitempty" json:"public_in_nexthub,omitempty"`
 }
 
-// NextHubConfig configures NEXT Hub service discovery definition serving (GET /nexthub/service.json).
+// NextHubConfig configures NEXT Hub service discovery definition serving (GET /nexthub/service.json)
+// and optional NEXT Hub Service Backoffice RS256 JWKS bearer authentication.
 type NextHubConfig struct {
 	Enabled               bool   `yaml:"enabled" json:"enabled"`
 	DisplayName           string `yaml:"display_name,omitempty" json:"display_name,omitempty"`
@@ -131,6 +151,9 @@ type NextHubConfig struct {
 	Documentation         string `yaml:"documentation,omitempty" json:"documentation,omitempty"`
 	BaseURL               string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
 	ServiceDefinitionFile string `yaml:"service_definition_file,omitempty" json:"service_definition_file,omitempty"`
+	AuthIssuer            string `yaml:"auth_issuer,omitempty" json:"auth_issuer,omitempty"`
+	ServiceID             string `yaml:"service_id,omitempty" json:"service_id,omitempty"`
+	JWKSURL               string `yaml:"jwks_url,omitempty" json:"jwks_url,omitempty"`
 }
 
 // PresetConfig defines a reusable OpenRouter-compatible model preset referenced via "@preset/<slug>".
@@ -360,6 +383,9 @@ type Config struct {
 	// NEXT Hub service definition endpoint configuration (GET /nexthub/service.json).
 	NextHub *NextHubConfig `yaml:"nexthub,omitempty"`
 
+	// Generic OIDC Authorization Code + PKCE S256 browser SSO configuration.
+	OIDC *OIDCConfig `yaml:"oidc,omitempty"`
+
 	// Interval to retry when no available endpoints are found. E.g., 10m
 	RetryInterval string `yaml:"retry_interval"`
 
@@ -406,6 +432,16 @@ type Config struct {
 	// Empty by default (disables cross-origin browser requests). Control-plane
 	// routes (/admin/*, /v1/keys*, /v1/routing/*) never attach CORS headers.
 	AllowedOrigins []string `yaml:"allowed_origins"`
+
+	// UIDir optionally points to a built static web UI directory (containing
+	// index.html) served at "/" for browser visits. Empty by default.
+	UIDir string `yaml:"ui_dir,omitempty"`
+
+	// PublicCatalog optionally allows unauthenticated read-only GET access to
+	// non-sensitive discovery endpoints (/v1/models, /v1/providers,
+	// /v1/gateway/health) so browser visitors can explore models before signing in.
+	// Defaults to false (fail-closed). Inference and private endpoints always require auth.
+	PublicCatalog bool `yaml:"public_catalog,omitempty"`
 
 	// Observability, security, rate-limiting, and caching feature flags.
 	EnableMetrics              bool   `yaml:"enable_metrics"`
@@ -553,6 +589,22 @@ func (c *Config) Redacted() Config {
 			routes[i] = rCopy
 		}
 		cp.PassthroughRoutes = routes
+	}
+
+	if c.OIDC != nil {
+		oidcCopy := *c.OIDC
+		oidcCopy.ClientSecret = redact(oidcCopy.ClientSecret)
+		oidcCopy.SessionSecret = redact(oidcCopy.SessionSecret)
+		if c.OIDC.Scopes != nil {
+			oidcCopy.Scopes = append([]string(nil), c.OIDC.Scopes...)
+		}
+		if c.OIDC.AllowedOrgs != nil {
+			oidcCopy.AllowedOrgs = append([]string(nil), c.OIDC.AllowedOrgs...)
+		}
+		if c.OIDC.AllowedDomains != nil {
+			oidcCopy.AllowedDomains = append([]string(nil), c.OIDC.AllowedDomains...)
+		}
+		cp.OIDC = &oidcCopy
 	}
 
 	return cp
@@ -748,17 +800,22 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 
 	// Optional usage billing callback, operational alerting, Vertex batch, pass-through, and NEXT Hub env overrides.
 	applyPolyLLMParityEnvOverrides(&config)
+	applyOIDCEnvOverrides(&config)
 
 	if originsEnv := env.OptionalStringVariable("CORS_ALLOWED_ORIGINS", ""); originsEnv != "" {
 		config.AllowedOrigins = splitTrimmedCSV(originsEnv)
 	}
+	if uiDirEnv := strings.TrimSpace(env.OptionalStringVariable("OGEM_UI_DIR", "")); uiDirEnv != "" {
+		config.UIDir = uiDirEnv
+	}
+	config.PublicCatalog = env.OptionalBoolVariable("OGEM_PUBLIC_CATALOG", config.PublicCatalog)
 
 	return &config, nil
 }
 
 func applyPolyLLMParityEnvOverrides(cfg *Config) {
-	// Usage / billing callback (NEXT Hub NCP_UPSTREAM_CALLBACK_URL + NEXTHUB_SERVICE_API_KEY or OGEM_USAGE_CALLBACK_URL).
-	cbURL := firstNonEmptyEnv("", "OGEM_USAGE_CALLBACK_URL", "NCP_UPSTREAM_CALLBACK_URL")
+	// Usage / billing callback (NEXT Hub NEXTHUB_UPSTREAM_CALLBACK_URL / NCP_UPSTREAM_CALLBACK_URL + NEXTHUB_SERVICE_API_KEY or OGEM_USAGE_CALLBACK_URL).
+	cbURL := firstNonEmptyEnv("", "OGEM_USAGE_CALLBACK_URL", "NEXTHUB_UPSTREAM_CALLBACK_URL", "NCP_UPSTREAM_CALLBACK_URL")
 	cbKey := firstNonEmptyEnv("", "OGEM_USAGE_CALLBACK_API_KEY", "NEXTHUB_SERVICE_API_KEY")
 	if cbURL != "" || cbKey != "" {
 		if cfg.UsageCallback == nil {
@@ -817,13 +874,119 @@ func applyPolyLLMParityEnvOverrides(cfg *Config) {
 		}
 	}
 
-	// NEXT Hub service definition endpoint.
+	// NEXT Hub service definition endpoint & backoffice JWT auth overrides.
 	if strings.TrimSpace(os.Getenv("NEXTHUB_SERVICE_DEFINITION")) != "" {
 		enabled := env.OptionalBoolVariable("NEXTHUB_SERVICE_DEFINITION", false)
 		if cfg.NextHub == nil {
 			cfg.NextHub = &NextHubConfig{}
 		}
 		cfg.NextHub.Enabled = enabled
+	}
+	nhBaseURL := firstNonEmptyEnv("", "NEXTHUB_BASE_URL")
+	nhAuthIssuer := firstNonEmptyEnv("", "NEXTHUB_AUTH_ISSUER")
+	nhServiceID := firstNonEmptyEnv("", "NEXTHUB_SERVICE_ID")
+	nhJWKSURL := firstNonEmptyEnv("", "NEXTHUB_JWKS_URL")
+	if nhBaseURL != "" || nhAuthIssuer != "" || nhServiceID != "" || nhJWKSURL != "" {
+		if cfg.NextHub == nil {
+			cfg.NextHub = &NextHubConfig{}
+		}
+		if nhBaseURL != "" {
+			cfg.NextHub.BaseURL = nhBaseURL
+		}
+		if nhAuthIssuer != "" {
+			cfg.NextHub.AuthIssuer = nhAuthIssuer
+		}
+		if nhServiceID != "" {
+			cfg.NextHub.ServiceID = nhServiceID
+		}
+		if nhJWKSURL != "" {
+			cfg.NextHub.JWKSURL = nhJWKSURL
+		}
+	}
+}
+
+func applyOIDCEnvOverrides(cfg *Config) {
+	issuer := firstNonEmptyEnv("", "OGEM_OIDC_ISSUER", "NEXTHUB_OIDC_ISSUER")
+	clientID := firstNonEmptyEnv("", "OGEM_OIDC_CLIENT_ID", "NEXTHUB_OIDC_CLIENT_ID")
+	clientSecret := firstNonEmptyEnv("", "OGEM_OIDC_CLIENT_SECRET", "NEXTHUB_OIDC_CLIENT_SECRET")
+	redirectURL := firstNonEmptyEnv("", "OGEM_OIDC_REDIRECT_URL", "NEXTHUB_OIDC_REDIRECT_URL")
+	scopesEnv := firstNonEmptyEnv("", "OGEM_OIDC_SCOPES", "NEXTHUB_OIDC_SCOPES")
+	allowedOrgsEnv := firstNonEmptyEnv("", "OGEM_OIDC_ALLOWED_ORGS", "NEXTHUB_OIDC_ALLOWED_ORGS")
+	allowedDomainsEnv := firstNonEmptyEnv("", "OGEM_OIDC_ALLOWED_DOMAINS")
+	sessionSecret := firstNonEmptyEnv("", "OGEM_SESSION_SECRET")
+	sessionTTL := firstNonEmptyEnv("", "OGEM_SESSION_TTL")
+	providerName := firstNonEmptyEnv("", "OGEM_OIDC_PROVIDER_NAME")
+	discoveryURL := firstNonEmptyEnv("", "OGEM_OIDC_DISCOVERY_URL")
+	enabledRaw := strings.TrimSpace(os.Getenv("OGEM_OIDC_ENABLED"))
+
+	hasAnyEnv := issuer != "" || clientID != "" || clientSecret != "" || redirectURL != "" ||
+		scopesEnv != "" || allowedOrgsEnv != "" || allowedDomainsEnv != "" ||
+		sessionSecret != "" || sessionTTL != "" || providerName != "" ||
+		discoveryURL != "" || enabledRaw != ""
+
+	if cfg.OIDC == nil {
+		if !hasAnyEnv {
+			return
+		}
+		cfg.OIDC = &OIDCConfig{}
+	}
+
+	if issuer != "" {
+		cfg.OIDC.Issuer = issuer
+	}
+	if clientID != "" {
+		cfg.OIDC.ClientID = clientID
+	}
+	if clientSecret != "" {
+		cfg.OIDC.ClientSecret = clientSecret
+	}
+	if redirectURL != "" {
+		cfg.OIDC.RedirectURL = redirectURL
+	}
+	if scopesEnv != "" {
+		if strings.Contains(scopesEnv, ",") {
+			cfg.OIDC.Scopes = splitTrimmedCSV(scopesEnv)
+		} else {
+			cfg.OIDC.Scopes = strings.Fields(scopesEnv)
+		}
+	}
+	if allowedOrgsEnv != "" {
+		cfg.OIDC.AllowedOrgs = splitTrimmedCSV(allowedOrgsEnv)
+	}
+	if allowedDomainsEnv != "" {
+		cfg.OIDC.AllowedDomains = splitTrimmedCSV(allowedDomainsEnv)
+	}
+	if sessionSecret != "" {
+		cfg.OIDC.SessionSecret = sessionSecret
+	}
+	if sessionTTL != "" {
+		cfg.OIDC.SessionTTL = sessionTTL
+	}
+	if providerName != "" {
+		cfg.OIDC.ProviderName = providerName
+	}
+	if discoveryURL != "" {
+		cfg.OIDC.DiscoveryURL = discoveryURL
+	}
+
+	if len(cfg.OIDC.Scopes) == 0 {
+		cfg.OIDC.Scopes = []string{"openid", "email", "profile", "org_roles"}
+	}
+	if strings.TrimSpace(cfg.OIDC.SessionTTL) == "" {
+		cfg.OIDC.SessionTTL = defaultOIDCSessionTTL
+	}
+	if strings.TrimSpace(cfg.OIDC.ProviderName) == "" {
+		cfg.OIDC.ProviderName = defaultOIDCProviderName
+	}
+
+	if enabledRaw != "" {
+		cfg.OIDC.Enabled = env.OptionalBoolVariable("OGEM_OIDC_ENABLED", cfg.OIDC.Enabled)
+	} else if !cfg.OIDC.Enabled &&
+		strings.TrimSpace(cfg.OIDC.Issuer) != "" &&
+		strings.TrimSpace(cfg.OIDC.ClientID) != "" &&
+		strings.TrimSpace(cfg.OIDC.RedirectURL) != "" &&
+		strings.TrimSpace(cfg.OIDC.SessionSecret) != "" {
+		cfg.OIDC.Enabled = true
 	}
 }
 

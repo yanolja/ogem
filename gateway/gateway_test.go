@@ -4,10 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1652,5 +1658,215 @@ func TestBuildHTTPHandler_AlertsNextHubAndPassthroughRoutes(t *testing.T) {
 		assert.Equal(t, tc.wantPath, upstreamPath)
 		assert.Equal(t, "preserved-secret-123", upstreamAPIKey)
 		upstreamMu.Unlock()
+	}
+}
+
+func TestBuildHTTPHandler_BackofficeJWTActivityAndGatewayHealth(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []any{
+				map[string]string{
+					"kty": "RSA",
+					"use": "sig",
+					"alg": "RS256",
+					"kid": "gw-bo-kid",
+					"n":   base64.RawURLEncoding.EncodeToString(priv.N.Bytes()),
+					"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.E)).Bytes()),
+				},
+			},
+		})
+	}))
+	defer jwksSrv.Close()
+
+	signBackofficeJWT := func(projectID, subject string) string {
+		now := time.Now().UTC()
+		hdrJSON, err := json.Marshal(map[string]any{"alg": "RS256", "kid": "gw-bo-kid", "typ": "JWT"})
+		require.NoError(t, err)
+		payJSON, err := json.Marshal(map[string]any{
+			"iss":             "https://auth.example.com",
+			"aud":             "urn:nexthub:backoffice:svc-ogem-live",
+			"sub":             subject,
+			"jti":             "jti-" + projectID,
+			"scope":           "backoffice:access",
+			"token_use":       "backoffice",
+			"project_id":      projectID,
+			"organization_id": "org-ynext",
+			"project_roles":   []string{"project:admin"},
+			"iat":             now.Unix(),
+			"exp":             now.Add(10 * time.Minute).Unix(),
+		})
+		require.NoError(t, err)
+		input := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(payJSON)
+		digest := sha256.Sum256([]byte(input))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, digest[:])
+		require.NoError(t, err)
+		return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	ep := &mockEndpoint{providerName: "openai", regionName: "openai"}
+	cfg := &config.Config{ //nolint:gosec // synthetic test fixture keys
+		OgemApiKey:        "gw-static-api-key",
+		MasterApiKey:      "gw-static-master-key",
+		EnableVirtualKeys: true,
+		EnableMetrics:     true,
+		AllowedOrigins:    []string{"https://backoffice.example.com"},
+		FileStorageDir:    t.TempDir(),
+		NextHub: &config.NextHubConfig{
+			Enabled:    true,
+			AuthIssuer: "https://auth.example.com",
+			ServiceID:  "svc-ogem-live",
+			JWKSURL:    jwksSrv.URL,
+		},
+	}
+
+	svc, err := gateway.NewBuilder().
+		WithConfig(cfg).
+		WithEndpoint(ep, "gpt-5.4").
+		WithDisablePingLoop(true).
+		WithDisableTracing(true).
+		Build(context.Background())
+	require.NoError(t, err)
+	defer func() { _ = svc.Close(context.Background()) }()
+
+	client := svc.HTTPClient()
+	tokA := signBackofficeJWT("proj-a", "alice")
+	tokB := signBackofficeJWT("proj-b", "bob")
+
+	// 1. Unauthenticated requests to /v1/activity and /v1/gateway/health fail closed (401).
+	for _, p := range []string{"/v1/activity", "/api/v1/activity", "/v1/gateway/health", "/api/v1/gateway/health"} {
+		req, _ := http.NewRequest(http.MethodGet, "http://ogem.local"+p, nil)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, p)
+	}
+
+	// 2. CORS preflight accepts X-NEXTHUB-CLIENT-PROJECT-ID on data-plane routes.
+	preReq, _ := http.NewRequest(http.MethodOptions, "http://ogem.local/api/v1/activity", nil)
+	preReq.Header.Set("Origin", "https://backoffice.example.com")
+	preReq.Header.Set("Access-Control-Request-Method", "GET")
+	preReq.Header.Set("Access-Control-Request-Headers", "authorization,x-nexthub-client-project-id")
+	preResp, err := client.Do(preReq)
+	require.NoError(t, err)
+	_ = preResp.Body.Close()
+	assert.Equal(t, "https://backoffice.example.com", preResp.Header.Get("Access-Control-Allow-Origin"))
+	assert.Contains(t, strings.ToLower(preResp.Header.Get("Access-Control-Allow-Headers")), "x-nexthub-client-project-id")
+
+	// 3. Project A and Project B invoke chat completions via Backoffice JWTs (even with EnableVirtualKeys=true).
+	chatBody := `{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}]}`
+	reqA, _ := http.NewRequest(http.MethodPost, "http://ogem.local/v1/chat/completions", strings.NewReader(chatBody))
+	reqA.Header.Set("Authorization", "Bearer "+tokA)
+	reqA.Header.Set("X-NEXTHUB-CLIENT-PROJECT-ID", "proj-a")
+	reqA.Header.Set("Origin", "https://backoffice.example.com")
+	reqA.Header.Set("Content-Type", "application/json")
+	respA, err := client.Do(reqA)
+	require.NoError(t, err)
+	_, _ = io.ReadAll(respA.Body)
+	_ = respA.Body.Close()
+	require.Equal(t, http.StatusOK, respA.StatusCode)
+	exposed := strings.ToLower(respA.Header.Get("Access-Control-Expose-Headers"))
+	for _, hdr := range []string{
+		"x-ogem-provider", "x-ogem-region", "x-ogem-model", "x-ogem-cost-usd",
+		"x-ogem-latency-ms", "x-ogem-overhead-us", "x-ogem-cache", "x-ogem-hedged",
+	} {
+		assert.Contains(t, exposed, hdr)
+	}
+
+	reqB, _ := http.NewRequest(http.MethodPost, "http://ogem.local/api/v1/chat/completions", strings.NewReader(chatBody))
+	reqB.Header.Set("Authorization", "Bearer "+tokB)
+	reqB.Header.Set("X-NEXTHUB-CLIENT-PROJECT-ID", "proj-b")
+	reqB.Header.Set("Content-Type", "application/json")
+	respB, err := client.Do(reqB)
+	require.NoError(t, err)
+	_, _ = io.ReadAll(respB.Body)
+	_ = respB.Body.Close()
+	require.Equal(t, http.StatusOK, respB.StatusCode)
+
+	// 4. Project A activity (/v1/activity and /api/v1/activity) is strictly scoped to proj-a.
+	for _, actPath := range []string{"/v1/activity", "/api/v1/activity"} {
+		actReq, _ := http.NewRequest(http.MethodGet, "http://ogem.local"+actPath, nil)
+		actReq.Header.Set("Authorization", "Bearer "+tokA)
+		actReq.Header.Set("X-NEXTHUB-CLIENT-PROJECT-ID", "proj-a")
+		actReq.Header.Set("Origin", "https://backoffice.example.com")
+		actResp, err := client.Do(actReq)
+		require.NoError(t, err)
+		body, _ := io.ReadAll(actResp.Body)
+		_ = actResp.Body.Close()
+		require.Equal(t, http.StatusOK, actResp.StatusCode, actPath)
+		assert.Equal(t, "https://backoffice.example.com", actResp.Header.Get("Access-Control-Allow-Origin"))
+
+		var payload struct {
+			Summary struct {
+				TotalRequests int64 `json:"total_requests"`
+			} `json:"summary"`
+			Recent []struct {
+				OwnerScope string `json:"owner_scope"`
+				Model      string `json:"model"`
+			} `json:"recent"`
+		}
+		require.NoError(t, json.Unmarshal(body, &payload))
+		assert.Equal(t, int64(1), payload.Summary.TotalRequests)
+		require.Len(t, payload.Recent, 1)
+		assert.Equal(t, "nexthub_bo:proj-a", payload.Recent[0].OwnerScope)
+		assert.Equal(t, "gpt-5.4", payload.Recent[0].Model)
+	}
+
+	// 5. Master API key sees activity across all scopes (proj-a + proj-b = 2).
+	masterActReq, _ := http.NewRequest(http.MethodGet, "http://ogem.local/v1/activity", nil)
+	masterActReq.Header.Set("Authorization", "Bearer gw-static-api-key")
+	masterActResp, err := client.Do(masterActReq)
+	require.NoError(t, err)
+	masterBody, _ := io.ReadAll(masterActResp.Body)
+	_ = masterActResp.Body.Close()
+	require.Equal(t, http.StatusOK, masterActResp.StatusCode)
+	var masterPayload struct {
+		Summary struct {
+			TotalRequests int64 `json:"total_requests"`
+		} `json:"summary"`
+	}
+	require.NoError(t, json.Unmarshal(masterBody, &masterPayload))
+	assert.Equal(t, int64(2), masterPayload.Summary.TotalRequests)
+
+	// 6. Authenticated /v1/gateway/health and /api/v1/gateway/health inherit CORS and return live status.
+	for _, hPath := range []string{"/v1/gateway/health", "/api/v1/gateway/health"} {
+		hReq, _ := http.NewRequest(http.MethodGet, "http://ogem.local"+hPath, nil)
+		hReq.Header.Set("Authorization", "Bearer "+tokA)
+		hReq.Header.Set("X-NEXTHUB-CLIENT-PROJECT-ID", "proj-a")
+		hReq.Header.Set("Origin", "https://backoffice.example.com")
+		hResp, err := client.Do(hReq)
+		require.NoError(t, err)
+		hBody, _ := io.ReadAll(hResp.Body)
+		_ = hResp.Body.Close()
+		require.Equal(t, http.StatusOK, hResp.StatusCode, hPath)
+		assert.Equal(t, "https://backoffice.example.com", hResp.Header.Get("Access-Control-Allow-Origin"))
+
+		var health struct {
+			Status            string              `json:"status"`
+			RoutableEndpoints int                 `json:"routable_endpoints"`
+			ActiveProviders   []string            `json:"active_providers"`
+			RegionsByProvider map[string][]string `json:"regions_by_provider"`
+			MetricsEnabled    bool                `json:"metrics_enabled"`
+		}
+		require.NoError(t, json.Unmarshal(hBody, &health))
+		assert.Equal(t, "ok", health.Status)
+		assert.Equal(t, 1, health.RoutableEndpoints)
+		assert.Equal(t, []string{"openai"}, health.ActiveProviders)
+		assert.Equal(t, map[string][]string{"openai": {"openai"}}, health.RegionsByProvider)
+		assert.True(t, health.MetricsEnabled)
+	}
+
+	// 7. Backoffice JWT must NEVER be authorized for control-plane /admin or /v1/keys.
+	for _, cpPath := range []string{"/admin", "/v1/keys"} {
+		cpReq, _ := http.NewRequest(http.MethodGet, "http://ogem.local"+cpPath, nil)
+		cpReq.Header.Set("Authorization", "Bearer "+tokA)
+		cpReq.Header.Set("X-NEXTHUB-CLIENT-PROJECT-ID", "proj-a")
+		cpResp, err := client.Do(cpReq)
+		require.NoError(t, err)
+		_ = cpResp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, cpResp.StatusCode, cpPath)
 	}
 }

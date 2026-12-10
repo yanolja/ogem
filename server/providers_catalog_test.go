@@ -169,6 +169,10 @@ func TestNewEndpoint_CompatPresetsAllFiveCategories(t *testing.T) {
 				cfg.ProviderBaseURLs = map[string]string{
 					p.Name: "https://tenant.example.com/v1",
 				}
+			} else if p.Name == "ollama" {
+				cfg.ProviderBaseURLs = map[string]string{
+					"ollama": "http://127.0.0.1:11434/v1",
+				}
 			}
 			ep, err := newEndpoint(p.Name, p.Name, cfg)
 			require.NoError(t, err, "preset %q failed to wire", p.Name)
@@ -723,4 +727,248 @@ func TestVertexVClaudeLegacyAliasingAndBackwardsCompatibility(t *testing.T) {
 		assert.Equal(t, 1, vclaudeEP.reqCount())
 		assert.Equal(t, 0, vertexEP.reqCount())
 	})
+}
+
+func TestProviderCredentialHonesty_AndActiveEndpointModelFiltering(t *testing.T) {
+	// Ensure ambient AWS/Ollama env vars do not pollute credential checks.
+	for _, k := range []string{
+		"AWS_ACCESS_KEY_ID",
+		"AWS_SECRET_ACCESS_KEY",
+		"AWS_WEB_IDENTITY_TOKEN_FILE",
+		"AWS_PROFILE",
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI",
+		"OLLAMA_BASE_URL",
+		"OLLAMA_API_KEY",
+	} {
+		t.Setenv(k, "")
+	}
+
+	t.Run("newEndpoint fails closed when credentials are missing", func(t *testing.T) {
+		emptyCfg := &config.Config{
+			GoogleCloudProject: "gcp-only-project",
+			AzureBaseUrl:       "https://example.openai.azure.com",
+		}
+		cases := []struct {
+			provider string
+			region   string
+		}{
+			{"claude", "claude"},
+			{"mistral", "mistral"},
+			{"xai", "xai"},
+			{"groq", "groq"},
+			{"cohere", "cohere"},
+			{"openrouter", "openrouter"},
+			{"openai", "openai"},
+			{"studio", "studio"},
+			{"azure", "eastus"},
+			{"bedrock", "us-east-1"},
+			{"huggingface", "huggingface"},
+			{"modelgarden", "global"},
+			{"elevenlabs", "elevenlabs"},
+			{"deepgram", "deepgram"},
+			{"bfl", "bfl"},
+			{"watsonx", "us-south"},
+			{"ollama", "ollama"},
+		}
+		for _, tc := range cases {
+			ep, err := newEndpoint(tc.provider, tc.region, emptyCfg)
+			assert.Error(t, err, "provider %q must fail closed without credentials", tc.provider)
+			assert.Nil(t, ep)
+		}
+	})
+
+	t.Run("only providers with real credentials show Live and contribute models", func(t *testing.T) {
+		sm, cleanup := state.NewMemoryManager(4 << 20)
+		defer cleanup()
+
+		cfg := &config.Config{
+			AllowUnauthenticated: true,
+			FileStorageDir:       t.TempDir(),
+			OpenAiApiKey:         testDummyKey("openai-live"),
+			OpenRouterApiKey:     testDummyKey("openrouter-live"),
+			Providers: ogem.ProvidersStatus{
+				"openai": {
+					Regions: map[string]*ogem.RegionStatus{
+						"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-sol"}}},
+					},
+				},
+				"openrouter": {
+					Regions: map[string]*ogem.RegionStatus{
+						"openrouter": {Models: []*ogem.SupportedModel{{Name: "anthropic/claude-sonnet-5-5"}}},
+					},
+				},
+				"claude": {
+					Regions: map[string]*ogem.RegionStatus{
+						"claude": {Models: []*ogem.SupportedModel{{Name: "claude-fable-5-2"}}},
+					},
+				},
+				"mistral": {
+					Regions: map[string]*ogem.RegionStatus{
+						"mistral": {Models: []*ogem.SupportedModel{{Name: "mistral-large-4-0"}}},
+					},
+				},
+				"xai": {
+					Regions: map[string]*ogem.RegionStatus{
+						"xai": {Models: []*ogem.SupportedModel{{Name: "grok-4.7"}}},
+					},
+				},
+				"bedrock": {
+					Regions: map[string]*ogem.RegionStatus{
+						"us-east-1": {Models: []*ogem.SupportedModel{{Name: "us.anthropic.claude-opus-5-5-v1:0"}}},
+					},
+				},
+				"ollama": {
+					Regions: map[string]*ogem.RegionStatus{
+						"ollama": {Models: []*ogem.SupportedModel{{Name: "qwen3.8:27b"}}},
+					},
+				},
+			},
+		}
+
+		proxy, err := NewProxyServer(sm, cleanup, cfg, nil, zap.NewNop().Sugar())
+		require.NoError(t, err)
+		defer proxy.Shutdown()
+
+		active := proxy.snapshotActiveProviders()
+		assert.Len(t, active, 2)
+		assert.True(t, active["openai"].configured)
+		assert.True(t, active["openrouter"].configured)
+		assert.False(t, active["claude"].configured)
+		assert.False(t, active["mistral"].configured)
+		assert.False(t, active["xai"].configured)
+		assert.False(t, active["bedrock"].configured)
+		assert.False(t, active["ollama"].configured)
+
+		models := proxy.enumerateConfiguredModels()
+		ids := make([]string, 0, len(models))
+		for _, m := range models {
+			ids = append(ids, m.ID)
+		}
+		assert.Equal(t, []string{"anthropic/claude-sonnet-5-5", "gpt-6.2-sol"}, ids)
+
+		_, foundLive := proxy.findConfiguredModel("gpt-6.2-sol")
+		assert.True(t, foundLive)
+		_, foundGhost := proxy.findConfiguredModel("grok-4.7")
+		assert.False(t, foundGhost)
+	})
+
+	t.Run("metadata-only proxy with zero initialized endpoints preserves endpointStatus fallback", func(t *testing.T) {
+		proxy := &ModelProxy{
+			endpointStatus: ogem.ProvidersStatus{
+				"openai": {
+					Regions: map[string]*ogem.RegionStatus{
+						"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-5.4"}}},
+					},
+				},
+			},
+		}
+		models := proxy.enumerateConfiguredModels()
+		require.Len(t, models, 1)
+		assert.Equal(t, "gpt-5.4", models[0].ID)
+	})
+}
+
+func TestOpenRouterPricingHonesty_NoFakeFreeForUnknownModels(t *testing.T) {
+	proxy := &ModelProxy{
+		endpointStatus: ogem.ProvidersStatus{
+			"vertex": {
+				Regions: map[string]*ogem.RegionStatus{
+					"us-east5": {
+						Models: []*ogem.SupportedModel{
+							{Name: "claude-opus-4-6"},
+							{Name: "unknown-frontier-model-x"},
+						},
+					},
+				},
+			},
+			"openrouter": {
+				Regions: map[string]*ogem.RegionStatus{
+					"openrouter": {
+						Models: []*ogem.SupportedModel{
+							{Name: "meta-llama/demo:free"},
+						},
+					},
+				},
+			},
+			"ollama": {
+				Regions: map[string]*ogem.RegionStatus{
+					"ollama": {
+						Models: []*ogem.SupportedModel{
+							{Name: "qwen3.8:27b"},
+						},
+					},
+				},
+			},
+			"openai": {
+				Regions: map[string]*ogem.RegionStatus{
+					"openai": {
+						Models: []*ogem.SupportedModel{
+							{Name: "gpt-image-1.5"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req = req.WithContext(WithOpenRouterPrefix(req.Context()))
+	rec := httptest.NewRecorder()
+	proxy.HandleListModels(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data []struct {
+			ID            string            `json:"id"`
+			ContextLength int               `json:"context_length"`
+			Pricing       map[string]string `json:"pricing"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+
+	byID := make(map[string]struct {
+		ctx     int
+		pricing map[string]string
+	}, len(resp.Data))
+	for _, m := range resp.Data {
+		byID[m.ID] = struct {
+			ctx     int
+			pricing map[string]string
+		}{ctx: m.ContextLength, pricing: m.Pricing}
+	}
+
+	// Known claude-opus-4-6 has real pricing & 1M context window (NOT free!).
+	opus := byID["claude-opus-4-6"]
+	assert.Equal(t, 1000000, opus.ctx)
+	assert.Equal(t, "0.000005", opus.pricing["prompt"])
+	assert.Equal(t, "0.000025", opus.pricing["completion"])
+	assert.Equal(t, "0.0000005", opus.pricing["input_cache_read"])
+
+	// Unknown model omits prompt & completion rather than emitting fake "0"!
+	unknown := byID["unknown-frontier-model-x"]
+	_, hasPrompt := unknown.pricing["prompt"]
+	_, hasCompletion := unknown.pricing["completion"]
+	assert.False(t, hasPrompt, "unknown model must not emit fake prompt=0")
+	assert.False(t, hasCompletion, "unknown model must not emit fake completion=0")
+
+	// Explicitly :free and local ollama models emit "0" honestly.
+	freeModel := byID["meta-llama/demo:free"]
+	assert.Equal(t, "0", freeModel.pricing["prompt"])
+	assert.Equal(t, "0", freeModel.pricing["completion"])
+
+	localModel := byID["qwen3.8:27b"]
+	assert.Equal(t, "0", localModel.pricing["prompt"])
+	assert.Equal(t, "0", localModel.pricing["completion"])
+
+	// Image model emits image price and does not emit fake prompt=0 / completion=0.
+	imgModel := byID["gpt-image-1.5"]
+	assert.Equal(t, "0.04", imgModel.pricing["image"])
+	_, hasImgPrompt := imgModel.pricing["prompt"]
+	assert.False(t, hasImgPrompt)
+
+	// Endpoint descriptor also omits prompt/completion for unknown models.
+	desc := proxy.buildEndpointDescriptor("vertex", "us-east5", "unknown-frontier-model-x", nil)
+	assert.Empty(t, desc.Pricing.Prompt)
+	assert.Empty(t, desc.Pricing.Completion)
 }

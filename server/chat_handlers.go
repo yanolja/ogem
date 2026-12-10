@@ -1144,8 +1144,13 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 			finalUsage.PromptTokens = clampInt32(int64(estInputTokens))
 			finalUsage.CompletionTokens = clampInt32(int64(protocol.EstimateTextTokens(emittedText.String())))
 			finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
-		} else if finalUsage.TotalTokens == 0 {
-			finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
+		} else {
+			if finalUsage.PromptTokens == 0 && estInputTokens > 0 {
+				finalUsage.PromptTokens = clampInt32(int64(estInputTokens))
+			}
+			if finalUsage.TotalTokens == 0 || finalUsage.TotalTokens < finalUsage.PromptTokens+finalUsage.CompletionTokens {
+				finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
+			}
 		}
 
 		var cachedToks, reasoningToks int64
@@ -1282,9 +1287,26 @@ streamLoop:
 			}
 			receivedAnyChunk = true
 
-			if chunk.Usage != nil {
+			if chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 || chunk.Usage.TotalTokens > 0) {
 				usageSeen = true
-				observedUsage = *chunk.Usage
+				if chunk.Usage.PromptTokens > 0 {
+					observedUsage.PromptTokens = chunk.Usage.PromptTokens
+				}
+				if chunk.Usage.CompletionTokens > 0 {
+					observedUsage.CompletionTokens = chunk.Usage.CompletionTokens
+				}
+				if chunk.Usage.TotalTokens > 0 {
+					observedUsage.TotalTokens = chunk.Usage.TotalTokens
+				}
+				if chunk.Usage.PromptTokensDetails != nil {
+					observedUsage.PromptTokensDetails = chunk.Usage.PromptTokensDetails
+				}
+				if chunk.Usage.CompletionTokensDetails != nil {
+					observedUsage.CompletionTokensDetails = chunk.Usage.CompletionTokensDetails
+				}
+				if chunk.Usage.Cost != nil {
+					observedUsage.Cost = chunk.Usage.Cost
+				}
 			}
 
 			// Shallow-copy chunk and Choices slice before finalizing/redacting.
@@ -1295,6 +1317,14 @@ streamLoop:
 				for i := range chunkCopy.Choices {
 					if chunkCopy.Choices[i].Delta.Content != nil && *chunkCopy.Choices[i].Delta.Content != "" {
 						emittedText.WriteString(*chunkCopy.Choices[i].Delta.Content)
+					}
+					if chunkCopy.Choices[i].Delta.ReasoningContent != nil && *chunkCopy.Choices[i].Delta.ReasoningContent != "" {
+						emittedText.WriteString(*chunkCopy.Choices[i].Delta.ReasoningContent)
+					}
+					for _, tc := range chunkCopy.Choices[i].Delta.ToolCalls {
+						if tc.Function != nil && tc.Function.Arguments != "" {
+							emittedText.WriteString(tc.Function.Arguments)
+						}
 					}
 				}
 			}

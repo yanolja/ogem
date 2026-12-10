@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,11 +21,20 @@ const (
 	maxNextHubServiceDefBytes = 2 << 20 // 2 MiB bounded read for custom service definition file
 )
 
-type nextHubOperation struct {
+type nextHubOperationParam struct {
 	Name        string `json:"name"`
-	Method      string `json:"method"`
-	Path        string `json:"path"`
+	In          string `json:"in"`
+	Required    bool   `json:"required"`
+	Type        string `json:"type"`
 	Description string `json:"description,omitempty"`
+}
+
+type nextHubOperation struct {
+	Name        string                  `json:"name"`
+	Method      string                  `json:"method"`
+	Path        string                  `json:"path"`
+	Description string                  `json:"description,omitempty"`
+	Parameters  []nextHubOperationParam `json:"parameters"`
 }
 
 type nextHubServiceDefinition struct {
@@ -36,23 +46,62 @@ type nextHubServiceDefinition struct {
 }
 
 var canonicalNextHubOperations = []nextHubOperation{
-	{Name: "list_models", Method: http.MethodGet, Path: "/v1/models", Description: "List available models"},
-	{Name: "chat_completions", Method: http.MethodPost, Path: "/v1/chat/completions", Description: "Create a chat completion"},
-	{Name: "responses", Method: http.MethodPost, Path: "/v1/responses", Description: "Create a model response"},
-	{Name: "messages", Method: http.MethodPost, Path: "/v1/messages", Description: "Create an Anthropic message"},
-	{Name: "messages_count_tokens", Method: http.MethodPost, Path: "/v1/messages/count_tokens", Description: "Count tokens in an Anthropic message request"},
-	{Name: "create_message_batch", Method: http.MethodPost, Path: "/v1/messages/batches", Description: "Create an Anthropic message batch"},
-	{Name: "list_message_batches", Method: http.MethodGet, Path: "/v1/messages/batches", Description: "List Anthropic message batches"},
-	{Name: "get_message_batch", Method: http.MethodGet, Path: "/v1/messages/batches/:batch_id", Description: "Retrieve an Anthropic message batch"},
-	{Name: "get_message_batch_results", Method: http.MethodGet, Path: "/v1/messages/batches/:batch_id/results", Description: "Stream Anthropic message batch results"},
-	{Name: "cancel_message_batch", Method: http.MethodPost, Path: "/v1/messages/batches/:batch_id/cancel", Description: "Cancel an Anthropic message batch"},
-	{Name: "embeddings", Method: http.MethodPost, Path: "/v1/embeddings", Description: "Create text embeddings"},
-	{Name: "image_generations", Method: http.MethodPost, Path: "/v1/images/generations", Description: "Generate images"},
-	{Name: "image_edits", Method: http.MethodPost, Path: "/v1/images/edits", Description: "Edit images"},
-	{Name: "audio_speech", Method: http.MethodPost, Path: "/v1/audio/speech", Description: "Synthesize speech from text"},
-	{Name: "audio_transcriptions", Method: http.MethodPost, Path: "/v1/audio/transcriptions", Description: "Transcribe audio to text"},
-	{Name: "rerank", Method: http.MethodPost, Path: "/v1/rerank", Description: "Rerank documents by relevance"},
-	{Name: "moderations", Method: http.MethodPost, Path: "/v1/moderations", Description: "Classify content for moderation"},
+	{Name: "list_models", Method: http.MethodGet, Path: "/v1/models", Description: "List available models", Parameters: []nextHubOperationParam{}},
+	{Name: "chat_completions", Method: http.MethodPost, Path: "/v1/chat/completions", Description: "Create a chat completion", Parameters: []nextHubOperationParam{}},
+	{Name: "responses", Method: http.MethodPost, Path: "/v1/responses", Description: "Create a model response", Parameters: []nextHubOperationParam{}},
+	{Name: "messages", Method: http.MethodPost, Path: "/v1/messages", Description: "Create an Anthropic message", Parameters: []nextHubOperationParam{}},
+	{Name: "messages_count_tokens", Method: http.MethodPost, Path: "/v1/messages/count_tokens", Description: "Count tokens in an Anthropic message request", Parameters: []nextHubOperationParam{}},
+	{Name: "create_message_batch", Method: http.MethodPost, Path: "/v1/messages/batches", Description: "Create an Anthropic message batch", Parameters: []nextHubOperationParam{}},
+	{Name: "list_message_batches", Method: http.MethodGet, Path: "/v1/messages/batches", Description: "List Anthropic message batches", Parameters: []nextHubOperationParam{}},
+	{
+		Name:        "get_message_batch",
+		Method:      http.MethodGet,
+		Path:        "/v1/messages/batches/:batch_id",
+		Description: "Retrieve an Anthropic message batch",
+		Parameters: []nextHubOperationParam{
+			{Name: "batch_id", In: "path", Required: true, Type: "string", Description: "Message batch identifier"},
+		},
+	},
+	{
+		Name:        "get_message_batch_results",
+		Method:      http.MethodGet,
+		Path:        "/v1/messages/batches/:batch_id/results",
+		Description: "Stream Anthropic message batch results",
+		Parameters: []nextHubOperationParam{
+			{Name: "batch_id", In: "path", Required: true, Type: "string", Description: "Message batch identifier"},
+		},
+	},
+	{
+		Name:        "cancel_message_batch",
+		Method:      http.MethodPost,
+		Path:        "/v1/messages/batches/:batch_id/cancel",
+		Description: "Cancel an Anthropic message batch",
+		Parameters: []nextHubOperationParam{
+			{Name: "batch_id", In: "path", Required: true, Type: "string", Description: "Message batch identifier"},
+		},
+	},
+	{Name: "embeddings", Method: http.MethodPost, Path: "/v1/embeddings", Description: "Create text embeddings", Parameters: []nextHubOperationParam{}},
+	{Name: "image_generations", Method: http.MethodPost, Path: "/v1/images/generations", Description: "Generate images", Parameters: []nextHubOperationParam{}},
+	{Name: "image_edits", Method: http.MethodPost, Path: "/v1/images/edits", Description: "Edit images", Parameters: []nextHubOperationParam{}},
+	{Name: "audio_speech", Method: http.MethodPost, Path: "/v1/audio/speech", Description: "Synthesize speech from text", Parameters: []nextHubOperationParam{}},
+	{Name: "audio_transcriptions", Method: http.MethodPost, Path: "/v1/audio/transcriptions", Description: "Transcribe audio to text", Parameters: []nextHubOperationParam{}},
+	{Name: "rerank", Method: http.MethodPost, Path: "/v1/rerank", Description: "Rerank documents by relevance", Parameters: []nextHubOperationParam{}},
+	{Name: "moderations", Method: http.MethodPost, Path: "/v1/moderations", Description: "Classify content for moderation", Parameters: []nextHubOperationParam{}},
+}
+
+func extractNextHubPathParams(path string) []nextHubOperationParam {
+	params := make([]nextHubOperationParam, 0)
+	for _, seg := range strings.Split(path, "/") {
+		if strings.HasPrefix(seg, ":") && len(seg) > 1 {
+			params = append(params, nextHubOperationParam{
+				Name:     seg[1:],
+				In:       "path",
+				Required: true,
+				Type:     "string",
+			})
+		}
+	}
+	return params
 }
 
 func sanitizeRequestHost(raw string) string {
@@ -69,12 +118,29 @@ func sanitizeRequestHost(raw string) string {
 	return trimmed
 }
 
+func isLocalRequestHost(host string) bool {
+	hostname := strings.TrimSpace(host)
+	if h, _, err := net.SplitHostPort(hostname); err == nil {
+		hostname = h
+	}
+	hostname = strings.ToLower(strings.Trim(hostname, "[]"))
+	return hostname == "" || hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1" || strings.HasSuffix(hostname, ".localhost")
+}
+
 func resolveNextHubBaseURL(cfg *config.NextHubConfig, r *http.Request) string {
 	if cfg != nil && strings.TrimSpace(cfg.BaseURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	}
 
+	host := "localhost"
+	if r != nil {
+		host = sanitizeRequestHost(r.Host)
+	}
+
 	scheme := "http"
+	if !isLocalRequestHost(host) {
+		scheme = "https"
+	}
 	if r != nil {
 		if fwdProto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); fwdProto != "" {
 			if first, _, ok := strings.Cut(fwdProto, ","); ok {
@@ -86,7 +152,7 @@ func resolveNextHubBaseURL(cfg *config.NextHubConfig, r *http.Request) string {
 			case "https":
 				scheme = "https"
 			default:
-				if r.TLS != nil {
+				if r.TLS != nil || !isLocalRequestHost(host) {
 					scheme = "https"
 				}
 			}
@@ -95,10 +161,6 @@ func resolveNextHubBaseURL(cfg *config.NextHubConfig, r *http.Request) string {
 		}
 	}
 
-	host := "localhost"
-	if r != nil {
-		host = sanitizeRequestHost(r.Host)
-	}
 	return strings.TrimRight(scheme+"://"+host, "/")
 }
 
@@ -237,6 +299,7 @@ func (s *ModelProxy) HandleNextHubServiceDefinition(w http.ResponseWriter, r *ht
 				Method:      m,
 				Path:        prefix,
 				Description: desc,
+				Parameters:  extractNextHubPathParams(prefix),
 			})
 		}
 	}

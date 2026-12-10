@@ -177,6 +177,8 @@ type GateConfig struct {
 	VirtualKeys          Manager
 	EnableVirtualKeys    bool
 	AllowUnauthenticated bool
+	BackofficeVerifier   *BackofficeJWTVerifier
+	OIDCAuthenticator    *OIDCAuthenticator
 }
 
 // Gate is the single black box responsible for parsing Bearer/API-key credentials,
@@ -187,6 +189,8 @@ type Gate struct {
 	virtualKeys          Manager
 	enableVirtualKeys    bool
 	allowUnauthenticated bool
+	backofficeVerifier   *BackofficeJWTVerifier
+	oidcAuthenticator    *OIDCAuthenticator
 }
 
 // NewGate creates a new authentication Gate.
@@ -197,6 +201,8 @@ func NewGate(cfg GateConfig) *Gate {
 		virtualKeys:          cfg.VirtualKeys,
 		enableVirtualKeys:    cfg.EnableVirtualKeys,
 		allowUnauthenticated: cfg.AllowUnauthenticated,
+		backofficeVerifier:   cfg.BackofficeVerifier,
+		oidcAuthenticator:    cfg.OIDCAuthenticator,
 	}
 }
 
@@ -283,7 +289,12 @@ func (g *Gate) Authenticate(r *http.Request) (Identity, Decision) {
 
 	switch state {
 	case bearerMissing:
-		if !g.apiKey.IsSet() && !g.enableVirtualKeys {
+		if g.oidcAuthenticator != nil {
+			if c, err := r.Cookie(OIDCSessionCookieName); err == nil && c != nil && strings.TrimSpace(c.Value) != "" {
+				return g.oidcAuthenticator.AuthenticateCookieRequest(r)
+			}
+		}
+		if !g.apiKey.IsSet() && !g.enableVirtualKeys && g.backofficeVerifier == nil && g.oidcAuthenticator == nil {
 			if g.allowUnauthenticated {
 				return AnonymousIdentity(), DecisionAllow
 			}
@@ -308,6 +319,23 @@ func (g *Gate) Authenticate(r *http.Request) (Identity, Decision) {
 
 	if g.apiKey.Matches(token) {
 		return MasterIdentity(), DecisionAllow
+	}
+
+	if g.backofficeVerifier != nil && strings.Count(token, ".") == 2 {
+		if projectID := strings.TrimSpace(r.Header.Get("X-NEXTHUB-CLIENT-PROJECT-ID")); projectID != "" {
+			if claims, err := g.backofficeVerifier.Verify(r.Context(), token, projectID); err == nil && claims != nil {
+				return VirtualKeyIdentity(&VirtualKey{
+					ID:       "nexthub_bo:" + claims.ProjectID,
+					Name:     claims.Subject,
+					IsActive: true,
+					Metadata: map[string]string{
+						"nexthub_project_id": claims.ProjectID,
+						"nexthub_user_id":    claims.Subject,
+						"nexthub_org_id":     claims.OrganizationID,
+					},
+				}), DecisionAllow
+			}
+		}
 	}
 
 	return AnonymousIdentity(), DecisionUnauthorized

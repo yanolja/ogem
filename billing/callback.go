@@ -28,8 +28,12 @@ const (
 	// #nosec G101 -- HTTP header name constant, not a hardcoded credential
 	DefaultAPIKeyHeader = "x-internal-api-key"
 
-	// DefaultMetadataHeader is the default inbound request header carrying JSON callback
-	// metadata forwarded by the gateway (exact Yanolja NEXT Hub metadata header).
+	// CanonicalMetadataHeader is the canonical NEXT Hub inbound request header carrying JSON
+	// callback metadata forwarded by the gateway.
+	CanonicalMetadataHeader = "X-NEXTHUB-UPSTREAM-CALLBACK-METADATA"
+
+	// DefaultMetadataHeader is the legacy inbound request header carrying JSON callback
+	// metadata forwarded by the gateway.
 	DefaultMetadataHeader = "x-ncp-upstream-callback-metadata"
 
 	// DefaultMarginMultiplier applies no markup by default (sell cost == upstream cost).
@@ -219,14 +223,23 @@ type CallbackDispatcher struct {
 }
 
 // ExtractMetadataHeader returns the trimmed callback metadata header value from h.
-// If headerName is empty, DefaultMetadataHeader is used.
+// When headerName is empty or refers to the default/canonical NEXT Hub metadata header,
+// both X-NEXTHUB-UPSTREAM-CALLBACK-METADATA and x-ncp-upstream-callback-metadata are checked.
 func ExtractMetadataHeader(h http.Header, headerName string) string {
 	if h == nil {
 		return ""
 	}
 	name := strings.TrimSpace(headerName)
-	if name == "" {
-		name = DefaultMetadataHeader
+	if name == "" || strings.EqualFold(name, DefaultMetadataHeader) || strings.EqualFold(name, CanonicalMetadataHeader) {
+		if name != "" {
+			if val := strings.TrimSpace(h.Get(name)); val != "" {
+				return val
+			}
+		}
+		if val := strings.TrimSpace(h.Get(CanonicalMetadataHeader)); val != "" {
+			return val
+		}
+		return strings.TrimSpace(h.Get(DefaultMetadataHeader))
 	}
 	return strings.TrimSpace(h.Get(name))
 }

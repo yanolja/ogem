@@ -207,6 +207,9 @@ func TestNativeMultiAccountPools_BuildRoundRobinFailoverAndAdminWiring(t *testin
 			OpenAiApiKey:     testDummyKey("openai-1"),
 			AzureBaseUrl:     "https://my-az.openai.azure.com",
 			WatsonxProjectID: "wx-proj",
+			ProviderBaseURLs: map[string]string{
+				"ollama": "http://127.0.0.1:11434/v1",
+			},
 			ProviderAPIKeys: map[string][]string{
 				"openai":      {testDummyKey("openai-1"), testDummyKey("openai-2"), testDummyKey("openai-1")}, // duplicates collapsed -> 2
 				"claude":      {testDummyKey("claude-1"), testDummyKey("claude-2")},

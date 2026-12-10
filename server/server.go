@@ -170,6 +170,9 @@ type ModelProxy struct {
 	// Auth gate for constant-time key verification and access control
 	authGate *auth.Gate
 
+	// Optional generic OIDC browser SSO authenticator
+	oidcAuth *auth.OIDCAuthenticator
+
 	// Image downloader for vision support
 	imageDownloader *image.Downloader
 
@@ -243,6 +246,10 @@ type ModelProxy struct {
 	// Durable bidirectional local <-> upstream file ID mapping for Batch & Fine-Tuning staging
 	upstreamFiles     *upstreamFileMappingStore
 	upstreamFilesOnce sync.Once
+
+	// Bounded, sanitized recent inference activity ring buffer (/v1/activity)
+	activity     *activityRing
+	activityOnce sync.Once
 
 	// Live atomic runtime statistics for AdminServer (admin.StatsProvider)
 	startedAt         time.Time
@@ -502,6 +509,26 @@ func attachImageDownloader(endpoint provider.AiEndpoint, imageDownloader *image.
 	}
 }
 
+func hasBedrockCredentials(cfg *config.Config) bool {
+	if cfg != nil && strings.TrimSpace(cfg.BedrockAccessKeyID) != "" && strings.TrimSpace(cfg.BedrockSecretAccessKey) != "" {
+		return true
+	}
+	if strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID")) != "" && strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY")) != "" {
+		return true
+	}
+	for _, envKey := range []string{
+		"AWS_WEB_IDENTITY_TOKEN_FILE",
+		"AWS_PROFILE",
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI",
+	} {
+		if strings.TrimSpace(os.Getenv(envKey)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func newEndpoint(providerName string, region string, cfg *config.Config) (provider.AiEndpoint, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("config is required")
@@ -511,30 +538,48 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 		if region != "claude" {
 			return nil, fmt.Errorf("region is not supported for claude provider")
 		}
+		if strings.TrimSpace(cfg.ClaudeApiKey) == "" {
+			return nil, fmt.Errorf("claude API key is required")
+		}
 		return claude.NewEndpoint(cfg.ClaudeApiKey)
 	case "mistral":
 		if region != "mistral" {
 			return nil, fmt.Errorf("region is not supported for mistral provider")
+		}
+		if strings.TrimSpace(cfg.MistralApiKey) == "" {
+			return nil, fmt.Errorf("mistral API key is required")
 		}
 		return mistral.NewEndpoint(region, "", cfg.MistralApiKey)
 	case "xai":
 		if region != "xai" {
 			return nil, fmt.Errorf("region is not supported for xai provider")
 		}
+		if strings.TrimSpace(cfg.XAIApiKey) == "" {
+			return nil, fmt.Errorf("xai API key is required")
+		}
 		return xai.NewEndpoint(region, "", cfg.XAIApiKey)
 	case "groq":
 		if region != "groq" {
 			return nil, fmt.Errorf("region is not supported for groq provider")
+		}
+		if strings.TrimSpace(cfg.GroqApiKey) == "" {
+			return nil, fmt.Errorf("groq API key is required")
 		}
 		return groq.NewEndpoint(region, "", cfg.GroqApiKey)
 	case "cohere":
 		if region != "cohere" {
 			return nil, fmt.Errorf("region is not supported for cohere provider")
 		}
+		if strings.TrimSpace(cfg.CohereApiKey) == "" {
+			return nil, fmt.Errorf("cohere API key is required")
+		}
 		return cohere.NewEndpoint(region, "", cfg.CohereApiKey)
 	case "openrouter":
 		if region != "openrouter" {
 			return nil, fmt.Errorf("region is not supported for openrouter provider")
+		}
+		if strings.TrimSpace(cfg.OpenRouterApiKey) == "" {
+			return nil, fmt.Errorf("openrouter API key is required")
 		}
 		return openrouter.NewEndpoint(region, "", cfg.OpenRouterApiKey)
 	case "vclaude":
@@ -545,10 +590,16 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 		if region != "studio" {
 			return nil, fmt.Errorf("region is not supported for studio provider")
 		}
+		if strings.TrimSpace(cfg.GenaiStudioApiKey) == "" {
+			return nil, fmt.Errorf("studio API key is required")
+		}
 		return studio.NewEndpoint(cfg.GenaiStudioApiKey)
 	case "openai":
 		if region != "openai" {
 			return nil, fmt.Errorf("region is not supported for openai provider")
+		}
+		if strings.TrimSpace(cfg.OpenAiApiKey) == "" {
+			return nil, fmt.Errorf("openai API key is required")
 		}
 		ep, err := openaiProvider.NewEndpoint("openai", "openai", "https://api.openai.com/v1", cfg.OpenAiApiKey)
 		if err != nil {
@@ -565,6 +616,9 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 		if strings.TrimSpace(cfg.AzureBaseUrl) == "" {
 			return nil, fmt.Errorf("azure_base_url is required for azure provider")
 		}
+		if strings.TrimSpace(cfg.AzureApiKey) == "" {
+			return nil, fmt.Errorf("azure API key is required")
+		}
 		ep, err := azure.NewEndpoint(region, cfg.AzureBaseUrl, cfg.AzureApiKey, cfg.AzureApiVersion)
 		if err != nil {
 			return nil, err
@@ -578,6 +632,9 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 		}
 		return ep, nil
 	case "bedrock":
+		if !hasBedrockCredentials(cfg) {
+			return nil, fmt.Errorf("AWS credentials are required for bedrock provider")
+		}
 		awsRegion := region
 		if awsRegion == "" || awsRegion == bedrock.REGION {
 			awsRegion = cfg.BedrockRegion
@@ -591,11 +648,14 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 		}
 		return ep, nil
 	case "huggingface":
+		if strings.TrimSpace(cfg.HuggingFaceApiKey) == "" {
+			return nil, fmt.Errorf("huggingface API key is required")
+		}
 		return huggingface.NewEndpoint(region, cfg.HuggingFaceBaseUrl, cfg.HuggingFaceApiKey)
 	case "modelgarden":
 		project := strings.TrimSpace(cfg.ModelGardenProject)
 		if project == "" {
-			project = strings.TrimSpace(cfg.GoogleCloudProject)
+			return nil, fmt.Errorf("model_garden_project is required for modelgarden provider")
 		}
 		mgRegion := region
 		if mgRegion == "" || mgRegion == "modelgarden" {
@@ -621,12 +681,24 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 		}
 		return ep, nil
 	case "elevenlabs":
+		if strings.TrimSpace(cfg.ElevenLabsApiKey) == "" {
+			return nil, fmt.Errorf("elevenlabs API key is required")
+		}
 		return elevenlabs.NewEndpoint(region, cfg.ElevenLabsBaseUrl, cfg.ElevenLabsApiKey)
 	case "deepgram":
+		if strings.TrimSpace(cfg.DeepgramApiKey) == "" {
+			return nil, fmt.Errorf("deepgram API key is required")
+		}
 		return deepgram.NewEndpoint(region, cfg.DeepgramBaseUrl, cfg.DeepgramApiKey)
 	case "bfl":
+		if strings.TrimSpace(cfg.BflApiKey) == "" {
+			return nil, fmt.Errorf("bfl API key is required")
+		}
 		return bfl.NewEndpoint(region, cfg.BflBaseUrl, cfg.BflApiKey)
 	case "watsonx":
+		if strings.TrimSpace(cfg.WatsonxApiKey) == "" {
+			return nil, fmt.Errorf("watsonx API key is required")
+		}
 		return watsonx.NewEndpointWithConfig(watsonx.Config{
 			Region:    region,
 			BaseURL:   cfg.WatsonxBaseUrl,
@@ -639,6 +711,9 @@ func newEndpoint(providerName string, region string, cfg *config.Config) (provid
 		if preset, ok := compat.LookupPreset(providerName); ok {
 			apiKeys := lookupCompatAPIKeys(cfg, preset)
 			baseURL := lookupCompatBaseURL(cfg, preset)
+			if preset.Name == "ollama" && baseURL == "" && len(apiKeys) == 0 {
+				return nil, fmt.Errorf("ollama requires OLLAMA_BASE_URL, OLLAMA_API_KEY, or provider_base_urls.ollama")
+			}
 			return compat.NewPresetEndpoint(preset.Name, region, baseURL, apiKeys)
 		}
 		return nil, fmt.Errorf("unsupported provider: %s", providerName)
@@ -1167,9 +1242,58 @@ func buildMCPGateway(cfg *config.Config, logger *zap.SugaredLogger) (*mcp.Gatewa
 	return gw, nil
 }
 
+func buildOIDCAuthenticator(cfg *config.Config) (*auth.OIDCAuthenticator, error) {
+	if cfg == nil || cfg.OIDC == nil || !cfg.OIDC.Enabled {
+		return nil, nil
+	}
+	oc := cfg.OIDC
+	var sessionTTL time.Duration
+	if rawTTL := strings.TrimSpace(oc.SessionTTL); rawTTL != "" {
+		parsed, err := time.ParseDuration(rawTTL)
+		if err != nil || parsed <= 0 {
+			return nil, fmt.Errorf("invalid oidc.session_ttl %q", oc.SessionTTL)
+		}
+		sessionTTL = parsed
+	}
+	return auth.NewOIDCAuthenticator(auth.OIDCConfig{
+		Issuer:         oc.Issuer,
+		ClientID:       oc.ClientID,
+		ClientSecret:   oc.ClientSecret,
+		RedirectURL:    oc.RedirectURL,
+		Scopes:         oc.Scopes,
+		AllowedOrgs:    oc.AllowedOrgs,
+		AllowedDomains: oc.AllowedDomains,
+		SessionSecret:  oc.SessionSecret,
+		SessionTTL:     sessionTTL,
+		ProviderName:   oc.ProviderName,
+		DiscoveryURL:   oc.DiscoveryURL,
+	})
+}
+
 func buildAuthGate(cfg *config.Config, authManager auth.Manager) *auth.Gate {
+	var oidcAuth *auth.OIDCAuthenticator
+	if a, err := buildOIDCAuthenticator(cfg); err == nil {
+		oidcAuth = a
+	}
+	return buildAuthGateWithOIDC(cfg, authManager, oidcAuth)
+}
+
+func buildAuthGateWithOIDC(cfg *config.Config, authManager auth.Manager, oidcAuth *auth.OIDCAuthenticator) *auth.Gate {
 	if cfg == nil {
-		return auth.NewGate(auth.GateConfig{VirtualKeys: authManager})
+		return auth.NewGate(auth.GateConfig{
+			VirtualKeys:       authManager,
+			OIDCAuthenticator: oidcAuth,
+		})
+	}
+	var backofficeVerifier *auth.BackofficeJWTVerifier
+	if cfg.NextHub != nil && strings.TrimSpace(cfg.NextHub.AuthIssuer) != "" && strings.TrimSpace(cfg.NextHub.ServiceID) != "" {
+		if v, err := auth.NewBackofficeJWTVerifier(auth.BackofficeVerifierConfig{
+			Issuer:    cfg.NextHub.AuthIssuer,
+			ServiceID: cfg.NextHub.ServiceID,
+			JWKSURL:   cfg.NextHub.JWKSURL,
+		}); err == nil {
+			backofficeVerifier = v
+		}
 	}
 	return auth.NewGate(auth.GateConfig{
 		APIKey:               auth.NewSecret(cfg.OgemApiKey),
@@ -1177,6 +1301,8 @@ func buildAuthGate(cfg *config.Config, authManager auth.Manager) *auth.Gate {
 		VirtualKeys:          authManager,
 		EnableVirtualKeys:    cfg.EnableVirtualKeys,
 		AllowUnauthenticated: cfg.AllowUnauthenticated,
+		BackofficeVerifier:   backofficeVerifier,
+		OIDCAuthenticator:    oidcAuth,
 	})
 }
 
@@ -1522,8 +1648,34 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		}
 	}
 
+	// Initialize optional OIDC browser SSO authenticator (fail-closed if enabled with invalid config)
+	oidcAuth, err := buildOIDCAuthenticator(cfg)
+	if err != nil {
+		if tenantManager != nil {
+			tenantManager.Stop()
+		}
+		if cacheManager != nil {
+			cacheManager.Stop()
+		}
+		if rateLimiter != nil {
+			_ = rateLimiter.Close()
+		}
+		if tokenRateLimiter != nil {
+			_ = tokenRateLimiter.Close()
+		}
+		if mcpGateway != nil {
+			_ = mcpGateway.Close()
+		}
+		if guardrailCloser != nil {
+			_ = guardrailCloser.Close()
+		}
+		shutdownEndpoints(endpoints, logger)
+		cleanupParitySubsystems()
+		return nil, fmt.Errorf("failed to initialize OIDC authenticator: %w", err)
+	}
+
 	// Initialize authentication gate (fail-closed by default unless AllowUnauthenticated=true)
-	authGate := buildAuthGate(cfg, authManager)
+	authGate := buildAuthGateWithOIDC(cfg, authManager, oidcAuth)
 
 	// Initialize file manager for uploads, fine-tuning, and batch API support
 	fileManager, err := files.NewManager(cfg.FileStorageDir, logger)
@@ -1582,6 +1734,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		logger:           logger,
 		authManager:      authManager,
 		authGate:         authGate,
+		oidcAuth:         oidcAuth,
 		imageDownloader:  imageDownloader,
 		router:           router,
 		hedgeExecutor:    hedgeExecutor,
@@ -1599,6 +1752,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		pingUnhealthy:    make(map[string]bool),
 		tpmTracker:       newEndpointTPMTracker(),
 		fileManager:      fileManager,
+		activity:         newActivityRing(defaultActivityRingCapacity),
 		startedAt:        time.Now(),
 	}
 
@@ -1859,7 +2013,29 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		return fmt.Errorf("reload aborted: 0 of %d configured endpoints constructed successfully", declaredEndpoints)
 	}
 
-	newAuthGate := buildAuthGate(newCfg, currentAuthManager)
+	newOIDCAuth, err := buildOIDCAuthenticator(newCfg)
+	if err != nil {
+		if newCacheManager != nil {
+			newCacheManager.Stop()
+		}
+		if newRateLimiter != nil {
+			_ = newRateLimiter.Close()
+		}
+		if newTokenRateLimiter != nil {
+			_ = newTokenRateLimiter.Close()
+		}
+		if newMCPGateway != nil {
+			_ = newMCPGateway.Close()
+		}
+		if newGuardrailsCloser != nil {
+			_ = newGuardrailsCloser.Close()
+		}
+		shutdownEndpoints(newEndpoints, s.logger)
+		cleanupNewParity()
+		return fmt.Errorf("failed to reload OIDC authenticator: %w", err)
+	}
+
+	newAuthGate := buildAuthGateWithOIDC(newCfg, currentAuthManager, newOIDCAuth)
 	newFallbacks := cloneFallbackModels(newCfg.FallbackModels)
 	newBgCtx, newBgCancel := context.WithCancel(context.Background())
 
@@ -1911,6 +2087,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.pingInterval = pingInterval
 	s.requestTimeout = requestTimeout
 	s.authGate = newAuthGate
+	s.oidcAuth = newOIDCAuth
 	s.fallbackModels = newFallbacks
 	s.residencyGroups = newResidencyGroups
 	s.usageCallback = newUsageCallback

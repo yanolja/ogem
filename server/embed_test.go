@@ -346,6 +346,7 @@ func TestRegisterEndpoint_ValidationAndLifecycle(t *testing.T) {
 
 func TestRegisterEndpoint_PreservedAcrossReloadAndClosedOnShutdown(t *testing.T) {
 	t.Run("custom endpoint survives Reload without shutdown and closes on Shutdown", func(t *testing.T) {
+		t.Setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
 		dir := t.TempDir()
 		cfgPath := filepath.Join(dir, "config.yaml")
 		initialYAML := `
@@ -413,6 +414,7 @@ providers:
 	})
 
 	t.Run("custom endpoint overrides config provider on Reload and supports custom-only config", func(t *testing.T) {
+		t.Setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
 		dir := t.TempDir()
 		cfgPath := filepath.Join(dir, "config.yaml")
 		overrideYAML := `

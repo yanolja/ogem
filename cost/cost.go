@@ -324,11 +324,32 @@ func defaultModelPricingCatalog() map[string]ModelPricing {
 			ContextWindow:        1000000,
 			MaxOutputTokens:      64000,
 		},
+		"claude-opus-4-6": {
+			InputTokenPrice:      5.00,
+			OutputTokenPrice:     25.00,
+			CachedInputTokenCost: 0.50,
+			ContextWindow:        1000000,
+			MaxOutputTokens:      128000,
+		},
 		"claude-sonnet-4-6": {
 			InputTokenPrice:      3.00,
 			OutputTokenPrice:     15.00,
 			CachedInputTokenCost: 0.30,
 			ContextWindow:        1000000,
+			MaxOutputTokens:      64000,
+		},
+		"claude-opus-4-5": {
+			InputTokenPrice:      5.00,
+			OutputTokenPrice:     25.00,
+			CachedInputTokenCost: 0.50,
+			ContextWindow:        200000,
+			MaxOutputTokens:      64000,
+		},
+		"claude-sonnet-4-5": {
+			InputTokenPrice:      3.00,
+			OutputTokenPrice:     15.00,
+			CachedInputTokenCost: 0.30,
+			ContextWindow:        200000,
 			MaxOutputTokens:      64000,
 		},
 		"claude-haiku-4-5": {
@@ -1017,6 +1038,12 @@ func isLocalZeroCostProvider(provider string) bool {
 	return ok
 }
 
+// IsLocalZeroCostProvider reports whether provider is a self-hosted / local
+// inference engine whose default token cost is genuinely $0.00.
+func IsLocalZeroCostProvider(provider string) bool {
+	return isLocalZeroCostProvider(strings.ToLower(strings.TrimSpace(provider)))
+}
+
 func inferProviderFromModel(raw string) string {
 	for _, mapping := range providerPrefixMappings {
 		if strings.HasPrefix(raw, mapping.prefix) {
@@ -1477,6 +1504,7 @@ var extendedProviderModelRules = []modelNormalizationRule{
 
 	// Llama 4 / Open-Weight Cloud Hosts
 	{pattern: "llama-4-scout-17b-16e-instruct", canonical: "llama-4-scout-17b-16e-instruct"},
+	{pattern: "llama-4-scout", canonical: "llama-4-scout-17b-16e-instruct"},
 	{pattern: "llama-4-maverick-17b-128e-instruct", canonical: "llama-4-maverick-17b-128e-instruct"},
 
 	// Moonshot / Kimi
@@ -1644,8 +1672,14 @@ func normalizeBaseModelName(lower string) string {
 		return "claude-haiku-5-5"
 	case strings.Contains(claudeNorm, "claude-opus-4-8"):
 		return "claude-opus-4-8"
+	case strings.Contains(claudeNorm, "claude-opus-4-6"):
+		return "claude-opus-4-6"
 	case strings.Contains(claudeNorm, "claude-sonnet-4-6"):
 		return "claude-sonnet-4-6"
+	case strings.Contains(claudeNorm, "claude-opus-4-5"):
+		return "claude-opus-4-5"
+	case strings.Contains(claudeNorm, "claude-sonnet-4-5"):
+		return "claude-sonnet-4-5"
 	case strings.Contains(claudeNorm, "claude-haiku-4-5"):
 		return "claude-haiku-4-5"
 	}

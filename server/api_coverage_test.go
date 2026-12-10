@@ -768,8 +768,13 @@ func TestA3_CoreExecutionStreamingAndErrors(t *testing.T) {
 		require.NoError(t, os.WriteFile(adcPath, []byte(`{"type":"authorized_user","client_id":"test-client","client_secret":"test-secret","refresh_token":"test-refresh"}`), 0o600))
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
 
+		_, err = newEndpoint("modelgarden", "us-central1", &config.Config{
+			GoogleCloudProject: "proj-1",
+		})
+		require.Error(t, err, "modelgarden must not silently fall back to GoogleCloudProject")
+
 		epMG, err := newEndpoint("modelgarden", "us-central1", &config.Config{
-			GoogleCloudProject:    "proj-1",
+			ModelGardenProject:    "proj-1",
 			ModelGardenAPIVersion: "v1beta1",
 		})
 		require.NoError(t, err)

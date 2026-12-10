@@ -226,11 +226,42 @@ func (p *Endpoint) doJSONRequest(ctx context.Context, method string, endpointPat
 	return nil
 }
 
+var maxCompletionTokensModelPrefixes = []string{"o1", "o3", "o4", "gpt-5", "gpt-6"}
+
+// requiresMaxCompletionTokens reports whether model belongs to OpenAI's newer
+// reasoning/frontier families that reject legacy max_tokens in favor of max_completion_tokens.
+func requiresMaxCompletionTokens(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	for strings.HasPrefix(m, "openai/") {
+		m = strings.TrimPrefix(m, "openai/")
+	}
+	m = strings.TrimSuffix(m, "@batch")
+	for _, prefix := range maxCompletionTokensModelPrefixes {
+		if strings.HasPrefix(m, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// prepareOutboundChatRequest clones openaiRequest, strips non-OpenAI extension
+// fields, and auto-remaps legacy max_tokens to max_completion_tokens for newer
+// OpenAI reasoning/frontier models when max_completion_tokens is unset.
+func prepareOutboundChatRequest(openaiRequest *openai.ChatCompletionRequest) *openai.ChatCompletionRequest {
+	sanitized := openaiRequest.StripOpenAIIncompatibleFields()
+	if sanitized != nil && sanitized.MaxTokens != nil && sanitized.MaxCompletionTokens == nil && requiresMaxCompletionTokens(sanitized.Model) {
+		v := *sanitized.MaxTokens
+		sanitized.MaxCompletionTokens = &v
+		sanitized.MaxTokens = nil
+	}
+	return sanitized
+}
+
 func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 	if openaiRequest == nil {
 		return nil, fmt.Errorf("request is required")
 	}
-	sanitized := openaiRequest.StripOpenAIIncompatibleFields()
+	sanitized := prepareOutboundChatRequest(openaiRequest)
 	if batchModel, found := strings.CutSuffix(sanitized.Model, "@batch"); found {
 		sanitized.Model = batchModel
 		return p.GenerateBatchChatCompletion(ctx, sanitized)
@@ -261,7 +292,7 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 			return
 		}
 
-		streamRequest := *openaiRequest.StripOpenAIIncompatibleFields()
+		streamRequest := *prepareOutboundChatRequest(openaiRequest)
 		streamingEnabled := true
 		streamRequest.Stream = &streamingEnabled
 
@@ -555,7 +586,11 @@ func (p *Endpoint) CancelBatch(ctx context.Context, batchID string) (*openai.Bat
 }
 
 func (p *Endpoint) GenerateBatchChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
-	job, waiter, err := p.registerOrJoinBatchJob(ctx, openaiRequest)
+	if openaiRequest == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+	sanitized := prepareOutboundChatRequest(openaiRequest)
+	job, waiter, err := p.registerOrJoinBatchJob(ctx, sanitized)
 	if err != nil {
 		return nil, err
 	}

@@ -218,8 +218,16 @@ func TestExtractMetadataHeader(t *testing.T) {
 	h.Set("X-Custom-Billing", `{"org":"yanolja"}`)
 
 	assert.Equal(t, `{"transactionId":"tx-1"}`, ExtractMetadataHeader(h, ""))
+	assert.Equal(t, `{"transactionId":"tx-1"}`, ExtractMetadataHeader(h, DefaultMetadataHeader))
 	assert.Equal(t, `{"org":"yanolja"}`, ExtractMetadataHeader(h, "x-custom-billing"))
 	assert.Equal(t, "", ExtractMetadataHeader(h, "x-missing"))
+
+	// Canonical X-NEXTHUB-UPSTREAM-CALLBACK-METADATA is checked automatically when using default header.
+	hCanon := http.Header{}
+	hCanon.Set(CanonicalMetadataHeader, `  {"transactionId":"tx-canon","projectId":"proj-9"}  `)
+	assert.Equal(t, `{"transactionId":"tx-canon","projectId":"proj-9"}`, ExtractMetadataHeader(hCanon, ""))
+	assert.Equal(t, `{"transactionId":"tx-canon","projectId":"proj-9"}`, ExtractMetadataHeader(hCanon, DefaultMetadataHeader))
+	assert.Equal(t, "", ExtractMetadataHeader(hCanon, "x-custom-only"))
 }
 
 func TestNewCallbackDispatcher_ConfigSSRFAndSecretRedaction(t *testing.T) {

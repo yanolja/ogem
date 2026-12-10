@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -656,5 +657,174 @@ func TestGate_APIKeyHeaderFallback(t *testing.T) {
 		req3.Header.Set("API-KEY", "static-master-key")
 		_, dec3 := gate.Authenticate(req3)
 		assert.Equal(t, DecisionUnauthorized, dec3)
+	})
+}
+
+func TestGate_BackofficeJWTAuthentication(t *testing.T) {
+	priv := generateBackofficeTestRSAKey(t)
+	now := time.Now().UTC()
+
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []any{rsaPublicToJWK("bo-kid-1", &priv.PublicKey)},
+		})
+	}))
+	defer jwksSrv.Close()
+
+	verifier, err := NewBackofficeJWTVerifier(BackofficeVerifierConfig{
+		Issuer:    "https://auth.example.com",
+		ServiceID: "svc-ogem",
+		JWKSURL:   jwksSrv.URL,
+		Now:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+
+	gate := NewGate(GateConfig{
+		APIKey:             NewSecret("static-api-key"),
+		MasterKey:          NewSecret("static-master-key"),
+		BackofficeVerifier: verifier,
+	})
+
+	tok := signTestRS256JWT(t, priv, map[string]any{"alg": "RS256", "kid": "bo-kid-1"}, validBackofficePayload(now))
+
+	t.Run("valid backoffice JWT with matching project header authenticates as scoped virtual key", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/v1/activity", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-NEXTHUB-CLIENT-PROJECT-ID", "proj_42")
+
+		id, dec := gate.Authenticate(req)
+		assert.Equal(t, DecisionAllow, dec)
+		assert.Equal(t, RoleVirtualKey, id.Role())
+		assert.False(t, id.IsMaster())
+		assert.Equal(t, "nexthub_bo:proj_42", id.KeyID())
+
+		vk, ok := id.VirtualKey()
+		require.True(t, ok)
+		assert.Equal(t, "nexthub_bo:proj_42", vk.ID)
+		assert.Equal(t, "user_123", vk.Name)
+		assert.True(t, vk.IsActive)
+		assert.Equal(t, "proj_42", vk.Metadata["nexthub_project_id"])
+		assert.Equal(t, "user_123", vk.Metadata["nexthub_user_id"])
+		assert.Equal(t, "org_99", vk.Metadata["nexthub_org_id"])
+	})
+
+	t.Run("rejects backoffice JWT when project header is missing or mismatched", func(t *testing.T) {
+		reqNoHdr := httptest.NewRequest(http.MethodGet, "/v1/activity", nil)
+		reqNoHdr.Header.Set("Authorization", "Bearer "+tok)
+		_, dec := gate.Authenticate(reqNoHdr)
+		assert.Equal(t, DecisionUnauthorized, dec)
+
+		reqWrongProj := httptest.NewRequest(http.MethodGet, "/v1/activity", nil)
+		reqWrongProj.Header.Set("Authorization", "Bearer "+tok)
+		reqWrongProj.Header.Set("X-NEXTHUB-CLIENT-PROJECT-ID", "proj_other")
+		_, dec = gate.Authenticate(reqWrongProj)
+		assert.Equal(t, DecisionUnauthorized, dec)
+	})
+
+	t.Run("backoffice JWT never grants master control-plane access", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/admin", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("X-NEXTHUB-CLIENT-PROJECT-ID", "proj_42")
+
+		assert.Equal(t, DecisionForbidden, gate.AuthorizeMaster(req))
+	})
+
+	t.Run("backoffice verifier configured enforces fail-closed even if AllowUnauthenticated is true", func(t *testing.T) {
+		boOnlyGate := NewGate(GateConfig{
+			AllowUnauthenticated: true,
+			BackofficeVerifier:   verifier,
+		})
+		req := httptest.NewRequest(http.MethodGet, "/v1/activity", nil)
+		_, dec := boOnlyGate.Authenticate(req)
+		assert.Equal(t, DecisionUnauthorized, dec)
+	})
+}
+
+func TestGate_OIDCSessionCookieAuthentication(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	oidcAuth, err := NewOIDCAuthenticator(OIDCConfig{
+		Issuer:        "https://idp.example.com",
+		ClientID:      "ogem-web",
+		RedirectURL:   "https://gw.example.com/auth/callback",
+		SessionSecret: "test-session-secret-0123456789abcdef",
+		Now:           func() time.Time { return now },
+	})
+	require.NoError(t, err)
+
+	sessionCookie, err := oidcAuth.MintSessionCookie(&OIDCUser{
+		Subject: "user-sub-42",
+		Email:   "alice@example.com",
+		Name:    "Alice",
+		OrgID:   "org-acme",
+	})
+	require.NoError(t, err)
+
+	gate := NewGate(GateConfig{
+		APIKey:            NewSecret("static-api-key"),
+		MasterKey:         NewSecret("static-master-key"),
+		OIDCAuthenticator: oidcAuth,
+	})
+
+	t.Run("valid OIDC session cookie authenticates GET without Authorization header", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "https://gw.example.com/v1/models", nil)
+		req.AddCookie(sessionCookie)
+
+		id, dec := gate.Authenticate(req)
+		assert.Equal(t, DecisionAllow, dec)
+		assert.Equal(t, RoleVirtualKey, id.Role())
+		assert.False(t, id.IsMaster())
+		assert.True(t, strings.HasPrefix(id.KeyID(), "oidc:org-acme:"))
+		vk, ok := id.VirtualKey()
+		require.True(t, ok)
+		assert.Equal(t, "alice@example.com", vk.Metadata["user_email"])
+		assert.Equal(t, "oidc", vk.Metadata["auth_method"])
+	})
+
+	t.Run("explicit invalid Bearer header is NEVER overridden by valid session cookie", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "https://gw.example.com/v1/models", nil)
+		req.Header.Set("Authorization", "Bearer wrong-token")
+		req.AddCookie(sessionCookie)
+
+		id, dec := gate.Authenticate(req)
+		assert.Equal(t, DecisionUnauthorized, dec)
+		assert.Equal(t, RoleAnonymous, id.Role())
+	})
+
+	t.Run("explicit invalid x-api-key header is NEVER overridden by valid session cookie", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "https://gw.example.com/v1/models", nil)
+		req.Header.Set("x-api-key", "wrong-api-key")
+		req.AddCookie(sessionCookie)
+
+		id, dec := gate.Authenticate(req)
+		assert.Equal(t, DecisionUnauthorized, dec)
+		assert.Equal(t, RoleAnonymous, id.Role())
+	})
+
+	t.Run("OIDC cookie enforces CSRF on POST and never grants master access", func(t *testing.T) {
+		reqCSRF := httptest.NewRequest(http.MethodPost, "https://gw.example.com/v1/chat/completions", nil)
+		reqCSRF.Header.Set("Origin", "https://evil.example.net")
+		reqCSRF.AddCookie(sessionCookie)
+		_, dec := gate.Authenticate(reqCSRF)
+		assert.Equal(t, DecisionForbidden, dec)
+
+		reqSameOrigin := httptest.NewRequest(http.MethodPost, "https://gw.example.com/v1/chat/completions", nil)
+		reqSameOrigin.Header.Set("Origin", "https://gw.example.com")
+		reqSameOrigin.AddCookie(sessionCookie)
+		id, dec := gate.Authenticate(reqSameOrigin)
+		assert.Equal(t, DecisionAllow, dec)
+		assert.Equal(t, RoleVirtualKey, id.Role())
+
+		assert.Equal(t, DecisionUnauthorized, gate.AuthorizeMaster(reqSameOrigin))
+	})
+
+	t.Run("OIDC configured enforces fail-closed even if AllowUnauthenticated is true", func(t *testing.T) {
+		oidcOnlyGate := NewGate(GateConfig{
+			AllowUnauthenticated: true,
+			OIDCAuthenticator:    oidcAuth,
+		})
+		req := httptest.NewRequest(http.MethodGet, "https://gw.example.com/v1/models", nil)
+		_, dec := oidcOnlyGate.Authenticate(req)
+		assert.Equal(t, DecisionUnauthorized, dec)
 	})
 }

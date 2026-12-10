@@ -288,7 +288,7 @@ func (s *ModelProxy) estimateOperationCost(endpointPath, model string, estTokens
 // budget, max tokens, max requests) and maps failures to typed HTTP errors.
 func (s *ModelProxy) validateVirtualKeyForModel(ctx context.Context, model string) error {
 	key, ok := auth.IdentityFromContext(ctx).VirtualKey()
-	if !ok || s.authManager == nil {
+	if !ok || key == nil || key.Key == "" || s.authManager == nil {
 		return nil
 	}
 	if _, err := s.authManager.ValidateKey(ctx, key.Key, model); err != nil {
@@ -349,7 +349,7 @@ func (s *ModelProxy) admitAndReserveInference(
 		tenantID: s.resolveTenantID(ctx),
 	}
 
-	if vk, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok && vk != nil && s.authManager != nil {
+	if vk, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok && vk != nil && vk.Key != "" && s.authManager != nil {
 		lease.vk = vk
 		if qr, ok := s.authManager.(auth.QuotaReserver); ok && qr != nil {
 			_, res, err := qr.ReserveUsage(ctx, vk.Key, model, estTokens, estCost)
@@ -396,7 +396,7 @@ func (l *inferenceQuotaLease) Settle(model string, actualTokens int64, actualCos
 			if err := l.reserver.SettleUsage(settleCtx, l.reservation, actualTokens, actualCost); err != nil && l.proxy != nil && l.proxy.logger != nil {
 				l.proxy.logger.Warnw("Failed to settle virtual key quota reservation", "error", err, "key_id", l.reservation.KeyID)
 			}
-		} else if l.vk != nil && l.proxy != nil && l.proxy.authManager != nil {
+		} else if l.vk != nil && l.vk.Key != "" && l.proxy != nil && l.proxy.authManager != nil {
 			if err := l.proxy.authManager.UpdateUsage(settleCtx, l.vk.Key, actualTokens, actualCost); err != nil && l.proxy.logger != nil {
 				l.proxy.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", l.vk.ID)
 			}
@@ -439,6 +439,7 @@ func (s *ModelProxy) recordInferenceOutcome(
 	if statusCode < 400 || meta.TotalTokens > 0 || meta.CostUSD > 0 {
 		s.recordCompletedStats(meta.TotalTokens, meta.CostUSD)
 	}
+	s.recordActivityOutcome(ctx, endpointPath, statusCode, meta, errMsg)
 
 	if s.monitor != nil {
 		userID := ""

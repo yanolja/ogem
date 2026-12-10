@@ -1896,11 +1896,42 @@ func (s *ModelProxy) HandleAnthropicMessageBatchResults(w http.ResponseWriter, r
 // OpenRouter Model Discovery Endpoints & Pricing Formatter
 
 type openRouterModelPricing struct {
-	Prompt         string `json:"prompt"`
-	Completion     string `json:"completion"`
+	Prompt         string `json:"prompt,omitempty"`
+	Completion     string `json:"completion,omitempty"`
 	InputCacheRead string `json:"input_cache_read,omitempty"`
 	Request        string `json:"request,omitempty"`
 	Image          string `json:"image,omitempty"`
+}
+
+func isExplicitlyFreeModel(modelID, providerName string) bool {
+	lowerID := strings.ToLower(strings.TrimSpace(modelID))
+	if strings.HasSuffix(lowerID, ":free") {
+		return true
+	}
+	return cost.IsLocalZeroCostProvider(providerName)
+}
+
+func buildOpenRouterPricing(modelID, providerName string, enriched openai.ModelObject) openRouterModelPricing {
+	var pricing openRouterModelPricing
+	if enriched.Pricing != nil {
+		pricing.Prompt = formatPerTokenUSDString(enriched.Pricing.Prompt)
+		pricing.Completion = formatPerTokenUSDString(enriched.Pricing.Completion)
+		if enriched.Pricing.CachedRead > 0 {
+			pricing.InputCacheRead = formatPerTokenUSDString(enriched.Pricing.CachedRead)
+		}
+		return pricing
+	}
+	if isExplicitlyFreeModel(modelID, providerName) {
+		pricing.Prompt = "0"
+		pricing.Completion = "0"
+		return pricing
+	}
+	if rawPricing, err := cost.GetModelPricingForProvider(providerName, modelID); err == nil {
+		if rawPricing.ImagePricing != nil && rawPricing.ImagePricing.StandardPrice > 0 {
+			pricing.Image = strconv.FormatFloat(rawPricing.ImagePricing.StandardPrice, 'f', -1, 64)
+		}
+	}
+	return pricing
 }
 
 type openRouterModelArchitecture struct {
@@ -2035,17 +2066,7 @@ func (s *ModelProxy) filterOpenRouterModels(r *http.Request) []openRouterModelOb
 			continue
 		}
 
-		pricing := openRouterModelPricing{
-			Prompt:     "0",
-			Completion: "0",
-		}
-		if m.Pricing != nil {
-			pricing.Prompt = formatPerTokenUSDString(m.Pricing.Prompt)
-			pricing.Completion = formatPerTokenUSDString(m.Pricing.Completion)
-			if m.Pricing.CachedRead > 0 {
-				pricing.InputCacheRead = formatPerTokenUSDString(m.Pricing.CachedRead)
-			}
-		}
+		pricing := buildOpenRouterPricing(m.ID, m.OwnedBy, m)
 
 		modality := strings.Join(inMods, "+") + "->" + strings.Join(outMods, "+")
 		out = append(out, openRouterModelObject{
@@ -2112,14 +2133,7 @@ type openRouterEndpointDescriptor struct {
 func (s *ModelProxy) buildEndpointDescriptor(providerName, region, modelID string, ep provider.AiEndpoint) openRouterEndpointDescriptor {
 	enriched := enrichModelMetadata(openai.ModelObject{ID: modelID, OwnedBy: providerName})
 	_, _, params := inferModelModalitiesAndParams(modelID, providerName)
-	pricing := openRouterModelPricing{Prompt: "0", Completion: "0"}
-	if enriched.Pricing != nil {
-		pricing.Prompt = formatPerTokenUSDString(enriched.Pricing.Prompt)
-		pricing.Completion = formatPerTokenUSDString(enriched.Pricing.Completion)
-		if enriched.Pricing.CachedRead > 0 {
-			pricing.InputCacheRead = formatPerTokenUSDString(enriched.Pricing.CachedRead)
-		}
-	}
+	pricing := buildOpenRouterPricing(modelID, providerName, enriched)
 	tag := providerName
 	if region != "" && region != providerName {
 		tag = providerName + "/" + region

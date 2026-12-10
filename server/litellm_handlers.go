@@ -658,15 +658,40 @@ func enrichModelMetadata(obj openai.ModelObject) openai.ModelObject {
 	return obj
 }
 
+func (s *ModelProxy) activeEndpointRegionsLocked() map[string]struct{} {
+	if len(s.endpoints) == 0 {
+		return nil
+	}
+	active := make(map[string]struct{}, len(s.endpoints)*2)
+	for _, ep := range s.endpoints {
+		if ep == nil {
+			continue
+		}
+		prov := ep.Provider()
+		reg := ep.Region()
+		active[prov+"\x00"+reg] = struct{}{}
+		if baseReg := baseRegionName(reg); baseReg != reg {
+			active[prov+"\x00"+baseReg] = struct{}{}
+		}
+	}
+	return active
+}
+
 func (s *ModelProxy) enumerateConfiguredModels() []openai.ModelObject {
 	s.mutex.RLock()
 	created := s.startedAt.Unix()
 	if created <= 0 {
 		created = time.Now().Unix()
 	}
+	activeRegions := s.activeEndpointRegionsLocked()
 
 	byID := make(map[string]openai.ModelObject)
-	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, _ string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+		if activeRegions != nil {
+			if _, ok := activeRegions[providerName+"\x00"+region]; !ok {
+				return false
+			}
+		}
 		for _, m := range models {
 			if m == nil || strings.TrimSpace(m.Name) == "" {
 				continue
@@ -702,11 +727,17 @@ func (s *ModelProxy) findConfiguredModel(modelID string) (openai.ModelObject, bo
 	if created <= 0 {
 		created = time.Now().Unix()
 	}
+	activeRegions := s.activeEndpointRegionsLocked()
 
 	var matched openai.ModelObject
 	found := false
 
-	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, _ string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+		if activeRegions != nil {
+			if _, ok := activeRegions[providerName+"\x00"+region]; !ok {
+				return false
+			}
+		}
 		for _, m := range models {
 			if m == nil {
 				continue

@@ -102,6 +102,54 @@ func TestHandleNextHubServiceDefinition_DynamicAndBaseURL(t *testing.T) {
 		}
 		assert.True(t, paths["/typesafe/v1/systemone"], "expected public passthrough route")
 		assert.False(t, paths["/internal/secret"], "private passthrough route must not be exported")
+
+		// Every operation MUST include non-nil "parameters" array (empty [] or batch_id path param).
+		var rawDef struct {
+			Operations []struct {
+				Name       string          `json:"name"`
+				Path       string          `json:"path"`
+				Parameters json.RawMessage `json:"parameters"`
+			} `json:"operations"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rawDef))
+		require.NotEmpty(t, rawDef.Operations)
+		for _, op := range rawDef.Operations {
+			require.NotEmpty(t, op.Parameters, "operation %s missing parameters field", op.Name)
+			assert.NotEqual(t, "null", string(op.Parameters), "operation %s parameters must not be null", op.Name)
+			var params []nextHubOperationParam
+			require.NoError(t, json.Unmarshal(op.Parameters, &params), "operation %s parameters must be an array", op.Name)
+			if op.Path == "/v1/messages/batches/:batch_id" ||
+				op.Path == "/v1/messages/batches/:batch_id/results" ||
+				op.Path == "/v1/messages/batches/:batch_id/cancel" {
+				require.Len(t, params, 1, "operation %s must declare batch_id path parameter", op.Name)
+				assert.Equal(t, "batch_id", params[0].Name)
+				assert.Equal(t, "path", params[0].In)
+				assert.True(t, params[0].Required)
+				assert.Equal(t, "string", params[0].Type)
+			} else {
+				assert.Equal(t, "[]", string(op.Parameters), "operation %s without path params must serialize []", op.Name)
+			}
+		}
+	})
+
+	t.Run("defaults baseUrl to https for non-localhost host and http for localhost", func(t *testing.T) {
+		reqRemote := httptest.NewRequest(http.MethodGet, "http://ogem.example.com/nexthub/service.json", nil)
+		reqRemote.Host = "ogem.example.com"
+		recRemote := httptest.NewRecorder()
+		proxy.HandleNextHubServiceDefinition(recRemote, reqRemote)
+		require.Equal(t, http.StatusOK, recRemote.Code)
+		var defRemote nextHubServiceDefinition
+		require.NoError(t, json.Unmarshal(recRemote.Body.Bytes(), &defRemote))
+		assert.Equal(t, "https://ogem.example.com", defRemote.BaseURL)
+
+		reqLocal := httptest.NewRequest(http.MethodGet, "http://localhost:8080/nexthub/service.json", nil)
+		reqLocal.Host = "localhost:8080"
+		recLocal := httptest.NewRecorder()
+		proxy.HandleNextHubServiceDefinition(recLocal, reqLocal)
+		require.Equal(t, http.StatusOK, recLocal.Code)
+		var defLocal nextHubServiceDefinition
+		require.NoError(t, json.Unmarshal(recLocal.Body.Bytes(), &defLocal))
+		assert.Equal(t, "http://localhost:8080", defLocal.BaseURL)
 	})
 
 	t.Run("sanitizes untrusted X-Forwarded-Proto and Host headers and uses TLS fallback", func(t *testing.T) {

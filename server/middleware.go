@@ -29,23 +29,62 @@ import (
 )
 
 const (
-	requestIDHeader             = "X-Request-ID"
-	maxRequestIDLength          = 128
-	appRefererHeader            = "HTTP-Referer"
-	appTitleHeader              = "X-Title"
-	appOpenRouterTitleHeader    = "X-OpenRouter-Title"
-	appOpenRouterCategoryHeader = "X-OpenRouter-Categories"
-	nextHubProjectIDHeader      = "X-NextHub-Project-ID"
-	maxAppAttributionLength     = 256
-	maxAlertCallerIDLength      = 128
+	requestIDHeader              = "X-Request-ID"
+	maxRequestIDLength           = 128
+	appRefererHeader             = "HTTP-Referer"
+	appTitleHeader               = "X-Title"
+	appOpenRouterTitleHeader     = "X-OpenRouter-Title"
+	appOpenRouterCategoryHeader  = "X-OpenRouter-Categories"
+	nextHubProjectIDHeader       = "X-NextHub-Project-ID"
+	nextHubClientProjectIDHeader = "X-NEXTHUB-CLIENT-PROJECT-ID"
+	maxAppAttributionLength      = 256
+	maxAlertCallerIDLength       = 128
 )
 
 type requestIDContextKey struct{}
 type appAttributionContextKey struct{}
 type openRouterPrefixContextKey struct{}
 type billingMetadataContextKey struct{}
+type nextHubProjectIDContextKey struct{}
 type alertCallerIDContextKey struct{}
 type requestedModelContextKey struct{}
+
+func withNextHubProjectID(ctx context.Context, projectID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(projectID)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, nextHubProjectIDContextKey{}, trimmed)
+}
+
+func nextHubProjectIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(nextHubProjectIDContextKey{}).(string)
+	return id
+}
+
+func extractProjectIDFromBillingMetadata(rawMeta string) string {
+	trimmed := strings.TrimSpace(rawMeta)
+	if trimmed == "" || trimmed[0] != '{' || len(trimmed) > billing.MaxMetadataBytes {
+		return ""
+	}
+	var env struct {
+		ProjectID      string `json:"projectId"`
+		ProjectIDSnake string `json:"project_id"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
+		return ""
+	}
+	if pid := sanitizeAppHeaderValue(env.ProjectID, maxAlertCallerIDLength); pid != "" {
+		return pid
+	}
+	return sanitizeAppHeaderValue(env.ProjectIDSnake, maxAlertCallerIDLength)
+}
 
 type alertCallerEntry struct {
 	id       string
@@ -204,12 +243,21 @@ func (s *ModelProxy) requestMetadataMiddleware(next http.Handler) http.Handler {
 			changed = true
 		}
 
-		if rawMeta := billing.ExtractMetadataHeader(r.Header, s.billingMetadataHeaderName()); rawMeta != "" {
+		rawMeta := billing.ExtractMetadataHeader(r.Header, s.billingMetadataHeaderName())
+		if rawMeta != "" {
 			ctx = withBillingMetadata(ctx, rawMeta)
 			changed = true
 		}
 
-		if projectID := sanitizeAppHeaderValue(r.Header.Get(nextHubProjectIDHeader), maxAlertCallerIDLength); projectID != "" {
+		projectID := sanitizeAppHeaderValue(r.Header.Get(nextHubProjectIDHeader), maxAlertCallerIDLength)
+		if projectID == "" {
+			projectID = sanitizeAppHeaderValue(r.Header.Get(nextHubClientProjectIDHeader), maxAlertCallerIDLength)
+		}
+		if projectID == "" && rawMeta != "" {
+			projectID = extractProjectIDFromBillingMetadata(rawMeta)
+		}
+		if projectID != "" {
+			ctx = withNextHubProjectID(ctx, projectID)
 			ctx = withAlertCallerID(ctx, projectID)
 			changed = true
 		} else if ip := clientIPFromRequest(r); ip != "" {

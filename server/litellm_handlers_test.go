@@ -701,6 +701,7 @@ providers:
             rpm: 1000
 `, tmpDir)
 	require.NoError(t, os.WriteFile(cfgPath, []byte(initialYAML), 0o600))
+	t.Setenv("OPENAI_API_KEY", "test-openai-key")
 
 	cfg, err := config.LoadConfig(cfgPath, logger)
 	require.NoError(t, err)

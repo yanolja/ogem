@@ -1266,6 +1266,7 @@ providers:
             max_requests_per_minute: 6000
 `, tmpDir, priceFile)
 	require.NoError(t, os.WriteFile(cfgPath, []byte(validYAML), 0o600))
+	t.Setenv("OPENAI_API_KEY", "test-openai-key")
 
 	logger := zap.NewNop().Sugar()
 	sm, cleanup := state.NewMemoryManager(1024 * 1024)

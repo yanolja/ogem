@@ -67,20 +67,21 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 		apiMux.HandleFunc(pattern, handler)
 	}
 
-	// Model & provider discovery and caller key self-inspection (tenant-filtered)
+	// Model & provider discovery and caller key self-inspection (tenant-filtered;
+	// read-only discovery endpoints optionally allow anonymous GET when cfg.PublicCatalog is enabled).
 	registerAPI("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(r.Header.Get("anthropic-version")) != "" {
 			proxy.HandleAnthropicAuthentication(proxy.HandleListModels)(w, r)
 			return
 		}
-		proxy.HandleAuthentication(proxy.HandleListModels)(w, r)
+		proxy.HandlePublicCatalogAuthentication(proxy.HandleListModels)(w, r)
 	})
-	registerAPI("/v1/models/count", proxy.HandleAuthentication(proxy.HandleModelsCount))
+	registerAPI("/v1/models/count", proxy.HandlePublicCatalogAuthentication(proxy.HandleModelsCount))
 	registerAPI("/v1/models/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/models/")
 		if strings.HasSuffix(rest, "/endpoints") {
 			if r.Method == http.MethodGet {
-				proxy.HandleAuthentication(proxy.HandleModelEndpoints)(w, r)
+				proxy.HandlePublicCatalogAuthentication(proxy.HandleModelEndpoints)(w, r)
 			} else {
 				writeMethodNotAllowed(w)
 			}
@@ -96,7 +97,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 				proxy.HandleAnthropicAuthentication(proxy.HandleGetModel)(w, r)
 				return
 			}
-			proxy.HandleAuthentication(proxy.HandleGetModel)(w, r)
+			proxy.HandlePublicCatalogAuthentication(proxy.HandleGetModel)(w, r)
 		case http.MethodDelete:
 			proxy.HandleAuthentication(proxy.HandleDeleteModel)(w, r)
 		default:
@@ -107,13 +108,15 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 			writeMethodNotAllowed(w)
 		}
 	})
-	registerAPI("/v1/endpoints/zdr", proxy.HandleAuthentication(proxy.HandleZDREndpoints))
-	registerAPI("/v1/embeddings/models", proxy.HandleAuthentication(proxy.HandleEmbeddingModels))
-	registerAPI("/v1/providers", proxy.HandleAuthentication(proxy.HandleListProviders))
+	registerAPI("/v1/endpoints/zdr", proxy.HandlePublicCatalogAuthentication(proxy.HandleZDREndpoints))
+	registerAPI("/v1/embeddings/models", proxy.HandlePublicCatalogAuthentication(proxy.HandleEmbeddingModels))
+	registerAPI("/v1/providers", proxy.HandlePublicCatalogAuthentication(proxy.HandleListProviders))
 	registerAPI("/v1/key", proxy.HandleAuthentication(proxy.HandleAuthKeyInfo))
 	registerAPI("/v1/auth/key", proxy.HandleAuthentication(proxy.HandleAuthKeyInfo))
 	registerAPI("/v1/credits", proxy.HandleAuthentication(proxy.HandleGetCredits))
 	registerAPI("/v1/generation", proxy.HandleAuthentication(proxy.HandleGetGeneration))
+	registerAPI("/v1/activity", proxy.HandleAuthentication(proxy.HandleGetActivity))
+	registerAPI("/v1/gateway/health", proxy.HandlePublicCatalogAuthentication(proxy.HandleGatewayHealth))
 
 	// Core inference & protocol-translation endpoints
 	registerAPI("/v1/chat/completions", proxy.HandleAuthentication(proxy.HandleChatCompletions))
@@ -423,6 +426,13 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 		}
 	}
 
+	// Optional built-in static web UI (served at "/" when cfg.UIDir contains index.html).
+	if cfg != nil && strings.TrimSpace(cfg.UIDir) != "" {
+		if uiHandler := newUIHandler(cfg.UIDir, proxy.PassthroughPrefixes()); uiHandler != nil {
+			apiMux.Handle("/", uiHandler)
+		}
+	}
+
 	apiHandler := rewriteOpenRouterAPIPrefix(apiMux)
 	if cfg != nil && len(cfg.AllowedOrigins) > 0 {
 		corsMiddleware := cors.New(cors.Options{
@@ -440,10 +450,16 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 				"x-litellm-api-key", "API-KEY",
 				"X-Ogem-Tags", "x-litellm-tags",
 				"X-Session-ID", "X-Ogem-Session-ID",
-				"X-NextHub-Project-ID", "x-ncp-upstream-callback-metadata",
+				"X-NextHub-Project-ID", "X-NEXTHUB-CLIENT-PROJECT-ID",
+				"X-NEXTHUB-UPSTREAM-CALLBACK-METADATA", "x-ncp-upstream-callback-metadata",
 			},
-			ExposedHeaders: []string{"Mcp-Session-Id", "MCP-Protocol-Version", "X-Request-ID", "request-id"},
-			Debug:          false,
+			ExposedHeaders: []string{
+				"Mcp-Session-Id", "MCP-Protocol-Version", "X-Request-ID", "request-id",
+				"X-Ogem-Provider", "X-Ogem-Region", "X-Ogem-Model", "X-Ogem-Cost-USD",
+				"X-NEXTHUB-COST",
+				"X-Ogem-Latency-MS", "X-Ogem-Overhead-US", "X-Ogem-Cache", "X-Ogem-Hedged",
+			},
+			Debug: false,
 		})
 		apiHandler = corsMiddleware.Handler(apiHandler)
 	}
@@ -501,6 +517,13 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	if cfg != nil && cfg.NextHub != nil && cfg.NextHub.Enabled {
 		rootMux.HandleFunc("/nexthub/service.json", proxy.HandleNextHubServiceDefinition)
 	}
+
+	// Browser OIDC SSO lifecycle routes (unauthenticated; CSRF-protected on POST)
+	rootMux.HandleFunc("/auth/config", proxy.HandleAuthConfig)
+	rootMux.HandleFunc("/auth/login", proxy.HandleAuthLogin)
+	rootMux.HandleFunc("/auth/callback", proxy.HandleAuthCallback)
+	rootMux.HandleFunc("/auth/me", proxy.HandleAuthMe)
+	rootMux.HandleFunc("/auth/logout", proxy.HandleAuthLogout)
 
 	// Control-plane routes
 	rootMux.Handle("/admin", controlMux)

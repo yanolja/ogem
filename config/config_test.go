@@ -1229,6 +1229,9 @@ nexthub:
   description: "Unified AI Gateway"
   documentation: "https://docs.example.com"
   base_url: "https://gateway.example.com"
+  auth_issuer: "https://auth.example.com"
+  service_id: "svc-ogem-yaml"
+  jwks_url: "https://auth.example.com/.well-known/jwks.json"
 `
 		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
 
@@ -1273,6 +1276,9 @@ nexthub:
 		require.NotNil(t, cfg.NextHub)
 		assert.True(t, cfg.NextHub.Enabled)
 		assert.Equal(t, "Ogem Prod", cfg.NextHub.DisplayName)
+		assert.Equal(t, "https://auth.example.com", cfg.NextHub.AuthIssuer)
+		assert.Equal(t, "svc-ogem-yaml", cfg.NextHub.ServiceID)
+		assert.Equal(t, "https://auth.example.com/.well-known/jwks.json", cfg.NextHub.JWKSURL)
 
 		// Populate secret fields and verify Redacted() masks all of them cleanly
 		cfg.UsageCallback.APIKey = "cb-secret"
@@ -1306,6 +1312,10 @@ nexthub:
 		t.Setenv("POLYLLM_BATCH_BUCKET", "polyllm-batch-gcs")
 		t.Setenv("GOOGLE_CLOUD_PROJECT", "gcp-env-proj")
 		t.Setenv("NEXTHUB_SERVICE_DEFINITION", "true")
+		t.Setenv("NEXTHUB_BASE_URL", "https://gateway.example.com")
+		t.Setenv("NEXTHUB_AUTH_ISSUER", "https://auth.example.com")
+		t.Setenv("NEXTHUB_SERVICE_ID", "svc-ogem-env")
+		t.Setenv("NEXTHUB_JWKS_URL", "https://jwks.example.com/keys.json")
 
 		cfg, err := LoadConfig(configFile, logger)
 		require.NoError(t, err)
@@ -1328,5 +1338,91 @@ nexthub:
 
 		require.NotNil(t, cfg.NextHub)
 		assert.True(t, cfg.NextHub.Enabled)
+		assert.Equal(t, "https://gateway.example.com", cfg.NextHub.BaseURL)
+		assert.Equal(t, "https://auth.example.com", cfg.NextHub.AuthIssuer)
+		assert.Equal(t, "svc-ogem-env", cfg.NextHub.ServiceID)
+		assert.Equal(t, "https://jwks.example.com/keys.json", cfg.NextHub.JWKSURL)
+	})
+}
+
+func TestLoadConfig_OIDCAndNextHubCallbackEnvOverrides(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+
+	t.Run("auto-enables OIDC when required env vars are set and redacts secrets", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "oidc.yaml")
+		require.NoError(t, os.WriteFile(configFile, []byte("port: 8080\n"), 0o600))
+
+		t.Setenv("NEXTHUB_OIDC_ISSUER", "https://idp.example.com")
+		t.Setenv("NEXTHUB_OIDC_CLIENT_ID", "client-abc")
+		t.Setenv("NEXTHUB_OIDC_CLIENT_SECRET", "oidc-secret-xyz")
+		t.Setenv("NEXTHUB_OIDC_REDIRECT_URL", "https://gw.example.com/auth/callback")
+		t.Setenv("NEXTHUB_OIDC_ALLOWED_ORGS", "org-1, org-2")
+		t.Setenv("OGEM_OIDC_ALLOWED_DOMAINS", "example.com, corp.example")
+		t.Setenv("OGEM_SESSION_SECRET", "session-hmac-secret-32-bytes-long")
+		t.Setenv("NEXTHUB_UPSTREAM_CALLBACK_URL", "https://billing.example.com/v1/usage")
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		require.NotNil(t, cfg.OIDC)
+		assert.True(t, cfg.OIDC.Enabled)
+		assert.Equal(t, "https://idp.example.com", cfg.OIDC.Issuer)
+		assert.Equal(t, "client-abc", cfg.OIDC.ClientID)
+		assert.Equal(t, "oidc-secret-xyz", cfg.OIDC.ClientSecret)
+		assert.Equal(t, "https://gw.example.com/auth/callback", cfg.OIDC.RedirectURL)
+		assert.Equal(t, []string{"openid", "email", "profile", "org_roles"}, cfg.OIDC.Scopes)
+		assert.Equal(t, []string{"org-1", "org-2"}, cfg.OIDC.AllowedOrgs)
+		assert.Equal(t, []string{"example.com", "corp.example"}, cfg.OIDC.AllowedDomains)
+		assert.Equal(t, "session-hmac-secret-32-bytes-long", cfg.OIDC.SessionSecret)
+		assert.Equal(t, "8h", cfg.OIDC.SessionTTL)
+		assert.Equal(t, "SSO", cfg.OIDC.ProviderName)
+
+		require.NotNil(t, cfg.UsageCallback)
+		assert.True(t, cfg.UsageCallback.Enabled)
+		assert.Equal(t, "https://billing.example.com/v1/usage", cfg.UsageCallback.URL)
+
+		redacted := cfg.Redacted()
+		require.NotNil(t, redacted.OIDC)
+		assert.Equal(t, "[REDACTED]", redacted.OIDC.ClientSecret)
+		assert.Equal(t, "[REDACTED]", redacted.OIDC.SessionSecret)
+		assert.Equal(t, "client-abc", redacted.OIDC.ClientID)
+		assert.Equal(t, "oidc-secret-xyz", cfg.OIDC.ClientSecret)
+		assert.Equal(t, "session-hmac-secret-32-bytes-long", cfg.OIDC.SessionSecret)
+	})
+
+	t.Run("OGEM_OIDC_* overrides NEXTHUB_OIDC_* and YAML cannot inject secrets", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "oidc_yaml.yaml")
+		yamlBody := `
+oidc:
+  issuer: "https://yaml-idp.example.com"
+  client_id: "yaml-client"
+  client_secret: "should-be-ignored"
+  session_secret: "should-also-be-ignored"
+  redirect_url: "https://gw.example.com/auth/callback"
+  provider_name: "Corporate SSO"
+  session_ttl: "4h"
+  discovery_url: "https://yaml-idp.example.com/custom-discovery"
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
+
+		t.Setenv("NEXTHUB_OIDC_ISSUER", "https://fallback-idp.example.com")
+		t.Setenv("OGEM_OIDC_ISSUER", "https://primary-idp.example.com")
+		t.Setenv("OGEM_OIDC_PROVIDER_NAME", "Acme SSO")
+		t.Setenv("OGEM_SESSION_TTL", "12h")
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		require.NotNil(t, cfg.OIDC)
+		// Missing OGEM_SESSION_SECRET -> stays disabled (YAML secrets ignored via yaml:"-").
+		assert.False(t, cfg.OIDC.Enabled)
+		assert.Empty(t, cfg.OIDC.ClientSecret)
+		assert.Empty(t, cfg.OIDC.SessionSecret)
+		assert.Equal(t, "https://primary-idp.example.com", cfg.OIDC.Issuer)
+		assert.Equal(t, "Acme SSO", cfg.OIDC.ProviderName)
+		assert.Equal(t, "12h", cfg.OIDC.SessionTTL)
+		assert.Equal(t, "https://yaml-idp.example.com/custom-discovery", cfg.OIDC.DiscoveryURL)
 	})
 }
