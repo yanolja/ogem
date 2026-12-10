@@ -1,0 +1,8 @@
+.git
+.github
+web/backoffice/node_modules
+web/backoffice/dist
+*.out
+*.log
+tmp/
+dist/

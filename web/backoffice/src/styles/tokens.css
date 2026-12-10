@@ -1,0 +1,219 @@
+/* Hallmark · genre: modern-minimal · macrostructure: Workbench · theme: Cobalt (Light + Obsidian Dark) · enrichment: none · nav: N13 (pill=centred, groups=grouped, hints=shown) · footer: Ft2 (order=wordmark/links/credit, sep=middot, density=spaced) · contrast: pass (40–41) · slop: pass (42–45) · honest: pass (46) · chrome: pass (47) · tokens: pass (48) · responsive: pass (49–53) · icons: pass (30) */
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 */
+
+:root {
+  color-scheme: light;
+
+  /* Crisp Architectural Paper — Light Surfaces */
+  --color-canvas: oklch(97.5% 0.005 256);
+  --color-paper: oklch(99.4% 0.002 256);
+  --color-paper-2: oklch(96.2% 0.007 256);
+  --color-paper-3: oklch(92.8% 0.010 256);
+  --color-ink: oklch(17% 0.018 258);
+  --color-ink-2: oklch(34% 0.016 258);
+  --color-muted: oklch(47% 0.014 256);
+  --color-rule: oklch(88.5% 0.010 256);
+  --color-rule-2: oklch(79% 0.015 256);
+
+  /* Signal accent (electric cobalt, strictly reserved for active states & primary CTAs) */
+  --color-accent: oklch(52% 0.205 258);
+  --color-accent-hover: oklch(46% 0.205 258);
+  --color-accent-tint: oklch(95.2% 0.028 258);
+  --color-accent-rule: oklch(79% 0.09 258);
+  --color-accent-ink: oklch(99% 0.004 256);
+  --color-focus: oklch(52% 0.205 258);
+
+  /* Dark graphite code & quickstart showcase surface */
+  --color-graphite: oklch(16.5% 0.014 260);
+  --color-graphite-2: oklch(20.5% 0.015 260);
+  --color-graphite-3: oklch(25% 0.016 260);
+  --color-graphite-ink: oklch(94% 0.008 256);
+  --color-graphite-muted: oklch(70% 0.013 256);
+  --color-graphite-rule: oklch(29% 0.016 260);
+  --color-graphite-accent: oklch(74% 0.16 258);
+
+  /* Syntax highlighting tokens (for code blocks on dark graphite/obsidian surfaces) */
+  --color-code-kw: oklch(74% 0.165 262);
+  --color-code-str: oklch(80% 0.125 154);
+  --color-code-num: oklch(82% 0.135 68);
+  --color-code-cmt: oklch(61% 0.015 258);
+  --color-code-fn: oklch(78% 0.135 215);
+  --color-code-type: oklch(82% 0.11 312);
+  --color-code-punct: oklch(72% 0.014 258);
+
+  /* Semantic status (all verified >= 4.5:1 contrast) */
+  --color-ok: oklch(42% 0.145 152);
+  --color-ok-dot: oklch(56% 0.16 152);
+  --color-ok-tint: oklch(95.5% 0.028 152);
+  --color-ok-rule: oklch(81% 0.075 152);
+
+  --color-warn: oklch(44% 0.14 68);
+  --color-warn-tint: oklch(96% 0.032 78);
+  --color-warn-rule: oklch(83% 0.08 74);
+
+  --color-err: oklch(46% 0.19 25);
+  --color-err-tint: oklch(95.5% 0.03 25);
+  --color-err-rule: oklch(83% 0.08 25);
+
+  /* Interactive SVG Analytics Chart Palette */
+  --color-chart-1: oklch(54% 0.20 258);
+  --color-chart-2: oklch(54% 0.155 168);
+  --color-chart-3: oklch(59% 0.16 42);
+  --color-chart-4: oklch(55% 0.17 302);
+  --color-chart-5: oklch(56% 0.14 214);
+  --color-chart-6: oklch(58% 0.02 258);
+  --color-chart-hit: oklch(52% 0.205 258 / 0.08);
+
+  /* Bespoke Provider Brand Accents (refined, high contrast on light surfaces) */
+  --color-brand-openai: oklch(24% 0.018 258);
+  --color-brand-anthropic: oklch(53% 0.13 46);
+  --color-brand-google: oklch(52% 0.19 256);
+  --color-brand-openrouter: oklch(50% 0.19 278);
+  --color-brand-xai: oklch(22% 0.015 258);
+  --color-brand-mistral: oklch(56% 0.175 44);
+  --color-brand-meta: oklch(50% 0.19 254);
+  --color-brand-deepseek: oklch(48% 0.18 260);
+  --color-brand-groq: oklch(55% 0.185 32);
+  --color-brand-cohere: oklch(46% 0.135 166);
+  --color-brand-bedrock: oklch(48% 0.14 196);
+  --color-brand-qwen: oklch(50% 0.18 286);
+  --color-brand-perplexity: oklch(47% 0.13 206);
+
+  /* Translucent overlays & surfaces */
+  --color-nav-bg: oklch(99.4% 0.002 256 / 0.92);
+  --color-scrim: oklch(16% 0.016 258 / 0.45);
+  --color-grid-line: oklch(88.5% 0.010 256 / 0.55);
+
+  /* Typography (2+1 families, roman-only display) */
+  --font-display: 'Space Grotesk', 'Pretendard Variable', 'Pretendard', 'Apple SD Gothic Neo', 'Noto Sans KR', system-ui, -apple-system, sans-serif;
+  --font-body: 'Inter', 'Pretendard Variable', 'Pretendard', 'Apple SD Gothic Neo', 'Noto Sans KR', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Spacing scale (strict multiples of 4px) */
+  --space-3xs: 4px;
+  --space-2xs: 8px;
+  --space-xs: 12px;
+  --space-sm: 16px;
+  --space-md: 24px;
+  --space-lg: 32px;
+  --space-xl: 48px;
+  --space-2xl: 64px;
+
+  /* Radii (Cobalt tight technical ruler) */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+
+  /* Shadows (hairline-first, restrained lift only for popovers/dialogs) */
+  --shadow-xs: 0 1px 2px oklch(16% 0.016 258 / 0.05);
+  --shadow-sm: 0 4px 12px oklch(16% 0.016 258 / 0.07);
+  --shadow-md: 0 12px 32px oklch(16% 0.016 258 / 0.13);
+  --shadow-lg: 0 22px 60px oklch(16% 0.016 258 / 0.22);
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+
+  /* Layout metrics */
+  --nav-height: 56px;
+  --content-max: 1400px;
+
+  /* Z-index layers */
+  --z-nav: 30;
+  --z-popover: 40;
+  --z-tray: 45;
+  --z-drawer: 50;
+  --z-modal: 60;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* OpenRouter-Inspired Deep Obsidian Ink — Dark Surfaces */
+  --color-canvas: oklch(13.5% 0.012 260);
+  --color-paper: oklch(16.5% 0.014 260);
+  --color-paper-2: oklch(20.5% 0.015 260);
+  --color-paper-3: oklch(24.5% 0.016 260);
+  --color-ink: oklch(94% 0.008 256);
+  --color-ink-2: oklch(80% 0.012 256);
+  --color-muted: oklch(68% 0.014 256);
+  --color-rule: oklch(26% 0.016 260);
+  --color-rule-2: oklch(34% 0.018 260);
+
+  /* Electric Cobalt / Indigo Accent tuned for Obsidian */
+  --color-accent: oklch(64% 0.19 258);
+  --color-accent-hover: oklch(70% 0.19 258);
+  --color-accent-tint: oklch(23.5% 0.048 258);
+  --color-accent-rule: oklch(40% 0.105 258);
+  --color-accent-ink: oklch(98.5% 0.004 256);
+  --color-focus: oklch(68% 0.19 258);
+
+  /* Deeper obsidian code surface so code blocks stand out clearly in Dark mode */
+  --color-graphite: oklch(11.5% 0.011 260);
+  --color-graphite-2: oklch(15.5% 0.013 260);
+  --color-graphite-3: oklch(20.5% 0.015 260);
+  --color-graphite-ink: oklch(94% 0.008 256);
+  --color-graphite-muted: oklch(68% 0.014 256);
+  --color-graphite-rule: oklch(25% 0.016 260);
+  --color-graphite-accent: oklch(74% 0.175 258);
+
+  /* Semantic dark status (verified >= 4.5:1 on obsidian) */
+  --color-ok: oklch(76% 0.145 152);
+  --color-ok-dot: oklch(70% 0.16 152);
+  --color-ok-tint: oklch(22.5% 0.04 152);
+  --color-ok-rule: oklch(36% 0.075 152);
+
+  --color-warn: oklch(81% 0.135 74);
+  --color-warn-tint: oklch(23.5% 0.042 74);
+  --color-warn-rule: oklch(38% 0.08 74);
+
+  --color-err: oklch(75% 0.165 25);
+  --color-err-tint: oklch(23.5% 0.05 25);
+  --color-err-rule: oklch(39% 0.09 25);
+
+  /* Vivid dark-mode Chart Palette */
+  --color-chart-1: oklch(68% 0.19 258);
+  --color-chart-2: oklch(72% 0.155 168);
+  --color-chart-3: oklch(74% 0.155 48);
+  --color-chart-4: oklch(72% 0.165 302);
+  --color-chart-5: oklch(74% 0.135 214);
+  --color-chart-6: oklch(66% 0.02 258);
+  --color-chart-hit: oklch(64% 0.19 258 / 0.14);
+
+  /* Bespoke Provider Brand Accents (luminous on obsidian) */
+  --color-brand-openai: oklch(92% 0.008 256);
+  --color-brand-anthropic: oklch(76% 0.125 50);
+  --color-brand-google: oklch(72% 0.165 254);
+  --color-brand-openrouter: oklch(74% 0.17 278);
+  --color-brand-xai: oklch(92% 0.008 256);
+  --color-brand-mistral: oklch(76% 0.16 48);
+  --color-brand-meta: oklch(72% 0.17 254);
+  --color-brand-deepseek: oklch(72% 0.17 260);
+  --color-brand-groq: oklch(74% 0.17 34);
+  --color-brand-cohere: oklch(74% 0.135 166);
+  --color-brand-bedrock: oklch(74% 0.13 196);
+  --color-brand-qwen: oklch(74% 0.165 286);
+  --color-brand-perplexity: oklch(74% 0.13 206);
+
+  /* Dark translucent overlays */
+  --color-nav-bg: oklch(14.5% 0.013 260 / 0.90);
+  --color-scrim: oklch(6% 0.008 260 / 0.70);
+  --color-grid-line: oklch(26% 0.016 260 / 0.45);
+
+  --shadow-xs: 0 1px 2px oklch(5% 0.008 260 / 0.35);
+  --shadow-sm: 0 6px 16px oklch(5% 0.008 260 / 0.42);
+  --shadow-md: 0 14px 36px oklch(5% 0.008 260 / 0.55);
+  --shadow-lg: 0 24px 64px oklch(5% 0.008 260 / 0.72);
+}
+
+[data-surface='dark'] {
+  --surface-bg: var(--color-graphite);
+  --surface-bg-2: var(--color-graphite-2);
+  --surface-ink: var(--color-graphite-ink);
+  --surface-muted: var(--color-graphite-muted);
+  --surface-rule: var(--color-graphite-rule);
+  --surface-accent: var(--color-graphite-accent);
+}

@@ -720,6 +720,7 @@ type EndpointCandidate struct {
 	Latency                  time.Duration
 	ThroughputTPS            float64
 	Quantization             string
+	Tags                     []string
 	SupportsTools            *bool
 	SupportsStructuredOutput *bool
 	SupportsVision           *bool

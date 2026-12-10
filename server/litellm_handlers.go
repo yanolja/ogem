@@ -658,15 +658,40 @@ func enrichModelMetadata(obj openai.ModelObject) openai.ModelObject {
 	return obj
 }
 
+func (s *ModelProxy) activeEndpointRegionsLocked() map[string]struct{} {
+	if len(s.endpoints) == 0 {
+		return nil
+	}
+	active := make(map[string]struct{}, len(s.endpoints)*2)
+	for _, ep := range s.endpoints {
+		if ep == nil {
+			continue
+		}
+		prov := ep.Provider()
+		reg := ep.Region()
+		active[prov+"\x00"+reg] = struct{}{}
+		if baseReg := baseRegionName(reg); baseReg != reg {
+			active[prov+"\x00"+baseReg] = struct{}{}
+		}
+	}
+	return active
+}
+
 func (s *ModelProxy) enumerateConfiguredModels() []openai.ModelObject {
 	s.mutex.RLock()
 	created := s.startedAt.Unix()
 	if created <= 0 {
 		created = time.Now().Unix()
 	}
+	activeRegions := s.activeEndpointRegionsLocked()
 
 	byID := make(map[string]openai.ModelObject)
-	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, _ string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+		if activeRegions != nil {
+			if _, ok := activeRegions[providerName+"\x00"+region]; !ok {
+				return false
+			}
+		}
 		for _, m := range models {
 			if m == nil || strings.TrimSpace(m.Name) == "" {
 				continue
@@ -702,11 +727,17 @@ func (s *ModelProxy) findConfiguredModel(modelID string) (openai.ModelObject, bo
 	if created <= 0 {
 		created = time.Now().Unix()
 	}
+	activeRegions := s.activeEndpointRegionsLocked()
 
 	var matched openai.ModelObject
 	found := false
 
-	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, _ string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+		if activeRegions != nil {
+			if _, ok := activeRegions[providerName+"\x00"+region]; !ok {
+				return false
+			}
+		}
 		for _, m := range models {
 			if m == nil {
 				continue
@@ -863,6 +894,20 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 	chatReq.AnthropicBeta = extractSanitizedHeaderValues(httpRequest, "anthropic-beta", 1024)
 	chatReq.AnthropicVersion = sanitizeAppHeaderValue(httpRequest.Header.Get("anthropic-version"), 64)
 
+	reqCtx := httpRequest.Context()
+	if rawModel := strings.TrimSpace(anthReq.Model); rawModel != "" {
+		reqCtx = withRequestedModel(reqCtx, rawModel)
+	}
+	if routing.SessionIDFromContext(reqCtx) == "" {
+		meta := anthReq.Metadata
+		if len(meta) == 0 {
+			meta = extractMetadataFromBody(bodyBytes)
+		}
+		if sid := routing.ExtractSessionID(httpRequest.Header, meta, "", s.sessionAffinityConfig()); sid != "" {
+			reqCtx = routing.WithSessionID(reqCtx, sid)
+		}
+	}
+
 	if anthReq.Stream {
 		flusher, ok := httpResponse.(http.Flusher)
 		if !ok {
@@ -875,14 +920,14 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 			flusher:    flusher,
 			translator: protocol.NewAnthropicStreamTranslator("", anthReq.Model, estInput),
 		}
-		committed, streamErr := s.executeChatStream(httpRequest.Context(), chatReq, "/v1/messages", sink)
+		committed, streamErr := s.executeChatStream(reqCtx, chatReq, "/v1/messages", sink)
 		if streamErr != nil && !committed {
 			handleAnthropicError(httpResponse, streamErr)
 		}
 		return
 	}
 
-	chatResp, meta, err := s.executeChatCompletion(httpRequest.Context(), chatReq, "/v1/messages")
+	chatResp, meta, err := s.executeChatCompletion(reqCtx, chatReq, "/v1/messages")
 	if err != nil {
 		handleAnthropicError(httpResponse, err)
 		return
@@ -890,7 +935,7 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 
 	anthResp := protocol.OpenAIToAnthropic(chatResp, anthReq.Model)
 	if anthResp != nil && anthResp.ID != "" && anthResp.ID != chatResp.Id {
-		s.recordGeneration(httpRequest.Context(), anthResp.ID, meta)
+		s.recordGeneration(reqCtx, anthResp.ID, meta)
 	}
 	writeAttributionHeaders(httpResponse, meta)
 	if err := writeJSON(httpResponse, anthResp); err != nil {
@@ -1146,7 +1191,17 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 		return
 	}
 
-	ownerID, isMaster := callerStoreScope(httpRequest.Context())
+	reqCtx := httpRequest.Context()
+	if rawModel := strings.TrimSpace(respReq.Model); rawModel != "" {
+		reqCtx = withRequestedModel(reqCtx, rawModel)
+	}
+	if routing.SessionIDFromContext(reqCtx) == "" {
+		if sid := routing.ExtractSessionID(httpRequest.Header, extractMetadataFromBody(bodyBytes), "", s.sessionAffinityConfig()); sid != "" {
+			reqCtx = routing.WithSessionID(reqCtx, sid)
+		}
+	}
+
+	ownerID, isMaster := callerStoreScope(reqCtx)
 	shouldStore := respReq.Store == nil || *respReq.Store
 	prevID := strings.TrimSpace(respReq.PreviousResponseID)
 	rawInputItems := extractRawResponseInputItems(&respReq)
@@ -1164,7 +1219,7 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 	if needsNativeResponsesPassthrough(&respReq) {
 		if ep, respEP := s.findNativeResponsesEndpoint(respReq.Model); ep != nil && respEP != nil {
 			s.handleNativeResponsesPassthrough(
-				httpRequest.Context(),
+				reqCtx,
 				httpResponse,
 				reqStart,
 				bodyBytes,
@@ -1202,7 +1257,7 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 	}
 
 	respID := generateResponseID()
-	execCtx, cancelExec := context.WithCancel(httpRequest.Context())
+	execCtx, cancelExec := context.WithCancel(reqCtx)
 	defer cancelExec()
 	s.registerInflightResponse(respID, ownerID, respReq.Model, cancelExec)
 	defer s.unregisterInflightResponse(respID)

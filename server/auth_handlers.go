@@ -21,10 +21,14 @@ func (s *ModelProxy) getAuthGate() *auth.Gate {
 	gate := s.authGate
 	cfg := s.config
 	authMgr := s.authManager
+	oidcAuth := s.oidcAuth
 	s.mutex.RUnlock()
 
 	if gate != nil {
 		return gate
+	}
+	if oidcAuth != nil {
+		return buildAuthGateWithOIDC(cfg, authMgr, oidcAuth)
 	}
 	return buildAuthGate(cfg, authMgr)
 }
@@ -54,6 +58,47 @@ func (s *ModelProxy) withCallerTenantContext(ctx context.Context) context.Contex
 		Tenant: tenantObj,
 		UserID: userID,
 	})
+}
+
+func hasAuthCredentials(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" ||
+		strings.TrimSpace(r.Header.Get("x-api-key")) != "" ||
+		strings.TrimSpace(r.Header.Get("API-KEY")) != "" ||
+		strings.TrimSpace(r.Header.Get("x-litellm-api-key")) != "" ||
+		strings.TrimSpace(r.Header.Get("x-goog-api-key")) != "" {
+		return true
+	}
+	return r.URL != nil && strings.TrimSpace(r.URL.Query().Get("key")) != ""
+}
+
+func (s *ModelProxy) isPublicCatalogEnabled() bool {
+	s.mutex.RLock()
+	enabled := s.config != nil && s.config.PublicCatalog
+	s.mutex.RUnlock()
+	return enabled
+}
+
+// HandlePublicCatalogAuthentication wraps read-only non-sensitive discovery endpoints
+// (models, providers, gateway health). When config.PublicCatalog is explicitly enabled
+// and a GET request carries no credentials, it serves the endpoint under AnonymousIdentity
+// (still subject to inbound rate limiting). Any request carrying credentials, any non-GET
+// request, or any request when PublicCatalog is false goes strictly through HandleAuthentication.
+func (s *ModelProxy) HandlePublicCatalogAuthentication(handler http.HandlerFunc) http.HandlerFunc {
+	strict := s.HandleAuthentication(handler)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && s.isPublicCatalogEnabled() && !hasAuthCredentials(r) {
+			anonReq := r.WithContext(auth.WithIdentity(r.Context(), auth.AnonymousIdentity()))
+			if !s.enforceInboundRateLimit(w, anonReq, false) {
+				return
+			}
+			handler(w, anonReq)
+			return
+		}
+		strict(w, r)
+	}
 }
 
 func (s *ModelProxy) HandleAuthentication(handler http.HandlerFunc) http.HandlerFunc {

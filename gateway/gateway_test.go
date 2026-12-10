@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,7 +25,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/yanolja/ogem/alerting"
+	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/config"
+	"github.com/yanolja/ogem/extension"
 	"github.com/yanolja/ogem/gateway"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
@@ -1542,4 +1546,269 @@ func TestA3_GatewayRouteWiringHeadersAndIsolation(t *testing.T) {
 			assert.Equal(t, http.StatusOK, r.StatusCode, "%s %s", tc.method, tc.path)
 		}
 	})
+}
+
+func TestBuildHTTPHandler_AlertsAndPassthroughRoutes(t *testing.T) {
+	var (
+		upstreamMu     sync.Mutex
+		upstreamPath   string
+		upstreamAPIKey string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamMu.Lock()
+		upstreamPath = r.URL.Path
+		upstreamAPIKey = r.Header.Get("X-Upstream-Secret")
+		upstreamMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"proxied":true}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{ //nolint:gosec // synthetic test fixture keys
+		OgemApiKey:     "gw-data-key",
+		MasterApiKey:   "gw-master-key",
+		AllowedOrigins: []string{"https://console.example.com"},
+		FileStorageDir: t.TempDir(),
+		Alerting: &alerting.Config{
+			Enabled:          true,
+			CreditExhaustion: true,
+		},
+		PassthroughRoutes: []config.PassthroughRouteConfig{
+			{ //nolint:gosec // synthetic test fixture key
+				Name:                 "systemone",
+				PathPrefix:           "/typesafe/v1/systemone",
+				TargetURL:            upstream.URL,
+				StripPrefix:          true,
+				APIKey:               "preserved-secret-123",
+				APIKeyHeader:         "X-Upstream-Secret",
+				AllowedMethods:       []string{"POST", "GET"},
+				AllowPrivateNetworks: true,
+				Advertise:            true,
+			},
+		},
+	}
+
+	svc, err := gateway.NewBuilder().
+		WithConfig(cfg).
+		WithDisablePingLoop(true).
+		WithDisableTracing(true).
+		Build(context.Background())
+	require.NoError(t, err)
+	defer func() { _ = svc.Close(context.Background()) }()
+
+	client := svc.HTTPClient()
+
+	// 1. /v1/alerts/status is master-key guarded and NEVER emits CORS headers.
+	reqUnauth, _ := http.NewRequest(http.MethodGet, "http://ogem.local/v1/alerts/status", nil)
+	respUnauth, err := client.Do(reqUnauth)
+	require.NoError(t, err)
+	_ = respUnauth.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, respUnauth.StatusCode)
+
+	reqAlerts, _ := http.NewRequest(http.MethodGet, "http://ogem.local/v1/alerts/status", nil)
+	reqAlerts.Header.Set("Authorization", "Bearer gw-master-key")
+	reqAlerts.Header.Set("Origin", "https://console.example.com")
+	respAlerts, err := client.Do(reqAlerts)
+	require.NoError(t, err)
+	bodyAlerts, _ := io.ReadAll(respAlerts.Body)
+	_ = respAlerts.Body.Close()
+	require.Equal(t, http.StatusOK, respAlerts.StatusCode)
+	assert.Empty(t, respAlerts.Header.Get("Access-Control-Allow-Origin"))
+	assert.Contains(t, string(bodyAlerts), `"enabled":true`)
+
+	// 3. Passthrough route works on BOTH exact prefix and subpaths using API-KEY auth,
+	//    and Builder.WithConfig preserved json:"-" PassthroughRoutes[0].APIKey!
+	for _, tc := range []struct {
+		reqPath  string
+		wantPath string
+	}{
+		{"/typesafe/v1/systemone", "/"},
+		{"/typesafe/v1/systemone/run", "/run"},
+	} {
+		reqPT, _ := http.NewRequest(http.MethodPost, "http://ogem.local"+tc.reqPath, strings.NewReader(`{}`))
+		reqPT.Header.Set("API-KEY", "gw-data-key")
+		respPT, err := client.Do(reqPT)
+		require.NoError(t, err)
+		bodyPT, _ := io.ReadAll(respPT.Body)
+		_ = respPT.Body.Close()
+		require.Equal(t, http.StatusOK, respPT.StatusCode, tc.reqPath)
+		assert.JSONEq(t, `{"proxied":true}`, string(bodyPT))
+
+		upstreamMu.Lock()
+		assert.Equal(t, tc.wantPath, upstreamPath)
+		assert.Equal(t, "preserved-secret-123", upstreamAPIKey)
+		upstreamMu.Unlock()
+	}
+}
+
+func TestBuildHTTPHandler_ExternalAuthActivityAndGatewayHealth(t *testing.T) {
+	// A host console signs its users in and sends its own token with the project
+	// it acts for; the distribution registers the check (see package extension).
+	t.Cleanup(func() { extension.Register(extension.Hooks{}) })
+	extension.Register(extension.Hooks{Authenticate: func(r *http.Request, token string) (*auth.VirtualKey, bool) {
+		project := r.Header.Get("X-Console-Project-ID")
+		if token != "console-token-"+project || project == "" {
+			return nil, false
+		}
+		return &auth.VirtualKey{ID: auth.CallerScope(project), Name: "user-" + project, IsActive: true}, true
+	}})
+
+	ep := &mockEndpoint{providerName: "openai", regionName: "openai"}
+	cfg := &config.Config{ //nolint:gosec // synthetic test fixture keys
+		OgemApiKey:        "gw-static-api-key",
+		MasterApiKey:      "gw-static-master-key",
+		EnableVirtualKeys: true,
+		EnableMetrics:     true,
+		AllowedOrigins:    []string{"https://backoffice.example.com"},
+		FileStorageDir:    t.TempDir(),
+		CORSExtraHeaders:  []string{"X-Console-Project-ID"},
+	}
+
+	svc, err := gateway.NewBuilder().
+		WithConfig(cfg).
+		WithEndpoint(ep, "gpt-5.4").
+		WithDisablePingLoop(true).
+		WithDisableTracing(true).
+		Build(context.Background())
+	require.NoError(t, err)
+	defer func() { _ = svc.Close(context.Background()) }()
+
+	client := svc.HTTPClient()
+	tokA := "console-token-proj-a"
+	tokB := "console-token-proj-b"
+
+	// 1. Unauthenticated requests to /v1/activity and /v1/gateway/health fail closed (401).
+	for _, p := range []string{"/v1/activity", "/api/v1/activity", "/v1/gateway/health", "/api/v1/gateway/health"} {
+		req, _ := http.NewRequest(http.MethodGet, "http://ogem.local"+p, nil)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, p)
+	}
+
+	// 2. CORS preflight accepts the configured console header on data-plane routes.
+	preReq, _ := http.NewRequest(http.MethodOptions, "http://ogem.local/api/v1/activity", nil)
+	preReq.Header.Set("Origin", "https://backoffice.example.com")
+	preReq.Header.Set("Access-Control-Request-Method", "GET")
+	preReq.Header.Set("Access-Control-Request-Headers", "authorization,x-console-project-id")
+	preResp, err := client.Do(preReq)
+	require.NoError(t, err)
+	_ = preResp.Body.Close()
+	assert.Equal(t, "https://backoffice.example.com", preResp.Header.Get("Access-Control-Allow-Origin"))
+	assert.Contains(t, strings.ToLower(preResp.Header.Get("Access-Control-Allow-Headers")), "x-console-project-id")
+
+	// 3. Project A and Project B invoke chat completions with console tokens (even with EnableVirtualKeys=true).
+	chatBody := `{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}]}`
+	reqA, _ := http.NewRequest(http.MethodPost, "http://ogem.local/v1/chat/completions", strings.NewReader(chatBody))
+	reqA.Header.Set("Authorization", "Bearer "+tokA)
+	reqA.Header.Set("X-Console-Project-ID", "proj-a")
+	reqA.Header.Set("Origin", "https://backoffice.example.com")
+	reqA.Header.Set("Content-Type", "application/json")
+	respA, err := client.Do(reqA)
+	require.NoError(t, err)
+	_, _ = io.ReadAll(respA.Body)
+	_ = respA.Body.Close()
+	require.Equal(t, http.StatusOK, respA.StatusCode)
+	exposed := strings.ToLower(respA.Header.Get("Access-Control-Expose-Headers"))
+	for _, hdr := range []string{
+		"x-ogem-provider", "x-ogem-region", "x-ogem-model", "x-ogem-cost-usd",
+		"x-ogem-latency-ms", "x-ogem-overhead-us", "x-ogem-cache", "x-ogem-hedged",
+	} {
+		assert.Contains(t, exposed, hdr)
+	}
+
+	reqB, _ := http.NewRequest(http.MethodPost, "http://ogem.local/api/v1/chat/completions", strings.NewReader(chatBody))
+	reqB.Header.Set("Authorization", "Bearer "+tokB)
+	reqB.Header.Set("X-Console-Project-ID", "proj-b")
+	reqB.Header.Set("Content-Type", "application/json")
+	respB, err := client.Do(reqB)
+	require.NoError(t, err)
+	_, _ = io.ReadAll(respB.Body)
+	_ = respB.Body.Close()
+	require.Equal(t, http.StatusOK, respB.StatusCode)
+
+	// 4. Project A activity (/v1/activity and /api/v1/activity) is strictly scoped to proj-a.
+	for _, actPath := range []string{"/v1/activity", "/api/v1/activity"} {
+		actReq, _ := http.NewRequest(http.MethodGet, "http://ogem.local"+actPath, nil)
+		actReq.Header.Set("Authorization", "Bearer "+tokA)
+		actReq.Header.Set("X-Console-Project-ID", "proj-a")
+		actReq.Header.Set("Origin", "https://backoffice.example.com")
+		actResp, err := client.Do(actReq)
+		require.NoError(t, err)
+		body, _ := io.ReadAll(actResp.Body)
+		_ = actResp.Body.Close()
+		require.Equal(t, http.StatusOK, actResp.StatusCode, actPath)
+		assert.Equal(t, "https://backoffice.example.com", actResp.Header.Get("Access-Control-Allow-Origin"))
+
+		var payload struct {
+			Summary struct {
+				TotalRequests int64 `json:"total_requests"`
+			} `json:"summary"`
+			Recent []struct {
+				OwnerScope string `json:"owner_scope"`
+				Model      string `json:"model"`
+			} `json:"recent"`
+		}
+		require.NoError(t, json.Unmarshal(body, &payload))
+		assert.Equal(t, int64(1), payload.Summary.TotalRequests)
+		require.Len(t, payload.Recent, 1)
+		assert.Equal(t, auth.CallerScope("proj-a"), payload.Recent[0].OwnerScope)
+		assert.Equal(t, "gpt-5.4", payload.Recent[0].Model)
+	}
+
+	// 5. Master API key sees activity across all scopes (proj-a + proj-b = 2).
+	masterActReq, _ := http.NewRequest(http.MethodGet, "http://ogem.local/v1/activity", nil)
+	masterActReq.Header.Set("Authorization", "Bearer gw-static-api-key")
+	masterActResp, err := client.Do(masterActReq)
+	require.NoError(t, err)
+	masterBody, _ := io.ReadAll(masterActResp.Body)
+	_ = masterActResp.Body.Close()
+	require.Equal(t, http.StatusOK, masterActResp.StatusCode)
+	var masterPayload struct {
+		Summary struct {
+			TotalRequests int64 `json:"total_requests"`
+		} `json:"summary"`
+	}
+	require.NoError(t, json.Unmarshal(masterBody, &masterPayload))
+	assert.Equal(t, int64(2), masterPayload.Summary.TotalRequests)
+
+	// 6. Authenticated /v1/gateway/health and /api/v1/gateway/health inherit CORS and return live status.
+	for _, hPath := range []string{"/v1/gateway/health", "/api/v1/gateway/health"} {
+		hReq, _ := http.NewRequest(http.MethodGet, "http://ogem.local"+hPath, nil)
+		hReq.Header.Set("Authorization", "Bearer "+tokA)
+		hReq.Header.Set("X-Console-Project-ID", "proj-a")
+		hReq.Header.Set("Origin", "https://backoffice.example.com")
+		hResp, err := client.Do(hReq)
+		require.NoError(t, err)
+		hBody, _ := io.ReadAll(hResp.Body)
+		_ = hResp.Body.Close()
+		require.Equal(t, http.StatusOK, hResp.StatusCode, hPath)
+		assert.Equal(t, "https://backoffice.example.com", hResp.Header.Get("Access-Control-Allow-Origin"))
+
+		var health struct {
+			Status            string              `json:"status"`
+			RoutableEndpoints int                 `json:"routable_endpoints"`
+			ActiveProviders   []string            `json:"active_providers"`
+			RegionsByProvider map[string][]string `json:"regions_by_provider"`
+			MetricsEnabled    bool                `json:"metrics_enabled"`
+		}
+		require.NoError(t, json.Unmarshal(hBody, &health))
+		assert.Equal(t, "ok", health.Status)
+		assert.Equal(t, 1, health.RoutableEndpoints)
+		assert.Equal(t, []string{"openai"}, health.ActiveProviders)
+		assert.Equal(t, map[string][]string{"openai": {"openai"}}, health.RegionsByProvider)
+		assert.True(t, health.MetricsEnabled)
+	}
+
+	// 7. A console token must NEVER be authorized for control-plane /admin or /v1/keys.
+	for _, cpPath := range []string{"/admin", "/v1/keys"} {
+		cpReq, _ := http.NewRequest(http.MethodGet, "http://ogem.local"+cpPath, nil)
+		cpReq.Header.Set("Authorization", "Bearer "+tokA)
+		cpReq.Header.Set("X-Console-Project-ID", "proj-a")
+		cpResp, err := client.Do(cpReq)
+		require.NoError(t, err)
+		_ = cpResp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, cpResp.StatusCode, cpPath)
+	}
 }

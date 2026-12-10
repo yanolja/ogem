@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"context"
@@ -22,6 +22,7 @@ import (
 	"github.com/yanolja/ogem"
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/config"
+	"github.com/yanolja/ogem/extension"
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/server"
 	"github.com/yanolja/ogem/state"
@@ -40,6 +41,7 @@ func newTestHandler(t *testing.T, allowedOrigins []string) http.Handler {
 		FileStorageDir:    t.TempDir(),
 		OgemApiKey:        "api-secret",
 		MasterApiKey:      "master-secret",
+		OpenAiApiKey:      "test-openai-key",
 		EnableVirtualKeys: true,
 		EnableMetrics:     true,
 		AllowedOrigins:    allowedOrigins,
@@ -381,6 +383,7 @@ func newFullTestHandler(t *testing.T, allowedOrigins []string) http.Handler {
 		FileStorageDir:    t.TempDir(),
 		OgemApiKey:        "api-secret",
 		MasterApiKey:      "master-secret",
+		OpenAiApiKey:      "test-openai-key",
 		EnableVirtualKeys: true,
 		EnableMetrics:     true,
 		EnableCache:       true,
@@ -641,7 +644,7 @@ enable_virtual_keys: true
 	assert.Error(t, err)
 
 	// 5. run() / runServe() error paths: missing config file, bad runtime config, and port bind failure cleanup
-	err = run(filepath.Join(tmpDir, "does-not-exist.yaml"), logger)
+	err = runServe(serveOptions{ConfigPath: filepath.Join(tmpDir, "does-not-exist.yaml")}, logger)
 	assert.Error(t, err)
 
 	badRuntimeCfg := filepath.Join(tmpDir, "bad-runtime.yaml")
@@ -659,7 +662,7 @@ retry_interval: "1m"
 ping_interval: "0"
 ogem_api_key: "test-key"
 `), 0o600))
-	err = run(badPortCfg, logger)
+	err = runServe(serveOptions{ConfigPath: badPortCfg}, logger)
 	assert.Error(t, err)
 }
 
@@ -698,6 +701,7 @@ providers:
 
 	t.Setenv("OPEN_GEMINI_API_KEY", "api-secret")
 	t.Setenv("MASTER_API_KEY", "master-secret")
+	t.Setenv("OPENAI_API_KEY", "test-openai-key")
 
 	cfg, err := config.LoadConfig(cfgPath, logger)
 	require.NoError(t, err)
@@ -755,4 +759,21 @@ providers:
 	reqEst429.RemoteAddr = "198.51.100.10:5000"
 	handler.ServeHTTP(wEst429, reqEst429)
 	assert.Equal(t, http.StatusTooManyRequests, wEst429.Code)
+}
+
+func TestBuildHandler_AppliesTheRegisteredExtensionHandler(t *testing.T) {
+	t.Cleanup(func() { extension.Register(extension.Hooks{}) })
+	extension.Register(extension.Hooks{Handler: func(next http.Handler, cfg *config.Config) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/host/service.json" {
+				_, _ = w.Write([]byte(`{"ok":true}`))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}})
+	h := buildHandler(&server.ModelProxy{}, &config.Config{})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/host/service.json", nil))
+	assert.Equal(t, `{"ok":true}`, rec.Body.String())
 }

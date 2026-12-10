@@ -798,3 +798,138 @@ func TestEditImage(t *testing.T) {
 func stringPtr(s string) *string {
 	return &s
 }
+
+func int32Ptr(v int32) *int32 {
+	return &v
+}
+
+func TestGenerateChatCompletion_MaxTokensAutoRemap(t *testing.T) {
+	t.Run("sync remaps max_tokens to max_completion_tokens for frontier and reasoning models without mutating caller", func(t *testing.T) {
+		for _, model := range []string{"gpt-5.4", "GPT-5-mini", "gpt-6.2-sol", "openai/gpt-5.4", "o1-preview", "o3-mini", "o4-mini"} {
+			t.Run(model, func(t *testing.T) {
+				var wire map[string]any
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					require.NoError(t, err)
+					require.NoError(t, json.Unmarshal(body, &wire))
+					_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+						Id:     "cmpl-remap",
+						Object: "chat.completion",
+						Model:  model,
+						Choices: []openai.Choice{
+							{Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{String: stringPtr("ok")}}, FinishReason: "stop"},
+						},
+					})
+				}))
+				defer srv.Close()
+
+				ep, err := NewEndpoint("openai", "openai", srv.URL+"/v1", "test-key")
+				require.NoError(t, err)
+				defer func() { _ = ep.Shutdown() }()
+
+				req := &openai.ChatCompletionRequest{
+					Model:     model,
+					MaxTokens: int32Ptr(256),
+					Messages: []openai.Message{
+						{Role: "user", Content: &openai.MessageContent{String: stringPtr("hello")}},
+					},
+				}
+
+				_, err = ep.GenerateChatCompletion(context.Background(), req)
+				require.NoError(t, err)
+
+				_, hasMaxTokens := wire["max_tokens"]
+				assert.False(t, hasMaxTokens, "max_tokens must be omitted on wire for %s", model)
+				assert.Equal(t, float64(256), wire["max_completion_tokens"])
+
+				// Caller request must not be mutated.
+				require.NotNil(t, req.MaxTokens)
+				assert.Equal(t, int32(256), *req.MaxTokens)
+				assert.Nil(t, req.MaxCompletionTokens)
+			})
+		}
+	})
+
+	t.Run("streaming remaps max_tokens to max_completion_tokens for gpt-5.4", func(t *testing.T) {
+		var wire map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(body, &wire))
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"cmpl-s\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-5.4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		}))
+		defer srv.Close()
+
+		ep, err := NewEndpoint("openai", "openai", srv.URL+"/v1", "test-key")
+		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
+
+		req := &openai.ChatCompletionRequest{
+			Model:     "gpt-5.4",
+			MaxTokens: int32Ptr(128),
+			Messages: []openai.Message{
+				{Role: "user", Content: &openai.MessageContent{String: stringPtr("stream")}},
+			},
+		}
+		respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), req)
+		for range respCh {
+		}
+		require.NoError(t, <-errCh)
+
+		_, hasMaxTokens := wire["max_tokens"]
+		assert.False(t, hasMaxTokens)
+		assert.Equal(t, float64(128), wire["max_completion_tokens"])
+		assert.Equal(t, true, wire["stream"])
+		require.NotNil(t, req.MaxTokens)
+		assert.Nil(t, req.MaxCompletionTokens)
+	})
+
+	t.Run("preserves legacy max_tokens for gpt-4o and preserves explicit max_completion_tokens", func(t *testing.T) {
+		var captured []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			var wire map[string]any
+			require.NoError(t, json.Unmarshal(body, &wire))
+			captured = append(captured, wire)
+			_ = json.NewEncoder(w).Encode(openai.ChatCompletionResponse{
+				Id:     "cmpl-keep",
+				Object: "chat.completion",
+				Choices: []openai.Choice{
+					{Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{String: stringPtr("ok")}}, FinishReason: "stop"},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		ep, err := NewEndpoint("openai", "openai", srv.URL+"/v1", "test-key")
+		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
+
+		// Legacy model keeps max_tokens untouched.
+		_, err = ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+			Model:     "gpt-4o",
+			MaxTokens: int32Ptr(64),
+			Messages:  []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
+		})
+		require.NoError(t, err)
+
+		// Explicit max_completion_tokens is not overwritten.
+		_, err = ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+			Model:               "gpt-5.4",
+			MaxTokens:           int32Ptr(64),
+			MaxCompletionTokens: int32Ptr(512),
+			Messages:            []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
+		})
+		require.NoError(t, err)
+
+		require.Len(t, captured, 2)
+		assert.Equal(t, float64(64), captured[0]["max_tokens"])
+		_, hasMCT := captured[0]["max_completion_tokens"]
+		assert.False(t, hasMCT)
+
+		assert.Equal(t, float64(64), captured[1]["max_tokens"])
+		assert.Equal(t, float64(512), captured[1]["max_completion_tokens"])
+	})
+}

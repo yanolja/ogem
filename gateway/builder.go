@@ -387,6 +387,22 @@ func cloneConfig(cfg *config.Config) *config.Config {
 		cp := *cfg
 		return &cp
 	}
+	// Preserve json:"-" secret fields stripped by JSON-based deep copy.
+	if cfg.UsageCallback != nil && cloned.UsageCallback != nil {
+		cloned.UsageCallback.APIKey = cfg.UsageCallback.APIKey
+	}
+	if cfg.Alerting != nil && cloned.Alerting != nil {
+		for i := range cfg.Alerting.BalanceChecks {
+			if i < len(cloned.Alerting.BalanceChecks) {
+				cloned.Alerting.BalanceChecks[i].APIKey = cfg.Alerting.BalanceChecks[i].APIKey
+			}
+		}
+	}
+	for i := range cfg.PassthroughRoutes {
+		if i < len(cloned.PassthroughRoutes) {
+			cloned.PassthroughRoutes[i].APIKey = cfg.PassthroughRoutes[i].APIKey
+		}
+	}
 	return cloned
 }
 

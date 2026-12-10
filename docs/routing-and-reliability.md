@@ -2,7 +2,7 @@
 
 # Routing & Reliability
 
-Ogem combines OpenRouter-grade per-request routing controls—including model variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`), free-tier meta-routing (`openrouter/free` / `ogem/free`), per-candidate `models[]` variants/presets, reusable `@preset/<name>` presets, glob-capable `model_aliases`, and `reasoning`/`plugins` extensions—with enterprise tail-latency hedging, 3-state circuit breakers, strict context compression, and deduplicated batch processing.
+Ogem combines OpenRouter-grade per-request routing controls—including model variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`, `:fast`), free-tier meta-routing (`openrouter/free` / `ogem/free`), per-candidate `models[]` variants/presets, reusable `@preset/<name>` presets, glob-capable `model_aliases`, and `reasoning`/`plugins` extensions—with tag & strict data-residency pinning (`residency_groups`), HRW session-affinity sticky routing, cross-pod shared latency metrics, cold-leg warmup exploration, enterprise tail-latency hedging, 3-state circuit breakers, strict context compression, and deduplicated/Vertex AI batch processing.
 
 ---
 
@@ -22,14 +22,16 @@ Ogem resolves the `model` identifier verbatim against your configured catalog **
    `{"model": "vertex/us-central1/gemini-4-carbon"}`
 5. **Comma-separated or array fallback chains (with per-candidate variants & presets)**:
    `{"model": "gpt-6.2-astra,claude-sonnet-5-5,gemini-4-carbon"}`
-   or OpenRouter-style `{"models": ["claude-sonnet-5-5:exacto", "gpt-6.2-sol:floor", "@preset/code-review"]}` — each entry in `models[]` independently resolves its own variant suffix (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`) or `@preset/<slug>` overrides when attempted.
+   or OpenRouter-style `{"models": ["claude-sonnet-5-5:exacto", "gpt-6.2-sol:floor", "@preset/code-review"]}` — each entry in `models[]` independently resolves its own variant suffix (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`, `:fast`) or `@preset/<slug>` overrides when attempted.
 6. **Static fallback chains** in `config.yaml` via `fallback_models` (automatically engaged when the primary model is unavailable or rate-limited).
 7. **Dynamic complexity & free-tier auto-routers**:
    `{"model": "ogem/auto"}` (aliases: `openrouter/auto`, `auto`) for full 3-tier complexity routing, or `{"model": "openrouter/free"}` (alias: `ogem/free`) to route strictly across available `$0` free and local endpoints.
 8. **Model variant suffixes & named presets**:
-   `{"model": "claude-sonnet-5-5:nitro"}`, `{"model": "gpt-6.2-sol:floor"}`, `{"model": "qwen3.8:27b:free"}`, `{"model": "gpt-6.2-astra:thinking"}`, `{"model": "sonar-pro:online"}`, `{"model": "claude-sonnet-5-5:exacto"}`, or `{"model": "@preset/code-review"}`.
+   `{"model": "claude-sonnet-5-5:nitro"}`, `{"model": "gpt-6.2-sol:floor"}`, `{"model": "gemini-3.8-flash:fast"}`, `{"model": "qwen3.8:27b:free"}`, `{"model": "gpt-6.2-astra:thinking"}`, `{"model": "sonar-pro:online"}`, `{"model": "claude-sonnet-5-5:exacto"}`, or `{"model": "@preset/code-review"}`.
 9. **Glob-capable model aliases (`model_aliases`)**:
    Transparently rewrites incoming model IDs (e.g., `"claude-sonnet-*"` → `"gpt-6.2-sol"`) in a single cycle-safe hop before routing.
+10. **Strict data-residency groups (`residency_groups`)**:
+   Resolved verbatim (case-insensitive) before variant suffix stripping, pinning virtual model IDs such as `{"model": "gemini-3.7-flash:us"}` strictly to compliant providers, regions, and tags with `allow_fallbacks: false` by default.
 
 ### Router Strategies & Control API
 
@@ -79,20 +81,21 @@ Passing `"model": "openrouter/free"` or `"model": "ogem/free"` engages Ogem's fr
 
 ## 3. Model Variant Suffixes, `@preset/<name>` & `model_aliases`
 
-### OpenRouter Model Variant Suffixes (`routing/variants.go`)
+### Model Variant Suffixes (`routing/variants.go`)
 
-Append any of the six canonical OpenRouter variant suffixes to a model name (or to individual entries inside `models[]`) to dynamically augment routing preferences or reasoning directives without mutating caller preferences:
+Append any of the seven canonical variant suffixes to a model name (or to individual entries inside `models[]`) to dynamically augment routing preferences or reasoning directives without mutating caller preferences:
 
 | Suffix | Routing Behavior |
 |---|---|
 | **`:nitro`** | Sets `provider.sort = "throughput"` (when `sort` is unset) to prioritize the highest observed output tokens/sec (`ThroughputTPS`). |
 | **`:floor`** | Sets `provider.sort = "price"` (when `sort` is unset) to prioritize the lowest combined USD/1M token price. |
+| **`:fast`** | Sets `provider.sort = "latency"` (when `sort` is unset) to prioritize the lowest observed latency (the OpenRouter-style `<model>:fast` speed variant). |
 | **`:free`** | Enforces `provider.max_price = {prompt: 0, completion: 0}`, restricting execution strictly to `$0` free or local self-hosted endpoints. |
 | **`:thinking`** | Requests elevated `"high"` reasoning effort (`VariantReasoningEffort`). |
 | **`:online`** | Hints preference for web-search-capable models (`sonar-pro`, `sonar-reasoning-pro`, `sonar`). |
 | **`:exacto`** | Sets `provider.require_parameters = true`, routing strictly to high-reliability endpoints supporting the request's required parameters (tools, structured output, vision, reasoning). |
 
-> **Safe tag preservation:** Only the six canonical suffixes above are stripped. Ollama/local parameter tags (e.g., `qwen3.8:27b`, `llama4:scout`, `gpt-oss:20b`) and AWS Bedrock version suffixes (e.g., `anthropic.claude-sonnet-5-5-v1:0`) are always preserved verbatim. `@batch` qualifiers also compose cleanly before or after a variant suffix (e.g., `gpt-6.2-sol:floor@batch`).
+> **Safe tag preservation:** Only the seven canonical suffixes above are stripped. Registered `residency_groups` keys (e.g., `gemini-3.7-flash:us`), Ollama/local parameter tags (e.g., `qwen3.8:27b`, `llama4:scout`, `gpt-oss:20b`), and AWS Bedrock version suffixes (e.g., `anthropic.claude-sonnet-5-5-v1:0`) are always preserved verbatim. `@batch` qualifiers also compose cleanly before or after a variant suffix (e.g., `gpt-6.2-sol:floor@batch`).
 
 ### Reusable Named Presets (`@preset/<name>`)
 
@@ -118,7 +121,7 @@ presets:
 
 `ModelAliasResolver` transparently rewrites incoming model identifiers (ideal for remapping hardcoded Claude Code, Cursor, or Codex model names onto multi-provider or local models) with hot-reload support:
 
-- **Deterministic Precedence**: (1) Exact case-insensitive match on the full model string → (2) Exact or `*` glob match on the base model while preserving any canonical variant suffix (`:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto`) → (3) `*` glob match ordered by longest literal prefix before `*`, then largest total non-wildcard length, then lexicographically.
+- **Deterministic Precedence**: (1) Exact case-insensitive match on the full model string → (2) Exact or `*` glob match on the base model while preserving any canonical variant suffix (`:nitro`/`:floor`/`:fast`/`:free`/`:thinking`/`:online`/`:exacto`) → (3) `*` glob match ordered by longest literal prefix before `*`, then largest total non-wildcard length, then lexicographically.
 - **Single-Hop & Cycle-Safe**: Resolution performs strictly one hop, so swaps (`A → B`, `B → A`) and catch-all `*` fallback defaults never loop or hijack explicit targets.
 
 ```yaml
@@ -186,7 +189,74 @@ curl http://localhost:8080/v1/chat/completions \
 
 ---
 
-## 5. Strict Context Compression (`transforms: ["middle-out"]`)
+## 5. Tags, Strict Data-Residency Groups, Session Affinity & Fleet Latency Sync
+
+### Deployment & Model Tags (`routing/tags.go`)
+
+Attach arbitrary routing tags at the region level (`providers.<provider>.regions.<region>.tags`) and/or model level (`providers.<provider>.regions.<region>.models[].tags`); Ogem merges and deduplicates both tag sets case-insensitively per endpoint:
+
+- **Request Headers**: Callers pass comma-separated tags in **`X-Ogem-Tags`** or LiteLLM-compatible **`x-litellm-tags`** (normalized lowercase, deduplicated, drops empty or `>64`-byte entries, capped at `32` unique tags).
+- **Filtering Semantics (`FilterByTags`)**:
+  - **Tagged requests**: Only endpoints carrying at least one matching tag are eligible; Ogem fails closed if no candidate matches.
+  - **Untagged requests**: All endpoints are eligible **except** those carrying **`exclusive`** or **`residency-only`**, isolating dedicated/compliance deployments from general traffic.
+
+### Declarative Strict Data-Residency Groups (`residency_groups`)
+
+Pin virtual compliance model names (e.g., `gemini-3.7-flash:us`) to strict provider, region, and tag boundaries in `config.yaml` (hot-reloadable via `SIGHUP` / `/admin/api/reload`):
+
+```yaml
+residency_groups:
+  "gemini-3.7-flash:us":
+    model: "gemini-3.7-flash"
+    providers: ["vertex"]
+    regions: ["us"]            # Exact region, '*' glob, or hyphen-bounded prefix ("us" -> "us-central1", "us-east5")
+    tags: ["us-residency"]     # Explicitly allowed to match "exclusive" / "residency-only" endpoints
+    allow_fallbacks: false     # Default false: fails closed with zero fallback outside compliant regions
+```
+
+- **Fail-Closed Default (`allow_fallbacks: false`)**: If no compliant endpoint is healthy, Ogem refuses to spill traffic across regions. Setting `allow_fallbacks: true` permits fallback only to non-exclusive endpoints (`FilterByTags(endpoints, nil)`).
+- **Precedence**: Residency group names are matched verbatim before variant suffix parsing, so suffixes like `:us` or `:eu` are never misinterpreted as model variants.
+
+### Session-Affinity Sticky Routing (`routing.session_affinity`)
+
+Maximize upstream prompt/prefix cache hit rates for **Gemini `cachedContent`** and **Anthropic `cache_control`** across multi-turn conversations by pinning a `(model, session_id)` pair to the same healthy backend:
+
+```yaml
+routing:
+  session_affinity:
+    enabled: true
+    ttl: 30m                  # Cross-pod sticky TTL in Valkey/Redis (default 30m)
+    header: ""                # Optional custom highest-priority header
+    fallback_to_user: false   # Optionally fall back to request "user" field
+    models: ["claude-*", "gemini-*"] # Optional glob allowlist (empty = all models)
+```
+
+- **Session ID Precedence (`ExtractSessionID`)**: (1) `routing.session_affinity.header` (if set) → (2) `X-Session-ID` → (3) `X-Ogem-Session-ID` → (4) JSON body `metadata.session_id` → (5) request `user` field (only when `fallback_to_user: true`). Raw session IDs are hashed with SHA-256 (`ogem:affinity:<sha256>`) and never logged.
+- **HRW + Valkey Failover**: Computes order-independent Highest Random Weight (Rendezvous) hashing (`sha256(sessionID + "\x00" + provider + "/" + region)`) and persists cross-pod bindings in Valkey/Redis for `ttl`. Open circuit breakers are filtered out first, so an unhealthy pinned endpoint automatically fails over cleanly to the next HRW candidate.
+
+### Cross-Pod Shared Latency Metrics (`routing.shared_metrics`) & Cold-Leg Warmup (`routing.warmup`)
+
+Keep multi-replica fleets converging on real-time latency without adding hot-path Redis overhead or starving idle legs:
+
+```yaml
+routing:
+  strategy: latency
+  shared_metrics:
+    enabled: true
+    sync_interval: 5s         # Background pull/publish cadence (default 5s)
+    ttl: 5m                   # Valkey key TTL (default 5m)
+  warmup:
+    enabled: true
+    stale_after: 5m           # Consider unused healthy legs stale after 5m
+    exploration_rate: 0.05    # Deterministic 1/rate probe cadence (1 in 20 requests)
+```
+
+- **Zero Hot-Path Redis Blocking (`shared_metrics`)**: A background ticker periodically merges compact fixed-schema (~170-byte) endpoint snapshots (`pod_id`, `updated_at`, `ema_latency_ns`, `p50_ns`, `p95_ns`, `success_rate`, `sample_count`, capped at `256` endpoints under `ogem:routing:metrics:<provider>/<region>`) using weighted blending (capped merge weight `64`) and publishes only dirty local endpoints. All Valkey I/O occurs strictly outside router locks.
+- **Cold-Leg Exploration (`warmup`)**: Whenever a healthy non-primary alternative has not been used for `stale_after` (default `5m`), Ogem deterministically routes `1 / exploration_rate` requests (e.g., 1 in 20 at `0.05`) round-robin to stale healthy legs so recovered or idle endpoints refresh their latency samples and never starve permanently.
+
+---
+
+## 6. Strict Context Compression (`transforms: ["middle-out"]`)
 
 Include `"transforms": ["middle-out"]` to automatically compress over-budget conversations before upstream dispatch without mutating the caller's request:
 
@@ -196,7 +266,7 @@ Include `"transforms": ["middle-out"]` to automatically compress over-budget con
 
 ---
 
-## 6. Speculative Multi-Region Hedging (`routing.HedgeExecutor`)
+## 7. Speculative Multi-Region Hedging (`routing.HedgeExecutor`)
 
 Reduce P99 tail latency across multi-region or multi-provider pools without risking 2× traffic amplification during widespread outages:
 
@@ -215,7 +285,7 @@ hedge:
 
 ---
 
-## 7. 3-State Per-Endpoint Circuit Breakers
+## 8. 3-State Per-Endpoint Circuit Breakers
 
 Each `(provider, region)` endpoint maintains an independent 3-state circuit breaker (`CircuitBreakerRegistry`):
 
@@ -237,11 +307,14 @@ circuit_breaker:
 
 ---
 
-## 8. Batch Processing (`@batch` & `/v1/batches`)
+## 9. Batch Processing (`@batch`, `/v1/batches` & Vertex AI `/v1/messages/batches`)
 
 - **Inline `@batch` Routing**: Append `@batch` to supported OpenAI models (e.g., `"model": "gpt-5.4@batch"`) for transparent batch queueing (up to 50% cost reduction) with payload-based deduplication via deterministic `request_id`.
 - **Complete Dual-File Settlement**: Batch polling reads **both** `output_file_id` and `error_file_id`, settling every queued waiter once by matching `custom_id`—cleanly handling partial outputs, per-row errors, expired batches, and missing rows without leaking waiter maps.
-- **Direct Batch API (`/v1/batches`)**: Create, list, inspect, and cancel batch jobs natively. Completed `output_file_id` and `error_file_id` artifacts are durably staged into the caller's tenant-scoped `/v1/files` namespace.
+- **Direct OpenAI Batch API (`/v1/batches`)**: Create, list, inspect, and cancel batch jobs natively. Completed `output_file_id` and `error_file_id` artifacts are durably staged into the caller's tenant-scoped `/v1/files` namespace.
+- **Vertex AI Batch Prediction for Anthropic `/v1/messages/batches` (`vertex_batch`)**: Enable via `vertex_batch` YAML or `OGEM_VERTEX_BATCH_BUCKET` to back Anthropic Message Batches with pure-Go GCS JSONL + Vertex AI `batchPredictionJobs` (`msgbatch_vtx_` IDs):
+  - Supports **both Claude-on-Vertex** (default region `us-east5`, normalizing model IDs to `@YYYYMMDD` and injecting `anthropic_version: "vertex-2023-10-16"`) and **Gemini-on-Vertex** (default `gemini_region: "global"`, translating Anthropic Messages rows to Gemini `generateContent` and back to Anthropic Messages JSONL on `/results`).
+  - **Atomic Single-Billing (`ifGenerationMatch=0`)**: Writes a GCS marker `batches/{batchID}/billed` with `ifGenerationMatch=0` (412 Precondition Failed fails closed on competing pods) so multi-pod fleets bill each completed batch **at most once** into `usage_callback` at Vertex's 50% batch discount rate.
 
 ---
 

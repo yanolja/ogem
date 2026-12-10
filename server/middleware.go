@@ -16,12 +16,15 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/goccy/go-json"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	"github.com/yanolja/ogem/auth"
+	"github.com/yanolja/ogem/billing"
 	"github.com/yanolja/ogem/protocol"
+	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/security"
 )
 
@@ -33,11 +36,255 @@ const (
 	appOpenRouterTitleHeader    = "X-OpenRouter-Title"
 	appOpenRouterCategoryHeader = "X-OpenRouter-Categories"
 	maxAppAttributionLength     = 256
+	maxAlertCallerIDLength      = 128
 )
 
 type requestIDContextKey struct{}
 type appAttributionContextKey struct{}
 type openRouterPrefixContextKey struct{}
+type billingMetadataContextKey struct{}
+type callerProjectIDContextKey struct{}
+type alertCallerIDContextKey struct{}
+type requestedModelContextKey struct{}
+
+// withCallerProjectID records the project a caller ID header named (config caller_id_headers).
+func withCallerProjectID(ctx context.Context, projectID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(projectID)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, callerProjectIDContextKey{}, trimmed)
+}
+
+func callerProjectIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(callerProjectIDContextKey{}).(string)
+	return id
+}
+
+func extractProjectIDFromBillingMetadata(rawMeta string) string {
+	trimmed := strings.TrimSpace(rawMeta)
+	if trimmed == "" || trimmed[0] != '{' || len(trimmed) > billing.MaxMetadataBytes {
+		return ""
+	}
+	var env struct {
+		ProjectID      string `json:"projectId"`
+		ProjectIDSnake string `json:"project_id"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
+		return ""
+	}
+	if pid := sanitizeAppHeaderValue(env.ProjectID, maxAlertCallerIDLength); pid != "" {
+		return pid
+	}
+	return sanitizeAppHeaderValue(env.ProjectIDSnake, maxAlertCallerIDLength)
+}
+
+type alertCallerEntry struct {
+	id       string
+	explicit bool
+}
+
+func withBillingMetadata(ctx context.Context, raw string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, billingMetadataContextKey{}, trimmed)
+}
+
+func billingMetadataFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	raw, _ := ctx.Value(billingMetadataContextKey{}).(string)
+	return raw
+}
+
+func withAlertCallerID(ctx context.Context, id string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, alertCallerIDContextKey{}, alertCallerEntry{
+		id:       trimmed,
+		explicit: true,
+	})
+}
+
+func withAlertCallerIDFallback(ctx context.Context, id string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, alertCallerIDContextKey{}, alertCallerEntry{
+		id:       trimmed,
+		explicit: false,
+	})
+}
+
+// alertCallerIDFromContext resolves the caller identifier for alerting (e.g., 4xx bursts):
+//  1. Explicit caller ID (a caller_id_headers header or direct withAlertCallerID),
+//  2. Authenticated virtual key ID (when no caller ID header was present),
+//  3. Fallback client IP captured from the inbound request.
+func alertCallerIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	entry, hasEntry := ctx.Value(alertCallerIDContextKey{}).(alertCallerEntry)
+	if hasEntry && entry.explicit && entry.id != "" {
+		return entry.id
+	}
+	if keyID := auth.IdentityFromContext(ctx).KeyID(); keyID != "" {
+		return keyID
+	}
+	if hasEntry {
+		return entry.id
+	}
+	return ""
+}
+
+func (s *ModelProxy) alertCallerID(ctx context.Context) string {
+	return alertCallerIDFromContext(ctx)
+}
+
+func withRequestedModel(ctx context.Context, model string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, requestedModelContextKey{}, trimmed)
+}
+
+func requestedModelFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	model, _ := ctx.Value(requestedModelContextKey{}).(string)
+	return model
+}
+
+func clientIPFromRequest(r *http.Request) string {
+	return security.ExtractClientIP(r, false)
+}
+
+func extractMetadataFromBody(bodyBytes []byte) map[string]any {
+	if len(bodyBytes) == 0 {
+		return nil
+	}
+	var env struct {
+		Metadata map[string]any `json:"metadata"`
+	}
+	if err := json.Unmarshal(bodyBytes, &env); err != nil || len(env.Metadata) == 0 {
+		return nil
+	}
+	return env.Metadata
+}
+
+func (s *ModelProxy) sessionAffinityConfig() *routing.SessionAffinityConfig {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	cfg := s.config
+	s.mutex.RUnlock()
+	if cfg == nil || cfg.Routing == nil {
+		return nil
+	}
+	return cfg.Routing.SessionAffinity
+}
+
+// callerIDHeaders are the request headers that name the calling project (config caller_id_headers).
+func (s *ModelProxy) callerIDHeaders() []string {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	if s.config == nil {
+		return nil
+	}
+	return s.config.CallerIDHeaders
+}
+
+func (s *ModelProxy) billingMetadataHeaderName() string {
+	if s == nil {
+		return billing.DefaultMetadataHeader
+	}
+	if cb := s.getUsageCallback(); cb != nil {
+		return cb.MetadataHeader()
+	}
+	s.mutex.RLock()
+	cfg := s.config
+	s.mutex.RUnlock()
+	if cfg != nil && cfg.UsageCallback != nil && strings.TrimSpace(cfg.UsageCallback.MetadataHeader) != "" {
+		return strings.TrimSpace(cfg.UsageCallback.MetadataHeader)
+	}
+	return billing.DefaultMetadataHeader
+}
+
+func (s *ModelProxy) requestMetadataMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		changed := false
+
+		if tags := routing.ParseTagsFromHeaders(r.Header); len(tags) > 0 {
+			ctx = routing.WithRequestTags(ctx, tags)
+			changed = true
+		}
+
+		if sid := routing.ExtractSessionID(r.Header, nil, "", s.sessionAffinityConfig()); sid != "" {
+			ctx = routing.WithSessionID(ctx, sid)
+			changed = true
+		}
+
+		rawMeta := billing.ExtractMetadataHeader(r.Header, s.billingMetadataHeaderName())
+		if rawMeta != "" {
+			ctx = withBillingMetadata(ctx, rawMeta)
+			changed = true
+		}
+
+		projectID := ""
+		for _, name := range s.callerIDHeaders() {
+			if projectID = sanitizeAppHeaderValue(r.Header.Get(name), maxAlertCallerIDLength); projectID != "" {
+				break
+			}
+		}
+		if projectID == "" && rawMeta != "" {
+			projectID = extractProjectIDFromBillingMetadata(rawMeta)
+		}
+		if projectID != "" {
+			ctx = withCallerProjectID(ctx, projectID)
+			ctx = withAlertCallerID(ctx, projectID)
+			changed = true
+		} else if ip := clientIPFromRequest(r); ip != "" {
+			ctx = withAlertCallerIDFallback(ctx, ip)
+			changed = true
+		}
+
+		if changed {
+			r = r.WithContext(ctx)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 // WithOpenRouterPrefix marks ctx as originating from an OpenRouter /api/v1/* drop-in route.
 func WithOpenRouterPrefix(ctx context.Context) context.Context {
@@ -362,6 +609,8 @@ func normalizeRouteTemplate(rawPath string) string {
 			return "/v1/routing/circuit-breakers/{provider}/{region}/reset"
 		}
 		return "/v1/routing/circuit-breakers/{provider}/{region}"
+	case strings.HasPrefix(path, "/v1/alerts/"):
+		return "/v1/alerts/status"
 	default:
 		return path
 	}
@@ -491,7 +740,7 @@ func (s *ModelProxy) RateLimitMiddleware(next http.Handler) http.Handler {
 }
 
 // WrapHTTPHandler applies the standard production middleware stack (RequestID ->
-// AppAttribution -> SecurityHeaders -> Recovery) around rootHandler.
+// AppAttribution -> RequestMetadata -> SecurityHeaders -> Recovery) around rootHandler.
 func (s *ModelProxy) WrapHTTPHandler(rootHandler http.Handler) http.Handler {
 	var logger *zap.SugaredLogger
 	if s != nil {
@@ -499,8 +748,10 @@ func (s *ModelProxy) WrapHTTPHandler(rootHandler http.Handler) http.Handler {
 	}
 	return RequestIDMiddleware(
 		AppAttributionMiddleware(
-			SecurityHeadersMiddleware(
-				RecoveryMiddleware(logger)(rootHandler),
+			s.requestMetadataMiddleware(
+				SecurityHeadersMiddleware(
+					RecoveryMiddleware(logger)(rootHandler),
+				),
 			),
 		),
 	)

@@ -1,0 +1,204 @@
+import type { AuthConfig, AuthUser } from '../types';
+
+const DEFAULT_AUTH_CONFIG: AuthConfig = {
+  oidcEnabled: false,
+  providerName: 'SSO',
+  loginUrl: '/auth/login',
+  logoutUrl: '/auth/logout',
+  apiKeyFallbackEnabled: true,
+};
+
+export async function fetchAuthConfig(): Promise<AuthConfig> {
+  try {
+    const res = await fetch('/auth/config', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      return DEFAULT_AUTH_CONFIG;
+    }
+    const raw = (await res.json()) as Record<string, unknown>;
+    const body = (raw.data && typeof raw.data === 'object' ? raw.data : raw) as Record<
+      string,
+      unknown
+    >;
+
+    const oidcEnabled = Boolean(
+      body.oidc_enabled ?? body.oidcEnabled ?? body.sso_enabled ?? body.enabled ?? false,
+    );
+    const providerName =
+      typeof body.provider_name === 'string' && body.provider_name.trim()
+        ? body.provider_name.trim()
+        : typeof body.providerName === 'string' && body.providerName.trim()
+          ? body.providerName.trim()
+          : 'SSO';
+    const loginUrl =
+      typeof body.login_url === 'string' && body.login_url.trim()
+        ? body.login_url.trim()
+        : typeof body.loginUrl === 'string' && body.loginUrl.trim()
+          ? body.loginUrl.trim()
+          : '/auth/login';
+    const logoutUrl =
+      typeof body.logout_url === 'string' && body.logout_url.trim()
+        ? body.logout_url.trim()
+        : typeof body.logoutUrl === 'string' && body.logoutUrl.trim()
+          ? body.logoutUrl.trim()
+          : '/auth/logout';
+    const apiKeyFallbackEnabled =
+      body.api_key_fallback === false || body.allow_api_key === false ? false : true;
+
+    return {
+      oidcEnabled,
+      providerName,
+      loginUrl,
+      logoutUrl,
+      apiKeyFallbackEnabled,
+    };
+  } catch {
+    return DEFAULT_AUTH_CONFIG;
+  }
+}
+
+export async function fetchAuthMe(): Promise<AuthUser | null> {
+  try {
+    const res = await fetch('/auth/me', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      return null;
+    }
+    const raw = (await res.json()) as Record<string, unknown>;
+    if (raw.authenticated === false) {
+      return null;
+    }
+
+    const candidate = (
+      raw.user && typeof raw.user === 'object'
+        ? raw.user
+        : raw.data && typeof raw.data === 'object'
+          ? (raw.data as Record<string, unknown>).user &&
+            typeof (raw.data as Record<string, unknown>).user === 'object'
+            ? (raw.data as Record<string, unknown>).user
+            : raw.data
+          : raw
+    ) as Record<string, unknown>;
+
+    const sub = typeof candidate.sub === 'string' ? candidate.sub.trim() : '';
+    const email = typeof candidate.email === 'string' ? candidate.email.trim() : undefined;
+    const name = typeof candidate.name === 'string' ? candidate.name.trim() : undefined;
+    const orgId =
+      typeof candidate.org_id === 'string'
+        ? candidate.org_id.trim()
+        : typeof candidate.orgId === 'string'
+          ? candidate.orgId.trim()
+          : undefined;
+
+    if (!sub && !email && !name) {
+      return null;
+    }
+
+    return {
+      sub: sub || email || name || 'user',
+      email,
+      name,
+      orgId,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function logoutOidcSession(logoutUrl = '/auth/logout'): Promise<void> {
+  const path = logoutUrl.startsWith('/') ? logoutUrl : `/${logoutUrl}`;
+  try {
+    await fetch(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+    });
+  } catch {
+    // Best-effort cookie invalidation
+  }
+}
+
+export async function verifyApiKeyConnection(
+  baseUrl: string,
+  apiKey: string,
+): Promise<{ ok: true } | { ok: false; message: string; status: number }> {
+  const cleanBase = baseUrl.trim().replace(/\/+$/, '');
+  const cleanKey = apiKey.trim();
+  if (!cleanKey) {
+    return { ok: false, message: 'API key is required.', status: 400 };
+  }
+  try {
+    const res = await fetch(`${cleanBase}/api/v1/models`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        Authorization: `Bearer ${cleanKey}`,
+        Accept: 'application/json',
+      },
+    });
+    if (res.ok) {
+      return { ok: true };
+    }
+    let detail = `HTTP ${res.status} ${res.statusText}`;
+    try {
+      const errBody = (await res.json()) as {
+        error?: { message?: string } | string;
+        message?: string;
+      };
+      if (typeof errBody.error === 'string' && errBody.error) {
+        detail = errBody.error;
+      } else if (errBody.error && typeof errBody.error === 'object' && errBody.error.message) {
+        detail = errBody.error.message;
+      } else if (errBody.message) {
+        detail = errBody.message;
+      }
+    } catch {
+      // keep HTTP status fallback
+    }
+    return { ok: false, message: detail, status: res.status };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Unable to reach gateway endpoint.',
+      status: 0,
+    };
+  }
+}
+
+export function consumeAuthErrorFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const url = new URL(window.location.href);
+    const err = url.searchParams.get('auth_error') || url.searchParams.get('error');
+    if (!err) return null;
+    url.searchParams.delete('auth_error');
+    url.searchParams.delete('error');
+    const cleanUrl = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState({}, '', cleanUrl);
+    return err;
+  } catch {
+    return null;
+  }
+}
+
+export function getUserInitials(user: AuthUser): string {
+  const source = (user.name || user.email || user.sub || 'U').trim();
+  if (source.includes('@')) {
+    const local = source.split('@')[0] || 'U';
+    const parts = local.split(/[._-]+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+    }
+    return local.slice(0, 2).toUpperCase();
+  }
+  const words = source.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0][0]}${words[1][0]}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}

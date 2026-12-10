@@ -1115,8 +1115,14 @@ func TestCompatPresetsModelGardenAndSemanticCacheEmbedder(t *testing.T) {
 	assert.Equal(t, "ollama", olEP.Provider())
 	assert.False(t, isEndpointZDR(olEP))
 
-	// Default preset origin retains ZeroDataRetention; custom origin requires explicit opt-in
-	olDefaultEP, err := newEndpoint("ollama", "local", &config.Config{})
+	// Keyless ollama without explicit base URL or API key fails closed so cloud pods never report fake Live ollama.
+	_, err = newEndpoint("ollama", "local", &config.Config{})
+	assert.Error(t, err)
+
+	// Default preset origin retains ZeroDataRetention when explicitly enabled via API key; custom origin requires explicit opt-in.
+	olDefaultEP, err := newEndpoint("ollama", "local", &config.Config{
+		ProviderAPIKeys: map[string][]string{"ollama": {"local-opt-in"}},
+	})
 	require.NoError(t, err)
 	defer func() { _ = olDefaultEP.Shutdown() }()
 	assert.True(t, isEndpointZDR(olDefaultEP))
@@ -1266,6 +1272,7 @@ func TestHelpers_ReloadPingLoopAzureAndMiddleware(t *testing.T) {
 	assert.NotContains(t, resp.Choices[1].Message.Content.Parts[0].Content.TextContent.Text, "admin@example.com")
 
 	// 3. PingLoop & PingInterval + Reload with circuit breaker/guardrails/image policy
+	t.Setenv("OPENAI_API_KEY", "test-openai-key")
 	ep := &gatewayTestEndpoint{flexMockEndpoint: flexMockEndpoint{providerName: "openai", regionName: "openai"}}
 	tmpDir := t.TempDir()
 	cfgPath := filepath.Join(tmpDir, "config.yaml")

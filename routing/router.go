@@ -6,7 +6,9 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -16,6 +18,7 @@ import (
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/state"
 )
 
 // RoutingStrategy defines different routing strategies
@@ -75,6 +78,15 @@ type RoutingConfig struct {
 
 	// Circuit breaker configuration
 	CircuitBreaker *CircuitBreakerConfig `yaml:"circuit_breaker,omitempty"`
+
+	// Session affinity (sticky routing) configuration
+	SessionAffinity *SessionAffinityConfig `yaml:"session_affinity,omitempty" json:"session_affinity,omitempty"`
+
+	// Cross-pod shared latency metrics configuration
+	SharedMetrics *SharedMetricsConfig `yaml:"shared_metrics,omitempty" json:"shared_metrics,omitempty"`
+
+	// Cold-leg warmup exploration configuration
+	Warmup *WarmupConfig `yaml:"warmup,omitempty" json:"warmup,omitempty"`
 
 	// Enable request routing metrics collection
 	EnableMetrics bool `yaml:"enable_metrics"`
@@ -143,10 +155,21 @@ type EndpointMetrics struct {
 	ConsecutiveFailures  int          `json:"consecutive_failures"`
 	ConsecutiveSuccesses int          `json:"consecutive_successes"`
 
+	// LastUsed records the most recent time a request completed against this endpoint.
+	// Used by cold-leg warmup exploration to detect stale legs.
+	LastUsed time.Time `json:"last_used,omitempty"`
+
 	// Rolling TTFT / latency ring buffer (fixed capacity, zero heap growth)
 	latencySamples [latencyRingSize]time.Duration
 	latencyCursor  int
 	latencyCount   int
+
+	// Cross-pod shared metrics state
+	sharedP50             time.Duration
+	sharedP95             time.Duration
+	sharedSamples         int64
+	lastPublishedRequests int64
+	lastPublishedAt       time.Time
 
 	// Internal tracking
 	windowStart    time.Time
@@ -170,25 +193,41 @@ func (m *EndpointMetrics) recordLatencySample(d time.Duration) {
 }
 
 // P50Latency returns the 50th-percentile (median) latency across the rolling sample window.
+// Falls back to remote cross-pod shared P50 when no local samples exist.
 // Returns 0 if no samples have been recorded.
 func (m *EndpointMetrics) P50Latency() time.Duration {
-	return m.percentileLatency(0.50)
-}
-
-// P95Latency returns the 95th-percentile latency across the rolling sample window.
-// Returns 0 if no samples have been recorded.
-func (m *EndpointMetrics) P95Latency() time.Duration {
-	return m.percentileLatency(0.95)
-}
-
-func (m *EndpointMetrics) percentileLatency(p float64) time.Duration {
 	if m == nil {
 		return 0
 	}
 	m.mutex.RLock()
+	d := m.percentileLatencyLocked(0.50)
+	if d == 0 && m.latencyCount == 0 {
+		d = m.sharedP50
+	}
+	m.mutex.RUnlock()
+	return d
+}
+
+// P95Latency returns the 95th-percentile latency across the rolling sample window.
+// Falls back to remote cross-pod shared P95 when no local samples exist.
+// Returns 0 if no samples have been recorded.
+func (m *EndpointMetrics) P95Latency() time.Duration {
+	if m == nil {
+		return 0
+	}
+	m.mutex.RLock()
+	d := m.percentileLatencyLocked(0.95)
+	if d == 0 && m.latencyCount == 0 {
+		d = m.sharedP95
+	}
+	m.mutex.RUnlock()
+	return d
+}
+
+// percentileLatencyLocked computes the p-th percentile while caller holds m.mutex.RLock() or Lock().
+func (m *EndpointMetrics) percentileLatencyLocked(p float64) time.Duration {
 	count := m.latencyCount
 	if count <= 0 {
-		m.mutex.RUnlock()
 		return 0
 	}
 	if count > latencyRingSize {
@@ -196,8 +235,6 @@ func (m *EndpointMetrics) percentileLatency(p float64) time.Duration {
 	}
 	var buf [latencyRingSize]time.Duration
 	copy(buf[:count], m.latencySamples[:count])
-	m.mutex.RUnlock()
-
 	return computePercentile(buf[:count], p)
 }
 
@@ -228,10 +265,21 @@ const (
 
 // Router provides intelligent routing capabilities
 type Router struct {
-	config          *RoutingConfig
-	endpointMetrics map[string]*EndpointMetrics
-	roundRobinIndex int
-	adaptiveState   *AdaptiveState
+	config            *RoutingConfig
+	endpointMetrics   map[string]*EndpointMetrics
+	roundRobinIndex   int
+	adaptiveState     *AdaptiveState
+	podID             string
+	stateManager      state.Manager
+	residencyRegistry *ResidencyRegistry
+	affinityRouter    *SessionAffinityRouter
+	knownEndpoints    map[string]struct{}
+	lastMergedRemote  map[string]remoteMergeStamp
+	warmupCounter     atomic.Uint64
+	syncMu            sync.Mutex
+	syncCancel        context.CancelFunc
+	syncDone          chan struct{}
+	closed            bool
 	// costCalculator removed as cost package has standalone functions
 	monitor *monitoring.MonitoringManager
 	logger  *zap.SugaredLogger
@@ -308,6 +356,19 @@ func cloneRoutingConfig(src *RoutingConfig) *RoutingConfig {
 		cb := *src.CircuitBreaker
 		cp.CircuitBreaker = &cb
 	}
+	if src.SessionAffinity != nil {
+		sa := *src.SessionAffinity
+		sa.Models = slices.Clone(src.SessionAffinity.Models)
+		cp.SessionAffinity = &sa
+	}
+	if src.SharedMetrics != nil {
+		sm := *src.SharedMetrics
+		cp.SharedMetrics = &sm
+	}
+	if src.Warmup != nil {
+		w := *src.Warmup
+		cp.Warmup = &w
+	}
 	if src.EndpointWeights != nil {
 		cp.EndpointWeights = make(map[string]float64, len(src.EndpointWeights))
 		for k, v := range src.EndpointWeights {
@@ -339,10 +400,16 @@ func NewRouter(config *RoutingConfig, monitor *monitoring.MonitoringManager, log
 	}
 
 	router := &Router{
-		config:          cfg,
-		endpointMetrics: make(map[string]*EndpointMetrics),
-		monitor:         monitor,
-		logger:          logger,
+		config:           cfg,
+		endpointMetrics:  make(map[string]*EndpointMetrics),
+		podID:            generatePodID(),
+		knownEndpoints:   make(map[string]struct{}),
+		lastMergedRemote: make(map[string]remoteMergeStamp),
+		monitor:          monitor,
+		logger:           logger,
+	}
+	if cfg.SessionAffinity != nil {
+		router.affinityRouter = NewSessionAffinityRouter(cfg.SessionAffinity, nil, logger)
 	}
 
 	// Initialize adaptive state if using adaptive routing
@@ -523,6 +590,28 @@ func DefaultRoutingConfig() *RoutingConfig {
 	}
 }
 
+// SetResidencyRegistry attaches a ResidencyRegistry to the router for
+// compliance/residency model group enforcement in RouteRequest.
+func (r *Router) SetResidencyRegistry(reg *ResidencyRegistry) {
+	if r == nil {
+		return
+	}
+	r.mutex.Lock()
+	r.residencyRegistry = reg
+	r.mutex.Unlock()
+}
+
+// ResidencyRegistry returns the router's configured ResidencyRegistry, if any.
+func (r *Router) ResidencyRegistry() *ResidencyRegistry {
+	if r == nil {
+		return nil
+	}
+	r.mutex.RLock()
+	reg := r.residencyRegistry
+	r.mutex.RUnlock()
+	return reg
+}
+
 // RouteRequest intelligently routes a request to the best endpoint
 func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, request *openai.ChatCompletionRequest) (*EndpointStatus, error) {
 	if r == nil {
@@ -539,6 +628,38 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 
 	cfg := r.loadConfig()
 
+	// Enforce residency group constraints before strategy selection.
+	residencyMatched := false
+	if reg := r.ResidencyRegistry(); reg != nil && request != nil && request.Model != "" {
+		if filtered, matched := reg.FilterEndpoints(request.Model, endpoints); matched {
+			residencyMatched = true
+			if len(filtered) == 0 {
+				return nil, fmt.Errorf("no endpoints available for residency group %q", request.Model)
+			}
+			endpoints = filtered
+		}
+	}
+
+	// Enforce tag filtering from request context, or exclude exclusive/residency-only
+	// endpoints from untagged non-residency traffic.
+	if reqTags := RequestTagsFromContext(ctx); len(reqTags) > 0 {
+		endpoints = FilterByTags(endpoints, reqTags)
+		if len(endpoints) == 0 {
+			return nil, fmt.Errorf("no endpoints matching requested tags")
+		}
+	} else if !residencyMatched && hasAnyExclusiveEndpoint(endpoints) {
+		endpoints = FilterByTags(endpoints, nil)
+		if len(endpoints) == 0 {
+			return nil, fmt.Errorf("no non-exclusive endpoints available")
+		}
+	}
+
+	// Track candidate endpoint keys for background cross-pod shared metrics sync
+	// without performing any Redis/state I/O on the hot path.
+	if cfg.SharedMetrics != nil && cfg.SharedMetrics.Enabled {
+		r.trackKnownEndpoints(endpoints)
+	}
+
 	// Filter out endpoints with open circuits
 	availableEndpoints := r.filterAvailableEndpointsWithConfig(endpoints, cfg)
 	if len(availableEndpoints) == 0 {
@@ -546,56 +667,85 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 		availableEndpoints = endpoints
 	}
 
-	// Update adaptive strategy if needed
-	if cfg.Strategy == StrategyAdaptive {
-		r.updateAdaptiveStrategyWithConfig(cfg)
-	}
-
-	strategy := r.getActiveStrategyWithConfig(cfg)
-
-	// Route based on selected strategy
+	// Check session-affinity (sticky) routing first when enabled and a session ID is present.
 	var selectedEndpoint *EndpointStatus
 	var err error
+	strategy := r.getActiveStrategyWithConfig(cfg)
 
-	switch strategy {
-	case StrategyCost:
-		selectedEndpoint, err = r.routeByCost(availableEndpoints, request)
-	case StrategyRoundRobin:
-		selectedEndpoint, err = r.routeRoundRobin(availableEndpoints)
-	case StrategyWeightedRoundRobin:
-		selectedEndpoint, err = r.routeWeightedRoundRobin(availableEndpoints, cfg)
-	case StrategyLeastConnections:
-		selectedEndpoint, err = r.routeLeastConnections(availableEndpoints)
-	case StrategyRandomWeighted:
-		selectedEndpoint, err = r.routeRandomWeighted(availableEndpoints)
-	case StrategyPerformanceBased:
-		selectedEndpoint, err = r.routePerformanceBased(availableEndpoints, request, cfg)
-	default: // StrategyLatency
-		selectedEndpoint, err = r.routeByLatency(availableEndpoints)
+	if cfg.SessionAffinity != nil && cfg.SessionAffinity.Enabled {
+		sessionID := SessionIDFromContext(ctx)
+		if sessionID == "" && cfg.SessionAffinity.FallbackToUser && request != nil && request.User != nil {
+			sessionID = strings.TrimSpace(*request.User)
+		}
+		if sessionID != "" {
+			model := ""
+			if request != nil {
+				model = request.Model
+			}
+			if stickyEp, ok := r.selectWithSessionAffinityCandidates(ctx, availableEndpoints, model, sessionID, cfg); ok {
+				selectedEndpoint = stickyEp
+			}
+		}
 	}
 
-	// Try fallback strategy if primary fails
-	if err != nil && cfg.FallbackStrategy != strategy {
-		r.logger.Warnw("Primary routing strategy failed, trying fallback",
-			"primary", strategy, "fallback", cfg.FallbackStrategy, "error", err)
+	if selectedEndpoint == nil {
+		// Update adaptive strategy if needed
+		if cfg.Strategy == StrategyAdaptive {
+			r.updateAdaptiveStrategyWithConfig(cfg)
+		}
 
-		switch cfg.FallbackStrategy {
+		strategy = r.getActiveStrategyWithConfig(cfg)
+
+		// Route based on selected strategy
+		switch strategy {
 		case StrategyCost:
 			selectedEndpoint, err = r.routeByCost(availableEndpoints, request)
 		case StrategyRoundRobin:
 			selectedEndpoint, err = r.routeRoundRobin(availableEndpoints)
+		case StrategyWeightedRoundRobin:
+			selectedEndpoint, err = r.routeWeightedRoundRobin(availableEndpoints, cfg)
 		case StrategyLeastConnections:
 			selectedEndpoint, err = r.routeLeastConnections(availableEndpoints)
-		default:
+		case StrategyRandomWeighted:
+			selectedEndpoint, err = r.routeRandomWeighted(availableEndpoints)
+		case StrategyPerformanceBased:
+			selectedEndpoint, err = r.routePerformanceBased(availableEndpoints, request, cfg)
+		default: // StrategyLatency
 			selectedEndpoint, err = r.routeByLatency(availableEndpoints)
 		}
-	}
 
-	if err != nil {
-		return nil, fmt.Errorf("routing failed: %w", err)
-	}
-	if selectedEndpoint == nil {
-		return nil, fmt.Errorf("routing failed: no endpoint selected")
+		// Try fallback strategy if primary fails
+		if err != nil && cfg.FallbackStrategy != strategy {
+			r.logger.Warnw("Primary routing strategy failed, trying fallback",
+				"primary", strategy, "fallback", cfg.FallbackStrategy, "error", err)
+
+			switch cfg.FallbackStrategy {
+			case StrategyCost:
+				selectedEndpoint, err = r.routeByCost(availableEndpoints, request)
+			case StrategyRoundRobin:
+				selectedEndpoint, err = r.routeRoundRobin(availableEndpoints)
+			case StrategyLeastConnections:
+				selectedEndpoint, err = r.routeLeastConnections(availableEndpoints)
+			default:
+				selectedEndpoint, err = r.routeByLatency(availableEndpoints)
+			}
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("routing failed: %w", err)
+		}
+		if selectedEndpoint == nil {
+			return nil, fmt.Errorf("routing failed: no endpoint selected")
+		}
+
+		// Cold-leg warmup exploration for latency/performance strategies so stale or
+		// recovered regions are periodically probed and never permanently starved.
+		if cfg.Warmup != nil && cfg.Warmup.Enabled &&
+			(strategy == StrategyLatency || strategy == StrategyPerformanceBased) {
+			if probeEp, probed := r.maybeSelectWarmupEndpoint(selectedEndpoint, availableEndpoints, cfg.Warmup); probed {
+				selectedEndpoint = probeEp
+			}
+		}
 	}
 
 	// Update metrics only after an endpoint is successfully selected for dispatch.
@@ -786,6 +936,7 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		}
 	}
 
+	metrics.LastUsed = now
 	metrics.lastUpdated = now
 }
 
@@ -830,18 +981,56 @@ func (r *Router) RecordOutputTokens(provider, region string, outputTokens int, d
 }
 
 // routeByLatency routes to endpoint with lowest latency without mutating the caller's slice.
+// When SharedMetrics or Warmup is enabled, observed EWMA latency from local or cross-pod
+// shared metrics takes precedence over static EndpointStatus.Latency.
 func (r *Router) routeByLatency(endpoints []*EndpointStatus) (*EndpointStatus, error) {
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
 
-	sorted := make([]*EndpointStatus, len(endpoints))
-	copy(sorted, endpoints)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].Latency < sorted[j].Latency
+	cfg := r.loadConfig()
+	useObservedEWMA := (cfg.SharedMetrics != nil && cfg.SharedMetrics.Enabled) ||
+		(cfg.Warmup != nil && cfg.Warmup.Enabled)
+
+	type endpointLatency struct {
+		endpoint *EndpointStatus
+		latency  time.Duration
+	}
+
+	scored := make([]endpointLatency, len(endpoints))
+
+	if useObservedEWMA {
+		r.mutex.RLock()
+		for i, ep := range endpoints {
+			lat := ep.Latency
+			if key := endpointStatusKey(ep); key != "" {
+				if metrics, exists := r.endpointMetrics[key]; exists {
+					metrics.mutex.RLock()
+					if metrics.RecentLatency > 0 {
+						lat = metrics.RecentLatency
+					} else if metrics.AverageLatency > 0 {
+						lat = metrics.AverageLatency
+					}
+					metrics.mutex.RUnlock()
+				}
+			}
+			if lat <= 0 {
+				lat = math.MaxInt64
+			}
+			scored[i] = endpointLatency{endpoint: ep, latency: lat}
+		}
+		r.mutex.RUnlock()
+	} else {
+		for i, ep := range endpoints {
+			scored[i] = endpointLatency{endpoint: ep, latency: ep.Latency}
+		}
+	}
+
+	sort.SliceStable(scored, func(i, j int) bool {
+		return scored[i].latency < scored[j].latency
 	})
 
-	return sorted[0], nil
+	return scored[0].endpoint, nil
 }
 
 // routeByCost routes to endpoint with lowest cost
@@ -1403,9 +1592,13 @@ func (r *Router) GetEndpointMetrics(endpoint *EndpointStatus) *EndpointMetrics {
 			LastFailureTime:      metrics.LastFailureTime,
 			ConsecutiveFailures:  metrics.ConsecutiveFailures,
 			ConsecutiveSuccesses: metrics.ConsecutiveSuccesses,
+			LastUsed:             metrics.LastUsed,
 			latencySamples:       metrics.latencySamples,
 			latencyCursor:        metrics.latencyCursor,
 			latencyCount:         metrics.latencyCount,
+			sharedP50:            metrics.sharedP50,
+			sharedP95:            metrics.sharedP95,
+			sharedSamples:        metrics.sharedSamples,
 		}
 	}
 
@@ -1439,4 +1632,5 @@ type EndpointStatus struct {
 	Endpoint    provider.AiEndpoint
 	Latency     time.Duration
 	ModelStatus *ogem.SupportedModel
+	Tags        []string
 }

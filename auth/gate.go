@@ -177,7 +177,32 @@ type GateConfig struct {
 	VirtualKeys          Manager
 	EnableVirtualKeys    bool
 	AllowUnauthenticated bool
+	OIDCAuthenticator    *OIDCAuthenticator
+	// External verifies bearer tokens that are neither a virtual key nor a
+	// master key, such as a host console's signed JWT. Nil turns it off.
+	External ExternalAuthenticator
 }
+
+// CallerScope is the owner scope of requests made for an outside project: the
+// project an API gateway names in a caller ID header, or the project of an
+// external identity. Both map to the same scope, so a console user of a project
+// sees that project's gateway traffic in Activity.
+func CallerScope(projectID string) string {
+	return "caller:" + strings.TrimSpace(projectID)
+}
+
+// Metadata keys of an external identity's VirtualKey, shown by /auth/me.
+const (
+	ExternalAuthMethod  = "external"
+	MetaAuthMethod      = "auth_method"
+	MetaExternalProject = "external_project_id"
+	MetaExternalUser    = "external_user_id"
+	MetaExternalOrg     = "external_org_id"
+)
+
+// ExternalAuthenticator verifies a bearer token issued outside Ogem. It returns
+// the identity to act as and true, or false when the token is not one it accepts.
+type ExternalAuthenticator func(r *http.Request, token string) (*VirtualKey, bool)
 
 // Gate is the single black box responsible for parsing Bearer/API-key credentials,
 // verifying secrets in constant time, and producing verified Identities and Decisions.
@@ -187,6 +212,8 @@ type Gate struct {
 	virtualKeys          Manager
 	enableVirtualKeys    bool
 	allowUnauthenticated bool
+	external             ExternalAuthenticator
+	oidcAuthenticator    *OIDCAuthenticator
 }
 
 // NewGate creates a new authentication Gate.
@@ -197,6 +224,8 @@ func NewGate(cfg GateConfig) *Gate {
 		virtualKeys:          cfg.VirtualKeys,
 		enableVirtualKeys:    cfg.EnableVirtualKeys,
 		allowUnauthenticated: cfg.AllowUnauthenticated,
+		external:             cfg.External,
+		oidcAuthenticator:    cfg.OIDCAuthenticator,
 	}
 }
 
@@ -246,8 +275,8 @@ func (g *Gate) MasterGuard() Guard {
 
 // Authenticate authenticates a data-plane request and returns the verified Identity and Decision.
 // Supports Authorization: Bearer <token>, falling back to Anthropic's x-api-key header when
-// Authorization is absent, and to LiteLLM's x-litellm-api-key header strictly when both
-// Authorization and x-api-key are absent.
+// Authorization is absent, LiteLLM's x-litellm-api-key header when both are absent, and
+// an API-KEY header (as API gateways that inject a service key send it) when all three are absent.
 // When neither APIKey nor VirtualKeys is configured, requests are rejected (fail-closed)
 // unless AllowUnauthenticated is explicitly true.
 func (g *Gate) Authenticate(r *http.Request) (Identity, Decision) {
@@ -271,12 +300,24 @@ func (g *Gate) Authenticate(r *http.Request) (Identity, Decision) {
 			}
 			token = trimmed
 			state = bearerPresent
+		} else if vals := r.Header.Values("api-key"); len(vals) > 0 {
+			trimmed := strings.TrimSpace(vals[0])
+			if trimmed == "" {
+				return AnonymousIdentity(), DecisionUnauthorized
+			}
+			token = trimmed
+			state = bearerPresent
 		}
 	}
 
 	switch state {
 	case bearerMissing:
-		if !g.apiKey.IsSet() && !g.enableVirtualKeys {
+		if g.oidcAuthenticator != nil {
+			if c, err := r.Cookie(OIDCSessionCookieName); err == nil && c != nil && strings.TrimSpace(c.Value) != "" {
+				return g.oidcAuthenticator.AuthenticateCookieRequest(r)
+			}
+		}
+		if !g.apiKey.IsSet() && !g.enableVirtualKeys && g.external == nil && g.oidcAuthenticator == nil {
 			if g.allowUnauthenticated {
 				return AnonymousIdentity(), DecisionAllow
 			}
@@ -301,6 +342,12 @@ func (g *Gate) Authenticate(r *http.Request) (Identity, Decision) {
 
 	if g.apiKey.Matches(token) {
 		return MasterIdentity(), DecisionAllow
+	}
+
+	if g.external != nil {
+		if vk, ok := g.external(r, token); ok && vk != nil && vk.IsActive {
+			return VirtualKeyIdentity(vk), DecisionAllow
+		}
 	}
 
 	return AnonymousIdentity(), DecisionUnauthorized

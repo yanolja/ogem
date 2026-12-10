@@ -29,6 +29,7 @@ import (
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/provider/vertex"
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/security"
 )
@@ -1492,7 +1493,15 @@ func (s *ModelProxy) HandleAnthropicMessageBatchCreate(w http.ResponseWriter, r 
 	}
 
 	batchEPs := s.selectAnthropicBatchEndpoints()
-	if len(batchEPs) == 0 {
+	vb := s.getVertexBatch()
+	firstModel := s.resolveModelAlias(strings.TrimSpace(env.Requests[0].Params.Model))
+
+	var targetEP provider.AnthropicBatchEndpoint
+	if vb != nil && (vertex.SupportsModel(firstModel) || len(batchEPs) == 0) {
+		targetEP = vb
+	} else if len(batchEPs) > 0 {
+		targetEP = batchEPs[0]
+	} else {
 		handleAnthropicError(w, UnavailableError{fmt.Errorf("no endpoint supports Anthropic message batches")})
 		return
 	}
@@ -1500,8 +1509,9 @@ func (s *ModelProxy) HandleAnthropicMessageBatchCreate(w http.ResponseWriter, r 
 	execCtx, cancel := s.withRequestTimeout(r.Context())
 	defer cancel()
 
+	effectiveBody := s.rewriteAnthropicBatchAliases(bodyBytes)
 	betaHeader := extractSanitizedHeaderValues(r, "anthropic-beta", 1024)
-	respBytes, err := batchEPs[0].CreateMessageBatch(execCtx, bodyBytes, betaHeader)
+	respBytes, err := targetEP.CreateMessageBatch(execCtx, effectiveBody, betaHeader)
 	if err != nil {
 		handleAnthropicError(w, mapUpstreamStatusError(err, InternalServerError{fmt.Errorf("failed to create message batch")}))
 		return
@@ -1521,6 +1531,78 @@ func (s *ModelProxy) HandleAnthropicMessageBatchCreate(w http.ResponseWriter, r 
 	}
 }
 
+func (s *ModelProxy) rewriteAnthropicBatchAliases(bodyBytes []byte) []byte {
+	if s.getModelAliases() == nil {
+		return bodyBytes
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &root); err != nil {
+		return bodyBytes
+	}
+	rawReqs, ok := root["requests"]
+	if !ok {
+		return bodyBytes
+	}
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(rawReqs, &items); err != nil || len(items) == 0 {
+		return bodyBytes
+	}
+	changed := false
+	for i, item := range items {
+		rawParams, hasParams := item["params"]
+		if !hasParams {
+			continue
+		}
+		var params map[string]json.RawMessage
+		if err := json.Unmarshal(rawParams, &params); err != nil {
+			continue
+		}
+		rawModel, hasModel := params["model"]
+		if !hasModel {
+			continue
+		}
+		var modelStr string
+		if err := json.Unmarshal(rawModel, &modelStr); err != nil {
+			continue
+		}
+		resolved := s.resolveModelAlias(strings.TrimSpace(modelStr))
+		if resolved != "" && resolved != modelStr {
+			if enc, mErr := json.Marshal(resolved); mErr == nil {
+				params["model"] = json.RawMessage(enc)
+				if encParams, pErr := json.Marshal(params); pErr == nil {
+					items[i]["params"] = json.RawMessage(encParams)
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return bodyBytes
+	}
+	if encReqs, err := json.Marshal(items); err == nil {
+		root["requests"] = json.RawMessage(encReqs)
+		if updated, err := json.Marshal(root); err == nil {
+			return updated
+		}
+	}
+	return bodyBytes
+}
+
+func extractBatchCreatedAt(raw json.RawMessage) time.Time {
+	var env struct {
+		CreatedAt string `json:"created_at"`
+	}
+	if json.Unmarshal(raw, &env) == nil && env.CreatedAt != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, env.CreatedAt); err == nil {
+			return ts
+		}
+		if ts, err := time.Parse(time.RFC3339, env.CreatedAt); err == nil {
+			return ts
+		}
+	}
+	return time.Time{}
+}
+
 // HandleAnthropicMessageBatchList implements GET /v1/messages/batches.
 func (s *ModelProxy) HandleAnthropicMessageBatchList(w http.ResponseWriter, r *http.Request) {
 	setAnthropicRequestIDHeader(w, r)
@@ -1535,7 +1617,8 @@ func (s *ModelProxy) HandleAnthropicMessageBatchList(w http.ResponseWriter, r *h
 	}
 
 	batchEPs := s.selectAnthropicBatchEndpoints()
-	if len(batchEPs) == 0 {
+	vb := s.getVertexBatch()
+	if len(batchEPs) == 0 && vb == nil {
 		handleAnthropicError(w, UnavailableError{fmt.Errorf("no endpoint supports Anthropic message batches")})
 		return
 	}
@@ -1544,52 +1627,108 @@ func (s *ModelProxy) HandleAnthropicMessageBatchList(w http.ResponseWriter, r *h
 	defer cancel()
 
 	betaHeader := extractSanitizedHeaderValues(r, "anthropic-beta", 1024)
-	respBytes, err := batchEPs[0].ListMessageBatches(execCtx, r.URL.RawQuery, betaHeader)
-	if err != nil {
-		handleAnthropicError(w, mapUpstreamStatusError(err, InternalServerError{fmt.Errorf("failed to list message batches")}))
+
+	// Fast path: only native Anthropic batch endpoint configured and caller is admin.
+	if vb == nil && len(batchEPs) > 0 && scope == files.AdminScope() {
+		respBytes, err := batchEPs[0].ListMessageBatches(execCtx, r.URL.RawQuery, betaHeader)
+		if err != nil {
+			handleAnthropicError(w, mapUpstreamStatusError(err, InternalServerError{fmt.Errorf("failed to list message batches")}))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// #nosec G705 -- upstream JSON response from vetted AnthropicBatchEndpoint with application/json and nosniff
+		if _, wErr := w.Write(respBytes); wErr != nil {
+			s.logger.Warnw("Failed to write Anthropic batch list response", "error", wErr)
+		}
 		return
 	}
 
-	if scope != files.AdminScope() {
-		var listEnv struct {
-			Data    []json.RawMessage `json:"data"`
-			FirstID *string           `json:"first_id"`
-			LastID  *string           `json:"last_id"`
-			HasMore bool              `json:"has_more"`
-		}
-		if json.Unmarshal(respBytes, &listEnv) == nil {
-			filtered := make([]json.RawMessage, 0, len(listEnv.Data))
-			owners := s.getBatchOwners()
-			for _, item := range listEnv.Data {
-				if id := extractJSONObjectID(item); id != "" && owners.CanAccess(id, scope) {
-					filtered = append(filtered, item)
-				}
-			}
-			var firstID, lastID *string
-			if len(filtered) > 0 {
-				if fid := extractJSONObjectID(filtered[0]); fid != "" {
-					firstID = &fid
-				}
-				if lid := extractJSONObjectID(filtered[len(filtered)-1]); lid != "" {
-					lastID = &lid
-				}
-			}
-			if writeErr := writeJSON(w, map[string]any{
-				"data":     filtered,
-				"first_id": firstID,
-				"last_id":  lastID,
-				"has_more": listEnv.HasMore,
-			}); writeErr != nil {
-				s.logger.Errorw("Failed to encode filtered Anthropic batch list", "error", writeErr)
-			}
-			return
-		}
+	type batchListEnvelope struct {
+		Data    []json.RawMessage `json:"data"`
+		FirstID *string           `json:"first_id"`
+		LastID  *string           `json:"last_id"`
+		HasMore bool              `json:"has_more"`
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	// #nosec G705 -- upstream JSON response from vetted AnthropicBatchEndpoint with application/json and nosniff
-	if _, wErr := w.Write(respBytes); wErr != nil {
-		s.logger.Warnw("Failed to write Anthropic batch list response", "error", wErr)
+	backends := make([]provider.AnthropicBatchEndpoint, 0, 2)
+	if len(batchEPs) > 0 {
+		backends = append(backends, batchEPs[0])
+	}
+	if vb != nil {
+		backends = append(backends, vb)
+	}
+
+	var (
+		combined  []json.RawMessage
+		hasMore   bool
+		succeeded int
+		lastErr   error
+	)
+	for _, ep := range backends {
+		respBytes, err := ep.ListMessageBatches(execCtx, r.URL.RawQuery, betaHeader)
+		if err != nil {
+			lastErr = err
+			if s.logger != nil && len(backends) > 1 {
+				s.logger.Warnw("Message batch backend list failed", "error", err)
+			}
+			continue
+		}
+		succeeded++
+		var env batchListEnvelope
+		if json.Unmarshal(respBytes, &env) == nil {
+			combined = append(combined, env.Data...)
+			if env.HasMore {
+				hasMore = true
+			}
+		}
+	}
+	if succeeded == 0 {
+		handleAnthropicError(w, mapUpstreamStatusError(lastErr, InternalServerError{fmt.Errorf("failed to list message batches")}))
+		return
+	}
+
+	if len(backends) > 1 && len(combined) > 1 {
+		sort.SliceStable(combined, func(i, j int) bool {
+			ti := extractBatchCreatedAt(combined[i])
+			tj := extractBatchCreatedAt(combined[j])
+			if !ti.Equal(tj) {
+				return ti.After(tj)
+			}
+			return extractJSONObjectID(combined[i]) > extractJSONObjectID(combined[j])
+		})
+	}
+
+	items := combined
+	if items == nil {
+		items = make([]json.RawMessage, 0)
+	}
+	if scope != files.AdminScope() {
+		filtered := make([]json.RawMessage, 0, len(items))
+		owners := s.getBatchOwners()
+		for _, item := range items {
+			if id := extractJSONObjectID(item); id != "" && owners.CanAccess(id, scope) {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
+	}
+
+	var firstID, lastID *string
+	if len(items) > 0 {
+		if fid := extractJSONObjectID(items[0]); fid != "" {
+			firstID = &fid
+		}
+		if lid := extractJSONObjectID(items[len(items)-1]); lid != "" {
+			lastID = &lid
+		}
+	}
+	if writeErr := writeJSON(w, map[string]any{
+		"data":     items,
+		"first_id": firstID,
+		"last_id":  lastID,
+		"has_more": hasMore,
+	}); writeErr != nil {
+		s.logger.Errorw("Failed to encode Anthropic batch list", "error", writeErr)
 	}
 }
 
@@ -1623,6 +1762,27 @@ func (s *ModelProxy) executeAnthropicBatchJSONOp(
 		handleAnthropicError(w, files.ErrNotFound)
 		return
 	}
+
+	if vertex.IsVertexBatchID(batchID) {
+		vb := s.getVertexBatch()
+		if vb == nil {
+			handleAnthropicError(w, UnavailableError{fmt.Errorf("vertex AI message batch backend is not configured")})
+			return
+		}
+		execCtx, cancel := s.withRequestTimeout(r.Context())
+		defer cancel()
+		betaHeader := extractSanitizedHeaderValues(r, "anthropic-beta", 1024)
+		respBytes, err := invoke(execCtx, vb, batchID, betaHeader)
+		if err != nil {
+			handleAnthropicError(w, mapUpstreamStatusError(err, NotFoundError{fmt.Errorf("message batch not found: %s", batchID)}))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// #nosec G705 -- upstream JSON response from vetted VertexBatchClient with application/json and nosniff
+		_, _ = w.Write(respBytes)
+		return
+	}
+
 	batchEPs := s.selectAnthropicBatchEndpoints()
 	if len(batchEPs) == 0 {
 		handleAnthropicError(w, UnavailableError{fmt.Errorf("no endpoint supports Anthropic message batches")})
@@ -1693,6 +1853,24 @@ func (s *ModelProxy) HandleAnthropicMessageBatchResults(w http.ResponseWriter, r
 		handleAnthropicError(w, files.ErrNotFound)
 		return
 	}
+	if vertex.IsVertexBatchID(batchID) {
+		vb := s.getVertexBatch()
+		if vb == nil {
+			handleAnthropicError(w, UnavailableError{fmt.Errorf("vertex AI message batch backend is not configured")})
+			return
+		}
+		betaHeader := extractSanitizedHeaderValues(r, "anthropic-beta", 1024)
+		rc, err := vb.GetMessageBatchResults(r.Context(), batchID, betaHeader)
+		if err != nil {
+			handleAnthropicError(w, mapUpstreamStatusError(err, NotFoundError{fmt.Errorf("message batch results not found: %s", batchID)}))
+			return
+		}
+		defer func() { _ = rc.Close() }()
+		w.Header().Set("Content-Type", "application/x-jsonl")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = io.Copy(w, rc)
+		return
+	}
 	batchEPs := s.selectAnthropicBatchEndpoints()
 	if len(batchEPs) == 0 {
 		handleAnthropicError(w, UnavailableError{fmt.Errorf("no endpoint supports Anthropic message batches")})
@@ -1718,11 +1896,42 @@ func (s *ModelProxy) HandleAnthropicMessageBatchResults(w http.ResponseWriter, r
 // OpenRouter Model Discovery Endpoints & Pricing Formatter
 
 type openRouterModelPricing struct {
-	Prompt         string `json:"prompt"`
-	Completion     string `json:"completion"`
+	Prompt         string `json:"prompt,omitempty"`
+	Completion     string `json:"completion,omitempty"`
 	InputCacheRead string `json:"input_cache_read,omitempty"`
 	Request        string `json:"request,omitempty"`
 	Image          string `json:"image,omitempty"`
+}
+
+func isExplicitlyFreeModel(modelID, providerName string) bool {
+	lowerID := strings.ToLower(strings.TrimSpace(modelID))
+	if strings.HasSuffix(lowerID, ":free") {
+		return true
+	}
+	return cost.IsLocalZeroCostProvider(providerName)
+}
+
+func buildOpenRouterPricing(modelID, providerName string, enriched openai.ModelObject) openRouterModelPricing {
+	var pricing openRouterModelPricing
+	if enriched.Pricing != nil {
+		pricing.Prompt = formatPerTokenUSDString(enriched.Pricing.Prompt)
+		pricing.Completion = formatPerTokenUSDString(enriched.Pricing.Completion)
+		if enriched.Pricing.CachedRead > 0 {
+			pricing.InputCacheRead = formatPerTokenUSDString(enriched.Pricing.CachedRead)
+		}
+		return pricing
+	}
+	if isExplicitlyFreeModel(modelID, providerName) {
+		pricing.Prompt = "0"
+		pricing.Completion = "0"
+		return pricing
+	}
+	if rawPricing, err := cost.GetModelPricingForProvider(providerName, modelID); err == nil {
+		if rawPricing.ImagePricing != nil && rawPricing.ImagePricing.StandardPrice > 0 {
+			pricing.Image = strconv.FormatFloat(rawPricing.ImagePricing.StandardPrice, 'f', -1, 64)
+		}
+	}
+	return pricing
 }
 
 type openRouterModelArchitecture struct {
@@ -1753,7 +1962,13 @@ func formatPerTokenUSDString(per1M float64) string {
 	if per1M <= 0 || math.IsNaN(per1M) || math.IsInf(per1M, 0) {
 		return "0"
 	}
-	return strconv.FormatFloat(per1M/1e6, 'f', -1, 64)
+	// Twelve significant digits: per1M/1e6 carries float noise (0.1/1e6 is
+	// 1.0000000000000001e-07) that would otherwise print as a different price.
+	rounded, err := strconv.ParseFloat(strconv.FormatFloat(per1M/1e6, 'g', 12, 64), 64)
+	if err != nil {
+		return "0"
+	}
+	return strconv.FormatFloat(rounded, 'f', -1, 64)
 }
 
 func inferModelModalitiesAndParams(modelID, providerName string) (inputMods, outputMods, supportedParams []string) {
@@ -1764,7 +1979,12 @@ func inferModelModalitiesAndParams(modelID, providerName string) (inputMods, out
 		return []string{"text"}, []string{"image"}, []string{"size", "quality", "n"}
 	}
 	if isAudioModelID(modelID, providerName) {
-		return []string{"text", "audio"}, []string{"text", "audio"}, []string{"response_format", "temperature"}
+		// One way each: speech models take text and return audio, transcription models
+		// take audio and return text. Neither answers a chat request.
+		if isSpeechModelID(modelID) {
+			return []string{"text"}, []string{"audio"}, []string{"voice", "response_format", "speed"}
+		}
+		return []string{"audio"}, []string{"text"}, []string{"response_format", "temperature", "language"}
 	}
 	return []string{"text", "image"}, []string{"text"}, []string{
 		"max_tokens", "temperature", "top_p", "stop", "seed",
@@ -1857,17 +2077,7 @@ func (s *ModelProxy) filterOpenRouterModels(r *http.Request) []openRouterModelOb
 			continue
 		}
 
-		pricing := openRouterModelPricing{
-			Prompt:     "0",
-			Completion: "0",
-		}
-		if m.Pricing != nil {
-			pricing.Prompt = formatPerTokenUSDString(m.Pricing.Prompt)
-			pricing.Completion = formatPerTokenUSDString(m.Pricing.Completion)
-			if m.Pricing.CachedRead > 0 {
-				pricing.InputCacheRead = formatPerTokenUSDString(m.Pricing.CachedRead)
-			}
-		}
+		pricing := buildOpenRouterPricing(m.ID, m.OwnedBy, m)
 
 		modality := strings.Join(inMods, "+") + "->" + strings.Join(outMods, "+")
 		out = append(out, openRouterModelObject{
@@ -1934,14 +2144,7 @@ type openRouterEndpointDescriptor struct {
 func (s *ModelProxy) buildEndpointDescriptor(providerName, region, modelID string, ep provider.AiEndpoint) openRouterEndpointDescriptor {
 	enriched := enrichModelMetadata(openai.ModelObject{ID: modelID, OwnedBy: providerName})
 	_, _, params := inferModelModalitiesAndParams(modelID, providerName)
-	pricing := openRouterModelPricing{Prompt: "0", Completion: "0"}
-	if enriched.Pricing != nil {
-		pricing.Prompt = formatPerTokenUSDString(enriched.Pricing.Prompt)
-		pricing.Completion = formatPerTokenUSDString(enriched.Pricing.Completion)
-		if enriched.Pricing.CachedRead > 0 {
-			pricing.InputCacheRead = formatPerTokenUSDString(enriched.Pricing.CachedRead)
-		}
-	}
+	pricing := buildOpenRouterPricing(modelID, providerName, enriched)
 	tag := providerName
 	if region != "" && region != providerName {
 		tag = providerName + "/" + region

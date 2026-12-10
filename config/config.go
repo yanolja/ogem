@@ -14,6 +14,8 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yanolja/ogem"
+	"github.com/yanolja/ogem/alerting"
+	"github.com/yanolja/ogem/billing"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider/compat"
 	"github.com/yanolja/ogem/routing"
@@ -21,12 +23,31 @@ import (
 )
 
 const (
-	defaultHedgeDelay      = "150ms"
-	defaultMaxHedgeRate    = 0.10
-	defaultImageTimeout    = "30s"
-	defaultImageCacheTTL   = "1h"
-	defaultOTelServiceName = "ogem"
+	defaultHedgeDelay       = "150ms"
+	defaultMaxHedgeRate     = 0.10
+	defaultImageTimeout     = "30s"
+	defaultImageCacheTTL    = "1h"
+	defaultOTelServiceName  = "ogem"
+	defaultOIDCSessionTTL   = "8h"
+	defaultOIDCProviderName = "SSO"
 )
+
+// OIDCConfig configures generic OIDC Authorization Code + PKCE S256 browser SSO
+// with RS256 JWKS ID token verification, org/domain allowlists, and signed HttpOnly cookies.
+type OIDCConfig struct {
+	Enabled        bool     `yaml:"enabled" json:"enabled"`
+	Issuer         string   `yaml:"issuer,omitempty" json:"issuer,omitempty"`
+	ClientID       string   `yaml:"client_id,omitempty" json:"client_id,omitempty"`
+	ClientSecret   string   `yaml:"-" json:"-"`
+	RedirectURL    string   `yaml:"redirect_url,omitempty" json:"redirect_url,omitempty"`
+	Scopes         []string `yaml:"scopes,omitempty" json:"scopes,omitempty"`
+	AllowedOrgs    []string `yaml:"allowed_orgs,omitempty" json:"allowed_orgs,omitempty"`
+	AllowedDomains []string `yaml:"allowed_domains,omitempty" json:"allowed_domains,omitempty"`
+	SessionSecret  string   `yaml:"-" json:"-"`
+	SessionTTL     string   `yaml:"session_ttl,omitempty" json:"session_ttl,omitempty"`
+	ProviderName   string   `yaml:"provider_name,omitempty" json:"provider_name,omitempty"`
+	DiscoveryURL   string   `yaml:"discovery_url,omitempty" json:"discovery_url,omitempty"`
+}
 
 // HedgeConfig configures speculative request hedging for tail-latency reduction.
 type HedgeConfig struct {
@@ -75,6 +96,51 @@ type AutoRouterConfig struct {
 	FastModels     []string `yaml:"fast_models,omitempty" json:"fast_models,omitempty"`
 	BalancedModels []string `yaml:"balanced_models,omitempty" json:"balanced_models,omitempty"`
 	FrontierModels []string `yaml:"frontier_models,omitempty" json:"frontier_models,omitempty"`
+}
+
+// ResidencyGroupConfig defines a declarative strict data-residency or compliance model group
+// (e.g., "gemini-3.7-flash:us" pinned strictly to Vertex US with allow_fallbacks: false).
+type ResidencyGroupConfig struct {
+	Model          string   `yaml:"model" json:"model"`
+	Providers      []string `yaml:"providers,omitempty" json:"providers,omitempty"`
+	Regions        []string `yaml:"regions,omitempty" json:"regions,omitempty"`
+	Tags           []string `yaml:"tags,omitempty" json:"tags,omitempty"`
+	AllowFallbacks bool     `yaml:"allow_fallbacks,omitempty" json:"allow_fallbacks,omitempty"`
+}
+
+// VertexBatchConfig configures Anthropic Message Batches (/v1/messages/batches) backed by
+// Vertex AI Batch Prediction via GCS JSONL (supporting both Claude-on-Vertex and Gemini-on-Vertex).
+type VertexBatchConfig struct {
+	Enabled        bool   `yaml:"enabled" json:"enabled"`
+	Project        string `yaml:"project,omitempty" json:"project,omitempty"`
+	Region         string `yaml:"region,omitempty" json:"region,omitempty"`
+	GeminiRegion   string `yaml:"gemini_region,omitempty" json:"gemini_region,omitempty"`
+	Bucket         string `yaml:"bucket,omitempty" json:"bucket,omitempty"`
+	APIBaseURL     string `yaml:"api_base_url,omitempty" json:"api_base_url,omitempty"`
+	StorageBaseURL string `yaml:"storage_base_url,omitempty" json:"storage_base_url,omitempty"`
+	MaxRequests    int    `yaml:"max_requests,omitempty" json:"max_requests,omitempty"`
+}
+
+// PassthroughRouteConfig defines a config-driven generic HTTP pass-through route with
+// ogem authentication, SSRF validation, stale keep-alive retry, metering, and alerting.
+type PassthroughRouteConfig struct {
+	Name                 string            `yaml:"name,omitempty" json:"name,omitempty"`
+	Description          string            `yaml:"description,omitempty" json:"description,omitempty"`
+	PathPrefix           string            `yaml:"path_prefix" json:"path_prefix"`
+	TargetURL            string            `yaml:"target_url" json:"target_url"`
+	StripPrefix          bool              `yaml:"strip_prefix,omitempty" json:"strip_prefix,omitempty"`
+	APIKeyEnv            string            `yaml:"api_key_env,omitempty" json:"api_key_env,omitempty"`
+	APIKey               string            `yaml:"-" json:"-"`
+	APIKeyHeader         string            `yaml:"api_key_header,omitempty" json:"api_key_header,omitempty"`
+	APIKeyPrefix         string            `yaml:"api_key_prefix,omitempty" json:"api_key_prefix,omitempty"`
+	ExtraHeaders         map[string]string `yaml:"extra_headers,omitempty" json:"extra_headers,omitempty"`
+	AllowedMethods       []string          `yaml:"allowed_methods,omitempty" json:"allowed_methods,omitempty"`
+	RetryOnDisconnect    *bool             `yaml:"retry_on_disconnect,omitempty" json:"retry_on_disconnect,omitempty"`
+	Timeout              string            `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	AllowPrivateNetworks bool              `yaml:"allow_private_networks,omitempty" json:"allow_private_networks,omitempty"`
+	CostPerRequest       float64           `yaml:"cost_per_request,omitempty" json:"cost_per_request,omitempty"`
+	// Advertise lists the route in a host platform's service definition (see package extension).
+	Advertise bool `yaml:"advertise,omitempty" json:"advertise,omitempty"`
 }
 
 // PresetConfig defines a reusable OpenRouter-compatible model preset referenced via "@preset/<slug>".
@@ -286,6 +352,35 @@ type Config struct {
 	// OpenRouter-compatible named model presets referenced via "@preset/<slug>".
 	Presets map[string]*PresetConfig `yaml:"presets,omitempty"`
 
+	// Declarative data-residency / compliance model groups (strict region/tag pinning, default no fallback).
+	ResidencyGroups map[string]*ResidencyGroupConfig `yaml:"residency_groups,omitempty"`
+
+	// Async post-response usage/cost callback to the platform that bills the caller.
+	UsageCallback *billing.CallbackConfig `yaml:"usage_callback,omitempty"`
+
+	// Proactive operational alerting (multi-caller 4xx bursts, credit exhaustion, failure/latency episodes, balance checks).
+	Alerting *alerting.Config `yaml:"alerting,omitempty"`
+
+	// Vertex AI Batch Prediction backend for Anthropic /v1/messages/batches (Claude-on-Vertex & Gemini-on-Vertex via GCS).
+	VertexBatch *VertexBatchConfig `yaml:"vertex_batch,omitempty"`
+
+	// Config-defined generic HTTP pass-through routes with auth, stale keep-alive retry, metering, and alerting.
+	PassthroughRoutes []PassthroughRouteConfig `yaml:"passthrough_routes,omitempty"`
+
+	// Request headers that name the calling project or tenant, first match wins
+	// (an API gateway in front of Ogem sets one). Used for activity and alerts.
+	CallerIDHeaders []string `yaml:"caller_id_headers,omitempty"`
+
+	// Extra response headers that carry the request cost in USD, besides
+	// X-Ogem-Cost-USD (an API gateway in front of Ogem may bill from one).
+	CostResponseHeaders []string `yaml:"cost_response_headers,omitempty"`
+
+	// Extra request headers browsers may send cross-origin, besides Ogem's own.
+	CORSExtraHeaders []string `yaml:"cors_extra_headers,omitempty"`
+
+	// Generic OIDC Authorization Code + PKCE S256 browser SSO configuration.
+	OIDC *OIDCConfig `yaml:"oidc,omitempty"`
+
 	// Interval to retry when no available endpoints are found. E.g., 10m
 	RetryInterval string `yaml:"retry_interval"`
 
@@ -332,6 +427,16 @@ type Config struct {
 	// Empty by default (disables cross-origin browser requests). Control-plane
 	// routes (/admin/*, /v1/keys*, /v1/routing/*) never attach CORS headers.
 	AllowedOrigins []string `yaml:"allowed_origins"`
+
+	// UIDir optionally points to a built static web UI directory (containing
+	// index.html) served at "/" for browser visits. Empty by default.
+	UIDir string `yaml:"ui_dir,omitempty"`
+
+	// PublicCatalog optionally allows unauthenticated read-only GET access to
+	// non-sensitive discovery endpoints (/v1/models, /v1/providers,
+	// /v1/gateway/health) so browser visitors can explore models before signing in.
+	// Defaults to false (fail-closed). Inference and private endpoints always require auth.
+	PublicCatalog bool `yaml:"public_catalog,omitempty"`
 
 	// Observability, security, rate-limiting, and caching feature flags.
 	EnableMetrics              bool   `yaml:"enable_metrics"`
@@ -428,6 +533,73 @@ func (c *Config) Redacted() Config {
 			redactedRT[k] = redact(v)
 		}
 		cp.RealtimeHeaders = redactedRT
+	}
+
+	if c.UsageCallback != nil {
+		cbCopy := *c.UsageCallback
+		cbCopy.APIKey = redact(cbCopy.APIKey)
+		if c.UsageCallback.ExtraHeaders != nil {
+			redactedHeaders := make(map[string]string, len(c.UsageCallback.ExtraHeaders))
+			for k, v := range c.UsageCallback.ExtraHeaders {
+				redactedHeaders[k] = redact(v)
+			}
+			cbCopy.ExtraHeaders = redactedHeaders
+		}
+		cp.UsageCallback = &cbCopy
+	}
+
+	if c.Alerting != nil {
+		alCopy := *c.Alerting
+		if c.Alerting.WebhookHeaders != nil {
+			redactedHeaders := make(map[string]string, len(c.Alerting.WebhookHeaders))
+			for k, v := range c.Alerting.WebhookHeaders {
+				redactedHeaders[k] = redact(v)
+			}
+			alCopy.WebhookHeaders = redactedHeaders
+		}
+		if len(c.Alerting.BalanceChecks) > 0 {
+			checks := make([]alerting.BalanceCheckConfig, len(c.Alerting.BalanceChecks))
+			for i, bc := range c.Alerting.BalanceChecks {
+				bcCopy := bc
+				bcCopy.APIKey = redact(bcCopy.APIKey)
+				checks[i] = bcCopy
+			}
+			alCopy.BalanceChecks = checks
+		}
+		cp.Alerting = &alCopy
+	}
+
+	if len(c.PassthroughRoutes) > 0 {
+		routes := make([]PassthroughRouteConfig, len(c.PassthroughRoutes))
+		for i, r := range c.PassthroughRoutes {
+			rCopy := r
+			rCopy.APIKey = redact(rCopy.APIKey)
+			if r.ExtraHeaders != nil {
+				redactedHeaders := make(map[string]string, len(r.ExtraHeaders))
+				for k, v := range r.ExtraHeaders {
+					redactedHeaders[k] = redact(v)
+				}
+				rCopy.ExtraHeaders = redactedHeaders
+			}
+			routes[i] = rCopy
+		}
+		cp.PassthroughRoutes = routes
+	}
+
+	if c.OIDC != nil {
+		oidcCopy := *c.OIDC
+		oidcCopy.ClientSecret = redact(oidcCopy.ClientSecret)
+		oidcCopy.SessionSecret = redact(oidcCopy.SessionSecret)
+		if c.OIDC.Scopes != nil {
+			oidcCopy.Scopes = append([]string(nil), c.OIDC.Scopes...)
+		}
+		if c.OIDC.AllowedOrgs != nil {
+			oidcCopy.AllowedOrgs = append([]string(nil), c.OIDC.AllowedOrgs...)
+		}
+		if c.OIDC.AllowedDomains != nil {
+			oidcCopy.AllowedDomains = append([]string(nil), c.OIDC.AllowedDomains...)
+		}
+		cp.OIDC = &oidcCopy
 	}
 
 	return cp
@@ -621,11 +793,195 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 		return nil, err
 	}
 
+	// Optional usage callback, operational alerting, Vertex batch, pass-through and header env overrides.
+	applyIntegrationEnvOverrides(&config)
+	applyOIDCEnvOverrides(&config)
+
 	if originsEnv := env.OptionalStringVariable("CORS_ALLOWED_ORIGINS", ""); originsEnv != "" {
 		config.AllowedOrigins = splitTrimmedCSV(originsEnv)
 	}
+	if uiDirEnv := strings.TrimSpace(env.OptionalStringVariable("OGEM_UI_DIR", "")); uiDirEnv != "" {
+		config.UIDir = uiDirEnv
+	}
+	config.PublicCatalog = env.OptionalBoolVariable("OGEM_PUBLIC_CATALOG", config.PublicCatalog)
 
 	return &config, nil
+}
+
+func applyIntegrationEnvOverrides(cfg *Config) {
+	// Usage callback (OGEM_USAGE_CALLBACK_URL, OGEM_USAGE_CALLBACK_API_KEY, OGEM_USAGE_CALLBACK_METADATA_HEADER).
+	cbURL := firstNonEmptyEnv("", "OGEM_USAGE_CALLBACK_URL")
+	cbKey := firstNonEmptyEnv("", "OGEM_USAGE_CALLBACK_API_KEY")
+	cbHeader := firstNonEmptyEnv("", "OGEM_USAGE_CALLBACK_METADATA_HEADER")
+	if cbHeader != "" {
+		if cfg.UsageCallback == nil {
+			cfg.UsageCallback = &billing.CallbackConfig{}
+		}
+		cfg.UsageCallback.MetadataHeader = cbHeader
+	}
+	if cbURL != "" || cbKey != "" {
+		if cfg.UsageCallback == nil {
+			cfg.UsageCallback = &billing.CallbackConfig{}
+		}
+		if cbURL != "" {
+			cfg.UsageCallback.URL = cbURL
+			cfg.UsageCallback.Enabled = true
+		}
+		if cbKey != "" {
+			cfg.UsageCallback.APIKey = cbKey
+		}
+	}
+
+	// Proactive operational alerting webhook (OGEM_ALERT_WEBHOOK_URL or SLACK_WEBHOOK_URL).
+	alertURL := firstNonEmptyEnv("", "OGEM_ALERT_WEBHOOK_URL", "SLACK_WEBHOOK_URL")
+	if alertURL != "" {
+		if cfg.Alerting == nil {
+			d := alerting.DefaultConfig()
+			cfg.Alerting = &d
+		}
+		cfg.Alerting.WebhookURL = alertURL
+		cfg.Alerting.Enabled = true
+	}
+
+	// Vertex AI Message Batches via GCS (OGEM_VERTEX_BATCH_BUCKET).
+	vbBucket := firstNonEmptyEnv("", "OGEM_VERTEX_BATCH_BUCKET")
+	vbRegion := firstNonEmptyEnv("", "OGEM_VERTEX_BATCH_REGION")
+	vbGeminiRegion := firstNonEmptyEnv("", "OGEM_VERTEX_BATCH_GEMINI_REGION")
+	if vbBucket != "" || vbRegion != "" || vbGeminiRegion != "" {
+		if cfg.VertexBatch == nil {
+			cfg.VertexBatch = &VertexBatchConfig{}
+		}
+		if vbBucket != "" {
+			cfg.VertexBatch.Bucket = vbBucket
+			cfg.VertexBatch.Enabled = true
+		}
+		if vbRegion != "" {
+			cfg.VertexBatch.Region = vbRegion
+		}
+		if vbGeminiRegion != "" {
+			cfg.VertexBatch.GeminiRegion = vbGeminiRegion
+		}
+	}
+	if cfg.VertexBatch != nil && strings.TrimSpace(cfg.VertexBatch.Project) == "" && strings.TrimSpace(cfg.GoogleCloudProject) != "" {
+		cfg.VertexBatch.Project = cfg.GoogleCloudProject
+	}
+
+	// Resolve pass-through APIKeyEnv secrets from environment.
+	for i := range cfg.PassthroughRoutes {
+		envName := strings.TrimSpace(cfg.PassthroughRoutes[i].APIKeyEnv)
+		if envName != "" {
+			if val := strings.TrimSpace(os.Getenv(envName)); val != "" {
+				cfg.PassthroughRoutes[i].APIKey = val
+			}
+		}
+	}
+
+	// Header names (comma separated).
+	if v := splitCSVEnv("OGEM_CALLER_ID_HEADERS"); len(v) > 0 {
+		cfg.CallerIDHeaders = v
+	}
+	if v := splitCSVEnv("OGEM_COST_RESPONSE_HEADERS"); len(v) > 0 {
+		cfg.CostResponseHeaders = v
+	}
+	if v := splitCSVEnv("OGEM_CORS_EXTRA_HEADERS"); len(v) > 0 {
+		cfg.CORSExtraHeaders = v
+	}
+}
+
+// splitCSVEnv is the trimmed, non-empty comma-separated values of an env var.
+func splitCSVEnv(name string) []string {
+	var out []string
+	for _, part := range strings.Split(os.Getenv(name), ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func applyOIDCEnvOverrides(cfg *Config) {
+	issuer := firstNonEmptyEnv("", "OGEM_OIDC_ISSUER")
+	clientID := firstNonEmptyEnv("", "OGEM_OIDC_CLIENT_ID")
+	clientSecret := firstNonEmptyEnv("", "OGEM_OIDC_CLIENT_SECRET")
+	redirectURL := firstNonEmptyEnv("", "OGEM_OIDC_REDIRECT_URL")
+	scopesEnv := firstNonEmptyEnv("", "OGEM_OIDC_SCOPES")
+	allowedOrgsEnv := firstNonEmptyEnv("", "OGEM_OIDC_ALLOWED_ORGS")
+	allowedDomainsEnv := firstNonEmptyEnv("", "OGEM_OIDC_ALLOWED_DOMAINS")
+	sessionSecret := firstNonEmptyEnv("", "OGEM_SESSION_SECRET")
+	sessionTTL := firstNonEmptyEnv("", "OGEM_SESSION_TTL")
+	providerName := firstNonEmptyEnv("", "OGEM_OIDC_PROVIDER_NAME")
+	discoveryURL := firstNonEmptyEnv("", "OGEM_OIDC_DISCOVERY_URL")
+	enabledRaw := strings.TrimSpace(os.Getenv("OGEM_OIDC_ENABLED"))
+
+	hasAnyEnv := issuer != "" || clientID != "" || clientSecret != "" || redirectURL != "" ||
+		scopesEnv != "" || allowedOrgsEnv != "" || allowedDomainsEnv != "" ||
+		sessionSecret != "" || sessionTTL != "" || providerName != "" ||
+		discoveryURL != "" || enabledRaw != ""
+
+	if cfg.OIDC == nil {
+		if !hasAnyEnv {
+			return
+		}
+		cfg.OIDC = &OIDCConfig{}
+	}
+
+	if issuer != "" {
+		cfg.OIDC.Issuer = issuer
+	}
+	if clientID != "" {
+		cfg.OIDC.ClientID = clientID
+	}
+	if clientSecret != "" {
+		cfg.OIDC.ClientSecret = clientSecret
+	}
+	if redirectURL != "" {
+		cfg.OIDC.RedirectURL = redirectURL
+	}
+	if scopesEnv != "" {
+		if strings.Contains(scopesEnv, ",") {
+			cfg.OIDC.Scopes = splitTrimmedCSV(scopesEnv)
+		} else {
+			cfg.OIDC.Scopes = strings.Fields(scopesEnv)
+		}
+	}
+	if allowedOrgsEnv != "" {
+		cfg.OIDC.AllowedOrgs = splitTrimmedCSV(allowedOrgsEnv)
+	}
+	if allowedDomainsEnv != "" {
+		cfg.OIDC.AllowedDomains = splitTrimmedCSV(allowedDomainsEnv)
+	}
+	if sessionSecret != "" {
+		cfg.OIDC.SessionSecret = sessionSecret
+	}
+	if sessionTTL != "" {
+		cfg.OIDC.SessionTTL = sessionTTL
+	}
+	if providerName != "" {
+		cfg.OIDC.ProviderName = providerName
+	}
+	if discoveryURL != "" {
+		cfg.OIDC.DiscoveryURL = discoveryURL
+	}
+
+	if len(cfg.OIDC.Scopes) == 0 {
+		cfg.OIDC.Scopes = []string{"openid", "email", "profile"}
+	}
+	if strings.TrimSpace(cfg.OIDC.SessionTTL) == "" {
+		cfg.OIDC.SessionTTL = defaultOIDCSessionTTL
+	}
+	if strings.TrimSpace(cfg.OIDC.ProviderName) == "" {
+		cfg.OIDC.ProviderName = defaultOIDCProviderName
+	}
+
+	if enabledRaw != "" {
+		cfg.OIDC.Enabled = env.OptionalBoolVariable("OGEM_OIDC_ENABLED", cfg.OIDC.Enabled)
+	} else if !cfg.OIDC.Enabled &&
+		strings.TrimSpace(cfg.OIDC.Issuer) != "" &&
+		strings.TrimSpace(cfg.OIDC.ClientID) != "" &&
+		strings.TrimSpace(cfg.OIDC.RedirectURL) != "" &&
+		strings.TrimSpace(cfg.OIDC.SessionSecret) != "" {
+		cfg.OIDC.Enabled = true
+	}
 }
 
 func firstNonEmptyEnv(fallback string, keys ...string) string {

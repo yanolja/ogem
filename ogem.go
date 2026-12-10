@@ -29,6 +29,9 @@ type RegionStatus struct {
 	// a combination of this list and the default models of the provider.
 	Models []*SupportedModel `yaml:"models" json:"models"`
 
+	// Optional deployment/compliance routing tags (e.g., "us-residency", "exclusive").
+	Tags []string `yaml:"tags,omitempty" json:"tags,omitempty"`
+
 	// Latency to this region.
 	// Measured with minimal token completion and the fastest model.
 	Latency time.Duration `json:"latency"`
@@ -56,6 +59,9 @@ type SupportedModel struct {
 	// Maximum requests per minute.
 	// Cannot send more than this number of requests per minute for this model.
 	MaxRequestsPerMinute int `yaml:"rpm" json:"rpm,omitempty"`
+
+	// Optional model-level routing tags (e.g., "us-residency", "premium").
+	Tags []string `yaml:"tags,omitempty" json:"tags,omitempty"`
 }
 
 /**
@@ -90,6 +96,10 @@ func (providers ProvidersStatus) Update(provider, region string, callback func(*
 	if len(regionStatus.Models) > 0 {
 		statusCopy.Models = make([]*SupportedModel, len(regionStatus.Models))
 		copy(statusCopy.Models, regionStatus.Models)
+	}
+	if len(regionStatus.Tags) > 0 {
+		statusCopy.Tags = make([]string, len(regionStatus.Tags))
+		copy(statusCopy.Tags, regionStatus.Tags)
 	}
 	if err := callback(statusCopy); err != nil {
 		return fmt.Errorf("error updating region status: %w", err)

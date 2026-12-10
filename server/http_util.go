@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/goccy/go-json"
@@ -51,6 +52,7 @@ type executionMeta struct {
 	Provider        string
 	Region          string
 	Model           string
+	RequestedModel  string
 	ResponseID      string
 	TotalLatency    time.Duration
 	UpstreamLatency time.Duration
@@ -58,11 +60,31 @@ type executionMeta struct {
 	Cache           cacheStatus
 	Hedged          bool
 	Streamed        bool
+	Stream          bool
 	InputTokens     int64
 	OutputTokens    int64
 	CachedTokens    int64
 	ReasoningTokens int64
 	TotalTokens     int64
+}
+
+// extraCostHeaders holds config cost_response_headers: more response headers that
+// carry the request cost, for an API gateway in front of Ogem that bills from one.
+var extraCostHeaders atomic.Value // []string
+
+func setCostResponseHeaders(names []string) {
+	clean := make([]string, 0, len(names))
+	for _, n := range names {
+		if n = strings.TrimSpace(n); n != "" && !strings.EqualFold(n, "X-Ogem-Cost-USD") && !strings.ContainsAny(n, "\r\n:") {
+			clean = append(clean, http.CanonicalHeaderKey(n))
+		}
+	}
+	extraCostHeaders.Store(clean)
+}
+
+func costResponseHeaders() []string {
+	names, _ := extraCostHeaders.Load().([]string)
+	return names
 }
 
 // writeAttributionHeaders writes real-time proxy attribution headers before the first response byte.
@@ -87,6 +109,11 @@ func writeAttributionHeaders(w http.ResponseWriter, meta executionMeta) {
 	}
 	h.Set("X-Ogem-Overhead-Us", strconv.FormatInt(overheadUs, 10))
 	h.Set("X-Ogem-Cost-USD", fmt.Sprintf("%.6f", max(meta.CostUSD, 0)))
+	if meta.CostUSD > 0 && !math.IsNaN(meta.CostUSD) && !math.IsInf(meta.CostUSD, 0) {
+		for _, name := range costResponseHeaders() {
+			h.Set(name, strconv.FormatFloat(meta.CostUSD, 'f', 6, 64))
+		}
+	}
 
 	cacheDisp := meta.Cache
 	if cacheDisp == "" {

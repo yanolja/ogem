@@ -1,0 +1,936 @@
+package billing
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"go.uber.org/zap"
+
+	"github.com/yanolja/ogem/guardrails"
+)
+
+const (
+	// DefaultAPIKeyHeader is the default HTTP header carrying the billing callback API key.
+	// #nosec G101 -- HTTP header name constant, not a hardcoded credential
+	DefaultAPIKeyHeader = "x-internal-api-key"
+
+	// DefaultMetadataHeader is the inbound request header carrying the JSON callback
+	// metadata that an API gateway in front of Ogem forwards. metadata_header can
+	// name others, comma separated, first match wins.
+	DefaultMetadataHeader = "X-Ogem-Usage-Metadata"
+
+	// DefaultMarginMultiplier applies no markup by default (sell cost == upstream cost).
+	DefaultMarginMultiplier = 1.0
+
+	// DefaultTimeout bounds each outbound billing callback HTTP attempt.
+	DefaultTimeout = 10 * time.Second
+
+	// DefaultMaxQueueSize bounds the non-blocking async billing callback queue.
+	DefaultMaxQueueSize = 2048
+
+	// DefaultWorkers is the default number of concurrent billing callback delivery workers.
+	DefaultWorkers = 4
+
+	// MaxAttributeEntries caps the number of key/value pairs in callback payload "attributes".
+	MaxAttributeEntries = 10
+
+	// MaxAttributeKeyLen is the maximum byte length of an attribute key (^[a-z0-9_-]{1,32}$).
+	MaxAttributeKeyLen = 32
+
+	// MaxAttributeStringLen is the maximum rune length of an attribute string value.
+	MaxAttributeStringLen = 128
+
+	// MaxMetadataBytes caps inbound RawMetadata header payloads to prevent memory abuse.
+	MaxMetadataBytes = 16 << 10
+
+	// DefaultMaxRedirects bounds HTTP redirects while enforcing same-origin SSRF checks.
+	DefaultMaxRedirects = 3
+
+	maxDrainBytes int64 = 16 << 10
+)
+
+var (
+	// ErrInvalidConfig indicates a malformed or insecure billing callback configuration.
+	ErrInvalidConfig = errors.New("invalid billing callback configuration")
+
+	// ErrInvalidMetadata indicates the callback metadata header was not a valid JSON object.
+	ErrInvalidMetadata = errors.New("invalid billing callback metadata")
+
+	// ErrInvalidPayload indicates a usage event contained invalid numeric cost fields.
+	ErrInvalidPayload = errors.New("invalid billing callback payload")
+
+	// ErrCallbackFailed indicates terminal failure delivering a billing callback.
+	ErrCallbackFailed = errors.New("billing callback delivery failed")
+
+	// ErrDispatcherClosed indicates the dispatcher has been closed.
+	ErrDispatcherClosed = errors.New("billing callback dispatcher closed")
+)
+
+// sensitiveAttributeKeys are dropped defensively from ExtraAttributes so prompts,
+// responses, credentials, and PII can never leak into billing callback payloads.
+var sensitiveAttributeKeys = map[string]struct{}{
+	"prompt":        {},
+	"prompts":       {},
+	"response":      {},
+	"responses":     {},
+	"messages":      {},
+	"content":       {},
+	"api_key":       {},
+	"apikey":        {},
+	"authorization": {},
+	"secret":        {},
+	"password":      {},
+	"credential":    {},
+	"credentials":   {},
+	"bearer":        {},
+	"cookie":        {},
+	"email":         {},
+	"phone":         {},
+	"ssn":           {},
+	"pii":           {},
+}
+
+// DefaultRetryDelays returns a fresh copy of the default exponential retry schedule
+// (1s, 2s, 4s, 8s, 16s = 31s total, five retries within a minute).
+func DefaultRetryDelays() []time.Duration {
+	return []time.Duration{
+		1 * time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+	}
+}
+
+// CallbackConfig configures the asynchronous post-response billing webhook dispatcher.
+// It follows the upstream-callback contract of API gateways that bill after the response
+// and also supports general-purpose usage/cost webhook reporting.
+type CallbackConfig struct {
+	Enabled              bool              `yaml:"enabled" json:"enabled"`
+	URL                  string            `yaml:"url" json:"url"`
+	APIKey               string            `yaml:"-" json:"-"`
+	APIKeyHeader         string            `yaml:"api_key_header,omitempty" json:"api_key_header,omitempty"`
+	MetadataHeader       string            `yaml:"metadata_header,omitempty" json:"metadata_header,omitempty"`
+	RequireMetadata      bool              `yaml:"require_metadata,omitempty" json:"require_metadata,omitempty"`
+	ExtraHeaders         map[string]string `yaml:"extra_headers,omitempty" json:"extra_headers,omitempty"`
+	MarginMultiplier     float64           `yaml:"margin_multiplier,omitempty" json:"margin_multiplier,omitempty"`
+	Timeout              time.Duration     `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	RetryDelays          []time.Duration   `yaml:"retry_delays,omitempty" json:"retry_delays,omitempty"`
+	MaxQueueSize         int               `yaml:"max_queue_size,omitempty" json:"max_queue_size,omitempty"`
+	Workers              int               `yaml:"workers,omitempty" json:"workers,omitempty"`
+	AllowPrivateNetworks bool              `yaml:"allow_private_networks,omitempty" json:"allow_private_networks,omitempty"`
+}
+
+// UsageEvent captures billing and non-sensitive operational metadata for a single completed request.
+type UsageEvent struct {
+	RawMetadata     string         `json:"raw_metadata,omitempty"`
+	Cost            float64        `json:"cost"`
+	UpstreamCost    *float64       `json:"upstream_cost,omitempty"`
+	Model           string         `json:"model,omitempty"`
+	RequestedModel  string         `json:"requested_model,omitempty"`
+	Provider        string         `json:"provider,omitempty"`
+	InputTokens     int64          `json:"input_tokens,omitempty"`
+	OutputTokens    int64          `json:"output_tokens,omitempty"`
+	CachedTokens    int64          `json:"cached_tokens,omitempty"`
+	Stream          *bool          `json:"stream,omitempty"`
+	RequestID       string         `json:"request_id,omitempty"`
+	ExtraAttributes map[string]any `json:"extra_attributes,omitempty"`
+}
+
+// CallbackStats reports cumulative delivery metrics for a CallbackDispatcher.
+type CallbackStats struct {
+	Enqueued  int64 `json:"enqueued"`
+	Delivered int64 `json:"delivered"`
+	Retried   int64 `json:"retried"`
+	Failed    int64 `json:"failed"`
+	Dropped   int64 `json:"dropped"`
+}
+
+// SleepFunc waits for d or returns early if ctx is canceled.
+type SleepFunc func(ctx context.Context, d time.Duration) error
+
+type dispatcherOptions struct {
+	httpClient *http.Client
+	sleepFn    SleepFunc
+}
+
+// Option customizes CallbackDispatcher construction (primarily for deterministic testing).
+type Option func(*dispatcherOptions)
+
+// WithHTTPClient overrides the HTTP client used for callback delivery.
+func WithHTTPClient(client *http.Client) Option {
+	return func(o *dispatcherOptions) {
+		o.httpClient = client
+	}
+}
+
+// WithSleepFunc overrides the sleep implementation used between retry attempts.
+func WithSleepFunc(fn SleepFunc) Option {
+	return func(o *dispatcherOptions) {
+		o.sleepFn = fn
+	}
+}
+
+// CallbackDispatcher asynchronously delivers post-response billing usage callbacks
+// over a bounded non-blocking worker pool with exponential retry on transient failures.
+type CallbackDispatcher struct {
+	enabled          bool
+	endpoint         string
+	apiKey           string
+	apiKeyHeader     string
+	metadataHeader   string
+	requireMetadata  bool
+	extraHeaders     map[string]string
+	marginMultiplier float64
+	timeout          time.Duration
+	retryDelays      []time.Duration
+
+	logger         *zap.SugaredLogger
+	httpClient     *http.Client
+	ownedTransport *http.Transport
+	sleepFn        SleepFunc
+
+	queue        chan UsageEvent
+	mu           sync.RWMutex
+	closed       bool
+	closeOnce    sync.Once
+	wg           sync.WaitGroup
+	workerCtx    context.Context
+	workerCancel context.CancelFunc
+
+	enqueued  atomic.Int64
+	delivered atomic.Int64
+	retried   atomic.Int64
+	failed    atomic.Int64
+	dropped   atomic.Int64
+}
+
+// ExtractMetadataHeader returns the trimmed callback metadata header value from h.
+// headerNames is one header name or several, comma separated: the first one
+// present wins. Empty means DefaultMetadataHeader.
+func ExtractMetadataHeader(h http.Header, headerNames string) string {
+	if h == nil {
+		return ""
+	}
+	names := strings.TrimSpace(headerNames)
+	if names == "" {
+		names = DefaultMetadataHeader
+	}
+	for _, name := range strings.Split(names, ",") {
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		if val := strings.TrimSpace(h.Get(name)); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+// NewCallbackDispatcher validates cfg and starts a bounded async billing callback dispatcher.
+// When cfg.Enabled is false, it returns an inert disabled dispatcher without starting workers.
+func NewCallbackDispatcher(cfg CallbackConfig, logger *zap.SugaredLogger, opts ...Option) (*CallbackDispatcher, error) {
+	if logger == nil {
+		logger = zap.NewNop().Sugar()
+	}
+
+	metadataHeader := strings.TrimSpace(cfg.MetadataHeader)
+	if metadataHeader == "" {
+		metadataHeader = DefaultMetadataHeader
+	}
+	if strings.ContainsAny(metadataHeader, "\r\n") {
+		return nil, fmt.Errorf("%w: metadata_header contains invalid control characters", ErrInvalidConfig)
+	}
+
+	if !cfg.Enabled {
+		return &CallbackDispatcher{
+			enabled:        false,
+			metadataHeader: metadataHeader,
+			logger:         logger,
+		}, nil
+	}
+
+	parsedURL, err := guardrails.ValidateWebhookURL(cfg.URL, cfg.AllowPrivateNetworks)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+
+	apiKeyHeader := strings.TrimSpace(cfg.APIKeyHeader)
+	if apiKeyHeader == "" {
+		apiKeyHeader = DefaultAPIKeyHeader
+	}
+	if strings.ContainsAny(apiKeyHeader, "\r\n") || strings.ContainsAny(cfg.APIKey, "\r\n") {
+		return nil, fmt.Errorf("%w: API key or header contains invalid control characters", ErrInvalidConfig)
+	}
+
+	extraHeaders := make(map[string]string, len(cfg.ExtraHeaders))
+	for k, v := range cfg.ExtraHeaders {
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
+		}
+		if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(v, "\r\n") {
+			return nil, fmt.Errorf("%w: extra header contains invalid control characters", ErrInvalidConfig)
+		}
+		extraHeaders[key] = v
+	}
+
+	margin := cfg.MarginMultiplier
+	if margin == 0 {
+		margin = DefaultMarginMultiplier
+	}
+	if math.IsNaN(margin) || math.IsInf(margin, 0) || margin < 0 {
+		return nil, fmt.Errorf("%w: margin_multiplier must be a finite non-negative number", ErrInvalidConfig)
+	}
+
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+
+	var retryDelays []time.Duration
+	if cfg.RetryDelays == nil {
+		retryDelays = DefaultRetryDelays()
+	} else {
+		retryDelays = make([]time.Duration, len(cfg.RetryDelays))
+		for i, d := range cfg.RetryDelays {
+			if d < 0 {
+				return nil, fmt.Errorf("%w: retry_delays[%d] must be non-negative", ErrInvalidConfig, i)
+			}
+			retryDelays[i] = d
+		}
+	}
+
+	maxQueueSize := cfg.MaxQueueSize
+	if maxQueueSize <= 0 {
+		maxQueueSize = DefaultMaxQueueSize
+	}
+
+	workers := cfg.Workers
+	if workers <= 0 {
+		workers = DefaultWorkers
+	}
+
+	var dOpts dispatcherOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&dOpts)
+		}
+	}
+
+	sleepFn := dOpts.sleepFn
+	if sleepFn == nil {
+		sleepFn = defaultSleep
+	}
+
+	var (
+		httpClient     *http.Client
+		ownedTransport *http.Transport
+	)
+	if dOpts.httpClient != nil {
+		httpClient = dOpts.httpClient
+	} else {
+		ownedTransport = guardrails.SafeTransport(cfg.AllowPrivateNetworks)
+		ownedTransport.ResponseHeaderTimeout = timeout
+		if cfg.AllowPrivateNetworks {
+			ownedTransport.Proxy = http.ProxyFromEnvironment
+		} else {
+			ownedTransport.Proxy = nil
+		}
+
+		allowPrivate := cfg.AllowPrivateNetworks
+		httpClient = &http.Client{
+			Timeout:   timeout,
+			Transport: ownedTransport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) > DefaultMaxRedirects {
+					return fmt.Errorf("%w: too many redirects", guardrails.ErrBlockedURL)
+				}
+				if _, err := guardrails.ValidateWebhookURL(req.URL.String(), allowPrivate); err != nil {
+					return err
+				}
+				if len(via) == 0 || !sameOrigin(via[0].URL, req.URL) {
+					return fmt.Errorf("%w: cross-origin redirect is not permitted", guardrails.ErrBlockedURL)
+				}
+				return nil
+			},
+		}
+	}
+
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+
+	d := &CallbackDispatcher{
+		enabled:          true,
+		endpoint:         parsedURL.String(),
+		apiKey:           cfg.APIKey,
+		apiKeyHeader:     apiKeyHeader,
+		metadataHeader:   metadataHeader,
+		requireMetadata:  cfg.RequireMetadata,
+		extraHeaders:     extraHeaders,
+		marginMultiplier: margin,
+		timeout:          timeout,
+		retryDelays:      retryDelays,
+		logger:           logger,
+		httpClient:       httpClient,
+		ownedTransport:   ownedTransport,
+		sleepFn:          sleepFn,
+		queue:            make(chan UsageEvent, maxQueueSize),
+		workerCtx:        workerCtx,
+		workerCancel:     workerCancel,
+	}
+
+	for range workers {
+		d.wg.Add(1)
+		go d.worker()
+	}
+
+	return d, nil
+}
+
+// Enabled reports whether the dispatcher is active.
+func (d *CallbackDispatcher) Enabled() bool {
+	return d != nil && d.enabled
+}
+
+// MetadataHeader returns the configured inbound metadata header name.
+func (d *CallbackDispatcher) MetadataHeader() string {
+	if d == nil || d.metadataHeader == "" {
+		return DefaultMetadataHeader
+	}
+	return d.metadataHeader
+}
+
+// BuildPayload constructs the upstream-callback JSON payload from ev.
+// It merges top-level fields from ev.RawMetadata, computes cost and optional upstreamCost,
+// and attaches sanitized, bounded operational attributes.
+func BuildPayload(ev UsageEvent, marginMultiplier float64) (map[string]any, error) {
+	if math.IsNaN(marginMultiplier) || math.IsInf(marginMultiplier, 0) || marginMultiplier < 0 {
+		return nil, fmt.Errorf("%w: margin_multiplier must be finite and non-negative", ErrInvalidPayload)
+	}
+	if marginMultiplier == 0 {
+		marginMultiplier = DefaultMarginMultiplier
+	}
+
+	if math.IsNaN(ev.Cost) || math.IsInf(ev.Cost, 0) || ev.Cost < 0 {
+		return nil, fmt.Errorf("%w: cost must be finite and non-negative", ErrInvalidPayload)
+	}
+	if ev.UpstreamCost != nil {
+		u := *ev.UpstreamCost
+		if math.IsNaN(u) || math.IsInf(u, 0) || u < 0 {
+			return nil, fmt.Errorf("%w: upstream_cost must be finite and non-negative", ErrInvalidPayload)
+		}
+	}
+
+	payload, err := parseMetadataObject(ev.RawMetadata)
+	if err != nil {
+		return nil, err
+	}
+
+	// Ensure reserved billing fields cannot be spoofed by untrusted metadata headers.
+	delete(payload, "cost")
+	delete(payload, "upstreamCost")
+	delete(payload, "attributes")
+
+	var (
+		sellCost        float64
+		upstreamCost    float64
+		hasUpstreamCost bool
+	)
+
+	if marginMultiplier != 1.0 {
+		if ev.UpstreamCost != nil {
+			upstreamCost = normalizeZero(*ev.UpstreamCost)
+		} else {
+			upstreamCost = normalizeZero(ev.Cost)
+		}
+		sellCost = upstreamCost * marginMultiplier
+		if math.IsNaN(sellCost) || math.IsInf(sellCost, 0) || sellCost < 0 {
+			return nil, fmt.Errorf("%w: computed sell cost is not finite", ErrInvalidPayload)
+		}
+		sellCost = normalizeZero(sellCost)
+		hasUpstreamCost = true
+	} else {
+		sellCost = normalizeZero(ev.Cost)
+		if ev.UpstreamCost != nil {
+			upstreamCost = normalizeZero(*ev.UpstreamCost)
+			hasUpstreamCost = true
+		}
+	}
+
+	payload["cost"] = sellCost
+	if hasUpstreamCost {
+		payload["upstreamCost"] = upstreamCost
+	}
+
+	if attrs := buildAttributes(ev); len(attrs) > 0 {
+		payload["attributes"] = attrs
+	}
+
+	return payload, nil
+}
+
+// Report enqueues ev for asynchronous delivery without ever blocking the caller.
+// It returns true if the event was accepted into the queue, and false if the dispatcher
+// is disabled, metadata was required but absent, the dispatcher is closed, or the queue is full.
+func (d *CallbackDispatcher) Report(ev UsageEvent) bool {
+	if d == nil || !d.enabled {
+		return false
+	}
+	if d.requireMetadata && strings.TrimSpace(ev.RawMetadata) == "" {
+		return false
+	}
+
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		d.dropped.Add(1)
+		return false
+	}
+
+	select {
+	case d.queue <- ev:
+		d.enqueued.Add(1)
+		d.mu.RUnlock()
+		return true
+	default:
+		d.mu.RUnlock()
+		d.dropped.Add(1)
+		d.logger.Warnw("billing callback queue full, dropping usage event",
+			"queue_size", cap(d.queue),
+			"model", ev.Model,
+			"provider", ev.Provider,
+			"request_id", ev.RequestID,
+		)
+		return false
+	}
+}
+
+// ReportSync synchronously delivers ev with the configured retry schedule.
+func (d *CallbackDispatcher) ReportSync(ctx context.Context, ev UsageEvent) error {
+	if d == nil || !d.enabled {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d.requireMetadata && strings.TrimSpace(ev.RawMetadata) == "" {
+		return nil
+	}
+	return d.deliver(ctx, ev)
+}
+
+// Stats returns a point-in-time snapshot of callback delivery counters.
+func (d *CallbackDispatcher) Stats() CallbackStats {
+	if d == nil {
+		return CallbackStats{}
+	}
+	return CallbackStats{
+		Enqueued:  d.enqueued.Load(),
+		Delivered: d.delivered.Load(),
+		Retried:   d.retried.Load(),
+		Failed:    d.failed.Load(),
+		Dropped:   d.dropped.Load(),
+	}
+}
+
+// Close stops accepting new events and drains pending queued callbacks up to ctx's deadline.
+// Calling Close multiple times is safe and idempotent.
+func (d *CallbackDispatcher) Close(ctx context.Context) error {
+	if d == nil || !d.enabled {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	d.closeOnce.Do(func() {
+		d.mu.Lock()
+		d.closed = true
+		close(d.queue)
+		d.mu.Unlock()
+	})
+
+	done := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(done)
+	}()
+
+	var retErr error
+	select {
+	case <-done:
+		d.workerCancel()
+	case <-ctx.Done():
+		d.workerCancel()
+		retErr = ctx.Err()
+	}
+
+	if d.ownedTransport != nil {
+		d.ownedTransport.CloseIdleConnections()
+	}
+	return retErr
+}
+
+func (d *CallbackDispatcher) worker() {
+	defer d.wg.Done()
+	for ev := range d.queue {
+		if d.workerCtx.Err() != nil {
+			d.failed.Add(1)
+			continue
+		}
+		_ = d.deliver(d.workerCtx, ev)
+	}
+}
+
+func (d *CallbackDispatcher) deliver(ctx context.Context, ev UsageEvent) error {
+	payload, err := BuildPayload(ev, d.marginMultiplier)
+	if err != nil {
+		d.failed.Add(1)
+		d.logger.Warnw("billing callback payload invalid, skipping delivery",
+			"error", err,
+			"model", ev.Model,
+			"provider", ev.Provider,
+			"request_id", ev.RequestID,
+		)
+		return err
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		d.failed.Add(1)
+		return fmt.Errorf("%w: failed to marshal payload: %w", ErrInvalidPayload, err)
+	}
+
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			d.failed.Add(1)
+			return fmt.Errorf("%w: %w", ErrCallbackFailed, ctxErr)
+		}
+
+		statusCode, reqErr := d.sendOnce(ctx, bodyBytes)
+		if reqErr == nil && statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
+			d.delivered.Add(1)
+			return nil
+		}
+
+		retryable := false
+		switch {
+		case reqErr != nil:
+			lastErr = reqErr
+			// Retry transport errors and per-attempt timeouts, but not parent context cancellation.
+			if ctx.Err() == nil {
+				retryable = true
+			}
+		case statusCode >= http.StatusBadRequest && statusCode < http.StatusInternalServerError:
+			// Never retry 4xx responses (including 429).
+			d.failed.Add(1)
+			d.logger.Warnw("billing callback rejected with non-retryable 4xx response",
+				"status_code", statusCode,
+				"model", ev.Model,
+				"provider", ev.Provider,
+				"request_id", ev.RequestID,
+			)
+			return fmt.Errorf("%w: HTTP %d (non-retryable)", ErrCallbackFailed, statusCode)
+		case statusCode >= http.StatusInternalServerError:
+			lastErr = fmt.Errorf("HTTP %d", statusCode)
+			retryable = true
+		default:
+			d.failed.Add(1)
+			return fmt.Errorf("%w: unexpected HTTP %d", ErrCallbackFailed, statusCode)
+		}
+
+		if !retryable || attempt >= len(d.retryDelays) {
+			d.failed.Add(1)
+			d.logger.Warnw("billing callback delivery failed after retries",
+				"attempts", attempt+1,
+				"error", lastErr,
+				"model", ev.Model,
+				"provider", ev.Provider,
+				"request_id", ev.RequestID,
+			)
+			return fmt.Errorf("%w: after %d attempt(s): %w", ErrCallbackFailed, attempt+1, lastErr)
+		}
+
+		d.retried.Add(1)
+		if sleepErr := d.sleepFn(ctx, d.retryDelays[attempt]); sleepErr != nil {
+			d.failed.Add(1)
+			return fmt.Errorf("%w: retry wait interrupted: %w", ErrCallbackFailed, sleepErr)
+		}
+	}
+}
+
+func (d *CallbackDispatcher) sendOnce(ctx context.Context, bodyBytes []byte) (int, error) {
+	callCtx, cancel := context.WithTimeout(ctx, d.timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, d.endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return 0, err
+	}
+
+	for k, v := range d.extraHeaders {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if d.apiKey != "" {
+		req.Header.Set(d.apiKeyHeader, d.apiKey)
+	}
+
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+		_ = resp.Body.Close()
+	}()
+
+	return resp.StatusCode, nil
+}
+
+func parseMetadataObject(raw string) (map[string]any, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return make(map[string]any), nil
+	}
+	if len(trimmed) > MaxMetadataBytes {
+		return nil, fmt.Errorf("%w: metadata exceeds %d bytes", ErrInvalidMetadata, MaxMetadataBytes)
+	}
+	if trimmed[0] != '{' {
+		return nil, fmt.Errorf("%w: metadata must be a JSON object", ErrInvalidMetadata)
+	}
+
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
+	}
+	if obj == nil {
+		return nil, fmt.Errorf("%w: metadata must be a JSON object", ErrInvalidMetadata)
+	}
+
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: unexpected trailing data after JSON object", ErrInvalidMetadata)
+	}
+
+	return obj, nil
+}
+
+func buildAttributes(ev UsageEvent) map[string]any {
+	attrs := make(map[string]any, MaxAttributeEntries)
+	add := func(k string, v any) {
+		if len(attrs) >= MaxAttributeEntries {
+			return
+		}
+		if !isValidAttributeKey(k) {
+			return
+		}
+		if _, exists := attrs[k]; exists {
+			return
+		}
+		sanitized, ok := sanitizeAttributeValue(v)
+		if !ok {
+			return
+		}
+		attrs[k] = sanitized
+	}
+
+	if ev.Model != "" {
+		add("model", ev.Model)
+	}
+	if ev.RequestedModel != "" && ev.RequestedModel != ev.Model {
+		add("requested_model", ev.RequestedModel)
+	}
+	if ev.Provider != "" {
+		add("provider", ev.Provider)
+	}
+	if ev.InputTokens > 0 {
+		add("input_tokens", ev.InputTokens)
+	}
+	if ev.OutputTokens > 0 {
+		add("output_tokens", ev.OutputTokens)
+	}
+	if ev.CachedTokens > 0 {
+		add("cached_tokens", ev.CachedTokens)
+	}
+	if ev.Stream != nil {
+		add("stream", *ev.Stream)
+	}
+	if ev.RequestID != "" {
+		add("request_id", ev.RequestID)
+	}
+
+	if len(ev.ExtraAttributes) > 0 && len(attrs) < MaxAttributeEntries {
+		keys := make([]string, 0, len(ev.ExtraAttributes))
+		for k := range ev.ExtraAttributes {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+
+		for _, k := range keys {
+			if len(attrs) >= MaxAttributeEntries {
+				break
+			}
+			if _, blocked := sensitiveAttributeKeys[k]; blocked {
+				continue
+			}
+			add(k, ev.ExtraAttributes[k])
+		}
+	}
+
+	return attrs
+}
+
+func isValidAttributeKey(k string) bool {
+	if len(k) == 0 || len(k) > MaxAttributeKeyLen {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func sanitizeAttributeValue(v any) (any, bool) {
+	switch val := v.(type) {
+	case string:
+		if val == "" {
+			return nil, false
+		}
+		return truncateRunes(val, MaxAttributeStringLen), true
+	case bool:
+		return val, true
+	case int:
+		return int64(val), true
+	case int8:
+		return int64(val), true
+	case int16:
+		return int64(val), true
+	case int32:
+		return int64(val), true
+	case int64:
+		return val, true
+	case uint:
+		return uint64(val), true
+	case uint8:
+		return uint64(val), true
+	case uint16:
+		return uint64(val), true
+	case uint32:
+		return uint64(val), true
+	case uint64:
+		return val, true
+	case float32:
+		f := float64(val)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		return normalizeZero(f), true
+	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return nil, false
+		}
+		return normalizeZero(val), true
+	case json.Number:
+		if i, err := val.Int64(); err == nil {
+			return i, true
+		}
+		f, err := val.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		return normalizeZero(f), true
+	default:
+		return nil, false
+	}
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+func normalizeZero(v float64) float64 {
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+func defaultSleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	schemeA := strings.ToLower(a.Scheme)
+	schemeB := strings.ToLower(b.Scheme)
+	if schemeA == "" || schemeA != schemeB {
+		return false
+	}
+	hostA := strings.ToLower(a.Hostname())
+	hostB := strings.ToLower(b.Hostname())
+	if hostA == "" || hostA != hostB {
+		return false
+	}
+	portA := effectivePort(a)
+	portB := effectivePort(b)
+	return portA != "" && portA == portB
+}
