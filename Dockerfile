@@ -1,14 +1,16 @@
-FROM golang:1.26-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 ARG BUILD_VERSION=dev
 ARG BUILD_COMMIT=none
 # Explicitly disable CGO and strip debug info for a smaller, portable binary.
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${BUILD_VERSION} -X main.commit=${BUILD_COMMIT}" -o ogem ./cmd/
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X main.version=${BUILD_VERSION} -X main.commit=${BUILD_COMMIT}" -o ogem ./cmd/
 
 FROM alpine:3.22
 
