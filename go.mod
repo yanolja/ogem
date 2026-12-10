@@ -95,3 +95,6 @@ require (
 	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
+
+// v1.2.0 and v1.3.0 were withdrawn: their content was replaced in v1.4.0.
+retract [v1.2.0, v1.3.0]
