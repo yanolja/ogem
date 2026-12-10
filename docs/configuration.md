@@ -118,6 +118,124 @@ presets:
       zdr: true
       sort: throughput
 
+# Advanced routing: strategy, session affinity, cross-pod shared metrics & cold-leg warmup
+routing:
+  strategy: latency            # latency | cost | round_robin | weighted_round_robin | least_connections | random_weighted | performance_based | adaptive
+  fallback_strategy: round_robin
+  enable_metrics: true
+  # Sticky session routing (HRW hashing + optional Valkey TTL binding for Gemini cachedContent & Anthropic cache_control locality)
+  session_affinity:
+    enabled: false
+    ttl: 30m                   # Cross-pod binding TTL in Valkey/Redis (default 30m)
+    header: ""                 # Optional custom highest-priority header (falls back to X-Session-ID -> X-Ogem-Session-ID -> metadata.session_id)
+    fallback_to_user: false    # Optionally fall back to request "user" field
+    models: []                 # Optional glob allowlist (empty = all models)
+  # Compact cross-pod EWMA/P50/P95 latency sync via Valkey/Redis (zero hot-path Redis blocking)
+  shared_metrics:
+    enabled: false
+    sync_interval: 5s          # Background pull/publish cadence (default 5s)
+    ttl: 5m                    # Valkey key TTL (default 5m)
+  # Cold-leg warmup exploration so unused/recovered legs never permanently starve
+  warmup:
+    enabled: false
+    stale_after: 5m            # Mark healthy legs stale after this idle period (default 5m)
+    exploration_rate: 0.05     # Deterministic 1/rate probe cadence (0.05 = 1 in 20 requests)
+
+# Declarative strict data-residency / compliance groups (hot-reloadable; allow_fallbacks defaults to false)
+residency_groups:
+  "gemini-3.7-flash:us":
+    model: "gemini-3.7-flash"
+    providers: ["vertex"]
+    regions: ["us"]            # Exact region, '*' glob, or hyphen-bounded prefix ("us" matches "us-central1", "us-east5", ...)
+    tags: ["us-residency"]     # Can explicitly target "exclusive" / "residency-only" endpoints
+    allow_fallbacks: false     # Default false: fails closed with zero fallback if no compliant endpoint is healthy
+
+# Async post-response usage/cost billing callback webhook (NEXT Hub useUpstreamCallback wire-compatible)
+# API key is supplied strictly via env (OGEM_USAGE_CALLBACK_API_KEY or NEXTHUB_SERVICE_API_KEY) and masked in startup logs.
+usage_callback:
+  enabled: false               # Auto-enabled when OGEM_USAGE_CALLBACK_URL or NCP_UPSTREAM_CALLBACK_URL is set
+  url: "https://billing.example.com/v1/upstream-usage"
+  api_key_header: "x-internal-api-key"
+  metadata_header: "x-ncp-upstream-callback-metadata"
+  require_metadata: false      # Set true to skip callbacks when inbound metadata header is absent
+  # extra_headers:
+  #   X-Service-Env: "prod"    # Redacted in startup logs
+  margin_multiplier: 1.0       # When != 1.0, emits cost = upstreamCost * margin_multiplier alongside upstreamCost
+  timeout: 10s
+  retry_delays: ["1s", "2s", "4s", "8s", "16s"] # 5x exponential retry on 5xx/transport errors only (never 4xx)
+  max_queue_size: 2048
+  workers: 4
+  allow_private_networks: false
+
+# Proactive operational alerting (Slack/JSON webhooks, cross-pod Valkey dedup, GET /v1/alerts/status)
+alerting:
+  enabled: false               # Auto-enabled when OGEM_ALERT_WEBHOOK_URL or SLACK_WEBHOOK_URL is set
+  webhook_url: "https://hooks.slack.com/services/T00/B00/XXX"
+  webhook_format: "slack"      # "slack" (default) or "json"
+  # webhook_headers:
+  #   Authorization: "Bearer alert-token" # Redacted in startup logs
+  webhook_timeout: 10s
+  allow_private_networks: false
+  quiet_period: 15m            # Cross-pod dedup window via Valkey/Redis (falls back to in-memory)
+  burst_4xx:                   # Enabled by default when alerting.enabled is true
+    enabled: true
+    window: 5m
+    min_distinct_callers: 3    # Distinct callers via X-NextHub-Project-ID -> virtual key ID -> client IP
+  credit_exhaustion: true      # Alerts on upstream HTTP 402 or billing/quota exhaustion messages
+  failure_episode:
+    enabled: false
+    window: 5m
+    min_requests: 10
+    failure_rate_threshold: 0.25
+    p95_latency_threshold: 15s # Optional P95 latency regression threshold; emits episode_recovered on heal
+  balance_checks:              # Optional periodic upstream credit-balance polling
+    - name: "openrouter"
+      url: "https://openrouter.ai/api/v1/auth/key"
+      api_key_header: "Authorization"
+      api_key_prefix: "Bearer "
+      min_balance_usd: 25.0
+      interval: 15m
+      allow_private_networks: false
+
+# Vertex AI Batch Prediction backend for Anthropic /v1/messages/batches (Claude-on-Vertex & Gemini-on-Vertex via GCS)
+vertex_batch:
+  enabled: false               # Auto-enabled when OGEM_VERTEX_BATCH_BUCKET or POLYLLM_BATCH_BUCKET is set
+  project: "my-gcp-project"    # Defaults to google_cloud_project / GOOGLE_CLOUD_PROJECT
+  region: "us-east5"           # Default Vertex location for Claude batches
+  gemini_region: "global"      # Default Vertex location for Gemini batches (Gemini 3+ global endpoint)
+  bucket: "my-vertex-batch-bucket"
+  # api_base_url: ""           # Optional Vertex API endpoint override
+  # storage_base_url: ""       # Optional GCS endpoint override (default https://storage.googleapis.com)
+  max_requests: 10000          # Max requests per batch (default 10000)
+
+# Config-defined generic HTTP pass-through routes (ogem auth, SSRF guard, stale keep-alive retry, metering, alerting)
+passthrough_routes:
+  - name: "custom-ocr"
+    description: "Upstream OCR API proxied with Ogem auth & billing"
+    path_prefix: "/v1/ocr"
+    target_url: "https://ocr.example.com/api"
+    strip_prefix: true
+    api_key_env: "OCR_UPSTREAM_API_KEY"  # Resolved from env at load/reload; never stored in YAML
+    api_key_header: "Authorization"      # Defaults to "Authorization"
+    api_key_prefix: "Bearer "            # Defaults to "Bearer " when api_key_header is Authorization
+    # extra_headers:
+    #   X-Vendor-Version: "2026-01"      # Redacted in startup logs
+    allowed_methods: ["POST", "GET"]     # Default: GET, POST, PUT, PATCH, DELETE
+    retry_on_disconnect: true            # Default true: automatic single retry on stale keep-alive EOF/reset before headers
+    timeout: 120s
+    allow_private_networks: false
+    cost_per_request: 0.002              # Fixed USD cost; when 0, inspects JSON usage.cost / cost (up to 256 KiB)
+    public_in_nexthub: true              # Exposes route operations in GET /nexthub/service.json
+
+# NEXT Hub service discovery definition endpoint (GET /nexthub/service.json)
+nexthub:
+  enabled: false               # Or set NEXTHUB_SERVICE_DEFINITION=true
+  display_name: "Ogem AI Gateway"
+  description: "Multi-provider AI gateway with OpenAI, Anthropic, and Gemini APIs"
+  documentation: "https://github.com/yanolja/ogem"
+  # base_url: "https://ogem.example.com" # Optional override; auto-derived from X-Forwarded-Proto + Host when omitted
+  # service_definition_file: "./service.json" # Optional static JSON override (max 2 MiB; baseUrl injected dynamically)
+
 # Ordered cross-model fallback chains
 fallback_models:
   gpt-6.2-astra: ["claude-fable-5-2", "gemini-4-carbon"]
@@ -183,10 +301,18 @@ providers:
             rpm: 1_000
             tpm: 12_000_000
       us-central1:
+        tags: ["us-residency", "residency-only"] # Region-level tags ("exclusive" / "residency-only" isolated from untagged traffic)
+        models:
+          - name: "gemini-3.7-flash"
+            rate_key: "gemini-3.7-flash"
+            rpm: 1_000
+            tpm: 12_000_000
+            tags: ["fast-tier"]                  # Optional model-level routing tags (merged with region tags)
       europe-west4:
+        tags: ["eu-residency"]
 ```
 
-> **Note on `default` regions:** The `default` block under `regions` is a template copied into every concrete region (e.g., `us-central1`, `europe-west4`). It is never routable by itself—always declare at least one concrete region.
+> **Note on `default` regions:** The `default` block under `regions` is a template copied into every concrete region (e.g., `us-central1`, `europe-west4`). It is never routable by itself—always declare at least one concrete region. Endpoints tagged `exclusive` or `residency-only` (at either region or model level) are excluded from untagged requests and reachable only via matching `X-Ogem-Tags` / `x-litellm-tags` headers or a declarative `residency_groups` entry.
 
 ---
 
@@ -224,7 +350,7 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 | `CORS_ALLOWED_ORIGINS` | — | Comma-separated explicit origins for data-plane CORS |
 | `PRICING_FILE` | — | Path to JSON pricing override catalog (Ogem or LiteLLM format) |
 
-> **Accepted Data-Plane Auth Headers:** Requests authenticate via `Authorization: Bearer <key>`, falling back to `x-api-key: <key>` when `Authorization` is omitted, and to LiteLLM's **`x-litellm-api-key: <key>`** when both `Authorization` and `x-api-key` are absent. (Gemini routes also accept `x-goog-api-key` and `?key=`; browser Realtime WebSockets also accept `Sec-WebSocket-Protocol`.)
+> **Accepted Data-Plane Auth Headers:** Requests authenticate via `Authorization: Bearer <key>`, falling back to `x-api-key: <key>` when `Authorization` is omitted, to LiteLLM's **`x-litellm-api-key: <key>`** when both are absent, and to NEXT Hub's **`API-KEY: <key>`** header when all three are absent. (Gemini routes also accept `x-goog-api-key` and `?key=`; browser Realtime WebSockets also accept `Sec-WebSocket-Protocol`.)
 
 ### Observability, Privacy, Caching & Hedging
 
@@ -256,6 +382,22 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 | `REALTIME_ALLOWED_ORIGINS` | — | Comma-separated exact browser `Origin` allowlist for `/v1/realtime` |
 | `ENABLE_TENANCY_API` | `false` | Mounts master-guarded `/tenants*` control API |
 | `ENABLE_CACHE_API` | `false` | Mounts master-guarded `/cache/*` control API |
+
+### Billing Callback, Alerting, Vertex Batch & NEXT Hub
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OGEM_USAGE_CALLBACK_URL` | — | Async post-response billing webhook URL (auto-enables `usage_callback`; alias/fallback: `NCP_UPSTREAM_CALLBACK_URL`) |
+| `NCP_UPSTREAM_CALLBACK_URL` | — | NEXT Hub `useUpstreamCallback` URL fallback when `OGEM_USAGE_CALLBACK_URL` is unset |
+| `OGEM_USAGE_CALLBACK_API_KEY` | — | Outbound callback secret sent in `x-internal-api-key` (or `api_key_header`; alias/fallback: `NEXTHUB_SERVICE_API_KEY`) |
+| `NEXTHUB_SERVICE_API_KEY` | — | NEXT Hub service callback API key fallback when `OGEM_USAGE_CALLBACK_API_KEY` is unset |
+| `OGEM_ALERT_WEBHOOK_URL` | — | Proactive operational alert webhook URL (auto-enables `alerting` with default `burst_4xx` + `credit_exhaustion`; alias/fallback: `SLACK_WEBHOOK_URL`) |
+| `SLACK_WEBHOOK_URL` | — | Slack webhook URL fallback when `OGEM_ALERT_WEBHOOK_URL` is unset |
+| `OGEM_VERTEX_BATCH_BUCKET` | — | GCS bucket for Vertex AI Batch Prediction on `/v1/messages/batches` (auto-enables `vertex_batch`; alias/fallback: `POLYLLM_BATCH_BUCKET`) |
+| `POLYLLM_BATCH_BUCKET` | — | polyLLM-compatible GCS bucket fallback when `OGEM_VERTEX_BATCH_BUCKET` is unset |
+| `OGEM_VERTEX_BATCH_REGION` | `us-east5` | Vertex AI location for Claude batch prediction jobs |
+| `OGEM_VERTEX_BATCH_GEMINI_REGION` | `global` | Vertex AI location for Gemini batch prediction jobs (Gemini 3+ global batch endpoint) |
+| `NEXTHUB_SERVICE_DEFINITION` | `false` | Set `true` to enable `GET /nexthub/service.json` service discovery endpoint |
 
 ### Provider Credentials & Universal Multi-Account KeyPools
 
@@ -336,7 +478,7 @@ open http://localhost:9090
 
 ### Single Container (`docker run`)
 
-The official image runs as non-root user `ogem` (UID `10001`) on `alpine:3.22` with a built-in `/healthz` `HEALTHCHECK`:
+The official [`../Dockerfile`](../Dockerfile) builds a static `CGO_ENABLED=0` Go binary on `alpine:3.22` and executes under an explicit numeric **`USER 10001`** (`ogem`) with a built-in `/healthz` `HEALTHCHECK`—satisfying strict Kubernetes `runAsNonRoot: true`, NEXT Hub Runtime, and GCP Cloud Run non-root admission policies out of the box:
 
 ```bash
 docker pull ynext/ogem:latest
@@ -350,6 +492,49 @@ docker run -p 8080:8080 \
   -v "$(pwd)/config.yaml:/app/config.yaml:ro" \
   ynext/ogem:latest
 ```
+
+### NEXT Hub Runtime & Service Onboarding
+
+Ogem is natively compatible with **NEXT Hub Deploy** and **NEXT Hub API Gateway**: numeric `USER 10001` container image, `API-KEY` header authentication, `GET /nexthub/service.json` service discovery (`NEXTHUB_SERVICE_DEFINITION=true`), `X-NextHub-Project-ID` caller attribution for multi-caller 4xx burst alerting, and wire-compatible `useUpstreamCallback` post-response billing (`NCP_UPSTREAM_CALLBACK_URL`, `NEXTHUB_SERVICE_API_KEY`, `x-internal-api-key`, `x-ncp-upstream-callback-metadata`):
+
+```bash
+# 1. Onboard Ogem as a NEXT Hub runtime (or pass --attach-to <existing-service>)
+nexthub runtime onboard ogem yanolja/ogem ynext/ogem:<tag> ogem <team> --org <org-id>
+
+# 2. Configure NEXT Hub discovery, billing callback & alerting env vars on the runtime
+nexthub runtime set ogem --because "Enable NEXT Hub discovery, usage callback, and alerting" \
+  --env NEXTHUB_SERVICE_DEFINITION=true \
+  --env NCP_UPSTREAM_CALLBACK_URL="https://ncp-billing.internal/v1/upstream-usage" \
+  --env OGEM_ALERT_WEBHOOK_URL="https://hooks.slack.com/services/..." \
+  --yes
+
+# 3. Deploy an image tag and wait for rollout readiness (/healthz & /readyz)
+nexthub runtime deploy ogem <tag> --yes --wait
+
+# 4. Sync Ogem's auto-generated operations catalog (17 core ops + public_in_nexthub pass-through routes)
+nexthub service sync ogem https://<ogem-runtime-host>/nexthub/service.json
+```
+
+> **Billing callback secrets:** Bind `NEXTHUB_SERVICE_API_KEY` (or `OGEM_USAGE_CALLBACK_API_KEY`) and `OPEN_GEMINI_API_KEY` via runtime secret injection rather than plain config files. Ogem's `usage_callback` dispatcher retries failed callbacks 5× with exponential backoff (`1s, 2s, 4s, 8s, 16s`) on `5xx`/transport errors only (never retrying `4xx`) and drains cleanly on `SIGTERM`.
+
+### GCP Cloud Run Deployment
+
+Deploy Ogem directly to **Google Cloud Run** using Application Default Credentials (ADC) for Vertex AI inference (Gemini + Claude) and Vertex AI Batch Prediction (`/v1/messages/batches` via GCS JSONL):
+
+```bash
+gcloud run deploy ogem \
+  --image ynext/ogem:latest \
+  --region us-central1 \
+  --port 8080 \
+  --cpu 2 --memory 512Mi \
+  --service-account ogem-vertex@my-gcp-project.iam.gserviceaccount.com \
+  --set-env-vars "GOOGLE_CLOUD_PROJECT=my-gcp-project,AUTO_DISCOVER=true,OGEM_VERTEX_BATCH_BUCKET=my-vertex-batch-bucket,OGEM_VERTEX_BATCH_REGION=us-east5,OGEM_VERTEX_BATCH_GEMINI_REGION=global,NEXTHUB_SERVICE_DEFINITION=true" \
+  --set-secrets "OPEN_GEMINI_API_KEY=ogem-api-key:latest,OGEM_ALERT_WEBHOOK_URL=ogem-slack-webhook:latest,OGEM_USAGE_CALLBACK_API_KEY=nexthub-service-key:latest"
+# Optional multi-instance HA state (shared latency metrics, session affinity, alert dedup, quotas):
+#   add --vpc-connector <connector> --set-env-vars "VALKEY_ENDPOINT=<memorystore-ip>:6379"
+```
+
+> **IAM roles for the Cloud Run service account:** Grant `roles/aiplatform.user` on the GCP project and `roles/storage.objectAdmin` on `OGEM_VERTEX_BATCH_BUCKET` (required for GCS JSONL staging and atomic `ifGenerationMatch=0` single-billing markers under `batches/{batchID}/billed`).
 
 ### Multi-Architecture Docker Build (`docker buildx`)
 
@@ -366,8 +551,8 @@ docker buildx build \
 ## Related Guides
 
 - [1-Click Switch & Migration](migration.md) — Zero-config start, ephemeral `ogem run`, embeddable Go `gateway`, 1-click migration from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and 4-tab `/admin` console
-- [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*`, Anthropic, Gemini, MCP, `/v1/credits`, `/admin`, and Realtime endpoints
+- [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*`, Anthropic (+ Vertex AI batches), Gemini, MCP, generic HTTP `passthrough_routes`, `/nexthub/service.json`, `/v1/alerts/status`, `/v1/credits`, `/admin`, and Realtime endpoints
 - [Providers & KeyPool](providers.md) — All 137 built-in providers (17 native/enterprise + 120 presets), `GET /v1/providers`, and custom OpenAI-compat definitions
-- [Routing & Reliability](routing-and-reliability.md) — Auto-router (`ogem/auto`, `openrouter/free`), `:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto` variants, `@preset/<name>`, `model_aliases`, `provider` preferences, hedging, and circuit breakers
-- [Security & Operations](security-and-operations.md) — Auth gate, guardrails, `/readyz`, hot-reload, and graceful shutdown
+- [Routing & Reliability](routing-and-reliability.md) — Auto-router (`ogem/auto`, `openrouter/free`), `:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto`/`:fast` variants, `@preset/<name>`, `model_aliases`, tags & strict `residency_groups`, HRW `session_affinity`, cross-pod `shared_metrics`, cold-leg `warmup`, `provider` preferences, hedging, and circuit breakers
+- [Security & Operations](security-and-operations.md) — Auth gate (`Bearer`/`x-api-key`/`x-litellm-api-key`/`API-KEY`), guardrails, async `usage_callback`, proactive `alerting` (`/v1/alerts/status`), `/readyz`, hot-reload, and graceful shutdown
 - [SDKs & Development](sdks-and-development.md) — Official SDKs and local Go 1.26+ build & test workflow

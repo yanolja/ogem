@@ -32,6 +32,44 @@ type endpointStatus struct {
 
 	// Model status (latency and rate limiting information) of the endpoint.
 	modelStatus *ogem.SupportedModel
+
+	// Combined deduplicated region + model routing tags.
+	tags []string
+}
+
+func combineEndpointTags(regionTags, modelTags []string) []string {
+	if len(regionTags) == 0 && len(modelTags) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(regionTags)+len(modelTags))
+	out := make([]string, 0, len(regionTags)+len(modelTags))
+	addTags := func(src []string) {
+		for _, raw := range src {
+			norm := strings.ToLower(strings.TrimSpace(raw))
+			if norm == "" {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	addTags(regionTags)
+	addTags(modelTags)
+	return out
+}
+
+func (s *ModelProxy) resolveResidencyGroup(rawModel string) (*routing.ResidencyGroup, bool) {
+	if s == nil {
+		return nil, false
+	}
+	reg := s.getResidencyGroups()
+	if reg == nil {
+		return nil, false
+	}
+	return reg.Resolve(rawModel)
 }
 
 // hasExactConfiguredModel reports whether model matches an exact configured
@@ -453,13 +491,12 @@ func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs
 				Endpoint:    ep.endpoint,
 				Latency:     ep.latency,
 				ModelStatus: ep.modelStatus,
+				Tags:        ep.tags,
 			}); metrics != nil {
-				if latency <= 0 {
-					if metrics.RecentLatency > 0 {
-						latency = metrics.RecentLatency
-					} else {
-						latency = metrics.AverageLatency
-					}
+				if metrics.RecentLatency > 0 {
+					latency = metrics.RecentLatency
+				} else if latency <= 0 && metrics.AverageLatency > 0 {
+					latency = metrics.AverageLatency
 				}
 				if metrics.ThroughputTPS > 0 {
 					throughputTPS = metrics.ThroughputTPS
@@ -487,6 +524,7 @@ func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs
 			OutputPricePer1M:         outputPrice,
 			Latency:                  latency,
 			ThroughputTPS:            throughputTPS,
+			Tags:                     ep.tags,
 			SupportsTools:            supportsTools,
 			SupportsStructuredOutput: supportsStructured,
 			SupportsVision:           supportsVision,
@@ -565,6 +603,16 @@ func operationNameFromEndpointPath(endpointPath string) string {
 }
 
 func (s *ModelProxy) sortedEndpoints(desiredProvider string, desiredRegion string, model string) ([]*endpointStatus, error) {
+	return s.sortedEndpointsWithContext(context.Background(), desiredProvider, desiredRegion, model, nil)
+}
+
+func (s *ModelProxy) sortedEndpointsWithContext(
+	ctx context.Context,
+	desiredProvider string,
+	desiredRegion string,
+	model string,
+	residencyGroup *routing.ResidencyGroup,
+) ([]*endpointStatus, error) {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 
@@ -609,19 +657,65 @@ func (s *ModelProxy) sortedEndpoints(desiredProvider string, desiredRegion strin
 			}
 			return false
 		}
+		epTags := combineEndpointTags(regionStatus.Tags, modelStatus.Tags)
 		for _, endpoint := range matchedEndpoints {
 			endpoints = append(endpoints, &endpointStatus{
 				endpoint:    endpoint,
 				latency:     regionStatus.Latency,
 				modelStatus: modelStatus,
+				tags:        epTags,
 			})
 		}
 		return false
 	})
 
-	// Use default latency-based sorting if no router is configured; preserve round-robin tie order.
+	// Apply residency group and/or routing tag constraints strictly before sorting.
+	if len(endpoints) > 0 {
+		routingEps := make([]*routing.EndpointStatus, len(endpoints))
+		byRouting := make(map[*routing.EndpointStatus]*endpointStatus, len(endpoints))
+		for i, ep := range endpoints {
+			rep := &routing.EndpointStatus{
+				Endpoint:    ep.endpoint,
+				Latency:     ep.latency,
+				ModelStatus: ep.modelStatus,
+				Tags:        ep.tags,
+			}
+			routingEps[i] = rep
+			byRouting[rep] = ep
+		}
+
+		reqTags := routing.RequestTagsFromContext(ctx)
+		var filtered []*routing.EndpointStatus
+		if residencyGroup != nil {
+			filtered = residencyGroup.FilterEndpoints(routingEps)
+			if len(reqTags) > 0 {
+				filtered = routing.FilterByTags(filtered, reqTags)
+			}
+		} else {
+			filtered = routing.FilterByTags(routingEps, reqTags)
+		}
+
+		rebuilt := make([]*endpointStatus, 0, len(filtered))
+		for _, rep := range filtered {
+			if orig, ok := byRouting[rep]; ok {
+				rebuilt = append(rebuilt, orig)
+			}
+		}
+		endpoints = rebuilt
+	}
+
+	// Sort by measured latency, tie-breaking deterministically across distinct (provider, baseRegion)
+	// pairs so Go map iteration order never scrambles round-robin routing, while preserving
+	// multi-account (#acct-N) rotation order within the same base region.
 	sort.SliceStable(endpoints, func(i, j int) bool {
-		return endpoints[i].latency < endpoints[j].latency
+		if endpoints[i].latency != endpoints[j].latency {
+			return endpoints[i].latency < endpoints[j].latency
+		}
+		pi, pj := endpoints[i].endpoint.Provider(), endpoints[j].endpoint.Provider()
+		if pi != pj {
+			return pi < pj
+		}
+		return baseRegionName(endpoints[i].endpoint.Region()) < baseRegionName(endpoints[j].endpoint.Region())
 	})
 
 	if s.logger != nil {
@@ -632,18 +726,71 @@ func (s *ModelProxy) sortedEndpoints(desiredProvider string, desiredRegion strin
 	return endpoints, nil
 }
 
-// intelligentRouteRequest uses the advanced router to select the best endpoint.
+// prioritizeSessionAffinity promotes the sticky endpoint selected by the router's
+// SessionAffinityRouter to the front of endpoints while preserving all remaining
+// compliant endpoints as failover backups.
+func (s *ModelProxy) prioritizeSessionAffinity(
+	ctx context.Context,
+	endpoints []*endpointStatus,
+	model string,
+	chatReq *openai.ChatCompletionRequest,
+) []*endpointStatus {
+	if s == nil || s.router == nil || len(endpoints) <= 1 {
+		return endpoints
+	}
+	sid := routing.SessionIDFromContext(ctx)
+	if sid == "" && chatReq != nil && chatReq.User != nil {
+		if affCfg := s.sessionAffinityConfig(); affCfg != nil && affCfg.Enabled && affCfg.FallbackToUser {
+			sid = strings.TrimSpace(*chatReq.User)
+		}
+	}
+	if sid == "" {
+		return endpoints
+	}
+
+	routingEPs := make([]*routing.EndpointStatus, len(endpoints))
+	for i, ep := range endpoints {
+		routingEPs[i] = &routing.EndpointStatus{
+			Endpoint:    ep.endpoint,
+			Latency:     ep.latency,
+			ModelStatus: ep.modelStatus,
+			Tags:        ep.tags,
+		}
+	}
+	sticky, ok := s.router.SelectWithSessionAffinity(ctx, routingEPs, model, sid)
+	if !ok || sticky == nil {
+		return endpoints
+	}
+
+	for i, ep := range endpoints {
+		if ep.endpoint == sticky.Endpoint {
+			if i == 0 {
+				return endpoints
+			}
+			reordered := make([]*endpointStatus, 0, len(endpoints))
+			reordered = append(reordered, ep)
+			reordered = append(reordered, endpoints[:i]...)
+			reordered = append(reordered, endpoints[i+1:]...)
+			return reordered
+		}
+	}
+	return endpoints
+}
+
+// intelligentRouteRequestWithResidency uses the advanced router to select the best endpoint
+// while enforcing any active data-residency group constraint.
 // Returns (selectedEndpoint, allEndpoints, routerSelected, error).
 // When routerSelected is true, the caller MUST ensure either router.RecordRequestResult
 // or router.ReleaseConnection is invoked for selectedEndpoint so ActiveConnections never leaks.
-func (s *ModelProxy) intelligentRouteRequest(
+func (s *ModelProxy) intelligentRouteRequestWithResidency(
 	ctx context.Context,
 	desiredProvider string,
 	desiredRegion string,
 	model string,
 	request *openai.ChatCompletionRequest,
+	residencyGroup *routing.ResidencyGroup,
 ) (*endpointStatus, []*endpointStatus, bool, error) {
-	allEndpoints, err := s.sortedEndpoints(desiredProvider, desiredRegion, model)
+	allEndpoints, err := s.sortedEndpointsWithContext(ctx, desiredProvider, desiredRegion, model, residencyGroup)
 	if err != nil || len(allEndpoints) == 0 {
 		return nil, allEndpoints, false, fmt.Errorf("no available endpoints")
 	}
@@ -658,10 +805,24 @@ func (s *ModelProxy) intelligentRouteRequest(
 			Endpoint:    ep.endpoint,
 			Latency:     ep.latency,
 			ModelStatus: ep.modelStatus,
+			Tags:        ep.tags,
 		})
 	}
 
-	selectedEndpoint, err := s.router.RouteRequest(ctx, routingEndpoints, request)
+	// When routing a residency group, preserve the group name on a shallow copy of request
+	// so Router.RouteRequest recognizes residencyMatched and permits exclusive residency endpoints.
+	routeReq := request
+	if residencyGroup != nil && residencyGroup.Name != "" {
+		if request != nil {
+			cp := *request
+			cp.Model = residencyGroup.Name
+			routeReq = &cp
+		} else {
+			routeReq = &openai.ChatCompletionRequest{Model: residencyGroup.Name}
+		}
+	}
+
+	selectedEndpoint, err := s.router.RouteRequest(ctx, routingEndpoints, routeReq)
 	if err != nil {
 		if s.logger != nil {
 			s.logger.Warnw("Intelligent routing failed, falling back to default", "error", err)
@@ -1071,8 +1232,11 @@ func (s *ModelProxy) resolveInboundChatRequestDetailed(req *openai.ChatCompletio
 	}
 	out.Model = model
 
-	// 2. Parse OpenRouter model variant suffix or @preset/<slug>.
-	v := routing.ParseModelVariant(model)
+	// 2. Parse OpenRouter model variant suffix or @preset/<slug> (unless model matches a registered residency group verbatim).
+	var v routing.ParsedModelVariant
+	if _, isResidency := s.resolveResidencyGroup(model); !isResidency {
+		v = routing.ParseModelVariant(model)
+	}
 
 	// 3. Expand @preset/<slug> (fail-closed 400 on invalid slug, 404 on unknown preset).
 	if v.Variant == routing.VariantPreset {

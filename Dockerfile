@@ -23,7 +23,7 @@ WORKDIR /app
 COPY --from=builder /app/ogem .
 COPY config.yaml .
 
-USER ogem
+USER 10001
 
 ENV PORT=8080
 EXPOSE ${PORT}

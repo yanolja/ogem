@@ -1129,3 +1129,204 @@ presets:
 		assert.Equal(t, "proj-primary", cfg2.OpenAiProject)
 	})
 }
+
+func TestLoadConfig_PolyLLMParityYAMLRedactionAndEnvOverrides(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+
+	t.Run("parses YAML fields and redacts all parity secrets without mutating original", func(t *testing.T) {
+		t.Setenv("SYSTEMONE_API_KEY", "sys1-secret-token")
+
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "parity.yaml")
+		yamlBody := `
+google_cloud_project: "gcp-proj-1"
+providers:
+  vertex:
+    regions:
+      us-central1:
+        tags: ["us-residency", "exclusive"]
+        models:
+          - name: "gemini-3.7-flash"
+            tags: ["fast-tier"]
+routing:
+  strategy: "latency"
+  session_affinity:
+    enabled: true
+    ttl: 15m
+    header: "X-Custom-Session"
+    fallback_to_user: true
+    models: ["claude-*"]
+  shared_metrics:
+    enabled: true
+    sync_interval: 3s
+    ttl: 2m
+  warmup:
+    enabled: true
+    stale_after: 2m
+    exploration_rate: 0.1
+residency_groups:
+  "gemini-3.7-flash:us":
+    model: "gemini-3.7-flash"
+    providers: ["vertex"]
+    regions: ["us-*"]
+    tags: ["us-residency"]
+    allow_fallbacks: false
+usage_callback:
+  enabled: true
+  url: "https://billing.example.com/callback"
+  api_key_header: "x-internal-api-key"
+  metadata_header: "x-ncp-upstream-callback-metadata"
+  require_metadata: true
+  margin_multiplier: 1.15
+  extra_headers:
+    X-Billing-Secret: "billing-hdr-secret"
+alerting:
+  enabled: true
+  webhook_url: "https://hooks.slack.com/services/T00/B00/XXX"
+  webhook_format: "slack"
+  webhook_headers:
+    Authorization: "Bearer alert-secret"
+  quiet_period: 10m
+  burst_4xx:
+    enabled: true
+    window: 5m
+    min_distinct_callers: 3
+  credit_exhaustion: true
+  failure_episode:
+    enabled: true
+    window: 5m
+    min_requests: 10
+    failure_rate_threshold: 0.25
+  balance_checks:
+    - name: "openrouter"
+      url: "https://openrouter.ai/api/v1/credits"
+      min_balance_usd: 10.0
+      interval: 15m
+vertex_batch:
+  enabled: true
+  region: "us-east5"
+  gemini_region: "global"
+  bucket: "ogem-batch-bucket"
+  max_requests: 5000
+passthrough_routes:
+  - name: "systemone"
+    description: "SystemOne proxy"
+    path_prefix: "/typesafe/v1/systemone"
+    target_url: "https://systemone.example.com/v1"
+    strip_prefix: true
+    api_key_env: "SYSTEMONE_API_KEY"
+    api_key_header: "X-SystemOne-Key"
+    extra_headers:
+      X-Internal-Token: "pt-hdr-secret"
+    allowed_methods: ["POST"]
+    retry_on_disconnect: true
+    timeout: 30s
+    cost_per_request: 0.01
+    public_in_nexthub: true
+nexthub:
+  enabled: true
+  display_name: "Ogem Prod"
+  description: "Unified AI Gateway"
+  documentation: "https://docs.example.com"
+  base_url: "https://gateway.example.com"
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		// Tags & routing configs
+		require.NotNil(t, cfg.Providers["vertex"])
+		require.NotNil(t, cfg.Providers["vertex"].Regions["us-central1"])
+		assert.Equal(t, []string{"us-residency", "exclusive"}, cfg.Providers["vertex"].Regions["us-central1"].Tags)
+		assert.Equal(t, []string{"fast-tier"}, cfg.Providers["vertex"].Regions["us-central1"].Models[0].Tags)
+		require.NotNil(t, cfg.Routing)
+		require.NotNil(t, cfg.Routing.SessionAffinity)
+		assert.True(t, cfg.Routing.SessionAffinity.Enabled)
+		assert.Equal(t, "X-Custom-Session", cfg.Routing.SessionAffinity.Header)
+		require.NotNil(t, cfg.Routing.SharedMetrics)
+		assert.True(t, cfg.Routing.SharedMetrics.Enabled)
+		require.NotNil(t, cfg.Routing.Warmup)
+		assert.True(t, cfg.Routing.Warmup.Enabled)
+		assert.InDelta(t, 0.1, cfg.Routing.Warmup.ExplorationRate, 1e-9)
+
+		// Residency groups
+		rg := cfg.ResidencyGroups["gemini-3.7-flash:us"]
+		require.NotNil(t, rg)
+		assert.Equal(t, "gemini-3.7-flash", rg.Model)
+		assert.Equal(t, []string{"vertex"}, rg.Providers)
+		assert.Equal(t, []string{"us-*"}, rg.Regions)
+		assert.False(t, rg.AllowFallbacks)
+
+		// Vertex batch inherits GoogleCloudProject when omitted
+		require.NotNil(t, cfg.VertexBatch)
+		assert.True(t, cfg.VertexBatch.Enabled)
+		assert.Equal(t, "gcp-proj-1", cfg.VertexBatch.Project)
+		assert.Equal(t, "ogem-batch-bucket", cfg.VertexBatch.Bucket)
+
+		// Passthrough route resolved APIKeyEnv
+		require.Len(t, cfg.PassthroughRoutes, 1)
+		assert.Equal(t, "sys1-secret-token", cfg.PassthroughRoutes[0].APIKey)
+		assert.True(t, cfg.PassthroughRoutes[0].PublicInNextHub)
+
+		// NextHub config
+		require.NotNil(t, cfg.NextHub)
+		assert.True(t, cfg.NextHub.Enabled)
+		assert.Equal(t, "Ogem Prod", cfg.NextHub.DisplayName)
+
+		// Populate secret fields and verify Redacted() masks all of them cleanly
+		cfg.UsageCallback.APIKey = "cb-secret"
+		cfg.Alerting.BalanceChecks[0].APIKey = "bal-secret"
+
+		redacted := cfg.Redacted()
+		assert.Equal(t, "[REDACTED]", redacted.UsageCallback.APIKey)
+		assert.Equal(t, "[REDACTED]", redacted.UsageCallback.ExtraHeaders["X-Billing-Secret"])
+		assert.Equal(t, "[REDACTED]", redacted.Alerting.WebhookHeaders["Authorization"])
+		assert.Equal(t, "[REDACTED]", redacted.Alerting.BalanceChecks[0].APIKey)
+		assert.Equal(t, "[REDACTED]", redacted.PassthroughRoutes[0].APIKey)
+		assert.Equal(t, "[REDACTED]", redacted.PassthroughRoutes[0].ExtraHeaders["X-Internal-Token"])
+
+		// Original config remains unmutated
+		assert.Equal(t, "cb-secret", cfg.UsageCallback.APIKey)
+		assert.Equal(t, "billing-hdr-secret", cfg.UsageCallback.ExtraHeaders["X-Billing-Secret"])
+		assert.Equal(t, "Bearer alert-secret", cfg.Alerting.WebhookHeaders["Authorization"])
+		assert.Equal(t, "bal-secret", cfg.Alerting.BalanceChecks[0].APIKey)
+		assert.Equal(t, "sys1-secret-token", cfg.PassthroughRoutes[0].APIKey)
+		assert.Equal(t, "pt-hdr-secret", cfg.PassthroughRoutes[0].ExtraHeaders["X-Internal-Token"])
+	})
+
+	t.Run("applies parity environment variable overrides", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "empty.yaml")
+		require.NoError(t, os.WriteFile(configFile, []byte("port: 8080\n"), 0o600))
+
+		t.Setenv("NCP_UPSTREAM_CALLBACK_URL", "https://ncp.example.com/usage")
+		t.Setenv("NEXTHUB_SERVICE_API_KEY", "nh-service-secret")
+		t.Setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/T1/B1/S1")
+		t.Setenv("POLYLLM_BATCH_BUCKET", "polyllm-batch-gcs")
+		t.Setenv("GOOGLE_CLOUD_PROJECT", "gcp-env-proj")
+		t.Setenv("NEXTHUB_SERVICE_DEFINITION", "true")
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		require.NotNil(t, cfg.UsageCallback)
+		assert.True(t, cfg.UsageCallback.Enabled)
+		assert.Equal(t, "https://ncp.example.com/usage", cfg.UsageCallback.URL)
+		assert.Equal(t, "nh-service-secret", cfg.UsageCallback.APIKey)
+
+		require.NotNil(t, cfg.Alerting)
+		assert.True(t, cfg.Alerting.Enabled)
+		assert.Equal(t, "https://hooks.slack.com/services/T1/B1/S1", cfg.Alerting.WebhookURL)
+		assert.True(t, cfg.Alerting.CreditExhaustion)
+		assert.True(t, cfg.Alerting.Burst4xx.Enabled)
+
+		require.NotNil(t, cfg.VertexBatch)
+		assert.True(t, cfg.VertexBatch.Enabled)
+		assert.Equal(t, "polyllm-batch-gcs", cfg.VertexBatch.Bucket)
+		assert.Equal(t, "gcp-env-proj", cfg.VertexBatch.Project)
+
+		require.NotNil(t, cfg.NextHub)
+		assert.True(t, cfg.NextHub.Enabled)
+	})
+}

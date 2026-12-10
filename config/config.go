@@ -14,6 +14,8 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yanolja/ogem"
+	"github.com/yanolja/ogem/alerting"
+	"github.com/yanolja/ogem/billing"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider/compat"
 	"github.com/yanolja/ogem/routing"
@@ -75,6 +77,60 @@ type AutoRouterConfig struct {
 	FastModels     []string `yaml:"fast_models,omitempty" json:"fast_models,omitempty"`
 	BalancedModels []string `yaml:"balanced_models,omitempty" json:"balanced_models,omitempty"`
 	FrontierModels []string `yaml:"frontier_models,omitempty" json:"frontier_models,omitempty"`
+}
+
+// ResidencyGroupConfig defines a declarative strict data-residency or compliance model group
+// (e.g., "gemini-3.7-flash:us" pinned strictly to Vertex US with allow_fallbacks: false).
+type ResidencyGroupConfig struct {
+	Model          string   `yaml:"model" json:"model"`
+	Providers      []string `yaml:"providers,omitempty" json:"providers,omitempty"`
+	Regions        []string `yaml:"regions,omitempty" json:"regions,omitempty"`
+	Tags           []string `yaml:"tags,omitempty" json:"tags,omitempty"`
+	AllowFallbacks bool     `yaml:"allow_fallbacks,omitempty" json:"allow_fallbacks,omitempty"`
+}
+
+// VertexBatchConfig configures Anthropic Message Batches (/v1/messages/batches) backed by
+// Vertex AI Batch Prediction via GCS JSONL (supporting both Claude-on-Vertex and Gemini-on-Vertex).
+type VertexBatchConfig struct {
+	Enabled        bool   `yaml:"enabled" json:"enabled"`
+	Project        string `yaml:"project,omitempty" json:"project,omitempty"`
+	Region         string `yaml:"region,omitempty" json:"region,omitempty"`
+	GeminiRegion   string `yaml:"gemini_region,omitempty" json:"gemini_region,omitempty"`
+	Bucket         string `yaml:"bucket,omitempty" json:"bucket,omitempty"`
+	APIBaseURL     string `yaml:"api_base_url,omitempty" json:"api_base_url,omitempty"`
+	StorageBaseURL string `yaml:"storage_base_url,omitempty" json:"storage_base_url,omitempty"`
+	MaxRequests    int    `yaml:"max_requests,omitempty" json:"max_requests,omitempty"`
+}
+
+// PassthroughRouteConfig defines a config-driven generic HTTP pass-through route with
+// ogem authentication, SSRF validation, stale keep-alive retry, metering, and alerting.
+type PassthroughRouteConfig struct {
+	Name                 string            `yaml:"name,omitempty" json:"name,omitempty"`
+	Description          string            `yaml:"description,omitempty" json:"description,omitempty"`
+	PathPrefix           string            `yaml:"path_prefix" json:"path_prefix"`
+	TargetURL            string            `yaml:"target_url" json:"target_url"`
+	StripPrefix          bool              `yaml:"strip_prefix,omitempty" json:"strip_prefix,omitempty"`
+	APIKeyEnv            string            `yaml:"api_key_env,omitempty" json:"api_key_env,omitempty"`
+	APIKey               string            `yaml:"-" json:"-"`
+	APIKeyHeader         string            `yaml:"api_key_header,omitempty" json:"api_key_header,omitempty"`
+	APIKeyPrefix         string            `yaml:"api_key_prefix,omitempty" json:"api_key_prefix,omitempty"`
+	ExtraHeaders         map[string]string `yaml:"extra_headers,omitempty" json:"extra_headers,omitempty"`
+	AllowedMethods       []string          `yaml:"allowed_methods,omitempty" json:"allowed_methods,omitempty"`
+	RetryOnDisconnect    *bool             `yaml:"retry_on_disconnect,omitempty" json:"retry_on_disconnect,omitempty"`
+	Timeout              string            `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	AllowPrivateNetworks bool              `yaml:"allow_private_networks,omitempty" json:"allow_private_networks,omitempty"`
+	CostPerRequest       float64           `yaml:"cost_per_request,omitempty" json:"cost_per_request,omitempty"`
+	PublicInNextHub      bool              `yaml:"public_in_nexthub,omitempty" json:"public_in_nexthub,omitempty"`
+}
+
+// NextHubConfig configures NEXT Hub service discovery definition serving (GET /nexthub/service.json).
+type NextHubConfig struct {
+	Enabled               bool   `yaml:"enabled" json:"enabled"`
+	DisplayName           string `yaml:"display_name,omitempty" json:"display_name,omitempty"`
+	Description           string `yaml:"description,omitempty" json:"description,omitempty"`
+	Documentation         string `yaml:"documentation,omitempty" json:"documentation,omitempty"`
+	BaseURL               string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	ServiceDefinitionFile string `yaml:"service_definition_file,omitempty" json:"service_definition_file,omitempty"`
 }
 
 // PresetConfig defines a reusable OpenRouter-compatible model preset referenced via "@preset/<slug>".
@@ -286,6 +342,24 @@ type Config struct {
 	// OpenRouter-compatible named model presets referenced via "@preset/<slug>".
 	Presets map[string]*PresetConfig `yaml:"presets,omitempty"`
 
+	// Declarative data-residency / compliance model groups (strict region/tag pinning, default no fallback).
+	ResidencyGroups map[string]*ResidencyGroupConfig `yaml:"residency_groups,omitempty"`
+
+	// Async post-response usage/cost billing callback webhook (NEXT Hub useUpstreamCallback compatible).
+	UsageCallback *billing.CallbackConfig `yaml:"usage_callback,omitempty"`
+
+	// Proactive operational alerting (multi-caller 4xx bursts, credit exhaustion, failure/latency episodes, balance checks).
+	Alerting *alerting.Config `yaml:"alerting,omitempty"`
+
+	// Vertex AI Batch Prediction backend for Anthropic /v1/messages/batches (Claude-on-Vertex & Gemini-on-Vertex via GCS).
+	VertexBatch *VertexBatchConfig `yaml:"vertex_batch,omitempty"`
+
+	// Config-defined generic HTTP pass-through routes with auth, stale keep-alive retry, metering, and alerting.
+	PassthroughRoutes []PassthroughRouteConfig `yaml:"passthrough_routes,omitempty"`
+
+	// NEXT Hub service definition endpoint configuration (GET /nexthub/service.json).
+	NextHub *NextHubConfig `yaml:"nexthub,omitempty"`
+
 	// Interval to retry when no available endpoints are found. E.g., 10m
 	RetryInterval string `yaml:"retry_interval"`
 
@@ -428,6 +502,57 @@ func (c *Config) Redacted() Config {
 			redactedRT[k] = redact(v)
 		}
 		cp.RealtimeHeaders = redactedRT
+	}
+
+	if c.UsageCallback != nil {
+		cbCopy := *c.UsageCallback
+		cbCopy.APIKey = redact(cbCopy.APIKey)
+		if c.UsageCallback.ExtraHeaders != nil {
+			redactedHeaders := make(map[string]string, len(c.UsageCallback.ExtraHeaders))
+			for k, v := range c.UsageCallback.ExtraHeaders {
+				redactedHeaders[k] = redact(v)
+			}
+			cbCopy.ExtraHeaders = redactedHeaders
+		}
+		cp.UsageCallback = &cbCopy
+	}
+
+	if c.Alerting != nil {
+		alCopy := *c.Alerting
+		if c.Alerting.WebhookHeaders != nil {
+			redactedHeaders := make(map[string]string, len(c.Alerting.WebhookHeaders))
+			for k, v := range c.Alerting.WebhookHeaders {
+				redactedHeaders[k] = redact(v)
+			}
+			alCopy.WebhookHeaders = redactedHeaders
+		}
+		if len(c.Alerting.BalanceChecks) > 0 {
+			checks := make([]alerting.BalanceCheckConfig, len(c.Alerting.BalanceChecks))
+			for i, bc := range c.Alerting.BalanceChecks {
+				bcCopy := bc
+				bcCopy.APIKey = redact(bcCopy.APIKey)
+				checks[i] = bcCopy
+			}
+			alCopy.BalanceChecks = checks
+		}
+		cp.Alerting = &alCopy
+	}
+
+	if len(c.PassthroughRoutes) > 0 {
+		routes := make([]PassthroughRouteConfig, len(c.PassthroughRoutes))
+		for i, r := range c.PassthroughRoutes {
+			rCopy := r
+			rCopy.APIKey = redact(rCopy.APIKey)
+			if r.ExtraHeaders != nil {
+				redactedHeaders := make(map[string]string, len(r.ExtraHeaders))
+				for k, v := range r.ExtraHeaders {
+					redactedHeaders[k] = redact(v)
+				}
+				rCopy.ExtraHeaders = redactedHeaders
+			}
+			routes[i] = rCopy
+		}
+		cp.PassthroughRoutes = routes
 	}
 
 	return cp
@@ -621,11 +746,85 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 		return nil, err
 	}
 
+	// Optional usage billing callback, operational alerting, Vertex batch, pass-through, and NEXT Hub env overrides.
+	applyPolyLLMParityEnvOverrides(&config)
+
 	if originsEnv := env.OptionalStringVariable("CORS_ALLOWED_ORIGINS", ""); originsEnv != "" {
 		config.AllowedOrigins = splitTrimmedCSV(originsEnv)
 	}
 
 	return &config, nil
+}
+
+func applyPolyLLMParityEnvOverrides(cfg *Config) {
+	// Usage / billing callback (NEXT Hub NCP_UPSTREAM_CALLBACK_URL + NEXTHUB_SERVICE_API_KEY or OGEM_USAGE_CALLBACK_URL).
+	cbURL := firstNonEmptyEnv("", "OGEM_USAGE_CALLBACK_URL", "NCP_UPSTREAM_CALLBACK_URL")
+	cbKey := firstNonEmptyEnv("", "OGEM_USAGE_CALLBACK_API_KEY", "NEXTHUB_SERVICE_API_KEY")
+	if cbURL != "" || cbKey != "" {
+		if cfg.UsageCallback == nil {
+			cfg.UsageCallback = &billing.CallbackConfig{}
+		}
+		if cbURL != "" {
+			cfg.UsageCallback.URL = cbURL
+			cfg.UsageCallback.Enabled = true
+		}
+		if cbKey != "" {
+			cfg.UsageCallback.APIKey = cbKey
+		}
+	}
+
+	// Proactive operational alerting webhook (OGEM_ALERT_WEBHOOK_URL or SLACK_WEBHOOK_URL).
+	alertURL := firstNonEmptyEnv("", "OGEM_ALERT_WEBHOOK_URL", "SLACK_WEBHOOK_URL")
+	if alertURL != "" {
+		if cfg.Alerting == nil {
+			d := alerting.DefaultConfig()
+			cfg.Alerting = &d
+		}
+		cfg.Alerting.WebhookURL = alertURL
+		cfg.Alerting.Enabled = true
+	}
+
+	// Vertex AI Message Batches via GCS (OGEM_VERTEX_BATCH_BUCKET or POLYLLM_BATCH_BUCKET).
+	vbBucket := firstNonEmptyEnv("", "OGEM_VERTEX_BATCH_BUCKET", "POLYLLM_BATCH_BUCKET")
+	vbRegion := firstNonEmptyEnv("", "OGEM_VERTEX_BATCH_REGION")
+	vbGeminiRegion := firstNonEmptyEnv("", "OGEM_VERTEX_BATCH_GEMINI_REGION")
+	if vbBucket != "" || vbRegion != "" || vbGeminiRegion != "" {
+		if cfg.VertexBatch == nil {
+			cfg.VertexBatch = &VertexBatchConfig{}
+		}
+		if vbBucket != "" {
+			cfg.VertexBatch.Bucket = vbBucket
+			cfg.VertexBatch.Enabled = true
+		}
+		if vbRegion != "" {
+			cfg.VertexBatch.Region = vbRegion
+		}
+		if vbGeminiRegion != "" {
+			cfg.VertexBatch.GeminiRegion = vbGeminiRegion
+		}
+	}
+	if cfg.VertexBatch != nil && strings.TrimSpace(cfg.VertexBatch.Project) == "" && strings.TrimSpace(cfg.GoogleCloudProject) != "" {
+		cfg.VertexBatch.Project = cfg.GoogleCloudProject
+	}
+
+	// Resolve pass-through APIKeyEnv secrets from environment.
+	for i := range cfg.PassthroughRoutes {
+		envName := strings.TrimSpace(cfg.PassthroughRoutes[i].APIKeyEnv)
+		if envName != "" {
+			if val := strings.TrimSpace(os.Getenv(envName)); val != "" {
+				cfg.PassthroughRoutes[i].APIKey = val
+			}
+		}
+	}
+
+	// NEXT Hub service definition endpoint.
+	if strings.TrimSpace(os.Getenv("NEXTHUB_SERVICE_DEFINITION")) != "" {
+		enabled := env.OptionalBoolVariable("NEXTHUB_SERVICE_DEFINITION", false)
+		if cfg.NextHub == nil {
+			cfg.NextHub = &NextHubConfig{}
+		}
+		cfg.NextHub.Enabled = enabled
+	}
 }
 
 func firstNonEmptyEnv(fallback string, keys ...string) string {

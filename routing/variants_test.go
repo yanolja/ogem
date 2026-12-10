@@ -25,6 +25,7 @@ func TestVariantKindStringSuffixAndIsValid(t *testing.T) {
 		{VariantOnline, "online", ":online", true},
 		{VariantPreset, "preset", "", true},
 		{VariantExacto, "exacto", ":exacto", true},
+		{VariantFast, "fast", ":fast", true},
 		{VariantKind(99), "VariantKind(99)", "", false},
 	}
 
@@ -128,6 +129,34 @@ func TestParseModelVariant(t *testing.T) {
 			raw:       ":exacto",
 			wantBase:  "",
 			wantKind:  VariantExacto,
+			wantValid: false,
+		},
+		{
+			name:      "fast suffix",
+			raw:       "gemini-3.7-flash:fast",
+			wantBase:  "gemini-3.7-flash",
+			wantKind:  VariantFast,
+			wantValid: true,
+		},
+		{
+			name:      "fast suffix case insensitive with @batch",
+			raw:       "claude-sonnet-5-5:FAST@batch",
+			wantBase:  "claude-sonnet-5-5@batch",
+			wantKind:  VariantFast,
+			wantValid: true,
+		},
+		{
+			name:      "preserves Ollama tag while stripping trailing :fast",
+			raw:       "qwen3.8:27b:fast",
+			wantBase:  "qwen3.8:27b",
+			wantKind:  VariantFast,
+			wantValid: true,
+		},
+		{
+			name:      "bare fast suffix fails closed",
+			raw:       ":fast",
+			wantBase:  "",
+			wantKind:  VariantFast,
 			wantValid: false,
 		},
 		{
@@ -436,6 +465,32 @@ func TestApplyVariantToPreferences(t *testing.T) {
 		assert.Equal(t, "reliable", survivors[0].Provider)
 	})
 
+	t.Run("fast sets SortLatency when SortDefault and ranks lowest latency first", func(t *testing.T) {
+		in := ProviderPreferences{Only: []string{"vertex", "groq"}}
+		out := ApplyVariantToPreferences(VariantFast, in)
+		assert.Equal(t, SortLatency, out.Sort)
+		assert.Equal(t, SortDefault, in.Sort, "input prefs must not be mutated")
+		out.Only[0] = "mutated"
+		assert.Equal(t, "vertex", in.Only[0], "input slices must not share backing array")
+
+		candidates := []EndpointCandidate{
+			{Index: 0, Provider: "vertex", Latency: 250 * 1e6},
+			{Index: 1, Provider: "groq", Latency: 40 * 1e6},
+		}
+		fastPrefs := ApplyVariantToPreferences(VariantFast, in)
+		survivors, err := FilterAndRankCandidates(candidates, fastPrefs)
+		require.NoError(t, err)
+		require.Len(t, survivors, 2)
+		assert.Equal(t, "groq", survivors[0].Provider)
+		assert.Equal(t, "vertex", survivors[1].Provider)
+	})
+
+	t.Run("fast preserves explicit existing sort", func(t *testing.T) {
+		in := ProviderPreferences{Sort: SortPrice}
+		out := ApplyVariantToPreferences(VariantFast, in)
+		assert.Equal(t, SortPrice, out.Sort)
+	})
+
 	t.Run("thinking, online, none, and preset return cloned preferences unchanged", func(t *testing.T) {
 		promptCap := 2.0
 		in := ProviderPreferences{
@@ -461,6 +516,7 @@ func TestVariantHelpers(t *testing.T) {
 	assert.Equal(t, "", VariantReasoningEffort(VariantNone))
 	assert.Equal(t, "", VariantReasoningEffort(VariantNitro))
 	assert.Equal(t, "", VariantReasoningEffort(VariantExacto))
+	assert.Equal(t, "", VariantReasoningEffort(VariantFast))
 
 	models1 := OnlinePreferredModels()
 	require.Contains(t, models1, "sonar-pro")

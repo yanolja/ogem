@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/yanolja/ogem/auth"
+	"github.com/yanolja/ogem/billing"
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/openai"
@@ -473,6 +474,62 @@ func (s *ModelProxy) recordInferenceOutcome(
 			})
 		}
 	}
+
+	if statusCode < 400 {
+		if cb := s.getUsageCallback(); cb != nil && cb.Enabled() {
+			reqModel := meta.RequestedModel
+			if reqModel == "" {
+				reqModel = requestedModelFromContext(ctx)
+			}
+			streamFlag := meta.Stream || meta.Streamed
+			cb.Report(billing.UsageEvent{
+				RawMetadata:    billingMetadataFromContext(ctx),
+				Cost:           meta.CostUSD,
+				Model:          meta.Model,
+				RequestedModel: reqModel,
+				Provider:       meta.Provider,
+				InputTokens:    meta.InputTokens,
+				OutputTokens:   meta.OutputTokens,
+				CachedTokens:   meta.CachedTokens,
+				Stream:         &streamFlag,
+				RequestID:      RequestIDFromContext(ctx),
+			})
+		}
+		if meta.Provider != "" && meta.Provider != "cache" {
+			if am := s.getAlertMonitor(); am != nil && am.Enabled() {
+				lat := meta.UpstreamLatency
+				if lat <= 0 {
+					lat = meta.TotalLatency
+				}
+				am.ObserveUpstreamSuccess(ctx, meta.Provider, meta.Model, endpointPath, lat)
+			}
+		}
+	}
+}
+
+func upstreamErrorStatusCode(err error) int {
+	if err == nil {
+		return http.StatusBadGateway
+	}
+	var httpErr *provider.HTTPStatusError
+	if errors.As(err, &httpErr) && httpErr != nil && httpErr.StatusCode > 0 {
+		return httpErr.StatusCode
+	}
+	if isRateLimitError(err) {
+		return http.StatusTooManyRequests
+	}
+	return http.StatusBadGateway
+}
+
+func (s *ModelProxy) observeUpstreamFailure(ctx context.Context, prov, modelName, endpointPath string, callErr error) {
+	if s == nil || callErr == nil || errors.Is(callErr, context.Canceled) {
+		return
+	}
+	am := s.getAlertMonitor()
+	if am == nil || !am.Enabled() {
+		return
+	}
+	am.ObserveUpstreamFailure(ctx, prov, modelName, endpointPath, upstreamErrorStatusCode(callErr), callErr.Error(), s.alertCallerID(ctx))
 }
 
 // canAllowEndpointRateLimits performs a non-mutating readiness check for hedging
@@ -556,6 +613,7 @@ func (s *ModelProxy) recordRouterOutcome(ep *endpointStatus, latency time.Durati
 		Endpoint:    ep.endpoint,
 		Latency:     ep.latency,
 		ModelStatus: ep.modelStatus,
+		Tags:        ep.tags,
 	}, latency, costUSD, success, errMsg)
 }
 
@@ -604,7 +662,19 @@ func executeModelOperation[T any](
 	execCtx, cancelTimeout := s.withRequestTimeout(ctx)
 	defer cancelTimeout()
 
-	models := s.resolveModelChainWithExtra(opts.RawModel, opts.ExtraModels)
+	var residencyGroup *routing.ResidencyGroup
+	var models []string
+	if grp, ok := s.resolveResidencyGroup(strings.TrimSpace(opts.RawModel)); ok && grp != nil {
+		residencyGroup = grp
+		if !grp.AllowFallbacks {
+			// Strict data-residency compliance: never expand cross-model or caller-supplied fallbacks.
+			models = []string{grp.Model}
+		} else {
+			models = s.resolveModelChainWithExtra(grp.Model, opts.ExtraModels)
+		}
+	} else {
+		models = s.resolveModelChainWithExtra(opts.RawModel, opts.ExtraModels)
+	}
 	if len(models) == 0 {
 		err := BadRequestError{fmt.Errorf("model is required")}
 		meta := executionMeta{TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}
@@ -656,23 +726,33 @@ func executeModelOperation[T any](
 			continue
 		}
 
+		var activeResidency *routing.ResidencyGroup
+		if modelIdx == 0 {
+			activeResidency = residencyGroup
+		}
+		affinityModel := modelOrAlias
+		if activeResidency != nil && activeResidency.Name != "" {
+			affinityModel = activeResidency.Name
+		}
+
 		var (
 			endpoints      []*endpointStatus
 			selectedEP     *endpointStatus
 			routerSelected bool
 		)
 		if opts.ProviderPrefs != nil {
-			endpoints, err = s.sortedEndpoints(desiredProvider, desiredRegion, modelOrAlias)
+			endpoints, err = s.sortedEndpointsWithContext(execCtx, desiredProvider, desiredRegion, modelOrAlias, activeResidency)
 			if err == nil && len(endpoints) > 0 {
 				endpoints, err = s.applyProviderPreferences(endpoints, *opts.ProviderPrefs)
 				if err != nil {
 					lastErr = err
 					continue
 				}
+				endpoints = s.prioritizeSessionAffinity(execCtx, endpoints, affinityModel, opts.ChatRequest)
 			}
 		} else if opts.ChatRequest != nil {
 			var allEndpoints []*endpointStatus
-			selectedEP, allEndpoints, routerSelected, err = s.intelligentRouteRequest(execCtx, desiredProvider, desiredRegion, modelOrAlias, opts.ChatRequest)
+			selectedEP, allEndpoints, routerSelected, err = s.intelligentRouteRequestWithResidency(execCtx, desiredProvider, desiredRegion, modelOrAlias, opts.ChatRequest, activeResidency)
 			if err == nil && len(allEndpoints) > 0 {
 				endpoints = make([]*endpointStatus, 0, len(allEndpoints))
 				endpoints = append(endpoints, selectedEP)
@@ -683,7 +763,10 @@ func executeModelOperation[T any](
 				}
 			}
 		} else {
-			endpoints, err = s.sortedEndpoints(desiredProvider, desiredRegion, modelOrAlias)
+			endpoints, err = s.sortedEndpointsWithContext(execCtx, desiredProvider, desiredRegion, modelOrAlias, activeResidency)
+			if err == nil && len(endpoints) > 0 {
+				endpoints = s.prioritizeSessionAffinity(execCtx, endpoints, affinityModel, nil)
+			}
 		}
 
 		if err != nil || len(endpoints) == 0 {
@@ -909,6 +992,7 @@ func executeAcrossEndpoints[T any](
 				if ctx.Err() != nil {
 					return zero, executionMeta{}, RequestTimeoutError{fmt.Errorf("request canceled")}
 				}
+				s.observeUpstreamFailure(ctx, prov, ep.modelStatus.Name, opts.EndpointPath, callErr)
 
 				if retryAfter, isRL := classifyRateLimitError(callErr); isRL {
 					s.disableRateLimitedEndpointFor(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias), retryAfter)
@@ -952,6 +1036,7 @@ func executeAcrossEndpoints[T any](
 				Provider:        prov,
 				Region:          reg,
 				Model:           ep.modelStatus.Name,
+				RequestedModel:  requestedModelFromContext(ctx),
 				ResponseID:      callRes.ResponseID,
 				TotalLatency:    time.Since(reqStart),
 				UpstreamLatency: upstreamLatency,
@@ -1105,6 +1190,9 @@ func executeHedgedPair[T any](
 					routerRecorded.Store(true)
 				}
 				s.recordRouterOutcome(ep, dur, 0, false, cErr.Error())
+				if ctx.Err() == nil {
+					s.observeUpstreamFailure(ctx, prov, ep.modelStatus.Name, opts.EndpointPath, cErr)
+				}
 				if breakerAcquired && s.circuitBreakers != nil {
 					if isCircuitBreakerFailure(cErr) {
 						s.circuitBreakers.RecordFailure(prov, reg)
@@ -1181,6 +1269,7 @@ func executeHedgedPair[T any](
 				routerRecorded.Store(true)
 			}
 			s.recordRouterOutcome(loserEP, loserDur, 0, false, loserErr.Error())
+			s.observeUpstreamFailure(ctx, loserProv, loserEP.modelStatus.Name, opts.EndpointPath, loserErr)
 			if loserBreakerAcquired && s.circuitBreakers != nil {
 				if isCircuitBreakerFailure(loserErr) {
 					s.circuitBreakers.RecordFailure(loserProv, loserReg)
@@ -1200,6 +1289,7 @@ func executeHedgedPair[T any](
 		Provider:        winnerProv,
 		Region:          winnerReg,
 		Model:           winnerEP.modelStatus.Name,
+		RequestedModel:  requestedModelFromContext(ctx),
 		ResponseID:      hedgeRes.Value.ResponseID,
 		TotalLatency:    time.Since(reqStart),
 		UpstreamLatency: hedgeRes.Latency,

@@ -21,7 +21,9 @@ import (
 
 	"github.com/yanolja/ogem"
 	"github.com/yanolja/ogem/admin"
+	"github.com/yanolja/ogem/alerting"
 	"github.com/yanolja/ogem/auth"
+	"github.com/yanolja/ogem/billing"
 	"github.com/yanolja/ogem/cache"
 	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/cost"
@@ -143,8 +145,16 @@ type ModelProxy struct {
 	fallbackModels map[string][]string
 
 	// CLIProxyAPI-style exact/glob model alias resolver and OpenRouter @preset/<slug> registry.
-	modelAliases *routing.ModelAliasResolver
-	presets      *routing.PresetRegistry
+	modelAliases    *routing.ModelAliasResolver
+	presets         *routing.PresetRegistry
+	residencyGroups *routing.ResidencyRegistry
+
+	// Async billing usage callback, proactive alerting monitor, Vertex AI batch client, and HTTP passthrough router.
+	usageCallback *billing.CallbackDispatcher
+	alertMonitor  *alerting.Monitor
+	vertexBatch   *vertex.VertexBatchClient
+	passthrough   *passthroughRouter
+	bgCancel      context.CancelFunc
 
 	// Per-account cooldown deadlines (key: "provider/region") and round-robin index for multi-account native pools.
 	accountCooldowns map[string]time.Time
@@ -904,6 +914,147 @@ func buildPresetDefinitions(cfgPresets map[string]*config.PresetConfig) (map[str
 	return defs, nil
 }
 
+func buildResidencyRegistry(cfgGroups map[string]*config.ResidencyGroupConfig) (*routing.ResidencyRegistry, error) {
+	if len(cfgGroups) == 0 {
+		return nil, nil
+	}
+	reg := routing.NewResidencyRegistry()
+	names := make([]string, 0, len(cfgGroups))
+	for name := range cfgGroups {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		rc := cfgGroups[name]
+		if rc == nil {
+			continue
+		}
+		trimmedName := strings.TrimSpace(name)
+		if trimmedName == "" {
+			return nil, fmt.Errorf("residency group name must not be empty")
+		}
+		if strings.TrimSpace(rc.Model) == "" {
+			return nil, fmt.Errorf("residency group %q requires a target model", trimmedName)
+		}
+		if err := reg.Register(routing.ResidencyGroup{
+			Name:           trimmedName,
+			Model:          rc.Model,
+			Providers:      rc.Providers,
+			Regions:        rc.Regions,
+			Tags:           rc.Tags,
+			AllowFallbacks: rc.AllowFallbacks,
+		}); err != nil {
+			return nil, fmt.Errorf("invalid residency group %q: %w", trimmedName, err)
+		}
+	}
+	if reg.Len() == 0 {
+		return nil, nil
+	}
+	return reg, nil
+}
+
+func buildUsageCallback(cfg *billing.CallbackConfig, logger *zap.SugaredLogger) (*billing.CallbackDispatcher, error) {
+	if cfg == nil || !cfg.Enabled {
+		return nil, nil
+	}
+	return billing.NewCallbackDispatcher(*cfg, logger)
+}
+
+func buildAlertMonitor(cfg *alerting.Config, stateManager state.Manager, logger *zap.SugaredLogger) (*alerting.Monitor, error) {
+	if cfg == nil || !cfg.Enabled {
+		return nil, nil
+	}
+	return alerting.NewMonitor(*cfg, stateManager, logger)
+}
+
+func buildVertexBatchClient(cfg *config.Config, usageCallback *billing.CallbackDispatcher) (*vertex.VertexBatchClient, error) {
+	if cfg == nil || cfg.VertexBatch == nil || !cfg.VertexBatch.Enabled {
+		return nil, nil
+	}
+	vb := cfg.VertexBatch
+	project := strings.TrimSpace(vb.Project)
+	if project == "" {
+		project = strings.TrimSpace(cfg.GoogleCloudProject)
+	}
+
+	var onCompleted func(ctx context.Context, summary vertex.BatchBillingSummary)
+	if usageCallback != nil && usageCallback.Enabled() {
+		cb := usageCallback
+		onCompleted = func(_ context.Context, summary vertex.BatchBillingSummary) {
+			promptTokens := summary.InputTokens
+			if strings.EqualFold(summary.Kind, "claude") {
+				promptTokens += summary.CacheReadInputTokens + summary.CacheCreationInputTokens
+			}
+			completionTokens := summary.OutputTokens
+			if strings.EqualFold(summary.Kind, "gemini") && summary.ReasoningTokens > 0 {
+				completionTokens += summary.ReasoningTokens
+			}
+			oaUsage := openai.Usage{
+				PromptTokens:     clampInt32(promptTokens),
+				CompletionTokens: clampInt32(completionTokens),
+				TotalTokens:      clampInt32(summary.TotalTokens),
+			}
+			if summary.CacheReadInputTokens > 0 || summary.CacheCreationInputTokens > 0 {
+				oaUsage.PromptTokensDetails = &openai.PromptTokensDetails{
+					CachedTokens:        clampInt32(summary.CacheReadInputTokens),
+					CacheCreationTokens: clampInt32(summary.CacheCreationInputTokens),
+				}
+			}
+			if summary.ReasoningTokens > 0 {
+				oaUsage.CompletionTokensDetails = &openai.CompletionTokensDetails{
+					ReasoningTokens: clampInt32(summary.ReasoningTokens),
+				}
+			}
+			// Vertex AI Batch Prediction bills at a 50% discount relative to online token rates.
+			batchCost := cost.CalculateChatCostForProvider("vertex", summary.Model, oaUsage) * 0.5
+			cb.Report(billing.UsageEvent{
+				Cost:         batchCost,
+				Model:        summary.Model,
+				Provider:     "vertex",
+				InputTokens:  summary.InputTokens,
+				OutputTokens: summary.OutputTokens,
+				CachedTokens: summary.CacheReadInputTokens,
+				ExtraAttributes: map[string]any{
+					"batch_id":        summary.BatchID,
+					"batch_kind":      summary.Kind,
+					"request_count":   summary.RequestCount,
+					"succeeded_count": summary.SucceededCount,
+					"errored_count":   summary.ErroredCount,
+				},
+			})
+		}
+	}
+
+	return vertex.NewVertexBatchClient(vertex.BatchConfig{
+		Project:          project,
+		Region:           vb.Region,
+		GeminiRegion:     vb.GeminiRegion,
+		Bucket:           vb.Bucket,
+		APIBaseURL:       vb.APIBaseURL,
+		StorageBaseURL:   vb.StorageBaseURL,
+		MaxRequests:      vb.MaxRequests,
+		OnBatchCompleted: onCompleted,
+	})
+}
+
+func closeCallbackWithTimeout(cb *billing.CallbackDispatcher) {
+	if cb == nil {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = cb.Close(closeCtx)
+}
+
+func closeAlertMonitorWithTimeout(am *alerting.Monitor) {
+	if am == nil {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = am.Close(closeCtx)
+}
+
 func parseHedgePolicy(hc *config.HedgeConfig) (routing.HedgePolicy, error) {
 	if hc == nil {
 		return routing.HedgePolicy{}, nil
@@ -1179,13 +1330,51 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		return nil, err
 	}
 
+	residencyGroups, err := buildResidencyRegistry(cfg.ResidencyGroups)
+	if err != nil {
+		return nil, err
+	}
+
+	usageCallback, err := buildUsageCallback(cfg.UsageCallback, logger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize usage callback: %w", err)
+	}
+
+	alertMonitor, err := buildAlertMonitor(cfg.Alerting, stateManager, logger)
+	if err != nil {
+		closeCallbackWithTimeout(usageCallback)
+		return nil, fmt.Errorf("failed to initialize alert monitor: %w", err)
+	}
+
+	vertexBatch, err := buildVertexBatchClient(cfg, usageCallback)
+	if err != nil {
+		closeAlertMonitorWithTimeout(alertMonitor)
+		closeCallbackWithTimeout(usageCallback)
+		return nil, fmt.Errorf("failed to initialize vertex batch client: %w", err)
+	}
+
+	passthrough, err := newPassthroughRouter(cfg.PassthroughRoutes)
+	if err != nil {
+		closeAlertMonitorWithTimeout(alertMonitor)
+		closeCallbackWithTimeout(usageCallback)
+		return nil, fmt.Errorf("failed to initialize passthrough routes: %w", err)
+	}
+
+	cleanupParitySubsystems := func() {
+		passthrough.Close()
+		closeAlertMonitorWithTimeout(alertMonitor)
+		closeCallbackWithTimeout(usageCallback)
+	}
+
 	imageDownloader, err := buildImageDownloader(stateManager, cfg)
 	if err != nil {
+		cleanupParitySubsystems()
 		return nil, err
 	}
 
 	guardrailPipeline, guardrailCloser, err := buildGuardrailsPipeline(cfg.Guardrails, logger)
 	if err != nil {
+		cleanupParitySubsystems()
 		return nil, err
 	}
 
@@ -1194,6 +1383,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		if guardrailCloser != nil {
 			_ = guardrailCloser.Close()
 		}
+		cleanupParitySubsystems()
 		return nil, err
 	}
 
@@ -1208,6 +1398,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 			if guardrailCloser != nil {
 				_ = guardrailCloser.Close()
 			}
+			cleanupParitySubsystems()
 			return nil, fmt.Errorf("failed to load pricing file: %w", err)
 		}
 	}
@@ -1222,6 +1413,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 			if guardrailCloser != nil {
 				_ = guardrailCloser.Close()
 			}
+			cleanupParitySubsystems()
 			return nil, err
 		}
 	}
@@ -1234,6 +1426,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		if guardrailCloser != nil {
 			_ = guardrailCloser.Close()
 		}
+		cleanupParitySubsystems()
 		return nil, fmt.Errorf("failed to deep copy provider status: %w", err)
 	}
 	if endpointStatus == nil {
@@ -1262,6 +1455,8 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	} else {
 		router = routing.NewRouter(routing.DefaultRoutingConfig(), monitor, logger)
 	}
+	router.SetStateManager(stateManager)
+	router.SetResidencyRegistry(residencyGroups)
 
 	// Initialize speculative hedging coordinator and 3-state circuit breakers
 	hedgeExecutor := routing.NewHedgeExecutor(hedgePolicy)
@@ -1277,6 +1472,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 			_ = guardrailCloser.Close()
 		}
 		shutdownEndpoints(endpoints, logger)
+		cleanupParitySubsystems()
 		return nil, err
 	}
 
@@ -1296,6 +1492,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 			_ = guardrailCloser.Close()
 		}
 		shutdownEndpoints(endpoints, logger)
+		cleanupParitySubsystems()
 		return nil, err
 	}
 
@@ -1320,6 +1517,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 				_ = guardrailCloser.Close()
 			}
 			shutdownEndpoints(endpoints, logger)
+			cleanupParitySubsystems()
 			return nil, fmt.Errorf("failed to initialize tenant manager: %w", err)
 		}
 	}
@@ -1349,6 +1547,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 			_ = guardrailCloser.Close()
 		}
 		shutdownEndpoints(endpoints, logger)
+		cleanupParitySubsystems()
 		return nil, fmt.Errorf("failed to initialize file manager: %w", err)
 	}
 
@@ -1358,6 +1557,8 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	} else {
 		responseStore = protocol.NewResponseStore(0, 0)
 	}
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 
 	proxy := &ModelProxy{
 		endpoints:        endpoints,
@@ -1371,6 +1572,12 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		fallbackModels:   cloneFallbackModels(cfg.FallbackModels),
 		modelAliases:     routing.NewModelAliasResolver(cfg.ModelAliases),
 		presets:          routing.NewPresetRegistry(presetDefs),
+		residencyGroups:  residencyGroups,
+		usageCallback:    usageCallback,
+		alertMonitor:     alertMonitor,
+		vertexBatch:      vertexBatch,
+		passthrough:      passthrough,
+		bgCancel:         bgCancel,
 		accountCooldowns: make(map[string]time.Time),
 		logger:           logger,
 		authManager:      authManager,
@@ -1393,6 +1600,14 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		tpmTracker:       newEndpointTPMTracker(),
 		fileManager:      fileManager,
 		startedAt:        time.Now(),
+	}
+
+	if cfg.Routing != nil && cfg.Routing.SharedMetrics != nil && cfg.Routing.SharedMetrics.Enabled {
+		// Stopped cleanly via s.router.Close() in Shutdown() so hot-reloads never strand the sync loop.
+		proxy.router.StartSharedMetricsSync(context.Background())
+	}
+	if alertMonitor != nil && cfg.Alerting != nil && len(cfg.Alerting.BalanceChecks) > 0 {
+		alertMonitor.StartBalanceLoop(bgCtx)
 	}
 
 	if cacheManager != nil {
@@ -1492,8 +1707,45 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		return err
 	}
 
+	newResidencyGroups, err := buildResidencyRegistry(newCfg.ResidencyGroups)
+	if err != nil {
+		return err
+	}
+
+	newUsageCallback, err := buildUsageCallback(newCfg.UsageCallback, s.logger)
+	if err != nil {
+		return fmt.Errorf("failed to reload usage callback: %w", err)
+	}
+
+	newAlertMonitor, err := buildAlertMonitor(newCfg.Alerting, s.stateManager, s.logger)
+	if err != nil {
+		closeCallbackWithTimeout(newUsageCallback)
+		return fmt.Errorf("failed to reload alert monitor: %w", err)
+	}
+
+	newVertexBatch, err := buildVertexBatchClient(newCfg, newUsageCallback)
+	if err != nil {
+		closeAlertMonitorWithTimeout(newAlertMonitor)
+		closeCallbackWithTimeout(newUsageCallback)
+		return fmt.Errorf("failed to reload vertex batch client: %w", err)
+	}
+
+	newPassthrough, err := newPassthroughRouter(newCfg.PassthroughRoutes)
+	if err != nil {
+		closeAlertMonitorWithTimeout(newAlertMonitor)
+		closeCallbackWithTimeout(newUsageCallback)
+		return fmt.Errorf("failed to reload passthrough routes: %w", err)
+	}
+
+	cleanupNewParity := func() {
+		newPassthrough.Close()
+		closeAlertMonitorWithTimeout(newAlertMonitor)
+		closeCallbackWithTimeout(newUsageCallback)
+	}
+
 	newDownloader, err := buildImageDownloader(s.stateManager, newCfg)
 	if err != nil {
+		cleanupNewParity()
 		return err
 	}
 	if newDownloader == nil {
@@ -1502,6 +1754,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 
 	newGuardrails, newGuardrailsCloser, err := buildGuardrailsPipeline(newCfg.Guardrails, s.logger)
 	if err != nil {
+		cleanupNewParity()
 		return err
 	}
 
@@ -1510,6 +1763,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		if newGuardrailsCloser != nil {
 			_ = newGuardrailsCloser.Close()
 		}
+		cleanupNewParity()
 		return err
 	}
 
@@ -1521,6 +1775,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		if newGuardrailsCloser != nil {
 			_ = newGuardrailsCloser.Close()
 		}
+		cleanupNewParity()
 		return fmt.Errorf("failed to copy reloaded provider status: %w", err)
 	}
 	if newStatus == nil {
@@ -1538,6 +1793,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 			if newGuardrailsCloser != nil {
 				_ = newGuardrailsCloser.Close()
 			}
+			cleanupNewParity()
 			return fmt.Errorf("failed to reload pricing file: %w", err)
 		}
 	}
@@ -1550,6 +1806,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		if newGuardrailsCloser != nil {
 			_ = newGuardrailsCloser.Close()
 		}
+		cleanupNewParity()
 		return err
 	}
 
@@ -1567,6 +1824,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		if newGuardrailsCloser != nil {
 			_ = newGuardrailsCloser.Close()
 		}
+		cleanupNewParity()
 		return err
 	}
 	if newCacheManager != nil {
@@ -1597,27 +1855,32 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		if newGuardrailsCloser != nil {
 			_ = newGuardrailsCloser.Close()
 		}
+		cleanupNewParity()
 		return fmt.Errorf("reload aborted: 0 of %d configured endpoints constructed successfully", declaredEndpoints)
 	}
 
 	newAuthGate := buildAuthGate(newCfg, currentAuthManager)
 	newFallbacks := cloneFallbackModels(newCfg.FallbackModels)
+	newBgCtx, newBgCancel := context.WithCancel(context.Background())
 
-	if s.router != nil && newCfg.Routing != nil {
-		patch := routing.ConfigPatch{}
-		if routing.IsValidStrategy(newCfg.Routing.Strategy) {
-			strategy := newCfg.Routing.Strategy
-			patch.Strategy = &strategy
-		}
-		if routing.IsValidStrategy(newCfg.Routing.FallbackStrategy) {
-			fb := newCfg.Routing.FallbackStrategy
-			patch.FallbackStrategy = &fb
-		}
-		if len(newCfg.Routing.EndpointWeights) > 0 {
-			patch.EndpointWeights = newCfg.Routing.EndpointWeights
-		}
-		if _, patchErr := s.router.UpdateConfig(patch); patchErr != nil && s.logger != nil {
-			s.logger.Warnw("Failed to apply reloaded routing config patch", "error", patchErr)
+	if s.router != nil {
+		s.router.SetResidencyRegistry(newResidencyGroups)
+		if newCfg.Routing != nil {
+			patch := routing.ConfigPatch{}
+			if routing.IsValidStrategy(newCfg.Routing.Strategy) {
+				strategy := newCfg.Routing.Strategy
+				patch.Strategy = &strategy
+			}
+			if routing.IsValidStrategy(newCfg.Routing.FallbackStrategy) {
+				fb := newCfg.Routing.FallbackStrategy
+				patch.FallbackStrategy = &fb
+			}
+			if len(newCfg.Routing.EndpointWeights) > 0 {
+				patch.EndpointWeights = newCfg.Routing.EndpointWeights
+			}
+			if _, patchErr := s.router.UpdateConfig(patch); patchErr != nil && s.logger != nil {
+				s.logger.Warnw("Failed to apply reloaded routing config patch", "error", patchErr)
+			}
 		}
 	}
 
@@ -1629,6 +1892,10 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	oldCacheManager := s.cacheManager
 	oldGuardrailsCloser := s.guardrailsCloser
 	oldMCPGateway := s.mcpGateway
+	oldUsageCallback := s.usageCallback
+	oldAlertMonitor := s.alertMonitor
+	oldPassthrough := s.passthrough
+	oldBgCancel := s.bgCancel
 	activeCacheAPI := s.cacheAPI
 
 	var replacedDuringReload []provider.AiEndpoint
@@ -1645,6 +1912,12 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.requestTimeout = requestTimeout
 	s.authGate = newAuthGate
 	s.fallbackModels = newFallbacks
+	s.residencyGroups = newResidencyGroups
+	s.usageCallback = newUsageCallback
+	s.alertMonitor = newAlertMonitor
+	s.vertexBatch = newVertexBatch
+	s.passthrough = newPassthrough
+	s.bgCancel = newBgCancel
 	s.imageDownloader = newDownloader
 	s.piiMasker = newPIIMasker
 	s.rateLimiter = newRateLimiter
@@ -1668,6 +1941,10 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	}
 	s.mutex.Unlock()
 
+	if newAlertMonitor != nil && newCfg.Alerting != nil && len(newCfg.Alerting.BalanceChecks) > 0 {
+		newAlertMonitor.StartBalanceLoop(newBgCtx)
+	}
+
 	// Commit pricing catalog and live CacheAPI target only after atomic state swap.
 	if candidatePricingCatalog != nil {
 		cost.SwapDefaultCatalog(candidatePricingCatalog)
@@ -1686,6 +1963,9 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	}
 
 	// Cleanly retire replaced resources outside the lock.
+	if oldBgCancel != nil {
+		oldBgCancel()
+	}
 	shutdownEndpoints(retireEndpoints, s.logger)
 	if oldRateLimiter != nil {
 		_ = oldRateLimiter.Close()
@@ -1702,6 +1982,9 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	if oldMCPGateway != nil {
 		_ = oldMCPGateway.Close()
 	}
+	oldPassthrough.Close()
+	closeAlertMonitorWithTimeout(oldAlertMonitor)
+	closeCallbackWithTimeout(oldUsageCallback)
 
 	if s.logger != nil {
 		s.logger.Infow("Configuration reloaded successfully", "endpoints", finalEndpointCount)
@@ -1951,8 +2234,21 @@ func (s *ModelProxy) Shutdown() {
 		gCloser := s.guardrailsCloser
 		mcpGW := s.mcpGateway
 		tm := s.tenantManager
+		bgCancel := s.bgCancel
+		usageCB := s.usageCallback
+		alertMon := s.alertMonitor
+		pt := s.passthrough
 		s.mutex.RUnlock()
 
+		if bgCancel != nil {
+			bgCancel()
+		}
+		if s.router != nil {
+			_ = s.router.Close()
+		}
+		closeCallbackWithTimeout(usageCB)
+		closeAlertMonitorWithTimeout(alertMon)
+		pt.Close()
 		if monitor != nil {
 			if err := monitor.Close(); err != nil && s.logger != nil {
 				s.logger.Warnw("Failed to close monitoring manager", "error", err)
@@ -2182,6 +2478,84 @@ func (s *ModelProxy) getCacheManager() *cache.CacheManager {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.cacheManager
+}
+
+func (s *ModelProxy) getResidencyGroups() *routing.ResidencyRegistry {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.residencyGroups
+}
+
+func (s *ModelProxy) getUsageCallback() *billing.CallbackDispatcher {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.usageCallback
+}
+
+func (s *ModelProxy) getAlertMonitor() *alerting.Monitor {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.alertMonitor
+}
+
+func (s *ModelProxy) getVertexBatch() *vertex.VertexBatchClient {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.vertexBatch
+}
+
+func (s *ModelProxy) getPassthrough() *passthroughRouter {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.passthrough
+}
+
+// UsageCallback returns the active async billing callback dispatcher, or nil when disabled.
+func (s *ModelProxy) UsageCallback() *billing.CallbackDispatcher {
+	return s.getUsageCallback()
+}
+
+// AlertMonitor returns the active proactive operational alerting monitor, or nil when disabled.
+func (s *ModelProxy) AlertMonitor() *alerting.Monitor {
+	return s.getAlertMonitor()
+}
+
+// VertexBatchClient returns the active Vertex AI Message Batches client, or nil when disabled.
+func (s *ModelProxy) VertexBatchClient() *vertex.VertexBatchClient {
+	return s.getVertexBatch()
+}
+
+// SetVertexBatchClient atomically replaces the active Vertex AI Message Batches client.
+func (s *ModelProxy) SetVertexBatchClient(client *vertex.VertexBatchClient) {
+	if s == nil {
+		return
+	}
+	s.mutex.Lock()
+	s.vertexBatch = client
+	s.mutex.Unlock()
+}
+
+// SyncRoutingMetrics performs a synchronous cross-pod shared routing metrics round-trip.
+func (s *ModelProxy) SyncRoutingMetrics(ctx context.Context) error {
+	if s == nil || s.router == nil {
+		return nil
+	}
+	return s.router.SyncSharedMetrics(ctx)
 }
 
 func (s *ModelProxy) getRequestTimeout() time.Duration {

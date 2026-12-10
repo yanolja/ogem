@@ -51,6 +51,7 @@ type executionMeta struct {
 	Provider        string
 	Region          string
 	Model           string
+	RequestedModel  string
 	ResponseID      string
 	TotalLatency    time.Duration
 	UpstreamLatency time.Duration
@@ -58,6 +59,7 @@ type executionMeta struct {
 	Cache           cacheStatus
 	Hedged          bool
 	Streamed        bool
+	Stream          bool
 	InputTokens     int64
 	OutputTokens    int64
 	CachedTokens    int64

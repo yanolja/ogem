@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/yanolja/ogem/alerting"
 	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/gateway"
 	"github.com/yanolja/ogem/openai"
@@ -1542,4 +1544,113 @@ func TestA3_GatewayRouteWiringHeadersAndIsolation(t *testing.T) {
 			assert.Equal(t, http.StatusOK, r.StatusCode, "%s %s", tc.method, tc.path)
 		}
 	})
+}
+
+func TestBuildHTTPHandler_AlertsNextHubAndPassthroughRoutes(t *testing.T) {
+	var (
+		upstreamMu     sync.Mutex
+		upstreamPath   string
+		upstreamAPIKey string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamMu.Lock()
+		upstreamPath = r.URL.Path
+		upstreamAPIKey = r.Header.Get("X-Upstream-Secret")
+		upstreamMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"proxied":true}`))
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{ //nolint:gosec // synthetic test fixture keys
+		OgemApiKey:     "gw-data-key",
+		MasterApiKey:   "gw-master-key",
+		AllowedOrigins: []string{"https://console.example.com"},
+		FileStorageDir: t.TempDir(),
+		Alerting: &alerting.Config{
+			Enabled:          true,
+			CreditExhaustion: true,
+		},
+		NextHub: &config.NextHubConfig{
+			Enabled:     true,
+			DisplayName: "Ogem GW",
+			BaseURL:     "https://ogem.example.com",
+		},
+		PassthroughRoutes: []config.PassthroughRouteConfig{
+			{ //nolint:gosec // synthetic test fixture key
+				Name:                 "systemone",
+				PathPrefix:           "/typesafe/v1/systemone",
+				TargetURL:            upstream.URL,
+				StripPrefix:          true,
+				APIKey:               "preserved-secret-123",
+				APIKeyHeader:         "X-Upstream-Secret",
+				AllowedMethods:       []string{"POST", "GET"},
+				AllowPrivateNetworks: true,
+				PublicInNextHub:      true,
+			},
+		},
+	}
+
+	svc, err := gateway.NewBuilder().
+		WithConfig(cfg).
+		WithDisablePingLoop(true).
+		WithDisableTracing(true).
+		Build(context.Background())
+	require.NoError(t, err)
+	defer func() { _ = svc.Close(context.Background()) }()
+
+	client := svc.HTTPClient()
+
+	// 1. /v1/alerts/status is master-key guarded and NEVER emits CORS headers.
+	reqUnauth, _ := http.NewRequest(http.MethodGet, "http://ogem.local/v1/alerts/status", nil)
+	respUnauth, err := client.Do(reqUnauth)
+	require.NoError(t, err)
+	_ = respUnauth.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, respUnauth.StatusCode)
+
+	reqAlerts, _ := http.NewRequest(http.MethodGet, "http://ogem.local/v1/alerts/status", nil)
+	reqAlerts.Header.Set("Authorization", "Bearer gw-master-key")
+	reqAlerts.Header.Set("Origin", "https://console.example.com")
+	respAlerts, err := client.Do(reqAlerts)
+	require.NoError(t, err)
+	bodyAlerts, _ := io.ReadAll(respAlerts.Body)
+	_ = respAlerts.Body.Close()
+	require.Equal(t, http.StatusOK, respAlerts.StatusCode)
+	assert.Empty(t, respAlerts.Header.Get("Access-Control-Allow-Origin"))
+	assert.Contains(t, string(bodyAlerts), `"enabled":true`)
+
+	// 2. /nexthub/service.json serves service discovery definition with public passthrough route.
+	reqNH, _ := http.NewRequest(http.MethodGet, "http://ogem.local/nexthub/service.json", nil)
+	respNH, err := client.Do(reqNH)
+	require.NoError(t, err)
+	bodyNH, _ := io.ReadAll(respNH.Body)
+	_ = respNH.Body.Close()
+	require.Equal(t, http.StatusOK, respNH.StatusCode)
+	assert.Contains(t, string(bodyNH), `"baseUrl":"https://ogem.example.com"`)
+	assert.Contains(t, string(bodyNH), `"/typesafe/v1/systemone"`)
+
+	// 3. Passthrough route works on BOTH exact prefix and subpaths using API-KEY auth,
+	//    and Builder.WithConfig preserved json:"-" PassthroughRoutes[0].APIKey!
+	for _, tc := range []struct {
+		reqPath  string
+		wantPath string
+	}{
+		{"/typesafe/v1/systemone", "/"},
+		{"/typesafe/v1/systemone/run", "/run"},
+	} {
+		reqPT, _ := http.NewRequest(http.MethodPost, "http://ogem.local"+tc.reqPath, strings.NewReader(`{}`))
+		reqPT.Header.Set("API-KEY", "gw-data-key")
+		respPT, err := client.Do(reqPT)
+		require.NoError(t, err)
+		bodyPT, _ := io.ReadAll(respPT.Body)
+		_ = respPT.Body.Close()
+		require.Equal(t, http.StatusOK, respPT.StatusCode, tc.reqPath)
+		assert.JSONEq(t, `{"proxied":true}`, string(bodyPT))
+
+		upstreamMu.Lock()
+		assert.Equal(t, tc.wantPath, upstreamPath)
+		assert.Equal(t, "preserved-secret-123", upstreamAPIKey)
+		upstreamMu.Unlock()
+	}
 }

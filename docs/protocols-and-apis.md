@@ -8,13 +8,15 @@ Ogem exposes a **3-way universal inbound API**—OpenAI (plus native `/api/v1/*`
 
 ## 1. OpenAI API Surface
 
-All data-plane OpenAI endpoints accept `Authorization: Bearer <key>`, falling back to `x-api-key: <key>` when `Authorization` is omitted, and to LiteLLM's `x-litellm-api-key: <key>` when both `Authorization` and `x-api-key` are absent. Every endpoint returns OpenAI-standard JSON error envelopes (`{"error": {"message", "type", "param", "code"}}`). Every `/v1/*` data-plane endpoint is also natively aliased under **`/api/v1/*`** so OpenRouter clients can switch to Ogem by changing only the base host (`https://openrouter.ai/api/v1` → `http://localhost:8080/api/v1`).
+All data-plane OpenAI endpoints accept `Authorization: Bearer <key>`, falling back in order to `x-api-key: <key>`, LiteLLM's `x-litellm-api-key: <key>`, and NEXT Hub's **`API-KEY: <key>`** when preceding headers are absent. Every endpoint returns OpenAI-standard JSON error envelopes (`{"error": {"message", "type", "param", "code"}}`). Every `/v1/*` data-plane endpoint is also natively aliased under **`/api/v1/*`** so OpenRouter clients can switch to Ogem by changing only the base host (`https://openrouter.ai/api/v1` → `http://localhost:8080/api/v1`).
+
+> **Routing, Session & Billing Request Headers:** Inference routes accept `X-Ogem-Tags` / `x-litellm-tags` (comma-separated endpoint routing tags), `X-Session-ID` / `X-Ogem-Session-ID` (HRW/Valkey sticky routing), `X-NextHub-Project-ID` (caller attribution for multi-caller 4xx burst alerting), and `x-ncp-upstream-callback-metadata` (JSON metadata forwarded into async `usage_callback` billing payloads).
 
 ### Endpoint Matrix
 
 | Endpoint | Methods | Capabilities & Notes |
 |---|---|---|
-| `/v1/chat/completions` | `POST` | Sync & real SSE streaming, multimodal `image_url` (with shared `image.Budget` & SSRF dial-control), extended thinking/reasoning, prompt caching (`cached_tokens`, `cache_creation_tokens`, `5m`/`1h` TTLs), tool/function calling, glob `model_aliases`, OpenRouter variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`), `openrouter/free` / `ogem/free` free meta-router, `@preset/<name>` presets, `HTTP-Referer` / `X-Title` / `X-OpenRouter-Title` / `X-OpenRouter-Categories` attribution headers, OpenRouter `reasoning`, `plugins`, `models` / `provider` / `transforms` extensions (automatically stripped before upstream dispatch via `StripGatewayExtensions`), and `usage.cost` / `usage.cost_details` reporting. Also served at `/api/v1/chat/completions` and root alias `/chat/completions`. |
+| `/v1/chat/completions` | `POST` | Sync & real SSE streaming, multimodal `image_url` (with shared `image.Budget` & SSRF dial-control), extended thinking/reasoning, prompt caching (`cached_tokens`, `cache_creation_tokens`, `5m`/`1h` TTLs), tool/function calling, glob `model_aliases`, declarative `residency_groups`, model variant suffixes (`:nitro`, `:floor`, `:fast`, `:free`, `:thinking`, `:online`, `:exacto`), `openrouter/free` / `ogem/free` free meta-router, `@preset/<name>` presets, `HTTP-Referer` / `X-Title` / `X-OpenRouter-Title` / `X-OpenRouter-Categories` attribution headers, OpenRouter `reasoning`, `plugins`, `models` / `provider` / `transforms` extensions (automatically stripped before upstream dispatch via `StripGatewayExtensions`), and `usage.cost` / `usage.cost_details` reporting. Also served at `/api/v1/chat/completions` and root alias `/chat/completions`. |
 | `/v1/responses` | `POST` | Stateful OpenAI Responses API supporting polymorphic `input` (`string` or item array), `instructions` kept separate from durable history, `text.format` (`text`, `json_object`, `json_schema`), flat & nested `tool_choice`, reasoning config, `response.incomplete` SSE emission with `incomplete_details`, native OpenAI passthrough, and O(N) delta `previous_response_id` chaining. Also served at root alias `/responses`. |
 | `/v1/responses/{id}` | `GET`, `DELETE` | Retrieve or delete stored responses from the bounded, tenant-isolated `ResponseStore` (in-memory FIFO + TTL with per-owner/global byte memory caps, or multi-replica Valkey `StateResponseStore` with cycle/depth/tenant enforcement). |
 | `/v1/responses/{id}/cancel` | `POST` | Cancel an in-progress or background Responses API execution (tenant-scoped). |
@@ -105,8 +107,9 @@ Ogem natively speaks the Anthropic Messages protocol as a drop-in replacement fo
 - **`POST /v1/messages`** — Sync and SSE streaming (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`) with full extended thinking, system prompts, and tool calling.
 - **`POST /v1/messages/count_tokens`** — Native Anthropic upstream token counting (`provider.AnthropicTokenCounter` on `claude` and `vertex` — including legacy alias `vclaude` — forwarding `anthropic-beta`) with deterministic local BPE fallback across other providers.
 - **`/v1/messages/batches*`** — Full Anthropic Message Batches CRUD and streaming results: `POST /v1/messages/batches`, `GET /v1/messages/batches`, `GET /v1/messages/batches/{id}`, `POST /v1/messages/batches/{id}/cancel`, `DELETE /v1/messages/batches/{id}`, and `GET /v1/messages/batches/{id}/results` (JSONL stream).
+  - **Vertex AI Batch Prediction Backend (`vertex_batch`)**: When `vertex_batch.enabled: true` (or `OGEM_VERTEX_BATCH_BUCKET` / `POLYLLM_BATCH_BUCKET` is set), batches targeting Claude-on-Vertex (`region`, default `us-east5`) or Gemini-on-Vertex (`gemini_region`, default `global`) execute over pure-Go GCS JSONL + Vertex AI `batchPredictionJobs` with `msgbatch_vtx_`-prefixed batch IDs and atomic GCS `ifGenerationMatch=0` single-billing (`batches/{batchID}/billed`) at Vertex's 50% batch discount rate. Native Anthropic and Vertex-backed batches coexist transparently in `GET /v1/messages/batches`.
 - **Anthropic-Native `GET /v1/models` & `GET /v1/models/{id}`** — When the `anthropic-version` header is present, Ogem serves Anthropic's native model listing/object format (`type: "model"`, `display_name`, `created_at`, `first_id`/`last_id`/`has_more`).
-- **Headers & Authentication**: Accepts `x-api-key`, `Authorization: Bearer`, or `x-litellm-api-key`. Forwards client `anthropic-beta` and `anthropic-version` headers to upstream Claude/Vertex AI Claude endpoints and returns Anthropic's `request-id` response header.
+- **Headers & Authentication**: Accepts `x-api-key`, `Authorization: Bearer`, `x-litellm-api-key`, or `API-KEY`. Forwards client `anthropic-beta` and `anthropic-version` headers to upstream Claude/Vertex AI Claude endpoints and returns Anthropic's `request-id` response header.
 - **Extended Thinking, Structured Output & Content Blocks**:
   - Supports `thinking.type: "adaptive"` (with optional `display`) alongside `"enabled"` (`budget_tokens`) and `"disabled"`, preserving `thinking` `signature` and `redacted_thinking` (`data`) blocks faithfully across multi-turn conversations.
   - Supports `output_config` (`effort` and structured output `format` JSON Schema).
@@ -254,7 +257,7 @@ Every `/v1/*` OpenAI & OpenRouter route is mounted at **`/api/v1/*`** so existin
 - **`GET /v1/credits`** (and `/api/v1/credits`): Returns the caller's credit/budget totals and cumulative USD spend in OpenRouter's `{"data": {"total_credits": ..., "total_usage": ...}}` format.
 - **`GET /v1/providers`** (and `/api/v1/providers`): Supports `?category=native|custom` alongside `enterprise|inference|aggregator|regional|local`, plus `?configured=true|false`.
 - **Attribution Headers**: Accepts `HTTP-Referer`, `X-Title`, **`X-OpenRouter-Title`**, and **`X-OpenRouter-Categories`** on inference requests, recording them in generation telemetry and forwarding them upstream to OpenRouter.
-- **Extensions, Variants & Free Meta-Router**: Supports OpenRouter `reasoning` (`effort`, `max_tokens`, `exclude`, `enabled`), `plugins` (`web`, `file-parser`, etc.), `:exacto` (alongside `:nitro`, `:floor`, `:free`, `:thinking`, `:online`), `openrouter/free` / `ogem/free` free meta-routing, `@preset/<name>` presets, and `usage.cost` / `usage.cost_details` on inference responses (see [Routing & Reliability](routing-and-reliability.md) and [1-Click Switch & Migration](migration.md)).
+- **Extensions, Variants & Free Meta-Router**: Supports OpenRouter `reasoning` (`effort`, `max_tokens`, `exclude`, `enabled`), `plugins` (`web`, `file-parser`, etc.), `:exacto` & `:fast` (alongside `:nitro`, `:floor`, `:free`, `:thinking`, `:online`), `openrouter/free` / `ogem/free` free meta-routing, `@preset/<name>` presets, and `usage.cost` / `usage.cost_details` on inference responses (see [Routing & Reliability](routing-and-reliability.md) and [1-Click Switch & Migration](migration.md)).
 
 ```bash
 # Inspect caller key metadata, OpenRouter models (ZDR only), and ZDR endpoints
@@ -292,7 +295,36 @@ Existing LiteLLM Proxy clients, SDKs, and Kubernetes probes work directly agains
 
 ---
 
-## 7. Built-In 4-Tab Admin Console (`/admin`)
+## 7. Config-Defined Generic HTTP Pass-Through Routes (`passthrough_routes`)
+
+Expose arbitrary upstream HTTP APIs (OCR, rerankers, media APIs, internal AI microservices) through Ogem's authentication, SSRF protection, metering, billing callback, and operational alerting pipeline using `passthrough_routes` in [`config.yaml`](configuration.md#1-annotated-configyaml-reference):
+
+- **Longest-Prefix Matching & Route Safety**: Mounted on the data-plane mux without ever clobbering canonical Ogem routes; enforces `allowed_methods` (default `GET`, `POST`, `PUT`, `PATCH`, `DELETE`), optional `strip_prefix`, and bounded 32 MiB request bodies.
+- **Credential Isolation & Upstream Key Injection**: Authenticates inbound callers via Ogem's `auth.Gate`, strips inbound caller credentials (`Authorization`, `x-api-key`, `x-litellm-api-key`, `API-KEY`, `Cookie`) and RFC 9110 hop-by-hop headers, then injects upstream secrets from `api_key_env` using `api_key_header` (default `"Authorization"`) + `api_key_prefix` (default `"Bearer "` for Authorization) plus optional `extra_headers`.
+- **SSRF & Transport Resilience**: Validates `target_url` and redirects with socket-level SSRF dial-control (`allow_private_networks: false` default) and same-origin redirect enforcement. Automatically performs a **single retry on stale keep-alive disconnects** (`io.EOF`, `ErrUnexpectedEOF`, `ECONNRESET`, `EPIPE`) before response headers arrive (`retry_on_disconnect: true` by default; never retries context cancellations or deadlines).
+- **Streaming, Metering, Alerting & NEXT Hub Publishing**: Streams upstream responses directly (flushing `text/event-stream` SSE frames with cleared stream deadlines), records Prometheus metrics, feeds `alerting` (`ObserveUpstreamFailure`/`ObserveUpstreamSuccess`), reports `usage_callback` events using `cost_per_request` or JSON `usage.cost`/`cost` (inspected up to `256 KiB`), and publishes route operations in `GET /nexthub/service.json` when `public_in_nexthub: true`.
+
+---
+
+## 8. Operational Alerting & NEXT Hub Discovery Endpoints
+
+| Endpoint | Method | Auth | Behavior |
+|---|---|---|---|
+| `/v1/alerts/status` | `GET` | Master key (`Authorization: Bearer`, zero CORS) | Returns operational alerting snapshot: `enabled`, `recent_alerts` (newest-first, up to 50), `active_episodes` (live failure/latency episodes), and `counters` (`fired`, `suppressed`, `webhook_errors`). See [Security & Operations](security-and-operations.md). |
+| `/nexthub/service.json` | `GET` | Public discovery (mounted when `nexthub.enabled: true` or `NEXTHUB_SERVICE_DEFINITION=true`) | Serves a NEXT Hub `service sync`-compatible JSON service definition (`displayName`, `description`, `documentation`, `baseUrl`, `operations[]` covering 17 canonical gateway operations plus all `passthrough_routes` with `public_in_nexthub: true`, or loads a custom `service_definition_file` up to 2 MiB with dynamic `baseUrl` injection). |
+
+```bash
+# Inspect live operational alerts and active failure/latency episodes (master-key guarded)
+curl http://localhost:8080/v1/alerts/status \
+  -H "Authorization: Bearer $OPEN_GEMINI_API_KEY"
+
+# Fetch NEXT Hub service discovery catalog
+curl http://localhost:8080/nexthub/service.json
+```
+
+---
+
+## 9. Built-In 4-Tab Admin Console (`/admin`)
 
 Ogem embeds a zero-dependency 4-tab Admin Console at **`GET /admin`** (strict CSP, master-key held strictly in browser memory and never stored in URLs, cookies, or `localStorage`), backed by master-key guarded JSON endpoints (zero CORS):
 
@@ -307,7 +339,7 @@ Ogem embeds a zero-dependency 4-tab Admin Console at **`GET /admin`** (strict CS
 
 ---
 
-## 8. In-Process Go Embedding (`github.com/yanolja/ogem/gateway`)
+## 10. In-Process Go Embedding (`github.com/yanolja/ogem/gateway`)
 
 Every protocol surface above—and Ogem's full routing, failover, circuit-breaker, hedging, guardrails, and caching pipeline—can also be consumed **in-process inside any Go binary** via `github.com/yanolja/ogem/gateway` (`gateway.NewBuilder()...Build(ctx)`), with no separate daemon required:
 

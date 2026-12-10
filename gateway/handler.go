@@ -61,17 +61,22 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	}
 
 	apiMux := http.NewServeMux()
+	registeredAPIPatterns := make(map[string]struct{}, 64)
+	registerAPI := func(pattern string, handler http.HandlerFunc) {
+		registeredAPIPatterns[pattern] = struct{}{}
+		apiMux.HandleFunc(pattern, handler)
+	}
 
 	// Model & provider discovery and caller key self-inspection (tenant-filtered)
-	apiMux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+	registerAPI("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(r.Header.Get("anthropic-version")) != "" {
 			proxy.HandleAnthropicAuthentication(proxy.HandleListModels)(w, r)
 			return
 		}
 		proxy.HandleAuthentication(proxy.HandleListModels)(w, r)
 	})
-	apiMux.HandleFunc("/v1/models/count", proxy.HandleAuthentication(proxy.HandleModelsCount))
-	apiMux.HandleFunc("/v1/models/", func(w http.ResponseWriter, r *http.Request) {
+	registerAPI("/v1/models/count", proxy.HandleAuthentication(proxy.HandleModelsCount))
+	registerAPI("/v1/models/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/models/")
 		if strings.HasSuffix(rest, "/endpoints") {
 			if r.Method == http.MethodGet {
@@ -102,21 +107,21 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 			writeMethodNotAllowed(w)
 		}
 	})
-	apiMux.HandleFunc("/v1/endpoints/zdr", proxy.HandleAuthentication(proxy.HandleZDREndpoints))
-	apiMux.HandleFunc("/v1/embeddings/models", proxy.HandleAuthentication(proxy.HandleEmbeddingModels))
-	apiMux.HandleFunc("/v1/providers", proxy.HandleAuthentication(proxy.HandleListProviders))
-	apiMux.HandleFunc("/v1/key", proxy.HandleAuthentication(proxy.HandleAuthKeyInfo))
-	apiMux.HandleFunc("/v1/auth/key", proxy.HandleAuthentication(proxy.HandleAuthKeyInfo))
-	apiMux.HandleFunc("/v1/credits", proxy.HandleAuthentication(proxy.HandleGetCredits))
-	apiMux.HandleFunc("/v1/generation", proxy.HandleAuthentication(proxy.HandleGetGeneration))
+	registerAPI("/v1/endpoints/zdr", proxy.HandleAuthentication(proxy.HandleZDREndpoints))
+	registerAPI("/v1/embeddings/models", proxy.HandleAuthentication(proxy.HandleEmbeddingModels))
+	registerAPI("/v1/providers", proxy.HandleAuthentication(proxy.HandleListProviders))
+	registerAPI("/v1/key", proxy.HandleAuthentication(proxy.HandleAuthKeyInfo))
+	registerAPI("/v1/auth/key", proxy.HandleAuthentication(proxy.HandleAuthKeyInfo))
+	registerAPI("/v1/credits", proxy.HandleAuthentication(proxy.HandleGetCredits))
+	registerAPI("/v1/generation", proxy.HandleAuthentication(proxy.HandleGetGeneration))
 
 	// Core inference & protocol-translation endpoints
-	apiMux.HandleFunc("/v1/chat/completions", proxy.HandleAuthentication(proxy.HandleChatCompletions))
-	apiMux.HandleFunc("/v1/completions", proxy.HandleAuthentication(proxy.HandleCompletions))
-	apiMux.HandleFunc("/v1/responses", proxy.HandleAuthentication(proxy.HandleResponses))
-	apiMux.HandleFunc("/v1/responses/input_tokens", proxy.HandleAuthentication(proxy.HandleResponsesInputTokens))
-	apiMux.HandleFunc("/v1/responses/compact", proxy.HandleAuthentication(proxy.HandleResponsesCompact))
-	apiMux.HandleFunc("/v1/responses/", func(w http.ResponseWriter, r *http.Request) {
+	registerAPI("/v1/chat/completions", proxy.HandleAuthentication(proxy.HandleChatCompletions))
+	registerAPI("/v1/completions", proxy.HandleAuthentication(proxy.HandleCompletions))
+	registerAPI("/v1/responses", proxy.HandleAuthentication(proxy.HandleResponses))
+	registerAPI("/v1/responses/input_tokens", proxy.HandleAuthentication(proxy.HandleResponsesInputTokens))
+	registerAPI("/v1/responses/compact", proxy.HandleAuthentication(proxy.HandleResponsesCompact))
+	registerAPI("/v1/responses/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/responses/")
 		parts := strings.Split(rest, "/")
 		switch len(parts) {
@@ -158,9 +163,9 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 			writeNotFound(w)
 		}
 	})
-	apiMux.HandleFunc("/v1/messages", proxy.HandleAnthropicAuthentication(proxy.HandleMessages))
-	apiMux.HandleFunc("/v1/messages/count_tokens", proxy.HandleAnthropicAuthentication(proxy.HandleMessagesCountTokens))
-	apiMux.HandleFunc("/v1/messages/batches", func(w http.ResponseWriter, r *http.Request) {
+	registerAPI("/v1/messages", proxy.HandleAnthropicAuthentication(proxy.HandleMessages))
+	registerAPI("/v1/messages/count_tokens", proxy.HandleAnthropicAuthentication(proxy.HandleMessagesCountTokens))
+	registerAPI("/v1/messages/batches", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:
 			proxy.HandleAnthropicAuthentication(proxy.HandleAnthropicMessageBatchCreate)(w, r)
@@ -170,7 +175,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 			writeAnthropicMethodNotAllowed(w)
 		}
 	})
-	apiMux.HandleFunc("/v1/messages/batches/", func(w http.ResponseWriter, r *http.Request) {
+	registerAPI("/v1/messages/batches/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/messages/batches/")
 		parts := strings.Split(rest, "/")
 		switch len(parts) {
@@ -212,32 +217,33 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 			writeAnthropicNotFound(w)
 		}
 	})
-	apiMux.HandleFunc("/v1/embeddings", proxy.HandleAuthentication(proxy.HandleEmbeddings))
-	apiMux.HandleFunc("/v1/rerank", proxy.HandleAuthentication(proxy.HandleRerank))
-	apiMux.HandleFunc("/v1/tokens/count", proxy.HandleAuthentication(proxy.HandleCountTokens))
-	apiMux.HandleFunc("/v1/images/generations", proxy.HandleAuthentication(proxy.HandleImages))
-	apiMux.HandleFunc("/v1/images/edits", proxy.HandleAuthentication(proxy.HandleImageEdits))
-	apiMux.HandleFunc("/v1/audio/transcriptions", proxy.HandleAuthentication(proxy.HandleAudioTranscriptions))
-	apiMux.HandleFunc("/v1/audio/translations", proxy.HandleAuthentication(proxy.HandleAudioTranslations))
-	apiMux.HandleFunc("/v1/audio/speech", proxy.HandleAuthentication(proxy.HandleAudioSpeech))
-	apiMux.HandleFunc("/v1/moderations", proxy.HandleAuthentication(proxy.HandleModerations))
+	registerAPI("/v1/embeddings", proxy.HandleAuthentication(proxy.HandleEmbeddings))
+	registerAPI("/v1/rerank", proxy.HandleAuthentication(proxy.HandleRerank))
+	registerAPI("/v1/tokens/count", proxy.HandleAuthentication(proxy.HandleCountTokens))
+	registerAPI("/v1/images/generations", proxy.HandleAuthentication(proxy.HandleImages))
+	registerAPI("/v1/images/edits", proxy.HandleAuthentication(proxy.HandleImageEdits))
+	registerAPI("/v1/audio/transcriptions", proxy.HandleAuthentication(proxy.HandleAudioTranscriptions))
+	registerAPI("/v1/audio/translations", proxy.HandleAuthentication(proxy.HandleAudioTranslations))
+	registerAPI("/v1/audio/speech", proxy.HandleAuthentication(proxy.HandleAudioSpeech))
+	registerAPI("/v1/moderations", proxy.HandleAuthentication(proxy.HandleModerations))
+	registeredAPIPatterns["/v1/cost/estimate"] = struct{}{}
 	apiMux.Handle("/v1/cost/estimate", proxy.RateLimitMiddleware(http.HandlerFunc(proxy.HandleCostEstimate)))
 
 	// Native Google Gemini v1beta inbound endpoints (x-goog-api-key, ?key=, or Bearer auth)
-	apiMux.HandleFunc("/v1beta/models", proxy.HandleGeminiAuthentication(proxy.HandleGeminiListModels))
-	apiMux.HandleFunc("/v1beta/models/", proxy.HandleGeminiAuthentication(proxy.HandleGeminiModelAction))
+	registerAPI("/v1beta/models", proxy.HandleGeminiAuthentication(proxy.HandleGeminiListModels))
+	registerAPI("/v1beta/models/", proxy.HandleGeminiAuthentication(proxy.HandleGeminiModelAction))
 
 	// MCP Tool Gateway & Realtime API (WebSocket + REST)
-	apiMux.HandleFunc("/v1/mcp", proxy.HandleAuthentication(proxy.HandleMCP))
-	apiMux.HandleFunc("/v1/mcp/tools", proxy.HandleAuthentication(proxy.HandleMCPListTools))
-	apiMux.HandleFunc("/v1/realtime", proxy.HandleRealtimeAuthentication(proxy.HandleRealtime))
-	apiMux.HandleFunc("/v1/realtime/client_secrets", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
-	apiMux.HandleFunc("/v1/realtime/sessions", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
-	apiMux.HandleFunc("/v1/realtime/transcription_sessions", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
-	apiMux.HandleFunc("/v1/realtime/calls", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
+	registerAPI("/v1/mcp", proxy.HandleAuthentication(proxy.HandleMCP))
+	registerAPI("/v1/mcp/tools", proxy.HandleAuthentication(proxy.HandleMCPListTools))
+	registerAPI("/v1/realtime", proxy.HandleRealtimeAuthentication(proxy.HandleRealtime))
+	registerAPI("/v1/realtime/client_secrets", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
+	registerAPI("/v1/realtime/sessions", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
+	registerAPI("/v1/realtime/transcription_sessions", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
+	registerAPI("/v1/realtime/calls", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
 
 	// Files API endpoints (tenant-scoped, exact segment validation)
-	apiMux.HandleFunc("/v1/files", func(w http.ResponseWriter, r *http.Request) {
+	registerAPI("/v1/files", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:
 			proxy.HandleAuthentication(proxy.HandleFilesUpload)(w, r)
@@ -247,7 +253,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 			writeMethodNotAllowed(w)
 		}
 	})
-	apiMux.HandleFunc("/v1/files/", func(w http.ResponseWriter, r *http.Request) {
+	registerAPI("/v1/files/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/files/")
 		parts := strings.Split(rest, "/")
 		switch len(parts) {
@@ -280,7 +286,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	})
 
 	// Fine-tuning API endpoints (tenant-scoped, exact segment validation)
-	apiMux.HandleFunc("/v1/fine_tuning/jobs", func(w http.ResponseWriter, r *http.Request) {
+	registerAPI("/v1/fine_tuning/jobs", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:
 			proxy.HandleAuthentication(proxy.HandleFineTuningJobCreate)(w, r)
@@ -290,7 +296,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 			writeMethodNotAllowed(w)
 		}
 	})
-	apiMux.HandleFunc("/v1/fine_tuning/jobs/", func(w http.ResponseWriter, r *http.Request) {
+	registerAPI("/v1/fine_tuning/jobs/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/fine_tuning/jobs/")
 		parts := strings.Split(rest, "/")
 		switch len(parts) {
@@ -349,7 +355,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	})
 
 	// Batch API endpoints (tenant-scoped, exact segment validation)
-	apiMux.HandleFunc("/v1/batches", func(w http.ResponseWriter, r *http.Request) {
+	registerAPI("/v1/batches", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:
 			proxy.HandleAuthentication(proxy.HandleBatchesCreate)(w, r)
@@ -359,7 +365,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 			writeMethodNotAllowed(w)
 		}
 	})
-	apiMux.HandleFunc("/v1/batches/", func(w http.ResponseWriter, r *http.Request) {
+	registerAPI("/v1/batches/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/batches/")
 		parts := strings.Split(rest, "/")
 		switch len(parts) {
@@ -389,17 +395,33 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	})
 
 	// LiteLLM drop-in data-plane endpoints & unprefixed OpenAI aliases
-	apiMux.HandleFunc("/rerank", proxy.HandleAuthentication(proxy.HandleRerank))
-	apiMux.HandleFunc("/model/info", proxy.HandleAuthentication(proxy.HandleLiteLLMModelInfo))
-	apiMux.HandleFunc("/v1/model/info", proxy.HandleAuthentication(proxy.HandleLiteLLMModelInfo))
-	apiMux.HandleFunc("/key/info", proxy.HandleAuthentication(proxy.HandleLiteLLMKeyInfo))
-	apiMux.HandleFunc("/spend/calculate", proxy.HandleAuthentication(proxy.HandleSpendCalculate))
-	apiMux.HandleFunc("/utils/token_counter", proxy.HandleAuthentication(proxy.HandleCountTokens))
-	apiMux.HandleFunc("/chat/completions", proxy.HandleAuthentication(proxy.HandleChatCompletions))
-	apiMux.HandleFunc("/completions", proxy.HandleAuthentication(proxy.HandleCompletions))
-	apiMux.HandleFunc("/embeddings", proxy.HandleAuthentication(proxy.HandleEmbeddings))
-	apiMux.HandleFunc("/models", proxy.HandleAuthentication(proxy.HandleListModels))
-	apiMux.HandleFunc("/responses", proxy.HandleAuthentication(proxy.HandleResponses))
+	registerAPI("/rerank", proxy.HandleAuthentication(proxy.HandleRerank))
+	registerAPI("/model/info", proxy.HandleAuthentication(proxy.HandleLiteLLMModelInfo))
+	registerAPI("/v1/model/info", proxy.HandleAuthentication(proxy.HandleLiteLLMModelInfo))
+	registerAPI("/key/info", proxy.HandleAuthentication(proxy.HandleLiteLLMKeyInfo))
+	registerAPI("/spend/calculate", proxy.HandleAuthentication(proxy.HandleSpendCalculate))
+	registerAPI("/utils/token_counter", proxy.HandleAuthentication(proxy.HandleCountTokens))
+	registerAPI("/chat/completions", proxy.HandleAuthentication(proxy.HandleChatCompletions))
+	registerAPI("/completions", proxy.HandleAuthentication(proxy.HandleCompletions))
+	registerAPI("/embeddings", proxy.HandleAuthentication(proxy.HandleEmbeddings))
+	registerAPI("/models", proxy.HandleAuthentication(proxy.HandleListModels))
+	registerAPI("/responses", proxy.HandleAuthentication(proxy.HandleResponses))
+
+	// Config-defined generic HTTP pass-through routes (authenticated, never clobbering canonical routes)
+	for _, prefix := range proxy.PassthroughPrefixes() {
+		if prefix == "" || prefix == "/" {
+			continue
+		}
+		if _, exists := registeredAPIPatterns[prefix]; !exists {
+			registerAPI(prefix, proxy.HandleAuthentication(proxy.HandlePassthrough))
+		}
+		if !strings.HasSuffix(prefix, "/") {
+			subPrefix := prefix + "/"
+			if _, exists := registeredAPIPatterns[subPrefix]; !exists {
+				registerAPI(subPrefix, proxy.HandleAuthentication(proxy.HandlePassthrough))
+			}
+		}
+	}
 
 	apiHandler := rewriteOpenRouterAPIPrefix(apiMux)
 	if cfg != nil && len(cfg.AllowedOrigins) > 0 {
@@ -415,7 +437,10 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 				"OpenAI-Beta", "OpenAI-Organization", "OpenAI-Project",
 				"X-Request-ID", "traceparent",
 				"HTTP-Referer", "X-Title", "X-OpenRouter-Title", "X-OpenRouter-Categories",
-				"x-litellm-api-key",
+				"x-litellm-api-key", "API-KEY",
+				"X-Ogem-Tags", "x-litellm-tags",
+				"X-Session-ID", "X-Ogem-Session-ID",
+				"X-NextHub-Project-ID", "x-ncp-upstream-callback-metadata",
 			},
 			ExposedHeaders: []string{"Mcp-Session-Id", "MCP-Protocol-Version", "X-Request-ID", "request-id"},
 			Debug:          false,
@@ -456,6 +481,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	}
 	proxy.RegisterAdminRoutes(controlMux)
 	proxy.RegisterRoutingRoutes(controlMux)
+	proxy.RegisterAlertsRoutes(controlMux)
 	if cfg != nil && cfg.EnableTenancyAPI {
 		proxy.RegisterTenancyRoutes(controlMux)
 	}
@@ -472,6 +498,9 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	rootMux.HandleFunc("/health/readiness", proxy.HandleReadyz)
 	rootMux.HandleFunc("/health", proxy.HandleHealth)
 	rootMux.HandleFunc("/metrics", proxy.HandleMetrics)
+	if cfg != nil && cfg.NextHub != nil && cfg.NextHub.Enabled {
+		rootMux.HandleFunc("/nexthub/service.json", proxy.HandleNextHubServiceDefinition)
+	}
 
 	// Control-plane routes
 	rootMux.Handle("/admin", controlMux)
@@ -480,6 +509,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	rootMux.Handle("/v1/keys/", controlMux)
 	rootMux.Handle("/key/generate", controlMux)
 	rootMux.Handle("/v1/routing/", controlMux)
+	rootMux.Handle("/v1/alerts/", controlMux)
 	if cfg != nil && cfg.EnableTenancyAPI {
 		rootMux.Handle("/tenants", controlMux)
 		rootMux.Handle("/tenants/", controlMux)

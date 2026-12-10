@@ -154,6 +154,14 @@ func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, htt
 	}
 
 	reqCtx := httpRequest.Context()
+	if rawModel := strings.TrimSpace(openAiRequest.Model); rawModel != "" {
+		reqCtx = withRequestedModel(reqCtx, rawModel)
+	}
+	if routing.SessionIDFromContext(reqCtx) == "" {
+		if sid := routing.ExtractSessionID(httpRequest.Header, extractMetadataFromBody(bodyBytes), "", s.sessionAffinityConfig()); sid != "" {
+			reqCtx = routing.WithSessionID(reqCtx, sid)
+		}
+	}
 	if openAiRequest.Provider != nil && openAiRequest.Provider.MaxPrice != nil {
 		if pl := extractExplicitPriceLimit(bodyBytes); pl != nil {
 			reqCtx = withExplicitPriceLimit(reqCtx, pl)
@@ -486,12 +494,36 @@ func cloneChatCompletionResponse(src *openai.ChatCompletionResponse) (*openai.Ch
 	return &out, nil
 }
 
+func extractSessionIDFromChatMetadata(req *openai.ChatCompletionRequest) string {
+	if req == nil || req.Metadata == nil {
+		return ""
+	}
+	raw, ok := req.Metadata.Get("session_id")
+	if !ok {
+		return ""
+	}
+	if s, isStr := raw.(string); isStr {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
 func (s *ModelProxy) executeChatCompletion(
 	ctx context.Context,
 	openAiRequest *openai.ChatCompletionRequest,
 	endpointPath string,
 ) (*openai.ChatCompletionResponse, executionMeta, error) {
 	reqStart := time.Now()
+	if openAiRequest != nil {
+		if requestedModelFromContext(ctx) == "" && strings.TrimSpace(openAiRequest.Model) != "" {
+			ctx = withRequestedModel(ctx, openAiRequest.Model)
+		}
+		if routing.SessionIDFromContext(ctx) == "" {
+			if sid := extractSessionIDFromChatMetadata(openAiRequest); sid != "" {
+				ctx = routing.WithSessionID(ctx, sid)
+			}
+		}
+	}
 	prepared, prepErr := s.prepareChatRequest(ctx, openAiRequest)
 	if prepErr != nil {
 		return nil, executionMeta{Cache: cacheStatusBypass}, prepErr
@@ -507,10 +539,14 @@ func (s *ModelProxy) executeChatCompletion(
 
 	// Check cache before upstream execution (enforcing virtual key & tenant admission first!).
 	if useCache {
-		models := s.resolveModelChainWithExtra(effectiveReq.Model, prepared.extraModels)
 		primaryModel := effectiveReq.Model
-		if len(models) > 0 {
-			primaryModel = models[0]
+		if grp, ok := s.resolveResidencyGroup(strings.TrimSpace(effectiveReq.Model)); ok && grp != nil {
+			primaryModel = grp.Model
+		} else {
+			models := s.resolveModelChainWithExtra(effectiveReq.Model, prepared.extraModels)
+			if len(models) > 0 {
+				primaryModel = models[0]
+			}
 		}
 		if err := s.validateVirtualKeyForModel(ctx, primaryModel); err != nil {
 			return nil, executionMeta{Model: primaryModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, err
@@ -562,14 +598,15 @@ func (s *ModelProxy) executeChatCompletion(
 			}
 			s.totalRequests.Add(1)
 			meta := executionMeta{
-				Provider:     "cache",
-				Region:       "local",
-				Model:        hitModel,
-				ResponseID:   respCopy.Id,
-				TotalLatency: time.Since(reqStart),
-				CostUSD:      0,
-				Cache:        cacheStatusHit,
-				Hedged:       false,
+				Provider:       "cache",
+				Region:         "local",
+				Model:          hitModel,
+				RequestedModel: requestedModelFromContext(ctx),
+				ResponseID:     respCopy.Id,
+				TotalLatency:   time.Since(reqStart),
+				CostUSD:        0,
+				Cache:          cacheStatusHit,
+				Hedged:         false,
 			}
 			hitLease.Settle(meta.Model, 0, 0)
 			s.recordInferenceOutcome(ctx, endpointPath, "POST", 200, meta, "")
@@ -690,6 +727,16 @@ func (s *ModelProxy) executeChatStream(
 	sink streamSink,
 ) (bool, error) {
 	reqStart := time.Now()
+	if openAiRequest != nil {
+		if requestedModelFromContext(ctx) == "" && strings.TrimSpace(openAiRequest.Model) != "" {
+			ctx = withRequestedModel(ctx, openAiRequest.Model)
+		}
+		if routing.SessionIDFromContext(ctx) == "" {
+			if sid := extractSessionIDFromChatMetadata(openAiRequest); sid != "" {
+				ctx = routing.WithSessionID(ctx, sid)
+			}
+		}
+	}
 	prepared, prepErr := s.prepareChatRequest(ctx, openAiRequest)
 	if prepErr != nil {
 		return false, prepErr
@@ -702,7 +749,19 @@ func (s *ModelProxy) executeChatStream(
 	s.activeRequests.Add(1)
 	defer s.activeRequests.Add(-1)
 
-	models := s.resolveModelChainWithExtra(effectiveReq.Model, prepared.extraModels)
+	var residencyGroup *routing.ResidencyGroup
+	var models []string
+	if grp, ok := s.resolveResidencyGroup(strings.TrimSpace(effectiveReq.Model)); ok && grp != nil {
+		residencyGroup = grp
+		if !grp.AllowFallbacks {
+			// Strict data-residency compliance: never expand cross-model or caller-supplied fallbacks.
+			models = []string{grp.Model}
+		} else {
+			models = s.resolveModelChainWithExtra(grp.Model, prepared.extraModels)
+		}
+	} else {
+		models = s.resolveModelChainWithExtra(effectiveReq.Model, prepared.extraModels)
+	}
 	if len(models) == 0 {
 		err := BadRequestError{fmt.Errorf("model is required")}
 		s.recordInferenceOutcome(ctx, endpointPath, "POST", 400, executionMeta{TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, "invalid_model")
@@ -752,6 +811,15 @@ func (s *ModelProxy) executeChatStream(
 			continue
 		}
 
+		var activeResidency *routing.ResidencyGroup
+		if modelIdx == 0 {
+			activeResidency = residencyGroup
+		}
+		affinityModel := modelOrAlias
+		if activeResidency != nil && activeResidency.Name != "" {
+			affinityModel = activeResidency.Name
+		}
+
 		var (
 			endpoints      []*endpointStatus
 			selectedEP     *endpointStatus
@@ -759,17 +827,18 @@ func (s *ModelProxy) executeChatStream(
 			routeErr       error
 		)
 		if prepared.providerPrefs != nil {
-			endpoints, routeErr = s.sortedEndpoints(desiredProvider, desiredRegion, modelOrAlias)
+			endpoints, routeErr = s.sortedEndpointsWithContext(ctx, desiredProvider, desiredRegion, modelOrAlias, activeResidency)
 			if routeErr == nil && len(endpoints) > 0 {
 				endpoints, routeErr = s.applyProviderPreferences(endpoints, *prepared.providerPrefs)
 				if routeErr != nil {
 					lastError = routeErr
 					continue
 				}
+				endpoints = s.prioritizeSessionAffinity(ctx, endpoints, affinityModel, effectiveReq)
 			}
 		} else {
 			var allEndpoints []*endpointStatus
-			selectedEP, allEndpoints, routerSelected, routeErr = s.intelligentRouteRequest(ctx, desiredProvider, desiredRegion, modelOrAlias, effectiveReq)
+			selectedEP, allEndpoints, routerSelected, routeErr = s.intelligentRouteRequestWithResidency(ctx, desiredProvider, desiredRegion, modelOrAlias, effectiveReq, activeResidency)
 			if routeErr == nil && len(allEndpoints) > 0 {
 				endpoints = make([]*endpointStatus, 0, len(allEndpoints))
 				endpoints = append(endpoints, selectedEP)
@@ -1092,6 +1161,7 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 			Provider:        prov,
 			Region:          reg,
 			Model:           ep.modelStatus.Name,
+			RequestedModel:  requestedModelFromContext(ctx),
 			ResponseID:      lastChunkID,
 			TotalLatency:    time.Since(reqStart),
 			UpstreamLatency: upstreamLatency,
@@ -1099,6 +1169,7 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 			Cache:           cacheStatusBypass,
 			Hedged:          false,
 			Streamed:        true,
+			Stream:          true,
 			InputTokens:     int64(finalUsage.PromptTokens),
 			OutputTokens:    int64(finalUsage.CompletionTokens),
 			CachedTokens:    cachedToks,
@@ -1360,6 +1431,9 @@ streamLoop:
 		}
 
 		s.recordRouterOutcome(ep, upstreamLatency, 0, false, streamErr.Error())
+		if !isClientCancel {
+			s.observeUpstreamFailure(ctx, prov, ep.modelStatus.Name, endpointPath, streamErr)
+		}
 		if s.circuitBreakers != nil && isCircuitBreakerFailure(streamErr) {
 			s.circuitBreakers.RecordFailure(prov, reg)
 			probeSettled = true

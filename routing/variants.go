@@ -14,7 +14,7 @@ const (
 )
 
 // VariantKind is a closed enum identifying OpenRouter-compatible model variant
-// suffixes (:nitro, :floor, :free, :thinking, :online, :exacto) and @preset/<slug>.
+// suffixes (:nitro, :floor, :free, :thinking, :online, :exacto, :fast) and @preset/<slug>.
 type VariantKind uint8
 
 const (
@@ -34,6 +34,8 @@ const (
 	VariantPreset
 	// VariantExacto routes strictly to high-reliability providers supporting requested parameters.
 	VariantExacto
+	// VariantFast prioritizes lowest latency (SortLatency), matching polyLLM's <model>:fast variant.
+	VariantFast
 )
 
 // String returns the canonical lowercase name of v.
@@ -55,16 +57,18 @@ func (v VariantKind) String() string {
 		return "preset"
 	case VariantExacto:
 		return "exacto"
+	case VariantFast:
+		return "fast"
 	default:
 		return fmt.Sprintf("VariantKind(%d)", uint8(v))
 	}
 }
 
-// Suffix returns the wire suffix (e.g. ":nitro") for the six suffix-based
+// Suffix returns the wire suffix (e.g. ":nitro", ":fast") for the seven suffix-based
 // variants, or "" for VariantNone, VariantPreset, and invalid values.
 func (v VariantKind) Suffix() string {
 	switch v {
-	case VariantNitro, VariantFloor, VariantFree, VariantThinking, VariantOnline, VariantExacto:
+	case VariantNitro, VariantFloor, VariantFree, VariantThinking, VariantOnline, VariantExacto, VariantFast:
 		return ":" + v.String()
 	default:
 		return ""
@@ -73,7 +77,7 @@ func (v VariantKind) Suffix() string {
 
 // IsValid reports whether v is a defined VariantKind enum value.
 func (v VariantKind) IsValid() bool {
-	return v <= VariantExacto
+	return v <= VariantFast
 }
 
 // ParsedModelVariant holds the parsed components of a raw model identifier.
@@ -180,6 +184,8 @@ func parseCanonicalVariantName(s string) (VariantKind, bool) {
 		return VariantOnline, true
 	case "exacto":
 		return VariantExacto, true
+	case "fast":
+		return VariantFast, true
 	default:
 		return VariantNone, false
 	}
@@ -216,6 +222,7 @@ func isValidPresetSlug(slug string) bool {
 //   - VariantFree enforces MaxPrice = $0/$0 (free/local endpoints only).
 //   - VariantExacto sets RequireParameters = true for high-reliability tool and
 //     structured-output routing.
+//   - VariantFast sets Sort = SortLatency when prefs.Sort == SortDefault.
 func ApplyVariantToPreferences(variant VariantKind, prefs ProviderPreferences) ProviderPreferences {
 	out := cloneProviderPreferences(prefs)
 	switch variant {
@@ -232,6 +239,10 @@ func ApplyVariantToPreferences(variant VariantKind, prefs ProviderPreferences) P
 		out.MaxPrice = NewPriceLimit(&zero, &zero)
 	case VariantExacto:
 		out.RequireParameters = true
+	case VariantFast:
+		if out.Sort == SortDefault {
+			out.Sort = SortLatency
+		}
 	}
 	return out
 }

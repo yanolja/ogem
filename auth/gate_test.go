@@ -595,3 +595,66 @@ func TestJWTManager_MiddlewareTypedContextKey(t *testing.T) {
 	require.NotNil(t, gotClaims)
 	assert.Equal(t, "u1", gotClaims.UserID)
 }
+
+func TestGate_APIKeyHeaderFallback(t *testing.T) {
+	ctx := context.Background()
+	vm := NewMemoryManager()
+	vk, err := vm.CreateKey(ctx, &KeyRequest{Name: "nexthub-caller"})
+	require.NoError(t, err)
+
+	gate := NewGate(GateConfig{
+		APIKey:            NewSecret("static-master-key"),
+		VirtualKeys:       vm,
+		EnableVirtualKeys: true,
+	})
+
+	t.Run("accepts API-KEY header for static key when other auth headers are absent", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req.Header.Set("API-KEY", "static-master-key")
+		id, decision := gate.Authenticate(req)
+		assert.Equal(t, DecisionAllow, decision)
+		assert.Equal(t, RoleMaster, id.Role())
+	})
+
+	t.Run("accepts API-KEY header for virtual key when other auth headers are absent", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req.Header.Set("API-KEY", vk.Key)
+		id, decision := gate.Authenticate(req)
+		assert.Equal(t, DecisionAllow, decision)
+		assert.Equal(t, RoleVirtualKey, id.Role())
+		assert.Equal(t, vk.ID, id.KeyID())
+	})
+
+	t.Run("rejects empty or whitespace API-KEY header even when unauthenticated allowed", func(t *testing.T) {
+		openGate := NewGate(GateConfig{AllowUnauthenticated: true})
+		for _, val := range []string{"", "   \t "} {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			req.Header.Set("API-KEY", val)
+			_, decision := openGate.Authenticate(req)
+			assert.Equal(t, DecisionUnauthorized, decision)
+		}
+	})
+
+	t.Run("strictly lower precedence than Authorization, x-api-key, and x-litellm-api-key", func(t *testing.T) {
+		// Invalid Authorization must not fall back to valid API-KEY
+		req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req1.Header.Set("Authorization", "Bearer wrong-token")
+		req1.Header.Set("API-KEY", "static-master-key")
+		_, dec1 := gate.Authenticate(req1)
+		assert.Equal(t, DecisionUnauthorized, dec1)
+
+		// Invalid x-api-key must not fall back to valid API-KEY
+		req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req2.Header.Set("x-api-key", "wrong-anthropic-key")
+		req2.Header.Set("API-KEY", "static-master-key")
+		_, dec2 := gate.Authenticate(req2)
+		assert.Equal(t, DecisionUnauthorized, dec2)
+
+		// Invalid x-litellm-api-key must not fall back to valid API-KEY
+		req3 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req3.Header.Set("x-litellm-api-key", "wrong-litellm-key")
+		req3.Header.Set("API-KEY", "static-master-key")
+		_, dec3 := gate.Authenticate(req3)
+		assert.Equal(t, DecisionUnauthorized, dec3)
+	})
+}
