@@ -27,10 +27,6 @@ func main() {
 	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(configPath string, sugar *zap.SugaredLogger) error {
-	return runServe(serveOptions{ConfigPath: configPath}, sugar)
-}
-
 func runServe(opts serveOptions, sugar *zap.SugaredLogger) error {
 	return app.Serve(opts, sugar)
 }

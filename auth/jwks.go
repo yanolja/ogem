@@ -275,25 +275,6 @@ type jwkEntry struct {
 	E   string `json:"e"`
 }
 
-func audienceMatches(raw json.RawMessage, expected string) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	var single string
-	if err := json.Unmarshal(raw, &single); err == nil {
-		return single == expected
-	}
-	var list []string
-	if err := json.Unmarshal(raw, &list); err == nil {
-		for _, aud := range list {
-			if aud == expected {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func parseFiniteUnixTime(raw *float64) (time.Time, error) {
 	if raw == nil {
 		return time.Time{}, errors.New("missing timestamp")
