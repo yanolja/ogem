@@ -1220,7 +1220,16 @@ func CalculateChatCostForProvider(provider, model string, usage openai.Usage) fl
 		outputTokens = completionTokens - reasoningTokens
 	}
 
-	return CalculateDetailedCostWithCache(provider, model, promptTokens, cachedTokens, cacheCreationTokens, outputTokens, reasoningTokens)
+	return RoundUSD(CalculateDetailedCostWithCache(provider, model, promptTokens, cachedTokens, cacheCreationTokens, outputTokens, reasoningTokens))
+}
+
+// RoundUSD drops float noise below a trillionth of a dollar: token prices per
+// million make sums like 0.000006800000000000001 that showed in usage.cost.
+func RoundUSD(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return v
+	}
+	return math.Round(v*1e12) / 1e12
 }
 
 // CalculateChatCost calculates the USD cost for a chat completion request.

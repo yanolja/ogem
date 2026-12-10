@@ -827,6 +827,12 @@ func isAudioModelID(modelID, providerName string) bool {
 		strings.Contains(lower, "voxtral")
 }
 
+// isSpeechModelID: text-to-speech models (gpt-4o-mini-tts, tts-1). Other audio models transcribe.
+func isSpeechModelID(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	return strings.Contains(lower, "-tts") || strings.HasPrefix(lower, "tts-") || strings.Contains(lower, "speech")
+}
+
 func geminiSupportedMethodsForModel(modelID, providerName string) []string {
 	if isEmbeddingModelID(modelID) {
 		return []string{"embedContent", "batchEmbedContents"}

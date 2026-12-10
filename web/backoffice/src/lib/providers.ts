@@ -113,39 +113,39 @@ export function inferProviderFromModelId(
   ownedBy?: string,
   tokenizer?: string,
 ): { rawProvider: string; canonicalProvider: CanonicalProvider } {
+  // The maker of the model: the id prefix (anthropic/...), then the family the name
+  // shows (claude-* is Anthropic's even when Vertex serves it), then the route.
   let raw = '';
   const slashIdx = id.indexOf('/');
+  const lower = id.toLowerCase();
   if (slashIdx > 0) {
     raw = id.slice(0, slashIdx).toLowerCase();
+  } else if (lower.startsWith('gpt-') || /^o[134](-|$)/.test(lower) || lower.startsWith('chatgpt-') || lower.startsWith('text-embedding-') || lower.startsWith('tts-') || lower.startsWith('whisper')) {
+    raw = 'openai';
+  } else if (lower.startsWith('claude-')) {
+    raw = 'anthropic';
+  } else if (lower.startsWith('gemini-') || lower.startsWith('gemma-')) {
+    raw = 'google';
+  } else if (lower.startsWith('deepseek')) {
+    raw = 'deepseek';
+  } else if (lower.startsWith('llama')) {
+    raw = 'meta';
+  } else if (lower.startsWith('qwen')) {
+    raw = 'qwen';
+  } else if (lower.startsWith('mistral') || lower.startsWith('codestral')) {
+    raw = 'mistral';
+  } else if (lower.startsWith('grok')) {
+    raw = 'xai';
+  } else if (lower.startsWith('sonar')) {
+    raw = 'perplexity';
+  } else if (lower.startsWith('command')) {
+    raw = 'cohere';
   } else if (ownedBy && ownedBy.trim()) {
     raw = ownedBy.trim().toLowerCase();
   } else if (tokenizer && tokenizer.trim()) {
     raw = tokenizer.trim().toLowerCase();
   } else {
-    const lower = id.toLowerCase();
-    if (lower.startsWith('gpt-') || /^o[134](-|$)/.test(lower) || lower.startsWith('chatgpt-')) {
-      raw = 'openai';
-    } else if (lower.startsWith('claude-')) {
-      raw = 'anthropic';
-    } else if (lower.startsWith('gemini-') || lower.startsWith('gemma-')) {
-      raw = 'google';
-    } else if (lower.startsWith('deepseek')) {
-      raw = 'deepseek';
-    } else if (lower.startsWith('llama')) {
-      raw = 'meta';
-    } else if (lower.startsWith('qwen')) {
-      raw = 'qwen';
-    } else if (lower.startsWith('mistral') || lower.startsWith('codestral')) {
-      raw = 'mistral';
-    } else if (lower.startsWith('grok')) {
-      raw = 'xai';
-    } else if (lower.startsWith('sonar')) {
-      raw = 'perplexity';
-    } else if (lower.startsWith('command')) {
-      raw = 'cohere';
-    } else {
-      raw = 'ogem';
-    }
+    raw = 'ogem';
   }
 
   return {

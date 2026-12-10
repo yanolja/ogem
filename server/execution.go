@@ -700,7 +700,7 @@ func executeModelOperation[T any](
 		return zero, meta, err
 	}
 
-	var lastErr error
+	var lastErr, requestedErr error
 	for modelIdx, candidateModel := range models {
 		if execCtx.Err() != nil {
 			lastErr = RequestTimeoutError{fmt.Errorf("request canceled")}
@@ -821,12 +821,25 @@ func executeModelOperation[T any](
 		}
 
 		lastErr = execErr
+		if modelIdx == 0 {
+			requestedErr = execErr
+		}
 		// Never continue fallback chain after caller context cancellation/timeout.
 		if execCtx.Err() != nil {
 			break
 		}
+		// A request the model refuses as invalid (a parameter it does not support) is the
+		// caller's to fix. Another model would answer a request the caller did not make.
+		if isInvalidRequestError(execErr) {
+			break
+		}
 	}
 
+	// The caller asked for the first model: its failure says why, not the last fallback's
+	// (gpt-6.2-astra answered with a Vertex 404 for gemini-4-carbon, 2026-12-11).
+	if requestedErr != nil {
+		lastErr = requestedErr
+	}
 	if lastErr == nil {
 		lastErr = UnavailableError{fmt.Errorf("no available endpoints")}
 	}
@@ -1304,4 +1317,20 @@ func executeHedgedPair[T any](
 		TotalTokens:     hedgeRes.Value.TotalTokens,
 	}
 	return hedgeRes.Value.Value, meta, nil
+}
+
+// isInvalidRequestError: the upstream refused the request itself (400, 422).
+func isInvalidRequestError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var badReq BadRequestError
+	if errors.As(err, &badReq) {
+		return true
+	}
+	var httpErr *provider.HTTPStatusError
+	if errors.As(err, &httpErr) && httpErr != nil {
+		return httpErr.StatusCode == http.StatusBadRequest || httpErr.StatusCode == http.StatusUnprocessableEntity
+	}
+	return false
 }

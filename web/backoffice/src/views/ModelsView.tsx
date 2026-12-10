@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
 import type { NormalizedModel } from '../types';
-import { formatContext, formatPricePer1M } from '../lib/format';
+import { formatContext, formatPricePer1M, isChatModel } from '../lib/format';
 import { getProviderDisplayName } from '../lib/providers';
 import { ProviderIcon } from '../components/ProviderIcon';
 
@@ -57,15 +57,13 @@ export function ModelsView({
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
-  // Deduplicated canonical provider counts
+  // Models per provider the gateway routes them to, as on the Providers page.
+  // The maker (Anthropic for anthropic/claude-sonnet-5-5) is not a provider here.
   const providerCountsMap = new Map<string, number>();
   let imageModCount = 0;
   let audioModCount = 0;
   for (const m of models) {
-    providerCountsMap.set(
-      m.canonicalProvider,
-      (providerCountsMap.get(m.canonicalProvider) ?? 0) + 1,
-    );
+    providerCountsMap.set(m.routeProvider, (providerCountsMap.get(m.routeProvider) ?? 0) + 1);
     if (m.hasVision) imageModCount += 1;
     if (m.hasAudio) audioModCount += 1;
   }
@@ -78,7 +76,7 @@ export function ModelsView({
 
   const filtered = models
     .filter((m) => {
-      if (selectedProvider !== 'all' && m.canonicalProvider !== selectedProvider) return false;
+      if (selectedProvider !== 'all' && m.routeProvider !== selectedProvider) return false;
       if (modText && !m.inputModalities.some((x) => x.toLowerCase().includes('text'))) return false;
       if (modImage && !m.hasVision) return false;
       if (modAudio && !m.hasAudio) return false;
@@ -96,7 +94,8 @@ export function ModelsView({
           m.name.toLowerCase().includes(trimmed) ||
           m.provider.toLowerCase().includes(trimmed) ||
           m.canonicalProvider.toLowerCase().includes(trimmed) ||
-          getProviderDisplayName(m.canonicalProvider).toLowerCase().includes(trimmed)
+          getProviderDisplayName(m.canonicalProvider).toLowerCase().includes(trimmed) ||
+          getProviderDisplayName(m.routeProvider).toLowerCase().includes(trimmed)
         );
       }
       return true;
@@ -536,7 +535,7 @@ export function ModelsView({
                             </button>
                           </span>
                           <span className="editorial-model-row__provider-label">
-                            {getProviderDisplayName(m.canonicalProvider)}
+                            {routeLabel(m)}
                           </span>
                         </div>
                       </div>
@@ -573,6 +572,8 @@ export function ModelsView({
                         <button
                           type="button"
                           className="btn btn--sm"
+                            disabled={!isChatModel(m)}
+                            title={isChatModel(m) ? undefined : t.models.notChatModel}
                           onClick={(ev) => {
                             ev.stopPropagation();
                             onOpenInChat(m.id);
@@ -589,6 +590,7 @@ export function ModelsView({
                               : 'btn btn--sm btn--ghost'
                           }
                           aria-pressed={isCompared}
+                          disabled={!isChatModel(m)}
                           onClick={(ev) => toggleCompareModel(ev, m.id)}
                         >
                           {isCompared ? (
@@ -663,12 +665,14 @@ export function ModelsView({
 
                     <div className="model-card__footer">
                       {renderCapabilityTags(m) || (
-                        <span className="tag">{getProviderDisplayName(m.canonicalProvider)}</span>
+                        <span className="tag">{routeLabel(m)}</span>
                       )}
                       <div className="row-actions">
                         <button
                           type="button"
                           className="btn btn--sm"
+                            disabled={!isChatModel(m)}
+                            title={isChatModel(m) ? undefined : t.models.notChatModel}
                           onClick={(ev) => {
                             ev.stopPropagation();
                             onOpenInChat(m.id);
@@ -684,6 +688,7 @@ export function ModelsView({
                               : 'btn btn--sm btn--ghost'
                           }
                           aria-pressed={isCompared}
+                          disabled={!isChatModel(m)}
                           onClick={(ev) => toggleCompareModel(ev, m.id)}
                         >
                           {isCompared ? t.models.actionComparing : t.models.actionCompare}
@@ -774,4 +779,11 @@ export function ModelsView({
       )}
     </div>
   );
+}
+
+// "Anthropic via OpenRouter" when the maker and the route differ, else the one name.
+function routeLabel(m: NormalizedModel): string {
+  const maker = getProviderDisplayName(m.canonicalProvider);
+  const route = getProviderDisplayName(m.routeProvider);
+  return m.canonicalProvider === m.routeProvider ? route : `${maker} via ${route}`;
 }

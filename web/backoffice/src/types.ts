@@ -41,6 +41,10 @@ export interface NormalizedModel {
   name: string;
   provider: string;
   canonicalProvider: string;
+  /** The provider the gateway routes this model to (canonical), e.g. openrouter, google */
+  routeProvider: string;
+  /** The same as the gateway names it, e.g. vertex */
+  routeProviderSlug: string;
   created: number;
   contextLength: number;
   maxCompletionTokens: number;
@@ -178,8 +182,10 @@ export type ReasoningEffort = 'auto' | 'low' | 'medium' | 'high';
 
 export interface ChatParameters {
   systemPrompt: string;
-  temperature: number;
-  topP: number;
+  /** null: not sent, the model's default. Several models refuse other values
+   *  (GPT-5.6 and GPT-6 Luna take only 1; Claude 4.x on Vertex refuses temperature with top_p). */
+  temperature: number | null;
+  topP: number | null;
   maxTokens: number;
   reasoningEffort: ReasoningEffort;
   variant: RoutingVariant;

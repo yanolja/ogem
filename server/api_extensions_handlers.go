@@ -1962,7 +1962,13 @@ func formatPerTokenUSDString(per1M float64) string {
 	if per1M <= 0 || math.IsNaN(per1M) || math.IsInf(per1M, 0) {
 		return "0"
 	}
-	return strconv.FormatFloat(per1M/1e6, 'f', -1, 64)
+	// Twelve significant digits: per1M/1e6 carries float noise (0.1/1e6 is
+	// 1.0000000000000001e-07) that would otherwise print as a different price.
+	rounded, err := strconv.ParseFloat(strconv.FormatFloat(per1M/1e6, 'g', 12, 64), 64)
+	if err != nil {
+		return "0"
+	}
+	return strconv.FormatFloat(rounded, 'f', -1, 64)
 }
 
 func inferModelModalitiesAndParams(modelID, providerName string) (inputMods, outputMods, supportedParams []string) {
@@ -1973,7 +1979,12 @@ func inferModelModalitiesAndParams(modelID, providerName string) (inputMods, out
 		return []string{"text"}, []string{"image"}, []string{"size", "quality", "n"}
 	}
 	if isAudioModelID(modelID, providerName) {
-		return []string{"text", "audio"}, []string{"text", "audio"}, []string{"response_format", "temperature"}
+		// One way each: speech models take text and return audio, transcription models
+		// take audio and return text. Neither answers a chat request.
+		if isSpeechModelID(modelID) {
+			return []string{"text"}, []string{"audio"}, []string{"voice", "response_format", "speed"}
+		}
+		return []string{"audio"}, []string{"text"}, []string{"response_format", "temperature", "language"}
 	}
 	return []string{"text", "image"}, []string{"text"}, []string{
 		"max_tokens", "temperature", "top_p", "stop", "seed",

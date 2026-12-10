@@ -19,7 +19,7 @@ const DOC_TABS: Array<{ id: CodeSnippetLang; label: string }> = [
   { id: 'typescript', label: 'OpenAI TypeScript' },
   { id: 'anthropic', label: 'Anthropic SDK' },
   { id: 'curl', label: 'cURL' },
-  { id: 'claudecode', label: 'Claude Code (ogem run)' },
+  { id: 'claudecode', label: 'Claude Code' },
 ];
 
 export function DocsView({ activeBaseUrl, models, params, locale, t }: DocsViewProps) {
@@ -153,7 +153,7 @@ export function DocsView({ activeBaseUrl, models, params, locale, t }: DocsViewP
           },
           {
             name: 'X-Ogem-Cost-USD',
-            purpose: '응답 헤더: 요청당 계산된 USD 비용',
+            purpose: '응답 헤더: 요청당 USD 비용 (스트리밍은 마지막 청크의 usage.cost)',
             value: '0.000412',
           },
           {
@@ -185,7 +185,7 @@ export function DocsView({ activeBaseUrl, models, params, locale, t }: DocsViewP
           },
           {
             name: 'X-Ogem-Cost-USD',
-            purpose: 'Response header reporting exact request spend in USD.',
+            purpose: 'Response header with the request cost in USD (streamed answers: usage.cost in the last chunk).',
             value: '0.000412',
           },
           {
@@ -195,7 +195,26 @@ export function DocsView({ activeBaseUrl, models, params, locale, t }: DocsViewP
           },
         ];
 
-  const endpoints =
+  // Through NEXT Hub only the operations registered for the service answer (/v1/*);
+  // the /api/v1/* paths are the runtime's own.
+  const gatewayEndpoints =
+    locale === 'ko'
+      ? [
+          { method: 'POST', path: '/v1/chat/completions', summary: 'OpenAI 호환 채팅 완성 및 SSE 스트리밍' },
+          { method: 'POST', path: '/v1/messages', summary: 'Anthropic Messages API 네이티브 호환 (Claude Code 지원)' },
+          { method: 'POST', path: '/v1/responses', summary: 'OpenAI Responses API 호환' },
+          { method: 'POST', path: '/v1/embeddings', summary: '임베딩 생성' },
+          { method: 'GET', path: '/v1/models', summary: '호출할 수 있는 모델 목록' },
+        ]
+      : [
+          { method: 'POST', path: '/v1/chat/completions', summary: 'OpenAI-compatible chat completions with SSE streaming.' },
+          { method: 'POST', path: '/v1/messages', summary: 'Native Anthropic Messages API (compatible with Claude Code).' },
+          { method: 'POST', path: '/v1/responses', summary: 'OpenAI Responses API endpoint.' },
+          { method: 'POST', path: '/v1/embeddings', summary: 'Create embeddings.' },
+          { method: 'GET', path: '/v1/models', summary: 'Models you can call.' },
+        ];
+
+  const directEndpoints =
     locale === 'ko'
       ? [
           {
@@ -291,6 +310,7 @@ export function DocsView({ activeBaseUrl, models, params, locale, t }: DocsViewP
             summary: 'Budget limit and cumulative spend for the active caller.',
           },
         ];
+  const endpoints = endpointMode === 'gateway' ? gatewayEndpoints : directEndpoints;
 
   return (
     <div>

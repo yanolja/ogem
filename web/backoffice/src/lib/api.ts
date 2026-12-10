@@ -236,6 +236,10 @@ function normalizeModelRecord(raw: Record<string, unknown>): NormalizedModel {
     name,
     provider: rawProvider,
     canonicalProvider,
+    // The provider the gateway routes the model to (architecture.tokenizer is the
+    // endpoint's provider): OpenRouter for anthropic/claude-sonnet-5-5.
+    routeProvider: canonicalizeProvider(tokenizer || ownedBy || rawProvider),
+    routeProviderSlug: (tokenizer || ownedBy || rawProvider).toLowerCase(),
     created: Number(raw.created) || 0,
     contextLength,
     maxCompletionTokens,
@@ -733,8 +737,8 @@ export async function fetchActivity(
 export interface StreamChatRequest {
   model: string;
   messages: OpenAIMessagePayload[];
-  temperature: number;
-  topP: number;
+  temperature: number | null;
+  topP: number | null;
   maxTokens: number;
   reasoningEffort: ReasoningEffort;
 }
@@ -791,10 +795,11 @@ export async function streamChatCompletion(
     messages: request.messages,
     stream: true,
     stream_options: { include_usage: true },
-    temperature: request.temperature,
-    top_p: request.topP,
     max_tokens: request.maxTokens,
   };
+  // Sent only when set: the model's own default otherwise.
+  if (request.temperature !== null && request.temperature !== undefined) body.temperature = request.temperature;
+  if (request.topP !== null && request.topP !== undefined) body.top_p = request.topP;
   if (request.reasoningEffort !== 'auto') {
     body.reasoning_effort = request.reasoningEffort;
   }
@@ -853,18 +858,27 @@ export async function streamChatCompletion(
   let promptTokens: number | null = null;
   let completionTokens: number | null = null;
   let totalTokens: number | null = null;
+  // usage.cost of the response (OpenRouter shape). A streamed answer sends the
+  // X-Ogem-Cost-USD header before the cost is known, as 0.000000.
+  let usageCost: number | null = null;
+  let streamed = false;
 
   const contentType = res.headers.get('content-type') || '';
 
   if (contentType.includes('application/json') || !res.body) {
     const json = (await res.json()) as {
       choices?: Array<{
-        message?: { content?: string; reasoning_content?: string; reasoning?: string };
+        message?: { content?: string | Array<{ type?: string; text?: string }>; reasoning_content?: string; reasoning?: string };
       }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; cost?: number };
     };
     const msg = json.choices?.[0]?.message;
-    content = msg?.content || '';
+    // Vertex Gemini answers with content parts when a part carries a thought signature.
+    content = typeof msg?.content === 'string'
+      ? msg.content
+      : Array.isArray(msg?.content)
+        ? msg.content.map((p) => (p?.type === 'text' && typeof p.text === 'string' ? p.text : '')).join('')
+        : '';
     reasoning = msg?.reasoning_content || msg?.reasoning || '';
     const now = performance.now();
     ttftMs = Math.round(now - startedAt);
@@ -872,6 +886,7 @@ export async function streamChatCompletion(
       promptTokens = json.usage.prompt_tokens ?? null;
       completionTokens = json.usage.completion_tokens ?? null;
       totalTokens = json.usage.total_tokens ?? null;
+      if (typeof json.usage.cost === 'number') usageCost = json.usage.cost;
     }
     onChunk({
       contentDelta: content,
@@ -879,6 +894,7 @@ export async function streamChatCompletion(
       usage: json.usage,
     });
   } else {
+    streamed = true;
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -905,6 +921,7 @@ export async function streamChatCompletion(
             prompt_tokens?: number;
             completion_tokens?: number;
             total_tokens?: number;
+            cost?: number;
           };
           error?: { message?: string };
         };
@@ -948,6 +965,9 @@ export async function streamChatCompletion(
           }
           if (typeof parsed.usage.total_tokens === 'number') {
             totalTokens = parsed.usage.total_tokens;
+          }
+          if (typeof parsed.usage.cost === 'number') {
+            usageCost = parsed.usage.cost;
           }
         }
 
@@ -1009,7 +1029,8 @@ export async function streamChatCompletion(
     provider: ogemHeaders.provider,
     region: ogemHeaders.region,
     resolvedModel: ogemHeaders.model,
-    costUsd: ogemHeaders.costUsd,
+    // null lets the caller estimate from the model's prices.
+    costUsd: usageCost ?? (streamed && !(ogemHeaders.costUsd && ogemHeaders.costUsd > 0) ? null : ogemHeaders.costUsd),
     latencyMs: ogemHeaders.latencyMs,
     overheadUs: ogemHeaders.overheadUs,
     cacheStatus: ogemHeaders.cache,

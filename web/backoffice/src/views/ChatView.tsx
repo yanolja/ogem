@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Brain,
@@ -56,6 +56,7 @@ import {
   formatCostUsd,
   formatLatencyMs,
   formatOverheadUs,
+  isChatModel,
 } from '../lib/format';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { ModelPicker } from '../components/ModelPicker';
@@ -231,11 +232,21 @@ export function ChatView({
   t,
   onRecordSessionRun,
 }: ChatViewProps) {
+  const chatModels = useMemo(() => models.filter(isChatModel), [models]);
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1120 : true,
   );
   const [syncPrompts, setSyncPrompts] = useState(true);
   const [showParams, setShowParams] = useState(false);
+  // Escape closes the parameters panel, as it closes the other panels.
+  useEffect(() => {
+    if (!showParams) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowParams(false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [showParams]);
   const [showViewCode, setShowViewCode] = useState(false);
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
@@ -357,7 +368,7 @@ export function ChatView({
                     completionTokens:
                       chunk.usage?.completion_tokens ?? m.telemetry?.completionTokens ?? null,
                     totalTokens: chunk.usage?.total_tokens ?? m.telemetry?.totalTokens ?? null,
-                    costUsd: chunk.headers?.costUsd ?? m.telemetry?.costUsd ?? null,
+                    costUsd: chunk.headers?.costUsd ? chunk.headers.costUsd : (m.telemetry?.costUsd ?? null),
                     provider: chunk.headers?.provider ?? m.telemetry?.provider ?? null,
                     region: chunk.headers?.region ?? m.telemetry?.region ?? null,
                     resolvedModel: chunk.headers?.model ?? m.telemetry?.resolvedModel ?? null,
@@ -874,7 +885,7 @@ export function ChatView({
                   {panes.map((pane, idx) => (
                     <div key={pane.id} className="launchpad-pane-chip">
                       <ModelPicker
-                        models={models}
+                        models={chatModels}
                         value={pane.modelId}
                         onChange={(nextModelId) => {
                           onUpdateRoomPanes(currentRoomId, (prev) =>
@@ -996,7 +1007,7 @@ export function ChatView({
                       <div className="chat-pane__head">
                         <div className="chat-pane__selector">
                           <ModelPicker
-                            models={models}
+                            models={chatModels}
                             value={pane.modelId}
                             onChange={(nextModelId) => {
                               onUpdateRoomPanes(currentRoomId, (prev) =>
@@ -1225,7 +1236,20 @@ export function ChatView({
                   <label htmlFor="param-temp" className="params-label">
                     {t.chat.temperature}
                   </label>
-                  <span className="params-val">{params.temperature.toFixed(2)}</span>
+                  <span className="params-val">
+                    {params.temperature === null ? (
+                      t.chat.modelDefault
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        title={t.chat.modelDefault}
+                        onClick={() => setParams((prev) => ({ ...prev, temperature: null }))}
+                      >
+                        {params.temperature.toFixed(2)} ×
+                      </button>
+                    )}
+                  </span>
                 </div>
                 <input
                   id="param-temp"
@@ -1234,7 +1258,7 @@ export function ChatView({
                   max="2"
                   step="0.05"
                   className="params-slider"
-                  value={params.temperature}
+                  value={params.temperature ?? 1}
                   onChange={(e) =>
                     setParams((prev) => ({ ...prev, temperature: Number(e.target.value) }))
                   }
@@ -1246,7 +1270,20 @@ export function ChatView({
                   <label htmlFor="param-topp" className="params-label">
                     {t.chat.topP}
                   </label>
-                  <span className="params-val">{params.topP.toFixed(2)}</span>
+                  <span className="params-val">
+                    {params.topP === null ? (
+                      t.chat.modelDefault
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        title={t.chat.modelDefault}
+                        onClick={() => setParams((prev) => ({ ...prev, topP: null }))}
+                      >
+                        {params.topP.toFixed(2)} ×
+                      </button>
+                    )}
+                  </span>
                 </div>
                 <input
                   id="param-topp"
@@ -1255,7 +1292,7 @@ export function ChatView({
                   max="1"
                   step="0.05"
                   className="params-slider"
-                  value={params.topP}
+                  value={params.topP ?? 1}
                   onChange={(e) => setParams((prev) => ({ ...prev, topP: Number(e.target.value) }))}
                 />
               </div>
@@ -1452,7 +1489,7 @@ export function ChatView({
                   onClick={() => setShowParams((v) => !v)}
                   title={t.chat.paramsTitle}
                 >
-                  temp {params.temperature.toFixed(1)}
+                  temp {params.temperature === null ? 'default' : params.temperature.toFixed(1)}
                 </button>
                 <button
                   type="button"

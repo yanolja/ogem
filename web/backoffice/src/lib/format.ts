@@ -130,14 +130,24 @@ export function createSessionId(): string {
   return `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// A model that answers a chat request: it reads text and writes text. Embedding, image,
+// speech (text -> audio) and transcription (audio -> text) models do not, and Chat
+// showed "This is not a chat model" for them.
+export function isChatModel(m: NormalizedModel): boolean {
+  const inText = m.inputModalities.length === 0 || m.inputModalities.includes('text');
+  const outText = m.outputModalities.length === 0 || m.outputModalities.includes('text');
+  return (
+    inText &&
+    outText &&
+    !m.outputModalities.includes('embeddings') &&
+    !m.outputModalities.includes('image') &&
+    !/embedding|(^|[-/])tts|transcribe|whisper/i.test(m.id)
+  );
+}
+
 export function pickDefaultPaneModels(models: NormalizedModel[]): string[] {
   if (models.length === 0) return [];
-  const chatModels = models.filter(
-    (m) =>
-      !m.outputModalities.includes('embeddings') &&
-      !m.outputModalities.includes('image') &&
-      !m.id.includes('embedding'),
-  );
+  const chatModels = models.filter(isChatModel);
   const pool = chatModels.length > 0 ? chatModels : models;
 
   const picked: string[] = [];
@@ -171,12 +181,7 @@ export function pickComparePresetModels(
   models: NormalizedModel[],
   preset: ComparePresetKind,
 ): string[] {
-  const chatModels = models.filter(
-    (m) =>
-      !m.outputModalities.includes('embeddings') &&
-      !m.outputModalities.includes('image') &&
-      !m.id.includes('embedding'),
-  );
+  const chatModels = models.filter(isChatModel);
   const pool = chatModels.length > 0 ? chatModels : models;
   if (pool.length === 0) return [];
 
@@ -310,7 +315,11 @@ function sanitizeMessagesForSnippet(messages: OpenAIMessagePayload[]): OpenAIMes
 
 export function generateCodeSnippet(lang: CodeSnippetLang, input: SnippetInput): string {
   const cleanBase = input.baseUrl.replace(/\/+$/, '');
-  const apiPrefix = cleanBase.includes('/services/') ? '/v1' : '/api/v1';
+  const viaNextHub = cleanBase.includes('/services/');
+  const apiPrefix = viaNextHub ? '/v1' : '/api/v1';
+  // Through NEXT Hub the caller authenticates with a NEXT Hub project API key; the
+  // gateway then sends ogem its own key. Direct calls use an ogem key.
+  const keyEnv = viaNextHub ? 'NEXTHUB_API_KEY' : 'OGEM_API_KEY';
   const model = applyModelVariant(input.modelId || 'openai/gpt-6.2-sol', input.params.variant);
   const messages = sanitizeMessagesForSnippet(input.messages);
 
@@ -324,7 +333,7 @@ export function generateCodeSnippet(lang: CodeSnippetLang, input: SnippetInput):
 
   if (lang === 'curl') {
     const headerLines = [
-      `  -H "Authorization: Bearer $OGEM_API_KEY"`,
+      `  -H "Authorization: Bearer $${keyEnv}"`,
       `  -H "Content-Type: application/json"`,
       ...Object.entries(extraHeaders).map(([k, v]) => `  -H "${k}: ${v}"`),
     ].join(' \\\n');
@@ -332,7 +341,7 @@ export function generateCodeSnippet(lang: CodeSnippetLang, input: SnippetInput):
     const payload: Record<string, unknown> = {
       model,
       messages,
-      temperature: input.params.temperature,
+      ...(input.params.temperature !== null ? { temperature: input.params.temperature } : {}),
       max_tokens: input.params.maxTokens,
       stream: true,
     };
@@ -353,14 +362,13 @@ export function generateCodeSnippet(lang: CodeSnippetLang, input: SnippetInput):
 
 const client = new OpenAI({
   baseURL: '${cleanBase}${apiPrefix}',
-  apiKey: process.env.OGEM_API_KEY${headersBlock},
+  apiKey: process.env.${keyEnv}${headersBlock},
 });
 
 const stream = await client.chat.completions.create({
   model: '${model}',
   messages: ${JSON.stringify(messages, null, 2).replace(/\n/g, '\n  ')},
-  temperature: ${input.params.temperature},
-  max_tokens: ${input.params.maxTokens},
+${input.params.temperature !== null ? `  temperature: ${input.params.temperature},\n` : ''}  max_tokens: ${input.params.maxTokens},
   stream: true,
   stream_options: { include_usage: true },
 });
@@ -381,14 +389,13 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="${cleanBase}${apiPrefix}",
-    api_key=os.environ["OGEM_API_KEY"]${headersArg},
+    api_key=os.environ["${keyEnv}"]${headersArg},
 )
 
 stream = client.chat.completions.create(
     model="${model}",
     messages=${JSON.stringify(messages, null, 4).replace(/\n/g, '\n    ')},
-    temperature=${input.params.temperature},
-    max_tokens=${input.params.maxTokens},
+${input.params.temperature !== null ? `    temperature=${input.params.temperature},\n` : ''}    max_tokens=${input.params.maxTokens},
     stream=True,
     stream_options={"include_usage": True},
 )
@@ -414,7 +421,7 @@ for chunk in stream:
 
 const client = new Anthropic({
   baseURL: '${cleanBase}',
-  apiKey: process.env.OGEM_API_KEY${anthropicHeaders},
+  apiKey: process.env.${keyEnv}${anthropicHeaders},
 });
 
 const message = await client.messages.create({
@@ -433,12 +440,33 @@ const message = await client.messages.create({
 console.log(message.content);`;
   }
 
-  return `# Option 1 — Launch Claude Code directly through Ogem
-ogem run --base-url ${cleanBase} --model ${model}
-
-# Option 2 — Standard environment variables
-export ANTHROPIC_BASE_URL="${cleanBase}"
-export ANTHROPIC_AUTH_TOKEN="$OGEM_API_KEY"
+  // ogem run starts a local proxy from a config; it does not point at a remote gateway.
+  return `export ANTHROPIC_BASE_URL="${cleanBase}"
+export ANTHROPIC_AUTH_TOKEN="$${keyEnv}"
 export ANTHROPIC_MODEL="${model}"
 claude`;
+}
+
+// A pane that still has no messages and holds a model Chat cannot use (a room saved
+// before Chat listed chat models only) gets a chat model another pane does not use.
+export function replaceNonChatPaneModels<R extends { panes: { modelId: string; messages: unknown[] }[] }>(
+  room: R,
+  models: NormalizedModel[],
+): R {
+  const byId = new Map(models.map((m) => [m.id, m]));
+  const stale = (modelId: string) => {
+    const m = byId.get(modelId);
+    return m !== undefined && !isChatModel(m);
+  };
+  if (!room.panes.some((p) => p.messages.length === 0 && stale(p.modelId))) return room;
+  const taken = new Set(room.panes.map((p) => p.modelId));
+  const spare = pickDefaultPaneModels(models).concat(models.filter(isChatModel).map((m) => m.id));
+  const panes = room.panes.map((p) => {
+    if (p.messages.length > 0 || !stale(p.modelId)) return p;
+    const next = spare.find((id) => !taken.has(id));
+    if (!next) return p;
+    taken.add(next);
+    return { ...p, modelId: next };
+  });
+  return { ...room, panes };
 }

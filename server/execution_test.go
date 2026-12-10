@@ -742,3 +742,77 @@ func TestJobOwnerStore_PersistsAcrossRestart(t *testing.T) {
 	assert.True(t, store2.CanAccess("ftjob-admin", files.AdminScope()))
 	assert.False(t, store2.CanAccess("ftjob-admin", files.OwnerScope("vk-a")))
 }
+
+// A request the requested model refuses as invalid (an unsupported temperature) is not
+// served by another model, and the caller sees the requested model's error, not the
+// last fallback's. Before, gpt-6.2-astra answered with a Vertex 404 for gemini-4-carbon.
+func TestExecution_FallbackChainStopsOnInvalidRequestAndReportsTheRequestedModel(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	sm, cleanup := state.NewMemoryManager(1024 * 1024)
+	defer cleanup()
+
+	refusing := &flexMockEndpoint{
+		providerName: "openai",
+		regionName:   "openai",
+		chatFn: func(ctx context.Context, req *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+			return nil, &provider.HTTPStatusError{StatusCode: http.StatusBadRequest, Message: "temperature does not support 0.7 with this model"}
+		},
+	}
+	fallback := &flexMockEndpoint{providerName: "claude", regionName: "claude"}
+
+	proxy := &ModelProxy{
+		endpoints: []provider.AiEndpoint{refusing, fallback},
+		endpointStatus: ogem.ProvidersStatus{
+			"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-6.2-astra", MaxRequestsPerMinute: 6000}}}}},
+			"claude": {Regions: map[string]*ogem.RegionStatus{"claude": {Models: []*ogem.SupportedModel{{Name: "claude-opus-5-5", MaxRequestsPerMinute: 6000}}}}},
+		},
+		fallbackModels: map[string][]string{"gpt-6.2-astra": {"claude-opus-5-5"}},
+		stateManager:   sm,
+		logger:         logger,
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.2-astra","temperature":0.7,"messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	proxy.HandleChatCompletions(w, req)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Equal(t, 0, fallback.chatCalls)
+}
+
+// When the requested model is unavailable and every fallback fails too, the error is
+// the requested model's.
+func TestExecution_FallbackChainReportsTheRequestedModelsError(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+	sm, cleanup := state.NewMemoryManager(1024 * 1024)
+	defer cleanup()
+
+	limited := &flexMockEndpoint{
+		providerName: "openai", regionName: "openai",
+		chatFn: func(ctx context.Context, req *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+			return nil, &provider.HTTPStatusError{StatusCode: http.StatusTooManyRequests, Message: "quota exceeded"}
+		},
+	}
+	missing := &flexMockEndpoint{
+		providerName: "vertex", regionName: "us-west4",
+		chatFn: func(ctx context.Context, req *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+			return nil, &provider.HTTPStatusError{StatusCode: http.StatusNotFound, Message: "publisher model not found"}
+		},
+	}
+	proxy := &ModelProxy{
+		endpoints: []provider.AiEndpoint{limited, missing},
+		endpointStatus: ogem.ProvidersStatus{
+			"openai": {Regions: map[string]*ogem.RegionStatus{"openai": {Models: []*ogem.SupportedModel{{Name: "gpt-5.4", MaxRequestsPerMinute: 6000}}}}},
+			"vertex": {Regions: map[string]*ogem.RegionStatus{"us-west4": {Models: []*ogem.SupportedModel{{Name: "gemini-4-hydrogen", MaxRequestsPerMinute: 6000}}}}},
+		},
+		fallbackModels: map[string][]string{"gpt-5.4": {"gemini-4-hydrogen"}},
+		stateManager:   sm,
+		logger:         logger,
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	proxy.HandleChatCompletions(w, req)
+
+	assert.Equal(t, http.StatusTooManyRequests, w.Code)
+	assert.Equal(t, 1, missing.chatCalls)
+}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { getTranslations } from './i18n';
 import type {
@@ -37,6 +37,7 @@ import {
   logoutOidcSession,
 } from './lib/auth';
 import { persistTheme, resolveInitialTheme } from './lib/theme';
+import { hashOfView, viewFromLocation } from './lib/route';
 import {
   type ApiClientContext,
   fetchActivity,
@@ -50,6 +51,7 @@ import {
   createSessionId,
   pickComparePresetModels,
   pickDefaultPaneModels,
+  replaceNonChatPaneModels,
 } from './lib/format';
 import { TopNav } from './components/TopNav';
 import { CommandPalette } from './components/CommandPalette';
@@ -120,8 +122,8 @@ function createRoomRecord(
 function makeInitialParams(): ChatParameters {
   return {
     systemPrompt: '',
-    temperature: 0.7,
-    topP: 1,
+    temperature: null,
+    topP: null,
     maxTokens: 2048,
     reasoningEffort: 'auto',
     variant: '',
@@ -147,7 +149,25 @@ export function App() {
 
   const [locale, setLocale] = useState<Locale>(() => detectBrowserLocale());
   const [theme, setTheme] = useState<ThemeMode>(() => resolveInitialTheme());
-  const [activeView, setActiveView] = useState<ViewId>('chat');
+  // The open view lives in the URL hash (#/models), so a link or a reload opens the same view.
+  // Not the path: /models, /providers and the like are API routes of the gateway itself.
+  const [activeView, setActiveViewState] = useState<ViewId>(() => viewFromLocation(window.location));
+  const setActiveView = useCallback((view: ViewId) => {
+    setActiveViewState(view);
+    const hash = hashOfView(view);
+    if (window.location.hash !== hash) {
+      window.history.pushState(null, '', hash || window.location.pathname + window.location.search);
+    }
+  }, []);
+  useEffect(() => {
+    const follow = () => setActiveViewState(viewFromLocation(window.location));
+    window.addEventListener('hashchange', follow);
+    window.addEventListener('popstate', follow);
+    return () => {
+      window.removeEventListener('hashchange', follow);
+      window.removeEventListener('popstate', follow);
+    };
+  }, []);
   const [standaloneConfig, setStandaloneConfig] = useState<StandaloneConfig>(() =>
     loadStandaloneConfig(),
   );
@@ -306,9 +326,8 @@ export function App() {
         setModelsLoading(false);
         setRooms((prevRooms) =>
           prevRooms.map((room, rIdx) => {
-            if (rIdx !== 0) return room;
             const allEmpty = room.panes.every((p) => !p.modelId);
-            if (!allEmpty || list.length === 0) return room;
+            if (!allEmpty || rIdx !== 0 || list.length === 0) return replaceNonChatPaneModels(room, list);
             const defaults = pickDefaultPaneModels(list);
             if (defaults.length === 0) return room;
             return {

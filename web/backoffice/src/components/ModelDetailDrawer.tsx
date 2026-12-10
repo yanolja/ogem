@@ -11,6 +11,7 @@ import {
   formatNumber,
   formatPricePer1M,
   generateCodeSnippet,
+  isChatModel,
 } from '../lib/format';
 import { getProviderDisplayName } from '../lib/providers';
 import { HighlightedCode } from './CodeBlock';
@@ -192,6 +193,8 @@ export function ModelDetailDrawer({
             <button
               type="button"
               className="btn btn--primary"
+              disabled={!isChatModel(model)}
+              title={isChatModel(model) ? undefined : t.models.notChatModel}
               onClick={() => {
                 onOpenInChat(model.id);
                 onClose();

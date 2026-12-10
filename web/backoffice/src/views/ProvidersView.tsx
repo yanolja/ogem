@@ -30,13 +30,11 @@ export function ProvidersView({
   const [search, setSearch] = useState('');
 
   const modelCountsByProvider = new Map<string, number>();
+  // By the provider each model is routed to (openrouter for anthropic/claude-sonnet-5-5),
+  // under the gateway's slug (vertex) and the canonical one (google).
   for (const m of models) {
-    const rawKey = m.provider.toLowerCase();
-    const canKey = m.canonicalProvider.toLowerCase();
-    modelCountsByProvider.set(rawKey, (modelCountsByProvider.get(rawKey) ?? 0) + 1);
-    if (canKey !== rawKey) {
-      modelCountsByProvider.set(canKey, (modelCountsByProvider.get(canKey) ?? 0) + 1);
-    }
+    const keys = new Set([m.routeProviderSlug.toLowerCase(), m.routeProvider.toLowerCase()]);
+    for (const key of keys) modelCountsByProvider.set(key, (modelCountsByProvider.get(key) ?? 0) + 1);
   }
 
   const healthByProvider = new Map<

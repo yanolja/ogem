@@ -119,6 +119,7 @@ export interface TranslationStrings {
     systemPromptPlaceholder: string;
     temperature: string;
     topP: string;
+    modelDefault: string;
     maxTokens: string;
     reasoningEffort: string;
     routingSection: string;
@@ -176,6 +177,7 @@ export interface TranslationStrings {
     colCapabilities: string;
     colActions: string;
     actionChat: string;
+    notChatModel: string;
     actionCompare: string;
     actionComparing: string;
     compareBarSelected: string;
@@ -470,6 +472,7 @@ const ko: TranslationStrings = {
     systemPromptPlaceholder: '모든 모델에 공통 적용할 지침을 입력하세요…',
     temperature: 'Temperature',
     topP: 'Top-P',
+    modelDefault: '모델 기본값',
     maxTokens: '최대 출력 토큰',
     reasoningEffort: '추론 강도',
     routingSection: 'Ogem 라우팅 제어',
@@ -556,6 +559,7 @@ const ko: TranslationStrings = {
     colCapabilities: '지원 기능',
     colActions: '작업',
     actionChat: '채팅',
+    notChatModel: '채팅 모델이 아닙니다 (임베딩·이미지·음성 모델)',
     actionCompare: '비교',
     actionComparing: '선택됨',
     compareBarSelected: '개 모델 비교 선택됨',
@@ -850,6 +854,7 @@ const en: TranslationStrings = {
     systemPromptPlaceholder: 'Instructions applied across active panes…',
     temperature: 'Temperature',
     topP: 'Top-P',
+    modelDefault: 'Model default',
     maxTokens: 'Max Output Tokens',
     reasoningEffort: 'Reasoning Effort',
     routingSection: 'Ogem Routing Controls',
@@ -936,6 +941,7 @@ const en: TranslationStrings = {
     colCapabilities: 'Capabilities',
     colActions: 'Actions',
     actionChat: 'Chat',
+    notChatModel: 'Not a chat model (embedding, image or audio)',
     actionCompare: 'Compare',
     actionComparing: 'Selected',
     compareBarSelected: 'selected for compare',
