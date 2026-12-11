@@ -30,28 +30,29 @@ type KeepaliveConfig struct {
 }
 
 // KeepaliveWriter wraps an http.ResponseWriter and http.Flusher with a
-// mutex-synchronized background keepalive timer that emits SSE comment frames
-// whenever no real payload has been written for the configured interval.
+// background keepalive ticker that emits SSE comment frames whenever no real
+// payload has been written for the configured interval.
 //
-// All writes and flushes are serialized under a single mutex so keepalive
-// comments are never interleaved mid-frame. Call Close() when the stream ends
-// to stop the background goroutine cleanly.
+// Activity timestamps are tracked lock-free via atomic.Int64 so streaming
+// tokens incur zero channel sends or goroutine wakeups, while all writes and
+// flushes remain serialized under a single mutex so keepalive comments are
+// never interleaved mid-frame. Call Close() when the stream ends to stop the
+// background goroutine cleanly.
 type KeepaliveWriter struct {
 	w        http.ResponseWriter
 	flusher  http.Flusher
 	interval time.Duration
 	comment  []byte
 
-	mu           sync.Mutex
-	closed       bool
-	lastActivity time.Time
-	writeErr     error
+	mu       sync.Mutex
+	closed   bool
+	writeErr error
+
+	lastActivity atomic.Int64 // UnixNano timestamp of last write/flush/keepalive
 
 	stopCh   chan struct{}
-	resetCh  chan struct{}
 	doneCh   chan struct{}
 	stopOnce sync.Once
-	started  bool
 
 	keepalivesSent atomic.Int64
 }
@@ -74,18 +75,16 @@ func NewKeepaliveWriterWithConfig(w http.ResponseWriter, flusher http.Flusher, c
 	comment := normalizeSSEComment(cfg.Comment)
 
 	kw := &KeepaliveWriter{
-		w:            w,
-		flusher:      flusher,
-		interval:     cfg.Interval,
-		comment:      []byte(comment),
-		lastActivity: time.Now(),
-		stopCh:       make(chan struct{}),
-		resetCh:      make(chan struct{}, 1),
-		doneCh:       make(chan struct{}),
+		w:        w,
+		flusher:  flusher,
+		interval: cfg.Interval,
+		comment:  []byte(comment),
+		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
 	}
+	kw.lastActivity.Store(time.Now().UnixNano())
 
 	if kw.interval > 0 && kw.w != nil {
-		kw.started = true
 		go kw.loop()
 	} else {
 		close(kw.doneCh)
@@ -111,53 +110,31 @@ func normalizeSSEComment(raw string) string {
 func (k *KeepaliveWriter) loop() {
 	defer close(k.doneCh)
 
-	timer := time.NewTimer(k.interval)
-	defer func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-	}()
+	ticker := time.NewTicker(k.interval)
+	defer ticker.Stop()
 
-	resetTimer := func(d time.Duration) {
-		if d <= 0 {
-			d = k.interval
-		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		timer.Reset(d)
-	}
+	intervalNanos := k.interval.Nanoseconds()
 
 	for {
 		select {
 		case <-k.stopCh:
 			return
-		case <-k.resetCh:
+		case <-ticker.C:
+			// Lock-free fast check: skip mutex acquisition while streaming is active.
+			if time.Now().UnixNano()-k.lastActivity.Load() < intervalNanos {
+				continue
+			}
+
 			k.mu.Lock()
 			if k.closed || k.writeErr != nil {
 				k.mu.Unlock()
 				return
 			}
-			remaining := k.interval - time.Since(k.lastActivity)
-			k.mu.Unlock()
-			resetTimer(remaining)
-		case <-timer.C:
-			k.mu.Lock()
-			if k.closed || k.writeErr != nil {
+			// Re-check inside lock so a concurrent Write/WriteFrame/Flush suppresses
+			// the keepalive and frames are never interleaved.
+			nowNanos := time.Now().UnixNano()
+			if nowNanos-k.lastActivity.Load() < intervalNanos {
 				k.mu.Unlock()
-				return
-			}
-			elapsed := time.Since(k.lastActivity)
-			if elapsed < k.interval {
-				remaining := k.interval - elapsed
-				k.mu.Unlock()
-				resetTimer(remaining)
 				continue
 			}
 			if _, err := k.w.Write(k.comment); err != nil {
@@ -168,21 +145,10 @@ func (k *KeepaliveWriter) loop() {
 			if k.flusher != nil {
 				k.flusher.Flush()
 			}
-			k.lastActivity = time.Now()
+			k.lastActivity.Store(nowNanos)
 			k.keepalivesSent.Add(1)
 			k.mu.Unlock()
-			timer.Reset(k.interval)
 		}
-	}
-}
-
-func (k *KeepaliveWriter) signalReset() {
-	if !k.started {
-		return
-	}
-	select {
-	case k.resetCh <- struct{}{}:
-	default:
 	}
 }
 
@@ -202,12 +168,12 @@ func (k *KeepaliveWriter) WriteHeader(statusCode int) {
 	defer k.mu.Unlock()
 	if k.w != nil && !k.closed {
 		k.w.WriteHeader(statusCode)
-		k.lastActivity = time.Now()
+		k.lastActivity.Store(time.Now().UnixNano())
 	}
 }
 
 // Write writes p atomically to the underlying http.ResponseWriter without
-// interleaving with keepalive comments, resetting the idle keepalive timer.
+// interleaving with keepalive comments, updating the lock-free activity timestamp.
 func (k *KeepaliveWriter) Write(p []byte) (int, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -222,8 +188,7 @@ func (k *KeepaliveWriter) Write(p []byte) (int, error) {
 		k.writeErr = err
 		return n, err
 	}
-	k.lastActivity = time.Now()
-	k.signalReset()
+	k.lastActivity.Store(time.Now().UnixNano())
 	return n, nil
 }
 
@@ -246,13 +211,12 @@ func (k *KeepaliveWriter) WriteFrame(p []byte) (int, error) {
 	if k.flusher != nil {
 		k.flusher.Flush()
 	}
-	k.lastActivity = time.Now()
-	k.signalReset()
+	k.lastActivity.Store(time.Now().UnixNano())
 	return n, nil
 }
 
-// Flush flushes the underlying http.Flusher under the write mutex and resets
-// the idle keepalive timer.
+// Flush flushes the underlying http.Flusher under the write mutex and updates
+// the lock-free activity timestamp.
 func (k *KeepaliveWriter) Flush() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -262,8 +226,7 @@ func (k *KeepaliveWriter) Flush() {
 	if k.flusher != nil {
 		k.flusher.Flush()
 	}
-	k.lastActivity = time.Now()
-	k.signalReset()
+	k.lastActivity.Store(time.Now().UnixNano())
 }
 
 // Close stops the keepalive goroutine and waits for it to exit completely.

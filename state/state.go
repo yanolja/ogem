@@ -25,3 +25,15 @@ type Manager interface {
 type RateLimitPeeker interface {
 	CanAllow(ctx context.Context, provider, region, model string, interval time.Duration) (bool, error)
 }
+
+// CacheDeleter is an optional interface implemented by state Managers that
+// support deleting an individual cached entry by key.
+type CacheDeleter interface {
+	DeleteCache(ctx context.Context, key string) error
+}
+
+// EndpointEnabler is an optional interface implemented by state Managers that
+// support immediately clearing a disabled/cooldown state for a provider/region/model.
+type EndpointEnabler interface {
+	Enable(ctx context.Context, provider, region, model string) error
+}

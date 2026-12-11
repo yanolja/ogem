@@ -21,9 +21,9 @@ import (
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/billing"
 	"github.com/yanolja/ogem/config"
-	"github.com/yanolja/ogem/guardrails"
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/protocol"
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 const (
@@ -106,37 +106,6 @@ func normalizePassthroughPrefix(raw string) (string, error) {
 	return trimmed, nil
 }
 
-func passthroughSameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	schemeA := strings.ToLower(a.Scheme)
-	schemeB := strings.ToLower(b.Scheme)
-	if schemeA == "" || schemeA != schemeB {
-		return false
-	}
-	hostA := strings.ToLower(a.Hostname())
-	hostB := strings.ToLower(b.Hostname())
-	if hostA == "" || hostA != hostB {
-		return false
-	}
-	portOf := func(u *url.URL) string {
-		if p := u.Port(); p != "" {
-			return p
-		}
-		switch strings.ToLower(u.Scheme) {
-		case "http":
-			return "80"
-		case "https":
-			return "443"
-		default:
-			return ""
-		}
-	}
-	pA, pB := portOf(a), portOf(b)
-	return pA != "" && pA == pB
-}
-
 func newPassthroughRouter(configs []config.PassthroughRouteConfig) (*passthroughRouter, error) {
 	if len(configs) == 0 {
 		return nil, nil
@@ -165,7 +134,7 @@ func newPassthroughRouter(configs []config.PassthroughRouteConfig) (*passthrough
 		}
 		seenPrefixes[prefix] = struct{}{}
 
-		targetURL, err := guardrails.ValidateWebhookURL(cfg.TargetURL, cfg.AllowPrivateNetworks)
+		targetURL, err := safenet.ValidateHTTPURL(cfg.TargetURL, cfg.AllowPrivateNetworks)
 		if err != nil {
 			cleanup()
 			return nil, fmt.Errorf("passthrough_routes[%d] (%s): invalid target_url: %w", i, prefix, err)
@@ -243,7 +212,7 @@ func newPassthroughRouter(configs []config.PassthroughRouteConfig) (*passthrough
 			name = "passthrough:" + strings.TrimPrefix(prefix, "/")
 		}
 
-		transport := guardrails.SafeTransport(cfg.AllowPrivateNetworks)
+		transport := safenet.SafeTransport(cfg.AllowPrivateNetworks)
 		transport.ResponseHeaderTimeout = timeout
 		if cfg.AllowPrivateNetworks {
 			transport.Proxy = http.ProxyFromEnvironment
@@ -251,23 +220,13 @@ func newPassthroughRouter(configs []config.PassthroughRouteConfig) (*passthrough
 			transport.Proxy = nil
 		}
 
-		allowPrivate := cfg.AllowPrivateNetworks
-		client := &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) > guardrails.DefaultMaxRedirects {
-					return fmt.Errorf("%w: too many redirects", guardrails.ErrBlockedURL)
-				}
-				if _, err := guardrails.ValidateWebhookURL(req.URL.String(), allowPrivate); err != nil {
-					return err
-				}
-				if len(via) == 0 || !passthroughSameOrigin(via[0].URL, req.URL) {
-					return fmt.Errorf("%w: cross-origin redirect is not permitted", guardrails.ErrBlockedURL)
-				}
-				return nil
-			},
-		}
+		client := safenet.SafeHTTPClient(
+			timeout,
+			cfg.AllowPrivateNetworks,
+			safenet.WithMaxRedirects(3),
+			safenet.WithRejectCrossOriginRedirects(true),
+			safenet.WithTransport(transport),
+		)
 
 		compiled = append(compiled, &compiledPassthroughRoute{
 			name:                 name,
@@ -634,7 +593,7 @@ func (s *ModelProxy) HandlePassthrough(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// #nosec G704 -- targetURL validated against SSRF policy via guardrails.ValidateWebhookURL and SafeTransport
+	// #nosec G704 -- targetURL validated against SSRF policy via safenet.ValidateHTTPURL and SafeTransport
 	resp, doErr := route.httpClient.Do(outReq)
 	if doErr != nil && route.retryOnDisconnect && r.Context().Err() == nil && isDisconnectRetryableError(doErr) {
 		if retryReq, buildErr := buildUpstreamReq(); buildErr == nil {
@@ -755,7 +714,7 @@ func (s *ModelProxy) recordPassthroughMetrics(
 		return
 	}
 	userID := ""
-	if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
+	if key, ok := auth.IdentityFromContext(ctx).VirtualKeyReadOnly(); ok {
 		userID = key.ID
 	} else if auth.IdentityFromContext(ctx).IsMaster() {
 		userID = "master"

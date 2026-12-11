@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -252,36 +253,92 @@ func (m *PIIMasker) MaskText(text string) (string, []PIIDetection, error) {
 	return m.maskText(text)
 }
 
-// maskText performs PII detection and masking on text
+type piiMatchSpan struct {
+	start      int
+	end        int
+	patternIdx int
+}
+
+// maskText performs PII detection and masking on text in a single linear pass
+// over FindAllStringIndex spans (eliminating redundant FindAllStringSubmatch and
+// repeated strings.Replace allocations).
 func (m *PIIMasker) maskText(text string) (string, []PIIDetection, error) {
-	var detections []PIIDetection
-	maskedText := text
+	if text == "" || len(m.patterns) == 0 {
+		return text, nil, nil
+	}
 
-	// Apply each pattern
-	for _, pattern := range m.patterns {
-		matches := pattern.regex.FindAllStringSubmatch(text, -1)
+	var spans []piiMatchSpan
+	for pIdx, pattern := range m.patterns {
 		indices := pattern.regex.FindAllStringIndex(text, -1)
-
-		for i, match := range matches {
-			if len(match) > 0 {
-				detection := PIIDetection{
-					Type:       pattern.Type,
-					Value:      match[0],
-					Position:   indices[i][0],
-					Length:     len(match[0]),
-					Confidence: pattern.Confidence,
-					Pattern:    pattern.Name,
-				}
-				detections = append(detections, detection)
-
-				// Apply masking
-				replacement := m.generateReplacement(detection, pattern)
-				maskedText = strings.Replace(maskedText, match[0], replacement, 1)
+		for _, idx := range indices {
+			if idx[1] > idx[0] {
+				spans = append(spans, piiMatchSpan{
+					start:      idx[0],
+					end:        idx[1],
+					patternIdx: pIdx,
+				})
 			}
 		}
 	}
 
-	return maskedText, detections, nil
+	if len(spans) == 0 {
+		return text, nil, nil
+	}
+
+	if len(spans) > 1 {
+		slices.SortFunc(spans, func(a, b piiMatchSpan) int {
+			if a.start != b.start {
+				if a.start < b.start {
+					return -1
+				}
+				return 1
+			}
+			// Prefer the longer match at the same start position (e.g. a 16-digit
+			// credit card over its 10-digit phone prefix), then earlier pattern order.
+			if a.end != b.end {
+				if a.end > b.end {
+					return -1
+				}
+				return 1
+			}
+			if a.patternIdx < b.patternIdx {
+				return -1
+			}
+			if a.patternIdx > b.patternIdx {
+				return 1
+			}
+			return 0
+		})
+	}
+
+	detections := make([]PIIDetection, 0, len(spans))
+	var b strings.Builder
+	b.Grow(len(text))
+
+	pos := 0
+	for _, span := range spans {
+		if span.start < pos {
+			continue
+		}
+		pattern := m.patterns[span.patternIdx]
+		val := text[span.start:span.end]
+		detection := PIIDetection{
+			Type:       pattern.Type,
+			Value:      val,
+			Position:   span.start,
+			Length:     span.end - span.start,
+			Confidence: pattern.Confidence,
+			Pattern:    pattern.Name,
+		}
+		detections = append(detections, detection)
+
+		b.WriteString(text[pos:span.start])
+		b.WriteString(m.generateReplacement(detection, pattern))
+		pos = span.end
+	}
+	b.WriteString(text[pos:])
+
+	return b.String(), detections, nil
 }
 
 // generateReplacement generates appropriate replacement text based on strategy

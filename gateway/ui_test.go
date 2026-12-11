@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -13,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -341,5 +344,347 @@ func TestGatewayOIDCSSO_EndToEndBrowserLoginProtectsAPIAndUI(t *testing.T) {
 	handler.ServeHTTP(recLogout, reqLogout)
 	if recLogout.Code != http.StatusOK {
 		t.Fatalf("POST /auth/logout = %d body=%q", recLogout.Code, recLogout.Body.String())
+	}
+}
+
+func makeGzipBytes(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func hasVaryToken(h http.Header, token string) bool {
+	for _, v := range h.Values("Vary") {
+		for part := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestStaticUIHandler_PrecompressedAssets(t *testing.T) {
+	uiDir := t.TempDir()
+	assetsDir := filepath.Join(uiDir, "assets")
+	if err := os.MkdirAll(assetsDir, 0o750); err != nil {
+		t.Fatalf("mkdir assets: %v", err)
+	}
+
+	rawHTML := []byte("<!doctype html><html><body>ogem-precompressed-ui</body></html>")
+	brHTML := []byte("synthetic-br-html-payload")
+	gzHTML := makeGzipBytes(t, rawHTML)
+
+	rawJS := []byte("export const boot = () => console.log('ogem');")
+	brJS := []byte("synthetic-br-js-payload")
+	gzJS := makeGzipBytes(t, rawJS)
+
+	rawCSS := []byte("body { background: #fff; color: #111; }")
+	brCSS := []byte("synthetic-br-css-payload")
+	gzCSS := makeGzipBytes(t, rawCSS)
+
+	rawSVG := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"></svg>`)
+	brSVG := []byte("synthetic-br-svg-payload")
+
+	rawGzipOnlyJS := []byte("export const gzOnly = true;")
+	gzGzipOnlyJS := makeGzipBytes(t, rawGzipOnlyJS)
+
+	rawPlainJS := []byte("export const plain = true;")
+
+	files := map[string][]byte{
+		filepath.Join(uiDir, "index.html"):          rawHTML,
+		filepath.Join(uiDir, "index.html.br"):       brHTML,
+		filepath.Join(uiDir, "index.html.gz"):       gzHTML,
+		filepath.Join(assetsDir, "app.js"):          rawJS,
+		filepath.Join(assetsDir, "app.js.br"):       brJS,
+		filepath.Join(assetsDir, "app.js.gz"):       gzJS,
+		filepath.Join(assetsDir, "app.css"):         rawCSS,
+		filepath.Join(assetsDir, "app.css.br"):      brCSS,
+		filepath.Join(assetsDir, "app.css.gz"):      gzCSS,
+		filepath.Join(assetsDir, "logo.svg"):        rawSVG,
+		filepath.Join(assetsDir, "logo.svg.br"):     brSVG,
+		filepath.Join(assetsDir, "gzip-only.js"):    rawGzipOnlyJS,
+		filepath.Join(assetsDir, "gzip-only.js.gz"): gzGzipOnlyJS,
+		filepath.Join(assetsDir, "plain.js"):        rawPlainJS,
+		filepath.Join(assetsDir, "data.bin"):        []byte("raw-binary"),
+		filepath.Join(assetsDir, "data.bin.br"):     []byte("should-not-be-served"),
+	}
+	for p, data := range files {
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	// Symlink escaping uiDir must be rejected by os.Root.
+	outsideDir := t.TempDir()
+	outsideSecret := filepath.Join(outsideDir, "secret.js")
+	if err := os.WriteFile(outsideSecret, []byte("SECRET_OUTSIDE_ROOT"), 0o600); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+	if err := os.Symlink(outsideSecret, filepath.Join(assetsDir, "escape.js")); err != nil {
+		t.Fatalf("symlink escape.js: %v", err)
+	}
+
+	handler := buildTestUIProxy(t, &config.Config{
+		OgemApiKey: "secret-test-key",
+		UIDir:      uiDir,
+	})
+
+	cases := []struct {
+		name           string
+		method         string
+		path           string
+		acceptEncoding string
+		wantEncoding   string
+		wantCTSubstr   string
+		wantCacheSub   string
+		wantVary       bool
+		wantBody       []byte
+	}{
+		{
+			name:           "JS with br",
+			method:         http.MethodGet,
+			path:           "/assets/app.js",
+			acceptEncoding: "br",
+			wantEncoding:   "br",
+			wantCTSubstr:   "javascript",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       brJS,
+		},
+		{
+			name:           "JS with gzip",
+			method:         http.MethodGet,
+			path:           "/assets/app.js",
+			acceptEncoding: "gzip",
+			wantEncoding:   "gzip",
+			wantCTSubstr:   "javascript",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       gzJS,
+		},
+		{
+			name:           "JS with br and gzip prefers br",
+			method:         http.MethodGet,
+			path:           "/assets/app.js",
+			acceptEncoding: "gzip, deflate, br",
+			wantEncoding:   "br",
+			wantCTSubstr:   "javascript",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       brJS,
+		},
+		{
+			name:           "JS with br, gzip prefers br",
+			method:         http.MethodGet,
+			path:           "/assets/app.js",
+			acceptEncoding: "br, gzip",
+			wantEncoding:   "br",
+			wantCTSubstr:   "javascript",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       brJS,
+		},
+		{
+			name:           "JS with br q=0 falls back to gzip",
+			method:         http.MethodGet,
+			path:           "/assets/app.js",
+			acceptEncoding: "br;q=0, gzip;q=1.0",
+			wantEncoding:   "gzip",
+			wantCTSubstr:   "javascript",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       gzJS,
+		},
+		{
+			name:           "JS with no Accept-Encoding serves uncompressed",
+			method:         http.MethodGet,
+			path:           "/assets/app.js",
+			acceptEncoding: "",
+			wantEncoding:   "",
+			wantCTSubstr:   "javascript",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       rawJS,
+		},
+		{
+			name:           "CSS with br preserves text/css",
+			method:         http.MethodGet,
+			path:           "/assets/app.css",
+			acceptEncoding: "br, gzip",
+			wantEncoding:   "br",
+			wantCTSubstr:   "text/css",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       brCSS,
+		},
+		{
+			name:           "CSS with gzip preserves text/css",
+			method:         http.MethodGet,
+			path:           "/assets/app.css",
+			acceptEncoding: "gzip",
+			wantEncoding:   "gzip",
+			wantCTSubstr:   "text/css",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       gzCSS,
+		},
+		{
+			name:           "SVG with br preserves image/svg+xml",
+			method:         http.MethodGet,
+			path:           "/assets/logo.svg",
+			acceptEncoding: "br",
+			wantEncoding:   "br",
+			wantCTSubstr:   "image/svg+xml",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       brSVG,
+		},
+		{
+			name:           "Root HTML with br preserves text/html and no-cache",
+			method:         http.MethodGet,
+			path:           "/",
+			acceptEncoding: "br, gzip",
+			wantEncoding:   "br",
+			wantCTSubstr:   "text/html",
+			wantCacheSub:   "no-cache",
+			wantVary:       true,
+			wantBody:       brHTML,
+		},
+		{
+			name:           "SPA fallback HTML with gzip",
+			method:         http.MethodGet,
+			path:           "/workspace/session",
+			acceptEncoding: "gzip",
+			wantEncoding:   "gzip",
+			wantCTSubstr:   "text/html",
+			wantCacheSub:   "no-cache",
+			wantVary:       true,
+			wantBody:       gzHTML,
+		},
+		{
+			name:           "Missing br falls back to gzip",
+			method:         http.MethodGet,
+			path:           "/assets/gzip-only.js",
+			acceptEncoding: "br, gzip",
+			wantEncoding:   "gzip",
+			wantCTSubstr:   "javascript",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       gzGzipOnlyJS,
+		},
+		{
+			name:           "Missing br and gzip falls back to uncompressed with Vary",
+			method:         http.MethodGet,
+			path:           "/assets/plain.js",
+			acceptEncoding: "br, gzip",
+			wantEncoding:   "",
+			wantCTSubstr:   "javascript",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       rawPlainJS,
+		},
+		{
+			name:           "Non-precompressible extension ignores sibling .br",
+			method:         http.MethodGet,
+			path:           "/assets/data.bin",
+			acceptEncoding: "br, gzip",
+			wantEncoding:   "",
+			wantCTSubstr:   "",
+			wantCacheSub:   "immutable",
+			wantVary:       false,
+			wantBody:       []byte("raw-binary"),
+		},
+		{
+			name:           "HEAD JS with br returns headers and empty body",
+			method:         http.MethodHead,
+			path:           "/assets/app.js",
+			acceptEncoding: "br, gzip",
+			wantEncoding:   "br",
+			wantCTSubstr:   "javascript",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       brJS,
+		},
+		{
+			name:           "HEAD CSS with gzip returns headers and empty body",
+			method:         http.MethodHead,
+			path:           "/assets/app.css",
+			acceptEncoding: "gzip",
+			wantEncoding:   "gzip",
+			wantCTSubstr:   "text/css",
+			wantCacheSub:   "immutable",
+			wantVary:       true,
+			wantBody:       gzCSS,
+		},
+		{
+			name:           "HEAD HTML uncompressed returns headers and empty body",
+			method:         http.MethodHead,
+			path:           "/",
+			acceptEncoding: "",
+			wantEncoding:   "",
+			wantCTSubstr:   "text/html",
+			wantCacheSub:   "no-cache",
+			wantVary:       true,
+			wantBody:       rawHTML,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			if tc.acceptEncoding != "" {
+				req.Header.Set("Accept-Encoding", tc.acceptEncoding)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s = %d, want 200 (body=%q)", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+			if gotEnc := rec.Header().Get("Content-Encoding"); gotEnc != tc.wantEncoding {
+				t.Fatalf("Content-Encoding = %q, want %q", gotEnc, tc.wantEncoding)
+			}
+			ct := rec.Header().Get("Content-Type")
+			if tc.wantCTSubstr != "" && !strings.Contains(strings.ToLower(ct), tc.wantCTSubstr) {
+				t.Fatalf("Content-Type = %q, want substring %q", ct, tc.wantCTSubstr)
+			}
+			if strings.Contains(strings.ToLower(ct), "octet-stream") && tc.wantCTSubstr != "" {
+				t.Fatalf("Content-Type unexpectedly sniffed as octet-stream: %q", ct)
+			}
+			if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, tc.wantCacheSub) {
+				t.Fatalf("Cache-Control = %q, want substring %q", cc, tc.wantCacheSub)
+			}
+			if gotVary := hasVaryToken(rec.Header(), "Accept-Encoding"); gotVary != tc.wantVary {
+				t.Fatalf("Vary contains Accept-Encoding = %v (header=%v), want %v", gotVary, rec.Header().Values("Vary"), tc.wantVary)
+			}
+			if cl := rec.Header().Get("Content-Length"); cl != strconv.Itoa(len(tc.wantBody)) {
+				t.Fatalf("Content-Length = %q, want %d", cl, len(tc.wantBody))
+			}
+
+			if tc.method == http.MethodHead {
+				if rec.Body.Len() != 0 {
+					t.Fatalf("HEAD response body len = %d, want 0", rec.Body.Len())
+				}
+			} else if !bytes.Equal(rec.Body.Bytes(), tc.wantBody) {
+				t.Fatalf("body mismatch: got %q, want %q", rec.Body.Bytes(), tc.wantBody)
+			}
+		})
+	}
+
+	// Symlink escape must not serve files outside uiDir.
+	recEsc := httptest.NewRecorder()
+	reqEsc := httptest.NewRequest(http.MethodGet, "/assets/escape.js", nil)
+	reqEsc.Header.Set("Accept-Encoding", "br, gzip")
+	handler.ServeHTTP(recEsc, reqEsc)
+	if recEsc.Code != http.StatusNotFound || strings.Contains(recEsc.Body.String(), "SECRET_OUTSIDE_ROOT") {
+		t.Fatalf("symlink escape leaked content: status=%d body=%q", recEsc.Code, recEsc.Body.String())
 	}
 }

@@ -22,8 +22,8 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/yanolja/ogem/guardrails"
 	"github.com/yanolja/ogem/store"
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 // AuditEventType represents different types of audit events
@@ -185,8 +185,8 @@ func NewAuditLogger(config *AuditConfig, logger *zap.SugaredLogger) *AuditLogger
 		eventChan:        make(chan AuditEvent, bufSize),
 		destinations:     append([]AuditDestination(nil), config.Destinations...),
 		stopChan:         make(chan struct{}),
-		publicTransport:  guardrails.SafeTransport(false),
-		privateTransport: guardrails.SafeTransport(true),
+		publicTransport:  safenet.SafeTransport(false),
+		privateTransport: safenet.SafeTransport(true),
 		hostname:         hostname,
 	}
 
@@ -864,22 +864,14 @@ func (a *AuditLogger) httpClientForDestination(dest AuditDestination) *http.Clie
 		transport = a.privateTransport
 	}
 	if transport == nil {
-		transport = guardrails.SafeTransport(dest.AllowPrivateNetworks)
+		transport = safenet.SafeTransport(dest.AllowPrivateNetworks)
 	}
-	allowPrivate := dest.AllowPrivateNetworks
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > guardrails.DefaultMaxRedirects {
-				return fmt.Errorf("%w: too many redirects", guardrails.ErrBlockedURL)
-			}
-			if _, err := guardrails.ValidateWebhookURL(req.URL.String(), allowPrivate); err != nil {
-				return err
-			}
-			return nil
-		},
-	}
+	return safenet.SafeHTTPClient(
+		timeout,
+		dest.AllowPrivateNetworks,
+		safenet.WithMaxRedirects(3),
+		safenet.WithTransport(transport),
+	)
 }
 
 func (a *AuditLogger) webhookClient(dest AuditDestination) *http.Client {
@@ -944,7 +936,7 @@ func hasHeaderCaseInsensitive(headers map[string]string, target string) bool {
 // sendElasticsearch indexes an audit event into Elasticsearch/OpenSearch via POST <endpoint>/<index>/_doc
 // using SSRF validation, custom headers/API key authentication, and bounded retry/backoff on 429/5xx.
 func (a *AuditLogger) sendElasticsearch(event AuditEvent, dest AuditDestination) error {
-	parsedURL, err := guardrails.ValidateWebhookURL(dest.Endpoint, dest.AllowPrivateNetworks)
+	parsedURL, err := safenet.ValidateHTTPURL(dest.Endpoint, dest.AllowPrivateNetworks)
 	if err != nil {
 		return fmt.Errorf("audit elasticsearch url rejected: %w", err)
 	}
@@ -1038,7 +1030,7 @@ func (a *AuditLogger) sendElasticsearch(event AuditEvent, dest AuditDestination)
 			}
 		}
 
-		// #nosec G704 -- URL validated with guardrails.ValidateWebhookURL and dialed through guardrails.SafeTransport
+		// #nosec G704 -- URL validated with safenet.ValidateHTTPURL and dialed through safenet.SafeTransport
 		resp, doErr := client.Do(req)
 		if doErr != nil {
 			cancel()
@@ -1067,7 +1059,7 @@ func (a *AuditLogger) sendElasticsearch(event AuditEvent, dest AuditDestination)
 
 // sendWebhook delivers an audit event via HTTP POST with SSRF validation, custom headers, and bounded retry/backoff.
 func (a *AuditLogger) sendWebhook(event AuditEvent, dest AuditDestination) error {
-	parsedURL, err := guardrails.ValidateWebhookURL(dest.Endpoint, dest.AllowPrivateNetworks)
+	parsedURL, err := safenet.ValidateHTTPURL(dest.Endpoint, dest.AllowPrivateNetworks)
 	if err != nil {
 		return fmt.Errorf("audit webhook url rejected: %w", err)
 	}
@@ -1121,7 +1113,7 @@ func (a *AuditLogger) sendWebhook(event AuditEvent, dest AuditDestination) error
 			}
 		}
 
-		// #nosec G704 -- URL validated with guardrails.ValidateWebhookURL and dialed through guardrails.SafeTransport
+		// #nosec G704 -- URL validated with safenet.ValidateHTTPURL and dialed through safenet.SafeTransport
 		resp, doErr := client.Do(req)
 		if doErr != nil {
 			cancel()
@@ -1153,7 +1145,7 @@ func isRetriableWebhookErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, guardrails.ErrBlockedURL) {
+	if errors.Is(err, safenet.ErrBlockedURL) {
 		return false
 	}
 	var dnsErr *net.DNSError

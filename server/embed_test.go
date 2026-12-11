@@ -271,8 +271,10 @@ func TestRegisterEndpoint_ValidationAndLifecycle(t *testing.T) {
 		proxy.mutex.Lock()
 		proxy.endpointStatus = nil
 		proxy.pingUnhealthy["inproc/local"] = true
-		proxy.accountCooldowns["inproc/local"] = time.Now().Add(time.Minute)
 		proxy.mutex.Unlock()
+		if ct := proxy.CooldownTracker(); ct != nil {
+			ct.RecordAccountFailure(context.Background(), "inproc", "local", "local", time.Minute, "test")
+		}
 
 		ep1 := &embedMockEndpoint{providerName: "  inproc  ", regionName: " local "}
 		require.NoError(t, proxy.RegisterEndpoint(ep1, " model-a ", "", "  ", "model-a", "model-b"))

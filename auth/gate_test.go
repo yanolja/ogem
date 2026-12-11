@@ -736,3 +736,39 @@ func TestGate_OIDCSessionCookieAuthentication(t *testing.T) {
 		assert.Equal(t, DecisionUnauthorized, dec)
 	})
 }
+
+func TestIdentity_VirtualKeyReadOnly(t *testing.T) {
+	if vk, ok := AnonymousIdentity().VirtualKeyReadOnly(); ok || vk != nil {
+		t.Fatalf("expected AnonymousIdentity.VirtualKeyReadOnly() to return nil, false")
+	}
+	if vk, ok := MasterIdentity().VirtualKeyReadOnly(); ok || vk != nil {
+		t.Fatalf("expected MasterIdentity.VirtualKeyReadOnly() to return nil, false")
+	}
+
+	src := &VirtualKey{
+		ID:       "key_ro_1",
+		Key:      "ogem-secret",
+		Name:     "RO Key",
+		OrgID:    "org_ro",
+		Models:   []string{"gpt-5.4"},
+		Metadata: map[string]string{"env": "prod"},
+		IsActive: true,
+	}
+	id := VirtualKeyIdentity(src)
+
+	// VirtualKeyReadOnly returns the same internal pointer across calls without reallocating.
+	ro1, ok1 := id.VirtualKeyReadOnly()
+	ro2, ok2 := id.VirtualKeyReadOnly()
+	assert.True(t, ok1)
+	assert.True(t, ok2)
+	assert.Same(t, ro1, ro2)
+	assert.Equal(t, "key_ro_1", ro1.ID)
+	assert.Equal(t, "org_ro", ro1.OrgID)
+
+	// VirtualKey() still returns an isolated deep clone.
+	cloned, ok := id.VirtualKey()
+	assert.True(t, ok)
+	assert.NotSame(t, ro1, cloned)
+	cloned.Models[0] = "mutated"
+	assert.Equal(t, "gpt-5.4", ro1.Models[0])
+}

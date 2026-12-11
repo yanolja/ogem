@@ -18,20 +18,6 @@ import (
 	"github.com/yanolja/ogem/auth"
 )
 
-// KeyInfo matches the structure returned by handleAPIKeys.
-type KeyInfo struct {
-	ID          string     `json:"id"`
-	Name        string     `json:"name,omitempty"`
-	VirtualKey  string     `json:"virtual_key"`
-	Budget      *float64   `json:"budget"`
-	MaxRequests *int64     `json:"max_requests,omitempty"`
-	Used        float64    `json:"used"`
-	Requests    int64      `json:"requests,omitempty"`
-	Models      []string   `json:"models,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	LastUsed    *time.Time `json:"last_used"`
-}
-
 func allowGuard() auth.Guard {
 	return auth.GuardFunc(func(*http.Request) auth.Decision {
 		return auth.DecisionAllow
@@ -186,7 +172,6 @@ func TestAdminServer_FailClosedAuthorization(t *testing.T) {
 			{http.MethodGet, "/admin"},
 			{http.MethodGet, "/admin/"},
 			{http.MethodGet, "/admin/api/stats"},
-			{http.MethodGet, "/admin/api/keys"},
 			{http.MethodPost, "/admin/api/keys/create"},
 			{http.MethodDelete, "/admin/api/keys/delete?key=test-id-1"},
 			{http.MethodPost, "/admin/api/reload"},
@@ -208,20 +193,20 @@ func TestAdminServer_FailClosedAuthorization(t *testing.T) {
 		server.RegisterRoutes(mux)
 
 		// Missing Authorization -> 401
-		reqNoAuth := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
+		reqNoAuth := httptest.NewRequest(http.MethodGet, "/admin/api/stats", nil)
 		wNoAuth := httptest.NewRecorder()
 		mux.ServeHTTP(wNoAuth, reqNoAuth)
 		assert.Equal(t, http.StatusUnauthorized, wNoAuth.Code)
 
 		// Wrong Authorization -> 403
-		reqWrong := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
+		reqWrong := httptest.NewRequest(http.MethodGet, "/admin/api/stats", nil)
 		reqWrong.Header.Set("Authorization", "Bearer wrong-key")
 		wWrong := httptest.NewRecorder()
 		mux.ServeHTTP(wWrong, reqWrong)
 		assert.Equal(t, http.StatusForbidden, wWrong.Code)
 
 		// Valid master key -> 200
-		reqOK := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
+		reqOK := httptest.NewRequest(http.MethodGet, "/admin/api/stats", nil)
 		reqOK.Header.Set("Authorization", "Bearer top-secret-master")
 		wOK := httptest.NewRecorder()
 		mux.ServeHTTP(wOK, reqOK)
@@ -249,64 +234,6 @@ func TestAdminServer_handleDashboard(t *testing.T) {
 		w := httptest.NewRecorder()
 
 		server.handleDashboard(w, req)
-
-		assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
-	})
-}
-
-func TestAdminServer_handleAPIKeys(t *testing.T) {
-	manager := newMockManager()
-	server := NewAdminServer(manager, allowGuard())
-
-	t.Run("lists masked API keys with key IDs", func(t *testing.T) {
-		budget := 100.0
-		created, err := manager.CreateKey(context.Background(), &auth.KeyRequest{
-			Name:   "Test Key",
-			Models: []string{"gpt-6.2-sol"},
-			Budget: &budget,
-		})
-		require.NoError(t, err)
-
-		req := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
-		w := httptest.NewRecorder()
-
-		server.handleAPIKeys(w, req)
-
-		assert.Equal(t, http.StatusOK, w.Code)
-		assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
-
-		var keys []KeyInfo
-		err = json.NewDecoder(w.Body).Decode(&keys)
-		require.NoError(t, err)
-		require.Len(t, keys, 1)
-		assert.Equal(t, created.ID, keys[0].ID)
-		assert.NotEqual(t, created.Key, keys[0].VirtualKey, "plaintext secret must not be exposed on list")
-		assert.Equal(t, "ogem-****0001", keys[0].VirtualKey)
-		assert.Equal(t, []string{"gpt-6.2-sol"}, keys[0].Models)
-	})
-
-	t.Run("handles empty key list", func(t *testing.T) {
-		emptyManager := newMockManager()
-		emptyServer := NewAdminServer(emptyManager, allowGuard())
-
-		req := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
-		w := httptest.NewRecorder()
-
-		emptyServer.handleAPIKeys(w, req)
-
-		assert.Equal(t, http.StatusOK, w.Code)
-
-		var keys []KeyInfo
-		err := json.NewDecoder(w.Body).Decode(&keys)
-		require.NoError(t, err)
-		assert.Empty(t, keys)
-	})
-
-	t.Run("rejects non-GET requests", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/admin/api/keys", nil)
-		w := httptest.NewRecorder()
-
-		server.handleAPIKeys(w, req)
 
 		assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
 	})
@@ -699,6 +626,7 @@ func TestAdminServer_NilReceiverAndNilManagerAndErrorPaths(t *testing.T) {
 			nilServer.SetReloader(&stubReloader{})
 			nilServer.SetProviderCatalog(&stubProviderCatalog{})
 			nilServer.SetAccountStatusProvider(&stubAccountStatusProvider{})
+			nilServer.SetAuditFunc(func(*http.Request, string, string, string, string, map[string]any) {})
 		})
 	})
 
@@ -713,7 +641,6 @@ func TestAdminServer_NilReceiverAndNilManagerAndErrorPaths(t *testing.T) {
 		}{
 			{"dashboard", http.MethodGet, "/admin", server.handleDashboard},
 			{"stats", http.MethodGet, "/admin/api/stats", server.handleAPIStats},
-			{"keys", http.MethodGet, "/admin/api/keys", server.handleAPIKeys},
 			{"create", http.MethodPost, "/admin/api/keys/create", server.handleCreateKey},
 			{"delete", http.MethodDelete, "/admin/api/keys/delete?key=k1", server.handleDeleteKey},
 			{"reload", http.MethodPost, "/admin/api/reload", server.handleReload},
@@ -733,13 +660,6 @@ func TestAdminServer_NilReceiverAndNilManagerAndErrorPaths(t *testing.T) {
 
 	t.Run("nil virtualKeyManager returns 503 on key endpoints", func(t *testing.T) {
 		server := NewAdminServer(nil, allowGuard())
-
-		t.Run("list keys", func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
-			w := httptest.NewRecorder()
-			server.handleAPIKeys(w, req)
-			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
-		})
 
 		t.Run("create key", func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", strings.NewReader(`{}`))
@@ -798,41 +718,6 @@ func TestAdminServer_NilReceiverAndNilManagerAndErrorPaths(t *testing.T) {
 		reqWrite := httptest.NewRequest(http.MethodGet, "/admin/api/stats", nil)
 		fw := &failingResponseWriter{}
 		server.handleAPIStats(fw, reqWrite)
-		assert.Equal(t, http.StatusInternalServerError, fw.status)
-	})
-
-	t.Run("handleAPIKeys usage stats, list error, and encode error", func(t *testing.T) {
-		manager := newMockManager()
-		lastUsed := time.Now().UTC().Truncate(time.Second)
-		k, err := manager.CreateKey(context.Background(), &auth.KeyRequest{Name: "Used Key"})
-		require.NoError(t, err)
-		k.UsageStats = &auth.UsageStats{
-			TotalCost: 12.34,
-			LastUsed:  &lastUsed,
-		}
-		server := NewAdminServer(manager, allowGuard())
-
-		reqOK := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
-		wOK := httptest.NewRecorder()
-		server.handleAPIKeys(wOK, reqOK)
-		assert.Equal(t, http.StatusOK, wOK.Code)
-		var keys []KeyInfo
-		require.NoError(t, json.NewDecoder(wOK.Body).Decode(&keys))
-		require.Len(t, keys, 1)
-		assert.InDelta(t, 12.34, keys[0].Used, 1e-9)
-		require.NotNil(t, keys[0].LastUsed)
-		assert.True(t, lastUsed.Equal(*keys[0].LastUsed))
-
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		reqErr := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil).WithContext(ctx)
-		wErr := httptest.NewRecorder()
-		server.handleAPIKeys(wErr, reqErr)
-		assert.Equal(t, http.StatusInternalServerError, wErr.Code)
-
-		reqWrite := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
-		fw := &failingResponseWriter{}
-		server.handleAPIKeys(fw, reqWrite)
 		assert.Equal(t, http.StatusInternalServerError, fw.status)
 	})
 
@@ -899,19 +784,14 @@ func TestAdminServer_handleCreateKey_MaxRequestsAndListSort(t *testing.T) {
 		assert.Equal(t, "scoped", resp["name"])
 		assert.InDelta(t, 500, resp["max_requests"], 1e-9)
 
-		// Also create a second key and verify deterministic listing with usage & max_requests
+		// Also create a second key and verify persisted max_requests via manager
 		okReq2 := httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", strings.NewReader(`{"name":"second"}`))
 		wOK2 := httptest.NewRecorder()
 		server.handleCreateKey(wOK2, okReq2)
 		assert.Equal(t, http.StatusOK, wOK2.Code)
 
-		listReq := httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil)
-		wList := httptest.NewRecorder()
-		server.handleAPIKeys(wList, listReq)
-		assert.Equal(t, http.StatusOK, wList.Code)
-
-		var keys []KeyInfo
-		require.NoError(t, json.NewDecoder(wList.Body).Decode(&keys))
+		keys, err := realManager.ListKeys(context.Background())
+		require.NoError(t, err)
 		require.Len(t, keys, 2)
 		var foundScoped bool
 		for _, k := range keys {
@@ -922,6 +802,48 @@ func TestAdminServer_handleCreateKey_MaxRequestsAndListSort(t *testing.T) {
 			}
 		}
 		assert.True(t, foundScoped)
+	})
+
+	t.Run("emits audit callbacks on create, delete, and reload", func(t *testing.T) {
+		realManager := auth.NewMemoryManager()
+		server := NewAdminServer(realManager, allowGuard())
+		server.SetReloader(&stubReloader{})
+
+		type auditRec struct {
+			action       string
+			resourceType string
+			resourceID   string
+			result       string
+		}
+		var events []auditRec
+		server.SetAuditFunc(func(_ *http.Request, action, resourceType, resourceID, result string, _ map[string]any) {
+			events = append(events, auditRec{
+				action:       action,
+				resourceType: resourceType,
+				resourceID:   resourceID,
+				result:       result,
+			})
+		})
+
+		wCreate := httptest.NewRecorder()
+		server.handleCreateKey(wCreate, httptest.NewRequest(http.MethodPost, "/admin/api/keys/create", strings.NewReader(`{"name":"audited"}`)))
+		require.Equal(t, http.StatusOK, wCreate.Code)
+		var created map[string]any
+		require.NoError(t, json.NewDecoder(wCreate.Body).Decode(&created))
+		keyID := created["id"].(string)
+
+		wDel := httptest.NewRecorder()
+		server.handleDeleteKey(wDel, httptest.NewRequest(http.MethodDelete, "/admin/api/keys/delete?key="+keyID, nil))
+		require.Equal(t, http.StatusOK, wDel.Code)
+
+		wReload := httptest.NewRecorder()
+		server.handleReload(wReload, httptest.NewRequest(http.MethodPost, "/admin/api/reload", nil))
+		require.Equal(t, http.StatusOK, wReload.Code)
+
+		require.Len(t, events, 3)
+		assert.Equal(t, auditRec{action: "create", resourceType: "virtual_key", resourceID: keyID, result: "success"}, events[0])
+		assert.Equal(t, auditRec{action: "delete", resourceType: "virtual_key", resourceID: keyID, result: "success"}, events[1])
+		assert.Equal(t, auditRec{action: "reload", resourceType: "config", resourceID: "runtime", result: "success"}, events[2])
 	})
 }
 

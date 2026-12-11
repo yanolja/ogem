@@ -19,8 +19,8 @@ import (
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 
-	"github.com/yanolja/ogem/guardrails"
 	"github.com/yanolja/ogem/state"
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 type fakeClock struct {
@@ -145,7 +145,7 @@ failure_episode:
 			AllowPrivateNetworks: false,
 		}, nil, nil)
 		require.Error(t, err, "expected SSRF block for webhook_url=%q", blocked)
-		assert.ErrorIs(t, err, guardrails.ErrBlockedURL)
+		assert.ErrorIs(t, err, safenet.ErrBlockedURL)
 	}
 
 	_, err = NewMonitor(Config{
@@ -154,7 +154,7 @@ failure_episode:
 			{Name: "local", URL: "http://127.0.0.1:8080/balance", MinBalanceUSD: 5, AllowPrivateNetworks: false},
 		},
 	}, nil, nil)
-	require.ErrorIs(t, err, guardrails.ErrBlockedURL)
+	require.ErrorIs(t, err, safenet.ErrBlockedURL)
 
 	// 4. Transport Proxy policy: nil when !AllowPrivateNetworks, ProxyFromEnvironment when AllowPrivateNetworks.
 	pubMon, err := NewMonitor(Config{
@@ -709,7 +709,7 @@ func TestMonitor_SecurityRedirectsBoundsAndDefaultConfig(t *testing.T) {
 
 	err = mon.CheckBalances(context.Background())
 	require.Error(t, err)
-	assert.ErrorIs(t, err, guardrails.ErrBlockedURL)
+	assert.ErrorIs(t, err, safenet.ErrBlockedURL)
 	assert.Contains(t, err.Error(), "exceeded limit")
 	assert.Equal(t, int64(0), mon.Status().Counters.Fired)
 

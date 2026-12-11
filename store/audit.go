@@ -228,7 +228,7 @@ func (s *Store) QueryAuditLogs(ctx context.Context, filter AuditFilter) ([]*Audi
 	countBuilder.WriteString("SELECT COUNT(*) FROM audit_logs")
 	countBuilder.WriteString(whereSQL)
 	var total int64
-	if err := s.db.QueryRowContext(ctx, s.rebind(countBuilder.String()), args...).Scan(&total); err != nil {
+	if err := s.reader().QueryRowContext(ctx, s.rebind(countBuilder.String()), args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("store: count audit logs: %w", err)
 	}
 
@@ -244,7 +244,7 @@ func (s *Store) QueryAuditLogs(ctx context.Context, filter AuditFilter) ([]*Audi
 	listArgs := append([]any(nil), args...)
 	listArgs = appendPagination(&b, listArgs, filter.Limit, filter.Offset)
 
-	rows, err := s.db.QueryContext(ctx, s.rebind(b.String()), listArgs...)
+	rows, err := s.reader().QueryContext(ctx, s.rebind(b.String()), listArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: query audit logs: %w", err)
 	}
@@ -309,7 +309,7 @@ func scanAuditLog(row rowScanner) (*AuditLog, error) {
 func (s *Store) VerifyAuditChain(ctx context.Context) (*AuditChainVerification, error) {
 	ctx = normalizeContext(ctx)
 
-	rows, err := s.db.QueryContext(ctx, `SELECT id, seq, timestamp, event_type, category, severity,
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, seq, timestamp, event_type, category, severity,
 		actor_id, actor_email, actor_role, action, resource_type, resource_id,
 		org_id, team_id, ip_address, user_agent, request_id, result,
 		before_json, after_json, details_json, prev_hash, entry_hash

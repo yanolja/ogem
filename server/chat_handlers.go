@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/goccy/go-json"
+	"github.com/tidwall/gjson"
 
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/cache"
@@ -29,7 +31,7 @@ import (
 	"github.com/yanolja/ogem/provider/openrouter"
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/security"
-	deepcopy "github.com/yanolja/ogem/utils/copy"
+	"github.com/yanolja/ogem/utils/orderedmap"
 )
 
 const (
@@ -41,13 +43,43 @@ func extractJSONModelField(body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
-	var env struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(body, &env); err == nil {
-		return strings.TrimSpace(env.Model)
+	res := gjson.GetBytes(body, "model")
+	if res.Type == gjson.String {
+		return strings.TrimSpace(res.String())
 	}
 	return ""
+}
+
+func sessionMetadataFromOrderedMap(m *orderedmap.Map) map[string]any {
+	if m == nil {
+		return nil
+	}
+	var out map[string]any
+	for _, key := range []string{"session_id", "prompt_cache_key"} {
+		if v, ok := m.Get(key); ok {
+			if out == nil {
+				out = make(map[string]any, 2)
+			}
+			out[key] = v
+		}
+	}
+	return out
+}
+
+func sessionMetadataFromStringMap(m map[string]string) map[string]any {
+	if len(m) == 0 {
+		return nil
+	}
+	var out map[string]any
+	for _, key := range []string{"session_id", "prompt_cache_key"} {
+		if v, ok := m[key]; ok {
+			if out == nil {
+				out = make(map[string]any, 2)
+			}
+			out[key] = v
+		}
+	}
+	return out
 }
 
 func (s *ModelProxy) applyRequestPayloadRules(body []byte, proto string, headers http.Header) []byte {
@@ -205,19 +237,42 @@ func (s *openAIChatStreamSink) Close() {
 	}
 }
 
+var sseFrameBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 512))
+	},
+}
+
+const maxPooledSSEBufCap = 64 << 10
+
 func (s *openAIChatStreamSink) writeRaw(b []byte) error {
 	if s.kw != nil {
-		if _, err := s.kw.Write(b); err != nil {
-			return err
-		}
-		s.kw.Flush()
-		return nil
+		_, err := s.kw.WriteFrame(b)
+		return err
 	}
 	if _, err := s.w.Write(b); err != nil {
 		return err
 	}
 	s.flusher.Flush()
 	return nil
+}
+
+func (s *openAIChatStreamSink) writeSSEDataFrame(payload []byte) error {
+	buf, _ := sseFrameBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = bytes.NewBuffer(make([]byte, 0, len(payload)+8))
+	}
+	buf.Reset()
+	buf.Grow(len(payload) + 8)
+	buf.WriteString("data: ")
+	buf.Write(payload)
+	buf.WriteString("\n\n")
+	err := s.writeRaw(buf.Bytes())
+	if buf.Cap() <= maxPooledSSEBufCap {
+		buf.Reset()
+		sseFrameBufPool.Put(buf)
+	}
+	return err
 }
 
 func (s *openAIChatStreamSink) WriteStart(meta executionMeta) error {
@@ -239,7 +294,7 @@ func (s *openAIChatStreamSink) WriteChunk(chunk *openai.ChatCompletionStreamResp
 	if err != nil {
 		return err
 	}
-	return s.writeRaw([]byte(fmt.Sprintf("data: %s\n\n", responseData)))
+	return s.writeSSEDataFrame(responseData)
 }
 
 func (s *openAIChatStreamSink) WriteFinish() error {
@@ -264,7 +319,7 @@ func (s *openAIChatStreamSink) WriteMidStreamError(err error) {
 	if marshalErr != nil {
 		payload = []byte(`{"error":{"message":"Internal server error","type":"server_error","param":null,"code":"internal_error"}}`)
 	}
-	_ = s.writeRaw([]byte(fmt.Sprintf("data: %s\n\n", payload)))
+	_ = s.writeSSEDataFrame(payload)
 }
 
 func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, httpRequest *http.Request) {
@@ -299,7 +354,7 @@ func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, htt
 		reqCtx = withRequestedModel(reqCtx, rawModel)
 	}
 	if routing.SessionIDFromContext(reqCtx) == "" {
-		if sid := routing.ExtractSessionID(httpRequest.Header, extractMetadataFromBody(bodyBytes), "", s.sessionAffinityConfig()); sid != "" {
+		if sid := routing.ExtractSessionID(httpRequest.Header, sessionMetadataFromOrderedMap(openAiRequest.Metadata), "", s.sessionAffinityConfig()); sid != "" {
 			reqCtx = routing.WithSessionID(reqCtx, sid)
 		}
 	}
@@ -410,7 +465,7 @@ func hasMiddleOutTransform(transforms []string) bool {
 }
 
 func (s *ModelProxy) availableModelIDs(ctx context.Context) []string {
-	vk, hasVK := auth.IdentityFromContext(ctx).VirtualKey()
+	vk, hasVK := auth.IdentityFromContext(ctx).VirtualKeyReadOnly()
 	models := s.enumerateConfiguredModels()
 	out := make([]string, 0, len(models))
 	for _, m := range models {
@@ -458,7 +513,7 @@ func (s *ModelProxy) isFreeModel(modelID, providerName string) bool {
 }
 
 func (s *ModelProxy) availableFreeModelIDs(ctx context.Context) []string {
-	vk, hasVK := auth.IdentityFromContext(ctx).VirtualKey()
+	vk, hasVK := auth.IdentityFromContext(ctx).VirtualKeyReadOnly()
 	models := s.enumerateConfiguredModels()
 	out := make([]string, 0, len(models))
 	for _, m := range models {
@@ -554,30 +609,12 @@ func (s *ModelProxy) prepareChatRequest(
 		}
 	}
 
-	// Evaluate PhasePreCall content guardrails (fail-closed on block/error).
+	// Evaluate PhasePreCall content guardrails (including adapted ContentFilter rules, fail-closed on block/error).
 	guardedReq, guardErr := s.applyPreCallGuardrails(ctx, effectiveReq)
 	if guardErr != nil {
 		return nil, guardErr
 	}
 	effectiveReq = guardedReq
-
-	// Evaluate configured security ContentFilter rules & optional external moderation API.
-	if cf := s.getContentFilter(); cf != nil {
-		filteredReq, cfRes, cfErr := cf.Evaluate(ctx, effectiveReq)
-		if cfErr != nil {
-			return nil, GuardrailBlockedError{Status: http.StatusBadRequest, Reason: "request blocked by content filter"}
-		}
-		if cfRes != nil && !cfRes.Allowed {
-			reason := cfRes.Reason
-			if reason == "" {
-				reason = "request blocked by content filter"
-			}
-			return nil, GuardrailBlockedError{Status: http.StatusBadRequest, Reason: reason}
-		}
-		if filteredReq != nil {
-			effectiveReq = filteredReq
-		}
-	}
 
 	// Apply OpenRouter-compatible middle-out context compression with fail-closed context validation.
 	if hasMiddleOutTransform(effectiveReq.Transforms) {
@@ -656,10 +693,6 @@ func cloneChatCompletionResponse(src *openai.ChatCompletionResponse) (*openai.Ch
 	if src == nil {
 		return nil, nil
 	}
-	copied, err := deepcopy.Deep(src)
-	if err == nil && copied != nil {
-		return copied, nil
-	}
 	raw, marshalErr := json.Marshal(src)
 	if marshalErr != nil {
 		return nil, marshalErr
@@ -732,7 +765,10 @@ func (s *ModelProxy) executeChatCompletion(
 			return nil, executionMeta{Model: primaryModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, err
 		}
 
-		var rawCachedResp *openai.ChatCompletionResponse
+		var (
+			rawCachedResp   *openai.ChatCompletionResponse
+			cachedRespOwned bool
+		)
 		if cacheMgr != nil {
 			tenantID := cacheTenantPrefix(ctx)
 			if lookupRes, err := cacheMgr.Lookup(ctx, effectiveReq, tenantID); err == nil && lookupRes != nil && lookupRes.Found && lookupRes.Entry != nil && lookupRes.Entry.Response != nil {
@@ -746,13 +782,18 @@ func (s *ModelProxy) executeChatCompletion(
 				}
 			} else if cachedResp != nil {
 				rawCachedResp = cachedResp
+				cachedRespOwned = true
 			}
 		}
 
 		if rawCachedResp != nil {
-			respCopy, cloneErr := cloneChatCompletionResponse(rawCachedResp)
-			if cloneErr != nil {
-				return nil, executionMeta{Model: primaryModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, InternalServerError{fmt.Errorf("failed to clone cached response")}
+			respCopy := rawCachedResp
+			if !cachedRespOwned {
+				var cloneErr error
+				respCopy, cloneErr = cloneChatCompletionResponse(rawCachedResp)
+				if cloneErr != nil {
+					return nil, executionMeta{Model: primaryModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, InternalServerError{fmt.Errorf("failed to clone cached response")}
+				}
 			}
 			// Always enforce current outbound PII masking, reasoning exclusion, and PhasePostCall guardrails on cache hits.
 			if maskPII && piiMasker != nil {
@@ -1390,10 +1431,14 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 	callStart := time.Now()
 	responseCh, errorCh := ep.endpoint.GenerateChatCompletionStream(withOpenRouterAttribution(spanCtx, ep), reqCopy)
 
-	var streamErr error
+	var (
+		streamErr      error
+		bufferedChunks []*openai.ChatCompletionStreamResponse
+	)
 	// StreamBootstrapBuffering: buffer initial stream frames BEFORE committing HTTP 200 SSE
 	// headers so retryable overload/rate-limit errors returned on an HTTP-200 stream fail over
-	// transparently to the next healthy endpoint.
+	// transparently to the next healthy endpoint. Consume Buffered directly without spawning
+	// an extra Replay relay goroutine.
 	if bootCfg, bootEnabled := s.getStreamBootstrapConfig(); bootEnabled {
 		bootstrapped, bootErr := protocol.BootstrapChatStream(attemptCtx, responseCh, errorCh, bootCfg.MaxFrames)
 		if bootErr != nil {
@@ -1403,7 +1448,9 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 				streamErr = bootErr
 			}
 		} else if bootstrapped != nil {
-			responseCh, errorCh = bootstrapped.Replay(attemptCtx)
+			bufferedChunks = bootstrapped.Buffered
+			responseCh = bootstrapped.Chunks
+			errorCh = bootstrapped.Errs
 		}
 	}
 
@@ -1571,6 +1618,158 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 		return nil
 	}
 
+	processChunk := func(chunk *openai.ChatCompletionStreamResponse) bool {
+		if chunk == nil {
+			return true
+		}
+		receivedAnyChunk = true
+
+		if chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 || chunk.Usage.TotalTokens > 0) {
+			usageSeen = true
+			if chunk.Usage.PromptTokens > 0 {
+				observedUsage.PromptTokens = chunk.Usage.PromptTokens
+			}
+			if chunk.Usage.CompletionTokens > 0 {
+				observedUsage.CompletionTokens = chunk.Usage.CompletionTokens
+			}
+			if chunk.Usage.TotalTokens > 0 {
+				observedUsage.TotalTokens = chunk.Usage.TotalTokens
+			}
+			if chunk.Usage.PromptTokensDetails != nil {
+				observedUsage.PromptTokensDetails = chunk.Usage.PromptTokensDetails
+			}
+			if chunk.Usage.CompletionTokensDetails != nil {
+				observedUsage.CompletionTokensDetails = chunk.Usage.CompletionTokensDetails
+			}
+			if chunk.Usage.Cost != nil {
+				observedUsage.Cost = chunk.Usage.Cost
+			}
+		}
+
+		// Shallow-copy chunk and Choices slice before finalizing/redacting.
+		chunkCopy := *chunk
+		if len(chunk.Choices) > 0 {
+			chunkCopy.Choices = make([]openai.ChoiceDelta, len(chunk.Choices))
+			copy(chunkCopy.Choices, chunk.Choices)
+			for i := range chunkCopy.Choices {
+				if chunkCopy.Choices[i].Delta.Content != nil && *chunkCopy.Choices[i].Delta.Content != "" {
+					emittedText.WriteString(*chunkCopy.Choices[i].Delta.Content)
+				}
+				if chunkCopy.Choices[i].Delta.ReasoningContent != nil && *chunkCopy.Choices[i].Delta.ReasoningContent != "" {
+					emittedText.WriteString(*chunkCopy.Choices[i].Delta.ReasoningContent)
+				}
+				for _, tc := range chunkCopy.Choices[i].Delta.ToolCalls {
+					if tc.Function != nil && tc.Function.Arguments != "" {
+						emittedText.WriteString(tc.Function.Arguments)
+					}
+				}
+			}
+		}
+
+		origServiceTier := chunk.ServiceTier
+		origFingerprint := chunk.SystemFingerprint
+		finalized := openai.FinalizeStreamResponse(prov, reg, ep.modelStatus.Name, &chunkCopy)
+		if origServiceTier != nil {
+			stCopy := *origServiceTier
+			finalized.ServiceTier = &stCopy
+		}
+		if origFingerprint != "" {
+			finalized.SystemFingerprint = origFingerprint
+		}
+		if finalized.Usage != nil && finalized.Usage.Cost == nil {
+			chunkCost := cost.CalculateChatCostForProvider(prov, ep.modelStatus.Name, *finalized.Usage)
+			if chunkCost > 0 || includeUsageCost {
+				uCopy := *finalized.Usage
+				c := chunkCost
+				uCopy.Cost = &c
+				finalized.Usage = &uCopy
+			}
+		}
+		lastChunkID = finalized.Id
+		lastCreated = finalized.Created
+
+		if len(finalized.Choices) > 0 {
+			keptChoices := make([]openai.ChoiceDelta, 0, len(finalized.Choices))
+			for i := range finalized.Choices {
+				c := finalized.Choices[i]
+				if excludeReasoning {
+					c.Delta.ReasoningContent = nil
+					c.Delta.ThoughtSignature = nil
+					c.Delta.RedactedThinkingData = nil
+				}
+				choiceIdx := int(c.Index)
+				st := getChoiceState(choiceIdx)
+				hasFinish := c.FinishReason != nil && *c.FinishReason != ""
+
+				if c.Delta.Content != nil && *c.Delta.Content != "" {
+					deltaText := *c.Delta.Content
+					if st.redactor != nil {
+						deltaText = st.redactor.Push(deltaText)
+					}
+					if deltaText == "" {
+						c.Delta.Content = nil
+					} else {
+						safeText, gErr := applyStreamOutputPolicy(ctx, guardrailPipeline, ep.modelStatus.Name, ownerID, st, deltaText)
+						if gErr != nil {
+							streamErr = gErr
+							attemptCancel()
+							return false
+						}
+						safeCopy := safeText
+						c.Delta.Content = &safeCopy
+					}
+				}
+
+				// Flush buffered lookahead bytes through unified output policy BEFORE emitting finish_reason.
+				if hasFinish {
+					if flushErr := flushChoice(choiceIdx, st); flushErr != nil {
+						streamErr = flushErr
+						attemptCancel()
+						return false
+					}
+				}
+
+				if (c.Delta.Content != nil && *c.Delta.Content != "") || choiceDeltaHasNonContentPayload(&c) {
+					keptChoices = append(keptChoices, c)
+				}
+			}
+			if len(keptChoices) == 0 && finalized.Usage == nil {
+				// All choices were buffered in lookahead windows with no other metadata; wait for next delta or flush.
+				return true
+			}
+			finalized.Choices = keptChoices
+		}
+
+		if startErr := commitStart(); startErr != nil {
+			streamErr = startErr
+			attemptCancel()
+			return false
+		}
+		if writeErr := sink.WriteChunk(finalized); writeErr != nil {
+			streamErr = writeErr
+			attemptCancel()
+			return false
+		}
+		if captureForCache && len(cachedChunks) < maxCachedStreamChunks {
+			cachedChunks = append(cachedChunks, finalized)
+		}
+		return true
+	}
+
+	for _, chunk := range bufferedChunks {
+		if streamErr != nil {
+			break
+		}
+		if ctx.Err() != nil {
+			streamErr = RequestTimeoutError{fmt.Errorf("request canceled")}
+			attemptCancel()
+			break
+		}
+		if !processChunk(chunk) {
+			break
+		}
+	}
+
 	// Drain BOTH responseCh and errorCh cleanly: when errorCh closes with nil (common because
 	// deferred close(errorCh) often runs before close(responseCh)), set errorCh = nil and keep
 	// draining responseCh until it closes so final chunks and usage frames are NEVER dropped.
@@ -1582,139 +1781,8 @@ streamLoop:
 				responseCh = nil
 				continue
 			}
-			if chunk == nil {
-				continue
-			}
-			receivedAnyChunk = true
-
-			if chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 || chunk.Usage.TotalTokens > 0) {
-				usageSeen = true
-				if chunk.Usage.PromptTokens > 0 {
-					observedUsage.PromptTokens = chunk.Usage.PromptTokens
-				}
-				if chunk.Usage.CompletionTokens > 0 {
-					observedUsage.CompletionTokens = chunk.Usage.CompletionTokens
-				}
-				if chunk.Usage.TotalTokens > 0 {
-					observedUsage.TotalTokens = chunk.Usage.TotalTokens
-				}
-				if chunk.Usage.PromptTokensDetails != nil {
-					observedUsage.PromptTokensDetails = chunk.Usage.PromptTokensDetails
-				}
-				if chunk.Usage.CompletionTokensDetails != nil {
-					observedUsage.CompletionTokensDetails = chunk.Usage.CompletionTokensDetails
-				}
-				if chunk.Usage.Cost != nil {
-					observedUsage.Cost = chunk.Usage.Cost
-				}
-			}
-
-			// Shallow-copy chunk and Choices slice before finalizing/redacting.
-			chunkCopy := *chunk
-			if len(chunk.Choices) > 0 {
-				chunkCopy.Choices = make([]openai.ChoiceDelta, len(chunk.Choices))
-				copy(chunkCopy.Choices, chunk.Choices)
-				for i := range chunkCopy.Choices {
-					if chunkCopy.Choices[i].Delta.Content != nil && *chunkCopy.Choices[i].Delta.Content != "" {
-						emittedText.WriteString(*chunkCopy.Choices[i].Delta.Content)
-					}
-					if chunkCopy.Choices[i].Delta.ReasoningContent != nil && *chunkCopy.Choices[i].Delta.ReasoningContent != "" {
-						emittedText.WriteString(*chunkCopy.Choices[i].Delta.ReasoningContent)
-					}
-					for _, tc := range chunkCopy.Choices[i].Delta.ToolCalls {
-						if tc.Function != nil && tc.Function.Arguments != "" {
-							emittedText.WriteString(tc.Function.Arguments)
-						}
-					}
-				}
-			}
-
-			origServiceTier := chunk.ServiceTier
-			origFingerprint := chunk.SystemFingerprint
-			finalized := openai.FinalizeStreamResponse(prov, reg, ep.modelStatus.Name, &chunkCopy)
-			if origServiceTier != nil {
-				stCopy := *origServiceTier
-				finalized.ServiceTier = &stCopy
-			}
-			if origFingerprint != "" {
-				finalized.SystemFingerprint = origFingerprint
-			}
-			if finalized.Usage != nil && finalized.Usage.Cost == nil {
-				chunkCost := cost.CalculateChatCostForProvider(prov, ep.modelStatus.Name, *finalized.Usage)
-				if chunkCost > 0 || includeUsageCost {
-					uCopy := *finalized.Usage
-					c := chunkCost
-					uCopy.Cost = &c
-					finalized.Usage = &uCopy
-				}
-			}
-			lastChunkID = finalized.Id
-			lastCreated = finalized.Created
-
-			if len(finalized.Choices) > 0 {
-				keptChoices := make([]openai.ChoiceDelta, 0, len(finalized.Choices))
-				for i := range finalized.Choices {
-					c := finalized.Choices[i]
-					if excludeReasoning {
-						c.Delta.ReasoningContent = nil
-						c.Delta.ThoughtSignature = nil
-						c.Delta.RedactedThinkingData = nil
-					}
-					choiceIdx := int(c.Index)
-					st := getChoiceState(choiceIdx)
-					hasFinish := c.FinishReason != nil && *c.FinishReason != ""
-
-					if c.Delta.Content != nil && *c.Delta.Content != "" {
-						deltaText := *c.Delta.Content
-						if st.redactor != nil {
-							deltaText = st.redactor.Push(deltaText)
-						}
-						if deltaText == "" {
-							c.Delta.Content = nil
-						} else {
-							safeText, gErr := applyStreamOutputPolicy(ctx, guardrailPipeline, ep.modelStatus.Name, ownerID, st, deltaText)
-							if gErr != nil {
-								streamErr = gErr
-								attemptCancel()
-								break streamLoop
-							}
-							safeCopy := safeText
-							c.Delta.Content = &safeCopy
-						}
-					}
-
-					// Flush buffered lookahead bytes through unified output policy BEFORE emitting finish_reason.
-					if hasFinish {
-						if flushErr := flushChoice(choiceIdx, st); flushErr != nil {
-							streamErr = flushErr
-							attemptCancel()
-							break streamLoop
-						}
-					}
-
-					if (c.Delta.Content != nil && *c.Delta.Content != "") || choiceDeltaHasNonContentPayload(&c) {
-						keptChoices = append(keptChoices, c)
-					}
-				}
-				if len(keptChoices) == 0 && finalized.Usage == nil {
-					// All choices were buffered in lookahead windows with no other metadata; wait for next delta or flush.
-					continue
-				}
-				finalized.Choices = keptChoices
-			}
-
-			if startErr := commitStart(); startErr != nil {
-				streamErr = startErr
-				attemptCancel()
+			if !processChunk(chunk) {
 				break streamLoop
-			}
-			if writeErr := sink.WriteChunk(finalized); writeErr != nil {
-				streamErr = writeErr
-				attemptCancel()
-				break streamLoop
-			}
-			if captureForCache && len(cachedChunks) < maxCachedStreamChunks {
-				cachedChunks = append(cachedChunks, finalized)
 			}
 
 		case errVal, ok := <-errorCh:
@@ -1723,6 +1791,19 @@ streamLoop:
 				continue
 			}
 			if errVal != nil {
+				// Drain any already-queued chunks before propagating the terminal error.
+				for responseCh != nil {
+					select {
+					case chunk, ok := <-responseCh:
+						if !ok {
+							responseCh = nil
+						} else if !processChunk(chunk) {
+							break streamLoop
+						}
+					default:
+						responseCh = nil
+					}
+				}
 				streamErr = errVal
 				attemptCancel()
 				break streamLoop
@@ -1828,7 +1909,6 @@ streamLoop:
 		s.circuitBreakers.RecordSuccess(prov, reg)
 		probeSettled = true
 	}
-	s.clearAccountCooldown(prov, reg)
 	s.recordEndpointSuccessHealth(ctx, prov, reg, ep.modelStatus.Name)
 
 	if captureForCache && len(cachedChunks) > 0 && len(cachedChunks) < maxCachedStreamChunks {
@@ -1897,17 +1977,44 @@ func cacheTenantPrefix(ctx context.Context) string {
 }
 
 type deterministicCacheKeyEnvelope struct {
-	PolicyVersion  string                        `json:"policy_version,omitempty"`
-	Model          string                        `json:"model"`
-	Messages       []openai.Message              `json:"messages"`
-	Tools          []openai.Tool                 `json:"tools,omitempty"`
-	ToolChoice     *openai.ToolChoice            `json:"tool_choice,omitempty"`
-	ResponseFormat *openai.ResponseFormat        `json:"response_format,omitempty"`
-	Seed           *int32                        `json:"seed,omitempty"`
-	Stop           *openai.StopSequences         `json:"stop,omitempty"`
-	ProviderPrefs  *openai.ProviderRoutingPrefs  `json:"provider_prefs,omitempty"`
-	SafetySettings []openai.SafetySetting        `json:"safety_settings,omitempty"`
-	Request        *openai.ChatCompletionRequest `json:"request"`
+	PolicyVersion       string                       `json:"policy_version,omitempty"`
+	Model               string                       `json:"model"`
+	Messages            []openai.Message             `json:"messages"`
+	Tools               []openai.Tool                `json:"tools,omitempty"`
+	ToolChoice          *openai.ToolChoice           `json:"tool_choice,omitempty"`
+	ParallelToolCalls   *bool                        `json:"parallel_tool_calls,omitempty"`
+	Functions           []openai.LegacyFunction      `json:"functions,omitempty"`
+	FunctionCall        *openai.LegacyFunctionChoice `json:"function_call,omitempty"`
+	ResponseFormat      *openai.ResponseFormat       `json:"response_format,omitempty"`
+	Seed                *int32                       `json:"seed,omitempty"`
+	Stop                *openai.StopSequences        `json:"stop,omitempty"`
+	Temperature         *float32                     `json:"temperature,omitempty"`
+	TopP                *float32                     `json:"top_p,omitempty"`
+	TopK                *float32                     `json:"top_k,omitempty"`
+	MaxTokens           *int32                       `json:"max_tokens,omitempty"`
+	MaxCompletionTokens *int32                       `json:"max_completion_tokens,omitempty"`
+	CandidateCount      *int32                       `json:"n,omitempty"`
+	FrequencyPenalty    *float32                     `json:"frequency_penalty,omitempty"`
+	PresencePenalty     *float32                     `json:"presence_penalty,omitempty"`
+	LogitBias           map[string]float32           `json:"logit_bias,omitempty"`
+	Logprobs            *bool                        `json:"logprobs,omitempty"`
+	TopLogprobs         *int32                       `json:"top_logprobs,omitempty"`
+	ServiceTier         *string                      `json:"service_tier,omitempty"`
+	User                *string                      `json:"user,omitempty"`
+	Audio               *openai.Audio                `json:"audio,omitempty"`
+	Modalities          *[]string                    `json:"modalities,omitempty"`
+	ResponseModalities  []string                     `json:"response_modalities,omitempty"`
+	Prediction          *openai.Prediction           `json:"prediction,omitempty"`
+	ReasoningEffort     *string                      `json:"reasoning_effort,omitempty"`
+	Reasoning           *openai.OpenRouterReasoning  `json:"reasoning,omitempty"`
+	Thinking            *openai.ThinkingConfig       `json:"thinking,omitempty"`
+	Verbosity           *string                      `json:"verbosity,omitempty"`
+	WebSearchOptions    *openai.WebSearchOptions     `json:"web_search_options,omitempty"`
+	ProviderPrefs       *openai.ProviderRoutingPrefs `json:"provider_prefs,omitempty"`
+	SafetySettings      []openai.SafetySetting       `json:"safety_settings,omitempty"`
+	Transforms          []string                     `json:"transforms,omitempty"`
+	Plugins             []openai.OpenRouterPlugin    `json:"plugins,omitempty"`
+	Route               string                       `json:"route,omitempty"`
 }
 
 func generateCacheKey(ctx context.Context, request *openai.ChatCompletionRequest) (string, error) {
@@ -1918,18 +2025,45 @@ func generateCacheKeyWithPolicy(ctx context.Context, request *openai.ChatComplet
 	hasher := sha256.New()
 	env := deterministicCacheKeyEnvelope{
 		PolicyVersion: policyVersion,
-		Request:       request,
 	}
 	if request != nil {
 		env.Model = request.Model
 		env.Messages = request.Messages
 		env.Tools = request.Tools
 		env.ToolChoice = request.ToolChoice
+		env.ParallelToolCalls = request.ParallelToolCalls
+		env.Functions = request.Functions
+		env.FunctionCall = request.FunctionCall
 		env.ResponseFormat = request.ResponseFormat
 		env.Seed = request.Seed
 		env.Stop = request.StopSequences
+		env.Temperature = request.Temperature
+		env.TopP = request.TopP
+		env.TopK = request.TopK
+		env.MaxTokens = request.MaxTokens
+		env.MaxCompletionTokens = request.MaxCompletionTokens
+		env.CandidateCount = request.CandidateCount
+		env.FrequencyPenalty = request.FrequencyPenalty
+		env.PresencePenalty = request.PresencePenalty
+		env.LogitBias = request.LogitBias
+		env.Logprobs = request.Logprobs
+		env.TopLogprobs = request.TopLogprobs
+		env.ServiceTier = request.ServiceTier
+		env.User = request.User
+		env.Audio = request.Audio
+		env.Modalities = request.Modalities
+		env.ResponseModalities = request.ResponseModalities
+		env.Prediction = request.Prediction
+		env.ReasoningEffort = request.ReasoningEffort
+		env.Reasoning = request.Reasoning
+		env.Thinking = request.Thinking
+		env.Verbosity = request.Verbosity
+		env.WebSearchOptions = request.WebSearchOptions
 		env.ProviderPrefs = request.Provider
 		env.SafetySettings = request.SafetySettings
+		env.Transforms = request.Transforms
+		env.Plugins = request.Plugins
+		env.Route = request.Route
 	}
 	requestBytes, err := json.Marshal(env)
 	if err != nil {

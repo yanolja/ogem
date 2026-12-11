@@ -522,7 +522,8 @@ func (p *CredentialPool) StreamHTTPClient(credID string) (*http.Client, bool) {
 	return c.streamHTTPClient, true
 }
 
-// CloseIdleConnections closes idle TCP connections on all cached credential transports.
+// CloseIdleConnections closes idle TCP connections on all dedicated (proxied)
+// credential transports without tearing down the process-wide SharedDefaultTransport.
 func (p *CredentialPool) CloseIdleConnections() {
 	if p == nil {
 		return
@@ -530,12 +531,11 @@ func (p *CredentialPool) CloseIdleConnections() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, c := range p.creds {
-		if c.httpClient != nil {
-			c.httpClient.CloseIdleConnections()
+		if strings.TrimSpace(c.config.ProxyURL) == "" {
+			continue
 		}
-		if c.streamHTTPClient != nil {
-			c.streamHTTPClient.CloseIdleConnections()
-		}
+		CloseIdleConnectionsIfDedicated(c.httpClient)
+		CloseIdleConnectionsIfDedicated(c.streamHTTPClient)
 	}
 }
 

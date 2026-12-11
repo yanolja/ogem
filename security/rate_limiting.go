@@ -46,7 +46,15 @@ type RateLimitConfig struct {
 
 	// Whitelist/blacklist configuration
 	AccessControl *AccessControlConfig `yaml:"access_control,omitempty"`
+
+	// Maximum number of tracked rate-limit state buckets (defaults to 100,000)
+	MaxStateEntries int `yaml:"max_state_entries,omitempty"`
 }
+
+const (
+	defaultMaxRateLimitStateEntries = 100_000
+	rateLimitEvictionSampleSize     = 64
+)
 
 // LimitScope defines the bucket dimension used to aggregate rate-limit counters.
 type LimitScope string
@@ -281,13 +289,14 @@ type RateLimitState struct {
 
 // AdvancedRateLimiter provides sophisticated rate limiting capabilities
 type AdvancedRateLimiter struct {
-	config   *RateLimitConfig
-	states   map[string]*RateLimitState // key -> state
-	logger   *zap.SugaredLogger
-	mutex    sync.RWMutex
-	stopChan chan struct{}
-	doneChan chan struct{}
-	stopOnce sync.Once
+	config          *RateLimitConfig
+	states          map[string]*RateLimitState // key -> state
+	maxStateEntries int
+	logger          *zap.SugaredLogger
+	mutex           sync.RWMutex
+	stopChan        chan struct{}
+	doneChan        chan struct{}
+	stopOnce        sync.Once
 }
 
 // NewAdvancedRateLimiter creates a new advanced rate limiter
@@ -296,12 +305,18 @@ func NewAdvancedRateLimiter(config *RateLimitConfig, logger *zap.SugaredLogger) 
 		config = DefaultRateLimitConfig()
 	}
 
+	maxEntries := config.MaxStateEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxRateLimitStateEntries
+	}
+
 	limiter := &AdvancedRateLimiter{
-		config:   config,
-		states:   make(map[string]*RateLimitState),
-		logger:   logger,
-		stopChan: make(chan struct{}),
-		doneChan: make(chan struct{}),
+		config:          config,
+		states:          make(map[string]*RateLimitState),
+		maxStateEntries: maxEntries,
+		logger:          logger,
+		stopChan:        make(chan struct{}),
+		doneChan:        make(chan struct{}),
 	}
 
 	// Start cleanup goroutine
@@ -445,26 +460,40 @@ func (r *AdvancedRateLimiter) CheckRateLimitRequest(ctx context.Context, req Rat
 	return &RateLimitResult{Allowed: true}, nil
 }
 
-// checkLimit checks a specific rate limit
+// checkLimit checks a specific rate limit using an RLock fast-path so requests
+// for distinct keys never serialize on the global limiter mutex.
 func (r *AdvancedRateLimiter) checkLimit(key string, limit RateLimit, tokenCount int64, cost float64) *RateLimitResult {
-	r.mutex.Lock()
-	defer r.mutex.Unlock()
-
+	r.mutex.RLock()
 	state, exists := r.states[key]
+	r.mutex.RUnlock()
+
 	if !exists {
-		var burstTokens float64
-		if r.config.BurstConfig != nil && r.config.BurstConfig.Enabled {
-			burstTokens = float64(limit.Limit) * r.config.BurstConfig.BurstMultiplier
+		now := time.Now()
+		r.mutex.Lock()
+		state, exists = r.states[key]
+		if !exists {
+			maxEntries := r.maxStateEntries
+			if maxEntries <= 0 {
+				maxEntries = defaultMaxRateLimitStateEntries
+			}
+			if len(r.states) >= maxEntries {
+				r.evictStateEntriesLocked(now, maxEntries)
+			}
+			var burstTokens float64
+			if r.config.BurstConfig != nil && r.config.BurstConfig.Enabled {
+				burstTokens = float64(limit.Limit) * r.config.BurstConfig.BurstMultiplier
+			}
+			state = &RateLimitState{
+				WindowStart: now,
+				LastAccess:  now,
+				BurstTokens: burstTokens,
+			}
+			if r.config.SlidingWindow != nil && r.config.SlidingWindow.Enabled && r.config.SlidingWindow.SubWindows > 0 {
+				state.History = make([]int64, r.config.SlidingWindow.SubWindows)
+			}
+			r.states[key] = state
 		}
-		state = &RateLimitState{
-			WindowStart: time.Now(),
-			LastAccess:  time.Now(),
-			BurstTokens: burstTokens,
-		}
-		if r.config.SlidingWindow != nil && r.config.SlidingWindow.Enabled && r.config.SlidingWindow.SubWindows > 0 {
-			state.History = make([]int64, r.config.SlidingWindow.SubWindows)
-		}
-		r.states[key] = state
+		r.mutex.Unlock()
 	}
 
 	state.mutex.Lock()
@@ -484,6 +513,40 @@ func (r *AdvancedRateLimiter) checkLimit(key string, limit RateLimit, tokenCount
 		return r.checkConcurrentLimit(state, limit, now)
 	default:
 		return &RateLimitResult{Allowed: true}
+	}
+}
+
+// evictStateEntriesLocked enforces maxEntries in O(1) bounded work by sampling up
+// to rateLimitEvictionSampleSize buckets, deleting expired entries first and
+// evicting the oldest sampled bucket if still at capacity. Caller holds r.mutex.Lock().
+func (r *AdvancedRateLimiter) evictStateEntriesLocked(now time.Time, maxEntries int) {
+	var (
+		oldestKey  string
+		oldestTime time.Time
+		hasOldest  bool
+		sampled    int
+	)
+	for k, st := range r.states {
+		if sampled >= rateLimitEvictionSampleSize {
+			break
+		}
+		sampled++
+		st.mutex.RLock()
+		lastAccess := st.LastAccess
+		st.mutex.RUnlock()
+
+		if now.Sub(lastAccess) > time.Hour {
+			delete(r.states, k)
+			continue
+		}
+		if !hasOldest || lastAccess.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = lastAccess
+			hasOldest = true
+		}
+	}
+	if len(r.states) >= maxEntries && hasOldest {
+		delete(r.states, oldestKey)
 	}
 }
 
@@ -641,15 +704,15 @@ func (r *AdvancedRateLimiter) ReleaseResource(userID, endpoint, model string) {
 func (r *AdvancedRateLimiter) ReleaseResourceRequest(req RateLimitRequest) {
 	limits := r.getApplicableLimits(req)
 
-	r.mutex.Lock()
-	defer r.mutex.Unlock()
-
 	for _, scoped := range limits {
 		if scoped.limit.Type != RateLimitTypeConcurrent {
 			continue
 		}
 		key := r.generateLimitKey(scoped.limit, scoped.scope, req)
-		if state, exists := r.states[key]; exists {
+		r.mutex.RLock()
+		state, exists := r.states[key]
+		r.mutex.RUnlock()
+		if exists {
 			state.mutex.Lock()
 			if state.Concurrent > 0 {
 				state.Concurrent--

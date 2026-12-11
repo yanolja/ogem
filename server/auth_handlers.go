@@ -46,7 +46,7 @@ func (s *ModelProxy) withCallerTenantContext(ctx context.Context) context.Contex
 		return ctx
 	}
 	userID := ""
-	if vk, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok && vk != nil {
+	if vk, ok := auth.IdentityFromContext(ctx).VirtualKeyReadOnly(); ok && vk != nil {
 		userID = vk.ID
 	}
 	var tenantObj *tenancy.Tenant
@@ -374,7 +374,7 @@ func (s *ModelProxy) HandleAuthKeyInfo(httpResponse http.ResponseWriter, httpReq
 			return
 
 		case auth.RoleVirtualKey:
-			vk, ok := id.VirtualKey()
+			vk, ok := id.VirtualKeyReadOnly()
 			if !ok || vk == nil {
 				protocol.WriteOpenAIError(httpResponse, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Unauthorized")
 				return
@@ -445,7 +445,7 @@ func (s *ModelProxy) HandleAuthKeyInfo(httpResponse http.ResponseWriter, httpReq
 		return
 
 	case auth.RoleVirtualKey:
-		vk, ok := id.VirtualKey()
+		vk, ok := id.VirtualKeyReadOnly()
 		if !ok || vk == nil {
 			protocol.WriteOpenAIError(httpResponse, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Unauthorized")
 			return
@@ -531,7 +531,7 @@ func (s *ModelProxy) HandleLiteLLMKeyInfo(w http.ResponseWriter, r *http.Request
 			}
 			targetVK = vk
 		} else {
-			vk, ok := id.VirtualKey()
+			vk, ok := id.VirtualKeyReadOnly()
 			if !ok || vk == nil || (queryKey != vk.ID && queryKey != vk.Key) {
 				protocol.WriteOpenAIError(w, http.StatusForbidden, "permission_error", "insufficient_permissions", "Forbidden")
 				return
@@ -539,7 +539,7 @@ func (s *ModelProxy) HandleLiteLLMKeyInfo(w http.ResponseWriter, r *http.Request
 			targetVK = vk
 		}
 	} else if id.Role() == auth.RoleVirtualKey {
-		vk, ok := id.VirtualKey()
+		vk, ok := id.VirtualKeyReadOnly()
 		if !ok || vk == nil {
 			protocol.WriteOpenAIError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Unauthorized")
 			return
@@ -797,13 +797,6 @@ func keyToResponse(key *auth.VirtualKey, mask bool) auth.KeyResponse {
 		BlockedReason:  key.BlockedReason,
 		UsageStats:     key.UsageStats,
 	}
-}
-
-type virtualKeyLifecycleManager interface {
-	RotateKey(ctx context.Context, keyID string, gracePeriod time.Duration) (*auth.VirtualKey, error)
-	BlockKey(ctx context.Context, keyID string, reason string) error
-	UnblockKey(ctx context.Context, keyID string) error
-	ResetBudget(ctx context.Context, keyID string) error
 }
 
 func isMutatingHTTPMethod(method string) bool {
@@ -1275,9 +1268,9 @@ func (s *ModelProxy) HandleRotateKey(httpResponse http.ResponseWriter, httpReque
 		}
 	}
 
-	lm, ok := authMgr.(virtualKeyLifecycleManager)
+	lm, ok := authMgr.(auth.KeyLifecycleManager)
 	if !ok {
-		protocol.WriteOpenAIError(httpResponse, http.StatusNotImplemented, "server_error", "lifecycle_requires_sql_store", "Key rotation requires SQL database persistence")
+		protocol.WriteOpenAIError(httpResponse, http.StatusNotImplemented, "server_error", "lifecycle_not_supported", "Key rotation is not supported by the active key manager")
 		return
 	}
 
@@ -1342,7 +1335,7 @@ func (s *ModelProxy) HandleBlockKey(httpResponse http.ResponseWriter, httpReques
 		reason = strings.TrimSpace(req.Reason)
 	}
 
-	if lm, ok := authMgr.(virtualKeyLifecycleManager); ok {
+	if lm, ok := authMgr.(auth.KeyLifecycleManager); ok {
 		err = lm.BlockKey(httpRequest.Context(), keyID, reason)
 	} else {
 		_, err = authMgr.UpdateKey(httpRequest.Context(), keyID, map[string]interface{}{
@@ -1394,7 +1387,7 @@ func (s *ModelProxy) HandleUnblockKey(httpResponse http.ResponseWriter, httpRequ
 	}
 
 	var err error
-	if lm, ok := authMgr.(virtualKeyLifecycleManager); ok {
+	if lm, ok := authMgr.(auth.KeyLifecycleManager); ok {
 		err = lm.UnblockKey(httpRequest.Context(), keyID)
 	} else {
 		_, err = authMgr.UpdateKey(httpRequest.Context(), keyID, map[string]interface{}{
@@ -1443,9 +1436,9 @@ func (s *ModelProxy) HandleResetKeyBudget(httpResponse http.ResponseWriter, http
 		return
 	}
 
-	lm, ok := authMgr.(virtualKeyLifecycleManager)
+	lm, ok := authMgr.(auth.KeyLifecycleManager)
 	if !ok {
-		protocol.WriteOpenAIError(httpResponse, http.StatusNotImplemented, "server_error", "lifecycle_requires_sql_store", "Budget reset requires SQL database persistence")
+		protocol.WriteOpenAIError(httpResponse, http.StatusNotImplemented, "server_error", "lifecycle_not_supported", "Budget reset is not supported by the active key manager")
 		return
 	}
 

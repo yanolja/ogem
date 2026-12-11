@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -19,9 +20,22 @@ import (
 )
 
 const (
-	maxFailoverAttempts = 3
-	maxParsedRetryAfter = 30 * time.Minute
+	maxFailoverAttempts        = 3
+	maxParsedRetryAfter        = 30 * time.Minute
+	defaultAuthFailureCooldown = 10 * time.Minute
 )
+
+// KeyPoolEntryStatus is a sanitized, read-only status snapshot of one credential slot.
+// Raw key material is never exposed.
+type KeyPoolEntryStatus struct {
+	Index          int                  `json:"index"`
+	ID             string               `json:"id,omitempty"`
+	MaskedKey      string               `json:"masked_key"`
+	Healthy        bool                 `json:"healthy"`
+	FailureCount   int64                `json:"failure_count"`
+	CooldownUntil  time.Time            `json:"cooldown_until,omitempty"`
+	ModelCooldowns map[string]time.Time `json:"model_cooldowns,omitempty"`
+}
 
 var (
 	_ provider.AiEndpoint             = (*Endpoint)(nil)
@@ -30,13 +44,14 @@ var (
 	_ provider.HTTPClientConfigurable = (*Endpoint)(nil)
 )
 
-// Config configures a unified OpenAI-compatible multi-key Endpoint.
+// Config configures a unified OpenAI-compatible multi-account Endpoint.
 type Config struct {
 	ProviderName                   string
 	Region                         string
 	BaseURL                        string
 	APIKeys                        []string
-	KeyPool                        *KeyPool
+	CredentialPool                 *provider.CredentialPool
+	CredentialStrategy             provider.CredentialSelectionStrategy
 	Headers                        map[string]string
 	AuthHeader                     string
 	AuthPrefix                     string
@@ -55,12 +70,14 @@ type Config struct {
 
 // Endpoint implements provider.AiEndpoint, provider.RerankEndpoint, and
 // provider.TextCompletionEndpoint for any OpenAI-compatible inference provider,
-// with built-in multi-account KeyPool rotation and failover.
+// backed by provider.CredentialPool for multi-account rotation, model-scoped
+// rate-limit cooldowns, and account-level auth-failure isolation.
 type Endpoint struct {
 	providerName                   string
 	region                         string
 	baseURL                        *url.URL
-	keyPool                        *KeyPool
+	credPool                       *provider.CredentialPool
+	ownsCredPool                   bool
 	headers                        map[string]string
 	authHeader                     string
 	authPrefix                     string
@@ -80,6 +97,39 @@ type Endpoint struct {
 	ownsStreamClient               bool
 }
 
+func buildCredentialConfigsFromAPIKeys(keys []string) []provider.CredentialConfig {
+	seen := make(map[string]struct{}, len(keys))
+	configs := make([]provider.CredentialConfig, 0, len(keys))
+	for _, raw := range keys {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		configs = append(configs, provider.CredentialConfig{
+			ID:     fmt.Sprintf("key-%d", len(configs)),
+			APIKey: trimmed,
+		})
+	}
+	return configs
+}
+
+func enabledCredentialCount(pool *provider.CredentialPool) int {
+	if pool == nil {
+		return 0
+	}
+	count := 0
+	for _, snap := range pool.Snapshot() {
+		if snap.Enabled {
+			count++
+		}
+	}
+	return count
+}
+
 // NewEndpoint validates cfg and constructs a ready-to-use OpenAI-compatible Endpoint.
 func NewEndpoint(cfg Config) (*Endpoint, error) {
 	providerName := strings.TrimSpace(cfg.ProviderName)
@@ -97,11 +147,20 @@ func NewEndpoint(cfg Config) (*Endpoint, error) {
 		return nil, fmt.Errorf("invalid base URL for provider %q: %w", providerName, err)
 	}
 
-	pool := cfg.KeyPool
+	pool := cfg.CredentialPool
+	ownsPool := false
 	if pool == nil {
-		pool = NewKeyPool(cfg.APIKeys)
+		credConfigs := buildCredentialConfigsFromAPIKeys(cfg.APIKeys)
+		pool, err = provider.NewCredentialPool(credConfigs, cfg.CredentialStrategy)
+		if err != nil {
+			return nil, fmt.Errorf("failed to initialize credential pool for provider %q: %w", providerName, err)
+		}
+		ownsPool = true
 	}
-	if cfg.RequiresAPIKey && pool.Len() == 0 {
+	if cfg.RequiresAPIKey && enabledCredentialCount(pool) == 0 {
+		if ownsPool {
+			pool.CloseIdleConnections()
+		}
 		return nil, fmt.Errorf("provider %q requires at least one non-empty API key", providerName)
 	}
 
@@ -132,7 +191,8 @@ func NewEndpoint(cfg Config) (*Endpoint, error) {
 		providerName:                   providerName,
 		region:                         region,
 		baseURL:                        parsedBase,
-		keyPool:                        pool,
+		credPool:                       pool,
+		ownsCredPool:                   ownsPool,
 		headers:                        headers,
 		authHeader:                     strings.TrimSpace(cfg.AuthHeader),
 		authPrefix:                     cfg.AuthPrefix,
@@ -370,9 +430,51 @@ func (e *Endpoint) Capabilities() Capabilities {
 	return e.capabilities
 }
 
+// CredentialPool returns the underlying provider.CredentialPool for diagnostics or testing.
+func (e *Endpoint) CredentialPool() *provider.CredentialPool {
+	if e == nil {
+		return nil
+	}
+	return e.credPool
+}
+
+// CredentialSnapshot returns the native masked status snapshot of all credentials in this endpoint's pool.
+func (e *Endpoint) CredentialSnapshot() []provider.CredentialSnapshot {
+	if e == nil || e.credPool == nil {
+		return nil
+	}
+	return e.credPool.Snapshot()
+}
+
 // KeyPoolSnapshot returns a sanitized status view of all credentials in this endpoint's pool.
 func (e *Endpoint) KeyPoolSnapshot() []KeyPoolEntryStatus {
-	return e.keyPool.Snapshot()
+	if e == nil || e.credPool == nil {
+		return []KeyPoolEntryStatus{}
+	}
+	snaps := e.credPool.Snapshot()
+	out := make([]KeyPoolEntryStatus, len(snaps))
+	for i, s := range snaps {
+		var cooldownUntil time.Time
+		if s.AccountCooldownEnd != nil {
+			cooldownUntil = *s.AccountCooldownEnd
+		}
+		for _, until := range s.ModelCooldowns {
+			if cooldownUntil.IsZero() || until.After(cooldownUntil) {
+				cooldownUntil = until
+			}
+		}
+		healthy := s.Enabled && !s.AccountCooledDown && len(s.ModelCooldowns) == 0
+		out[i] = KeyPoolEntryStatus{
+			Index:          i,
+			ID:             s.ID,
+			MaskedKey:      s.MaskedAPIKey,
+			Healthy:        healthy,
+			FailureCount:   s.FailureCount,
+			CooldownUntil:  cooldownUntil,
+			ModelCooldowns: s.ModelCooldowns,
+		}
+	}
+	return out
 }
 
 // SetHTTPClients replaces the endpoint's standard and/or streaming HTTP clients.
@@ -382,28 +484,31 @@ func (e *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
 		return
 	}
 	if client != nil && e.httpClient != client {
-		if e.ownsHTTPClient && e.httpClient != nil {
-			e.httpClient.CloseIdleConnections()
+		if e.ownsHTTPClient {
+			provider.CloseIdleConnectionsIfDedicated(e.httpClient)
 		}
 		e.httpClient = client
 		e.ownsHTTPClient = false
 	}
 	if streamClient != nil && e.streamClient != streamClient {
-		if e.ownsStreamClient && e.streamClient != nil {
-			e.streamClient.CloseIdleConnections()
+		if e.ownsStreamClient {
+			provider.CloseIdleConnectionsIfDedicated(e.streamClient)
 		}
 		e.streamClient = streamClient
 		e.ownsStreamClient = false
 	}
 }
 
-// Shutdown releases idle connections on HTTP clients owned by this endpoint.
+// Shutdown releases idle connections on HTTP clients and credential pools owned by this endpoint.
 func (e *Endpoint) Shutdown() error {
-	if e.ownsHTTPClient && e.httpClient != nil {
-		e.httpClient.CloseIdleConnections()
+	if e.ownsHTTPClient {
+		provider.CloseIdleConnectionsIfDedicated(e.httpClient)
 	}
-	if e.ownsStreamClient && e.streamClient != nil {
-		e.streamClient.CloseIdleConnections()
+	if e.ownsStreamClient {
+		provider.CloseIdleConnectionsIfDedicated(e.streamClient)
+	}
+	if e.ownsCredPool && e.credPool != nil {
+		e.credPool.CloseIdleConnections()
 	}
 	return nil
 }
@@ -415,7 +520,7 @@ func (e *Endpoint) resolvedChatPath() string {
 	return "/chat/completions"
 }
 
-// GenerateChatCompletion executes POST /chat/completions (or configured ChatPath) with automatic KeyPool rotation.
+// GenerateChatCompletion executes POST /chat/completions (or configured ChatPath) with automatic credential rotation.
 func (e *Endpoint) GenerateChatCompletion(
 	ctx context.Context,
 	request *openai.ChatCompletionRequest,
@@ -427,7 +532,7 @@ func (e *Endpoint) GenerateChatCompletion(
 	reqCopy := e.prepareChatRequest(request, false)
 
 	var response openai.ChatCompletionResponse
-	if err := e.postJSON(ctx, e.resolvedChatPath(), &reqCopy, &response); err != nil {
+	if err := e.postJSON(ctx, request.Model, e.resolvedChatPath(), &reqCopy, &response); err != nil {
 		return nil, err
 	}
 	if response.Object == "" {
@@ -470,7 +575,7 @@ func (e *Endpoint) GenerateChatCompletionStream(
 		defer close(respCh)
 		defer close(errCh)
 
-		resp, err := e.doWithFailover(ctx, e.streamClient, func(reqCtx context.Context) (*http.Request, error) {
+		resp, err := e.doWithFailover(ctx, request.Model, true, func(reqCtx context.Context) (*http.Request, error) {
 			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
 			if reqErr != nil {
 				return nil, fmt.Errorf("failed to build streaming chat request: %w", reqErr)
@@ -564,7 +669,7 @@ func (e *Endpoint) GenerateEmbedding(
 	}
 
 	var response openai.EmbeddingResponse
-	if err := e.postJSON(ctx, "/embeddings", request, &response); err != nil {
+	if err := e.postJSON(ctx, request.Model, "/embeddings", request, &response); err != nil {
 		return nil, err
 	}
 	return &response, nil
@@ -613,7 +718,7 @@ func (e *Endpoint) Rerank(
 		Data    []openai.RerankResult `json:"data"`
 		Usage   *openai.Usage         `json:"usage,omitempty"`
 	}
-	if err := e.postJSON(ctx, "/rerank", wireReq, &wireResp); err != nil {
+	if err := e.postJSON(ctx, request.Model, "/rerank", wireReq, &wireResp); err != nil {
 		return nil, err
 	}
 
@@ -652,7 +757,7 @@ func (e *Endpoint) GenerateCompletion(
 	}
 
 	var response openai.LegacyCompletionResponse
-	if err := e.postJSON(ctx, "/completions", &reqCopy, &response); err != nil {
+	if err := e.postJSON(ctx, request.Model, "/completions", &reqCopy, &response); err != nil {
 		return nil, err
 	}
 	if response.Object == "" {
@@ -673,8 +778,12 @@ func (e *Endpoint) GenerateImage(
 		return nil, fmt.Errorf("image generation request is required")
 	}
 
+	var model string
+	if request.Model != nil {
+		model = *request.Model
+	}
 	var response openai.ImageGenerationResponse
-	if err := e.postJSON(ctx, "/images/generations", request, &response); err != nil {
+	if err := e.postJSON(ctx, model, "/images/generations", request, &response); err != nil {
 		return nil, err
 	}
 	return &response, nil
@@ -707,7 +816,7 @@ func (e *Endpoint) TranscribeAudio(
 		return nil, err
 	}
 
-	raw, respContentType, err := e.postRaw(ctx, "/audio/transcriptions", contentType, bodyBytes)
+	raw, respContentType, err := e.postRaw(ctx, request.Model, "/audio/transcriptions", contentType, bodyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -746,7 +855,7 @@ func (e *Endpoint) TranslateAudio(
 		return nil, err
 	}
 
-	raw, respContentType, err := e.postRaw(ctx, "/audio/translations", contentType, bodyBytes)
+	raw, respContentType, err := e.postRaw(ctx, request.Model, "/audio/translations", contentType, bodyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -772,7 +881,7 @@ func (e *Endpoint) GenerateSpeech(
 		return nil, fmt.Errorf("failed to marshal speech request: %w", err)
 	}
 
-	data, _, err := e.postRaw(ctx, "/audio/speech", "application/json", payload)
+	data, _, err := e.postRaw(ctx, request.Model, "/audio/speech", "application/json", payload)
 	if err != nil {
 		return nil, err
 	}
@@ -788,8 +897,12 @@ func (e *Endpoint) ModerateContent(
 		return nil, fmt.Errorf("moderation request is required")
 	}
 
+	var model string
+	if request.Model != nil {
+		model = *request.Model
+	}
 	var response openai.ModerationResponse
-	if err := e.postJSON(ctx, "/moderations", request, &response); err != nil {
+	if err := e.postJSON(ctx, model, "/moderations", request, &response); err != nil {
 		return nil, err
 	}
 	return &response, nil
@@ -805,7 +918,7 @@ func (e *Endpoint) CreateFineTuningJob(
 	}
 
 	var response openai.FineTuningJob
-	if err := e.postJSON(ctx, "/fine_tuning/jobs", request, &response); err != nil {
+	if err := e.postJSON(ctx, request.Model, "/fine_tuning/jobs", request, &response); err != nil {
 		return nil, err
 	}
 	return &response, nil
@@ -821,7 +934,7 @@ func (e *Endpoint) GetFineTuningJob(
 	}
 
 	var response openai.FineTuningJob
-	if err := e.getJSON(ctx, "/fine_tuning/jobs/"+url.PathEscape(jobID), nil, &response); err != nil {
+	if err := e.getJSON(ctx, "", "/fine_tuning/jobs/"+url.PathEscape(jobID), nil, &response); err != nil {
 		return nil, err
 	}
 	return &response, nil
@@ -842,7 +955,7 @@ func (e *Endpoint) ListFineTuningJobs(
 	}
 
 	var response openai.FineTuningJobList
-	if err := e.getJSON(ctx, "/fine_tuning/jobs", query, &response); err != nil {
+	if err := e.getJSON(ctx, "", "/fine_tuning/jobs", query, &response); err != nil {
 		return nil, err
 	}
 	return &response, nil
@@ -858,7 +971,7 @@ func (e *Endpoint) CancelFineTuningJob(
 	}
 
 	var response openai.FineTuningJob
-	if err := e.postJSON(ctx, "/fine_tuning/jobs/"+url.PathEscape(jobID)+"/cancel", nil, &response); err != nil {
+	if err := e.postJSON(ctx, "", "/fine_tuning/jobs/"+url.PathEscape(jobID)+"/cancel", nil, &response); err != nil {
 		return nil, err
 	}
 	return &response, nil
@@ -870,7 +983,10 @@ func (e *Endpoint) CancelFineTuningJob(
 func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 
-	var buildReq func(context.Context) (*http.Request, error)
+	var (
+		buildReq  func(context.Context) (*http.Request, error)
+		pingModel string
+	)
 	if e.usesModelsPing() {
 		targetURL := e.endpointURL("/models", nil)
 		buildReq = func(reqCtx context.Context) (*http.Request, error) {
@@ -881,6 +997,7 @@ func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 			return req, nil
 		}
 	} else {
+		pingModel = e.pingModel
 		pingText := "ping"
 		maxTokens := int32(1)
 		pingReq := e.prepareChatRequest(&openai.ChatCompletionRequest{
@@ -910,7 +1027,7 @@ func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 		}
 	}
 
-	resp, err := e.doWithFailover(ctx, e.httpClient, buildReq)
+	resp, err := e.doWithFailover(ctx, pingModel, false, buildReq)
 	if err != nil {
 		return 0, err
 	}
@@ -929,9 +1046,9 @@ func (e *Endpoint) usesModelsPing() bool {
 	return false
 }
 
-func (e *Endpoint) getJSON(ctx context.Context, relPath string, query url.Values, dst any) error {
+func (e *Endpoint) getJSON(ctx context.Context, model string, relPath string, query url.Values, dst any) error {
 	targetURL := e.endpointURL(relPath, query)
-	resp, err := e.doWithFailover(ctx, e.httpClient, func(reqCtx context.Context) (*http.Request, error) {
+	resp, err := e.doWithFailover(ctx, model, false, func(reqCtx context.Context) (*http.Request, error) {
 		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 		if reqErr != nil {
 			return nil, fmt.Errorf("failed to build GET request: %w", reqErr)
@@ -955,7 +1072,7 @@ func (e *Endpoint) getJSON(ctx context.Context, relPath string, query url.Values
 	return nil
 }
 
-func (e *Endpoint) postJSON(ctx context.Context, relPath string, body any, dst any) error {
+func (e *Endpoint) postJSON(ctx context.Context, model string, relPath string, body any, dst any) error {
 	var payload []byte
 	if body != nil {
 		var err error
@@ -965,7 +1082,7 @@ func (e *Endpoint) postJSON(ctx context.Context, relPath string, body any, dst a
 		}
 	}
 
-	data, _, err := e.postRaw(ctx, relPath, "application/json", payload)
+	data, _, err := e.postRaw(ctx, model, relPath, "application/json", payload)
 	if err != nil {
 		return err
 	}
@@ -977,12 +1094,13 @@ func (e *Endpoint) postJSON(ctx context.Context, relPath string, body any, dst a
 
 func (e *Endpoint) postRaw(
 	ctx context.Context,
+	model string,
 	relPath string,
 	contentType string,
 	payload []byte,
 ) ([]byte, string, error) {
 	targetURL := e.endpointURL(relPath, nil)
-	resp, err := e.doWithFailover(ctx, e.httpClient, func(reqCtx context.Context) (*http.Request, error) {
+	resp, err := e.doWithFailover(ctx, model, false, func(reqCtx context.Context) (*http.Request, error) {
 		var reader io.Reader
 		if len(payload) > 0 {
 			reader = bytes.NewReader(payload)
@@ -1010,27 +1128,65 @@ func (e *Endpoint) postRaw(
 	return data, resp.Header.Get("Content-Type"), nil
 }
 
-// doWithFailover executes an HTTP request using credentials from KeyPool.
-// When multiple keys exist and upstream responds with 429 or 401/403, the failing key
-// is isolated in cooldown and the request transparently rotates to the next healthy key
-// (up to min(pool.Len(), 3) attempts).
+func (e *Endpoint) earliestCooldownRemaining(model string) time.Duration {
+	if e.credPool == nil {
+		return 0
+	}
+	var earliest time.Duration
+	for _, snap := range e.credPool.Snapshot() {
+		if !snap.Enabled {
+			continue
+		}
+		avail, rem := e.credPool.IsCredentialAvailable(snap.ID, model)
+		if avail || rem <= 0 {
+			continue
+		}
+		if earliest == 0 || rem < earliest {
+			earliest = rem
+		}
+	}
+	if earliest <= 0 {
+		return time.Millisecond
+	}
+	return earliest
+}
+
+func (e *Endpoint) resolveHTTPClient(entry *provider.CredentialEntry, streaming bool) *http.Client {
+	if streaming {
+		if e.ownsStreamClient && entry != nil && entry.StreamHTTPClient != nil {
+			return entry.StreamHTTPClient
+		}
+		return e.streamClient
+	}
+	if e.ownsHTTPClient && entry != nil && entry.HTTPClient != nil {
+		return entry.HTTPClient
+	}
+	return e.httpClient
+}
+
+// doWithFailover executes an HTTP request using credentials from provider.CredentialPool.
+// When multiple credentials exist and upstream responds with 429, only (credential, model)
+// enters cooldown so other models remain unaffected; 401/403 places the full credential
+// into account-level cooldown. Failing requests transparently rotate to the next eligible
+// credential (up to min(enabledCreds, 3) attempts).
 func (e *Endpoint) doWithFailover(
 	ctx context.Context,
-	client *http.Client,
+	model string,
+	streaming bool,
 	buildReq func(context.Context) (*http.Request, error),
 ) (*http.Response, error) {
-	poolLen := e.keyPool.Len()
+	poolLen := enabledCredentialCount(e.credPool)
 	maxAttempts := 1
 	if poolLen > 1 {
 		maxAttempts = min(poolLen, maxFailoverAttempts)
 	}
 
 	var (
-		tried   map[int]struct{}
+		tried   map[string]struct{}
 		lastErr error
 	)
 	if maxAttempts > 1 {
-		tried = make(map[int]struct{}, maxAttempts)
+		tried = make(map[string]struct{}, maxAttempts)
 	}
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -1038,26 +1194,46 @@ func (e *Endpoint) doWithFailover(
 			return nil, err
 		}
 
-		keyIdx, apiKey, retryAfter, hasKey := e.keyPool.AcquireWithRetry()
-		if !hasKey && retryAfter > 0 {
-			if lastErr != nil {
-				return nil, lastErr
+		var (
+			entry  *provider.CredentialEntry
+			credID string
+			apiKey string
+			hasKey bool
+		)
+		if e.credPool != nil {
+			sel, selErr := e.credPool.Select(model)
+			switch {
+			case selErr == nil:
+				entry = sel
+				credID = sel.Config.ID
+				apiKey = sel.Config.APIKey
+				hasKey = strings.TrimSpace(apiKey) != ""
+			case errors.Is(selErr, provider.ErrAllCredentialsCooledDown):
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, &provider.HTTPStatusError{
+					StatusCode: http.StatusTooManyRequests,
+					Code:       "key_pool_exhausted",
+					Message:    "all provider credentials are currently cooling down",
+					RetryAfter: e.earliestCooldownRemaining(model),
+				}
+			case errors.Is(selErr, provider.ErrNoAvailableCredential):
+				if e.requiresAPIKey {
+					return nil, fmt.Errorf("provider %q has no available credentials", e.providerName)
+				}
+			default:
+				return nil, selErr
 			}
-			return nil, &provider.HTTPStatusError{
-				StatusCode: http.StatusTooManyRequests,
-				Code:       "key_pool_exhausted",
-				Message:    "all provider credentials are currently cooling down",
-				RetryAfter: retryAfter,
-			}
-		}
-		if !hasKey && e.requiresAPIKey {
+		} else if e.requiresAPIKey {
 			return nil, fmt.Errorf("provider %q has no available credentials", e.providerName)
 		}
+
 		if hasKey && tried != nil {
-			if _, seen := tried[keyIdx]; seen {
+			if _, seen := tried[credID]; seen {
 				break
 			}
-			tried[keyIdx] = struct{}{}
+			tried[credID] = struct{}{}
 		}
 
 		req, err := buildReq(ctx)
@@ -1066,6 +1242,7 @@ func (e *Endpoint) doWithFailover(
 		}
 		e.applyHeaders(req, apiKey, hasKey)
 
+		client := e.resolveHTTPClient(entry, streaming)
 		// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host)
 		// and every dynamic path segment is checked with provider.ValidatePathSegmentID.
 		resp, err := client.Do(req)
@@ -1075,7 +1252,7 @@ func (e *Endpoint) doWithFailover(
 
 		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 			if hasKey {
-				e.keyPool.ReportSuccess(keyIdx)
+				e.credPool.RecordSuccess(credID, model)
 			}
 			return resp, nil
 		}
@@ -1088,15 +1265,15 @@ func (e *Endpoint) doWithFailover(
 		if hasKey {
 			switch statusCode {
 			case http.StatusTooManyRequests:
-				retryAfter := parseRetryAfter(retryAfterHeader, e.keyPool.currentTime())
-				e.keyPool.ReportRateLimited(keyIdx, retryAfter)
+				retryAfter := parseRetryAfter(retryAfterHeader, time.Now())
+				e.credPool.RecordModelCooldown(credID, model, retryAfter, "rate_limited")
 				lastErr = statusErr
 				if attempt+1 < maxAttempts {
 					continue
 				}
 				return nil, statusErr
 			case http.StatusUnauthorized, http.StatusForbidden:
-				e.keyPool.ReportAuthFailure(keyIdx)
+				e.credPool.RecordAccountCooldown(credID, defaultAuthFailureCooldown, "auth_failure")
 				lastErr = statusErr
 				if attempt+1 < maxAttempts {
 					continue

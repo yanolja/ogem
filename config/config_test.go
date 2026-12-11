@@ -1846,4 +1846,30 @@ encryption:
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "credential_strategy")
 	})
+
+	t.Run("parses realtime_allow_private_networks YAML and env overrides", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		yamlFile := filepath.Join(tmpDir, "rt_yaml.yaml")
+		require.NoError(t, os.WriteFile(yamlFile, []byte("enable_realtime: true\nrealtime_allow_private_networks: true\n"), 0o600))
+		cfg, err := LoadConfig(yamlFile, logger)
+		require.NoError(t, err)
+		assert.True(t, cfg.RealtimeAllowPrivateNetworks)
+
+		defaultFile := filepath.Join(tmpDir, "rt_default.yaml")
+		require.NoError(t, os.WriteFile(defaultFile, []byte("enable_realtime: true\n"), 0o600))
+		cfgDef, err := LoadConfig(defaultFile, logger)
+		require.NoError(t, err)
+		assert.False(t, cfgDef.RealtimeAllowPrivateNetworks)
+
+		t.Setenv("REALTIME_ALLOW_PRIVATE_NETWORKS", "true")
+		cfgEnv1, err := LoadConfig(defaultFile, logger)
+		require.NoError(t, err)
+		assert.True(t, cfgEnv1.RealtimeAllowPrivateNetworks)
+
+		t.Setenv("OGEM_REALTIME_ALLOW_PRIVATE_NETWORKS", "false")
+		cfgEnv2, err := LoadConfig(defaultFile, logger)
+		require.NoError(t, err)
+		assert.False(t, cfgEnv2.RealtimeAllowPrivateNetworks)
+	})
 }

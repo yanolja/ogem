@@ -259,4 +259,56 @@ func TestBootstrapChatStreamChannelsAndFailover(t *testing.T) {
 		_, err := BootstrapChatStream(ctx, ch, errCh, 10)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
+
+	t.Run("direct zero-goroutine consumption via Buffered, Chunks, and Errs", func(t *testing.T) {
+		ch := make(chan *openai.ChatCompletionStreamResponse, 4)
+		errCh := make(chan error, 1)
+
+		ch <- &openai.ChatCompletionStreamResponse{
+			Id:      "c1",
+			Choices: []openai.ChoiceDelta{{Index: 0, Delta: openai.MessageDelta{Role: strPtr("assistant")}}},
+		}
+		ch <- &openai.ChatCompletionStreamResponse{
+			Id:      "c1",
+			Choices: []openai.ChoiceDelta{{Index: 0, Delta: openai.MessageDelta{Content: strPtr("first")}}},
+		}
+		ch <- &openai.ChatCompletionStreamResponse{
+			Id:      "c1",
+			Choices: []openai.ChoiceDelta{{Index: 0, Delta: openai.MessageDelta{Content: strPtr(" second")}}},
+		}
+		close(ch)
+		close(errCh)
+
+		bs, err := BootstrapChatStream(context.Background(), ch, errCh, 10)
+		require.NoError(t, err)
+		require.Len(t, bs.Buffered, 2)
+
+		var texts []string
+		for _, c := range bs.Buffered {
+			if len(c.Choices) > 0 && c.Choices[0].Delta.Content != nil {
+				texts = append(texts, *c.Choices[0].Delta.Content)
+			}
+		}
+		if bs.Chunks != nil {
+			for c := range bs.Chunks {
+				if len(c.Choices) > 0 && c.Choices[0].Delta.Content != nil {
+					texts = append(texts, *c.Choices[0].Delta.Content)
+				}
+			}
+		}
+		if bs.Errs != nil {
+			for e := range bs.Errs {
+				require.NoError(t, e)
+			}
+		}
+		assert.Equal(t, []string{"first", " second"}, texts)
+
+		// Nil BootstrappedChatStream.Replay returns closed channels safely.
+		var nilBS *BootstrappedChatStream
+		nilChunks, nilErrs := nilBS.Replay(context.Background())
+		_, okC := <-nilChunks
+		_, okE := <-nilErrs
+		assert.False(t, okC)
+		assert.False(t, okE)
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yanolja/ogem/provider"
@@ -18,6 +19,8 @@ const (
 	defaultCooldownMaxDuration       = 5 * time.Minute
 	defaultCooldownBackoffMultiplier = 2.0
 	defaultCooldownResetAfter        = 10 * time.Minute
+	defaultSharedMissTTL             = 2 * time.Second
+	maxSharedMissCacheEntries        = 4096
 
 	cooldownModelKeyPrefix   = "ogem:cooldown:model:"
 	cooldownAccountKeyPrefix = "ogem:cooldown:account:"
@@ -30,6 +33,9 @@ type CooldownConfig struct {
 	MaxDuration       time.Duration `yaml:"max_duration,omitempty" json:"max_duration,omitempty"`
 	BackoffMultiplier float64       `yaml:"backoff_multiplier,omitempty" json:"backoff_multiplier,omitempty"`
 	ResetAfter        time.Duration `yaml:"reset_after,omitempty" json:"reset_after,omitempty"`
+	// SharedMissTTL throttles negative cross-pod LoadCache lookups on healthy endpoints.
+	// Zero defaults to 2s; a negative value disables negative-cache throttling.
+	SharedMissTTL time.Duration `yaml:"shared_miss_ttl,omitempty" json:"shared_miss_ttl,omitempty"`
 }
 
 func normalizeCooldownConfig(cfg CooldownConfig) CooldownConfig {
@@ -47,6 +53,9 @@ func normalizeCooldownConfig(cfg CooldownConfig) CooldownConfig {
 	}
 	if cfg.ResetAfter <= 0 {
 		cfg.ResetAfter = defaultCooldownResetAfter
+	}
+	if cfg.SharedMissTTL == 0 {
+		cfg.SharedMissTTL = defaultSharedMissTTL
 	}
 	return cfg
 }
@@ -91,23 +100,32 @@ type cooldownEntry struct {
 // sharing the same provider/key. Supports exponential backoff, Retry-After overrides,
 // optional cross-pod sync via state.Manager (Valkey/Redis), and admin Snapshot().
 type ModelCooldownTracker struct {
-	mu           sync.RWMutex
-	cfg          CooldownConfig
-	modelEntries map[string]*cooldownEntry
-	acctEntries  map[string]*cooldownEntry
-	stateManager state.Manager
-	now          func() time.Time
+	mu               sync.RWMutex
+	cfg              CooldownConfig
+	modelEntries     map[string]*cooldownEntry
+	acctEntries      map[string]*cooldownEntry
+	modelMissChecked map[string]time.Time
+	acctMissChecked  map[string]time.Time
+	modelCount       atomic.Int64
+	acctCount        atomic.Int64
+	hasStateManager  atomic.Bool
+	stateManager     state.Manager
+	now              func() time.Time
 }
 
 // NewModelCooldownTracker creates a thread-safe ModelCooldownTracker.
 func NewModelCooldownTracker(cfg CooldownConfig, sm state.Manager) *ModelCooldownTracker {
-	return &ModelCooldownTracker{
-		cfg:          normalizeCooldownConfig(cfg),
-		modelEntries: make(map[string]*cooldownEntry),
-		acctEntries:  make(map[string]*cooldownEntry),
-		stateManager: sm,
-		now:          time.Now,
+	t := &ModelCooldownTracker{
+		cfg:              normalizeCooldownConfig(cfg),
+		modelEntries:     make(map[string]*cooldownEntry),
+		acctEntries:      make(map[string]*cooldownEntry),
+		modelMissChecked: make(map[string]time.Time),
+		acctMissChecked:  make(map[string]time.Time),
+		stateManager:     sm,
+		now:              time.Now,
 	}
+	t.hasStateManager.Store(sm != nil)
+	return t
 }
 
 // SetStateManager updates the optional cross-pod state manager (e.g. ValkeyManager).
@@ -117,6 +135,9 @@ func (t *ModelCooldownTracker) SetStateManager(sm state.Manager) {
 	}
 	t.mu.Lock()
 	t.stateManager = sm
+	t.hasStateManager.Store(sm != nil)
+	t.modelMissChecked = make(map[string]time.Time)
+	t.acctMissChecked = make(map[string]time.Time)
 	t.mu.Unlock()
 }
 
@@ -208,6 +229,8 @@ func (t *ModelCooldownTracker) RecordModelFailure(
 	entry.LastFailure = now
 	entry.Until = now.Add(dur)
 	entry.Reason = reason
+	delete(t.modelMissChecked, key)
+	t.modelCount.Store(int64(len(t.modelEntries)))
 	entryCopy := *entry
 	sm := t.stateManager
 	t.mu.Unlock()
@@ -251,6 +274,8 @@ func (t *ModelCooldownTracker) RecordAccountFailure(
 	entry.LastFailure = now
 	entry.Until = now.Add(dur)
 	entry.Reason = reason
+	delete(t.acctMissChecked, key)
+	t.acctCount.Store(int64(len(t.acctEntries)))
 	entryCopy := *entry
 	sm := t.stateManager
 	t.mu.Unlock()
@@ -262,41 +287,77 @@ func (t *ModelCooldownTracker) RecordAccountFailure(
 }
 
 // RecordSuccess clears any active cooldown and failure streak for (prov, region, model).
+// Healthy endpoints with no local cooldown entry return immediately without shared I/O.
 func (t *ModelCooldownTracker) RecordSuccess(ctx context.Context, prov, region, model string) {
-	if t == nil {
+	if t == nil || t.modelCount.Load() == 0 {
 		return
 	}
 	key := modelCooldownKey(prov, region, model)
+
+	t.mu.RLock()
+	_, exists := t.modelEntries[key]
+	t.mu.RUnlock()
+	if !exists {
+		return
+	}
+
 	t.mu.Lock()
-	delete(t.modelEntries, key)
-	sm := t.stateManager
+	existed := false
+	var sm state.Manager
+	if _, ok := t.modelEntries[key]; ok {
+		delete(t.modelEntries, key)
+		delete(t.modelMissChecked, key)
+		t.modelCount.Store(int64(len(t.modelEntries)))
+		existed = true
+		sm = t.stateManager
+	}
 	t.mu.Unlock()
 
-	if sm != nil {
+	if existed && sm != nil {
 		t.clearSharedEntry(ctx, sm, sharedModelCooldownKey(prov, region, model))
 	}
 }
 
 // RecordAccountSuccess clears any active account-level cooldown and failure streak.
+// Healthy accounts with no local cooldown entry return immediately without shared I/O.
 func (t *ModelCooldownTracker) RecordAccountSuccess(ctx context.Context, prov, region, accountID string) {
-	if t == nil {
+	if t == nil || t.acctCount.Load() == 0 {
 		return
 	}
 	key := accountCooldownKey(prov, region, accountID)
+
+	t.mu.RLock()
+	_, exists := t.acctEntries[key]
+	t.mu.RUnlock()
+	if !exists {
+		return
+	}
+
 	t.mu.Lock()
-	delete(t.acctEntries, key)
-	sm := t.stateManager
+	existed := false
+	var sm state.Manager
+	if _, ok := t.acctEntries[key]; ok {
+		delete(t.acctEntries, key)
+		delete(t.acctMissChecked, key)
+		t.acctCount.Store(int64(len(t.acctEntries)))
+		existed = true
+		sm = t.stateManager
+	}
 	t.mu.Unlock()
 
-	if sm != nil {
+	if existed && sm != nil {
 		t.clearSharedEntry(ctx, sm, sharedAccountCooldownKey(prov, region, accountID))
 	}
 }
 
 // IsModelCooledDown reports whether (prov, region, model) is currently in cooldown,
-// along with the remaining duration. Checks both local memory and optional Valkey state.
+// along with the remaining duration. Checks both local memory and optional Valkey state
+// with per-key negative-cache throttling to avoid synchronous Valkey calls on healthy requests.
 func (t *ModelCooldownTracker) IsModelCooledDown(ctx context.Context, prov, region, model string) (bool, time.Duration) {
 	if t == nil {
+		return false, 0
+	}
+	if !t.hasStateManager.Load() && t.modelCount.Load() == 0 {
 		return false, 0
 	}
 	key := modelCooldownKey(prov, region, model)
@@ -305,10 +366,12 @@ func (t *ModelCooldownTracker) IsModelCooledDown(ctx context.Context, prov, regi
 	t.mu.RLock()
 	entry, exists := t.modelEntries[key]
 	sm := t.stateManager
+	missTTL := t.cfg.SharedMissTTL
 	var until time.Time
 	if exists && entry != nil {
 		until = entry.Until
 	}
+	missChecked, hasMiss := t.modelMissChecked[key]
 	t.mu.RUnlock()
 
 	if exists && now.Before(until) {
@@ -316,15 +379,25 @@ func (t *ModelCooldownTracker) IsModelCooledDown(ctx context.Context, prov, regi
 	}
 
 	if sm != nil {
+		if hasMiss && missTTL > 0 && now.Sub(missChecked) < missTTL {
+			return false, 0
+		}
 		if remote, ok := t.loadSharedEntry(ctx, sm, sharedModelCooldownKey(prov, region, model)); ok && now.Before(remote.Until) {
 			t.mu.Lock()
 			local, hasLocal := t.modelEntries[key]
 			if !hasLocal || remote.Until.After(local.Until) {
 				cp := remote
 				t.modelEntries[key] = &cp
+				t.modelCount.Store(int64(len(t.modelEntries)))
 			}
+			delete(t.modelMissChecked, key)
 			t.mu.Unlock()
 			return true, remote.Until.Sub(now)
+		}
+		if missTTL > 0 {
+			t.mu.Lock()
+			t.recordMissLocked(t.modelMissChecked, key, now, missTTL)
+			t.mu.Unlock()
 		}
 	}
 
@@ -336,16 +409,21 @@ func (t *ModelCooldownTracker) IsAccountCooledDown(ctx context.Context, prov, re
 	if t == nil {
 		return false, 0
 	}
+	if !t.hasStateManager.Load() && t.acctCount.Load() == 0 {
+		return false, 0
+	}
 	key := accountCooldownKey(prov, region, accountID)
 	now := t.currentTime()
 
 	t.mu.RLock()
 	entry, exists := t.acctEntries[key]
 	sm := t.stateManager
+	missTTL := t.cfg.SharedMissTTL
 	var until time.Time
 	if exists && entry != nil {
 		until = entry.Until
 	}
+	missChecked, hasMiss := t.acctMissChecked[key]
 	t.mu.RUnlock()
 
 	if exists && now.Before(until) {
@@ -353,19 +431,64 @@ func (t *ModelCooldownTracker) IsAccountCooledDown(ctx context.Context, prov, re
 	}
 
 	if sm != nil {
+		if hasMiss && missTTL > 0 && now.Sub(missChecked) < missTTL {
+			return false, 0
+		}
 		if remote, ok := t.loadSharedEntry(ctx, sm, sharedAccountCooldownKey(prov, region, accountID)); ok && now.Before(remote.Until) {
 			t.mu.Lock()
 			local, hasLocal := t.acctEntries[key]
 			if !hasLocal || remote.Until.After(local.Until) {
 				cp := remote
 				t.acctEntries[key] = &cp
+				t.acctCount.Store(int64(len(t.acctEntries)))
 			}
+			delete(t.acctMissChecked, key)
 			t.mu.Unlock()
 			return true, remote.Until.Sub(now)
+		}
+		if missTTL > 0 {
+			t.mu.Lock()
+			t.recordMissLocked(t.acctMissChecked, key, now, missTTL)
+			t.mu.Unlock()
 		}
 	}
 
 	return false, 0
+}
+
+// SyncFromShared bypasses any cached negative miss for (prov, region, model, accountID)
+// and refreshes local cooldown state immediately from the shared state manager.
+func (t *ModelCooldownTracker) SyncFromShared(ctx context.Context, prov, region, model, accountID string) (bool, time.Duration) {
+	if t == nil {
+		return true, 0
+	}
+	acctKey := accountCooldownKey(prov, region, accountID)
+	modelKey := ""
+	if model != "" {
+		modelKey = modelCooldownKey(prov, region, model)
+	}
+	t.mu.Lock()
+	delete(t.acctMissChecked, acctKey)
+	if modelKey != "" {
+		delete(t.modelMissChecked, modelKey)
+	}
+	t.mu.Unlock()
+
+	return t.IsAvailable(ctx, prov, region, model, accountID)
+}
+
+func (t *ModelCooldownTracker) recordMissLocked(m map[string]time.Time, key string, now time.Time, missTTL time.Duration) {
+	if len(m) >= maxSharedMissCacheEntries {
+		for k, checkedAt := range m {
+			if now.Sub(checkedAt) >= missTTL {
+				delete(m, k)
+			}
+		}
+		if len(m) >= maxSharedMissCacheEntries {
+			clear(m)
+		}
+	}
+	m[key] = now
 }
 
 // IsAvailable reports whether (prov, region, model, accountID) is clear of BOTH
@@ -395,8 +518,11 @@ func (t *ModelCooldownTracker) Clear(prov, region, model string) {
 	if t == nil {
 		return
 	}
+	key := modelCooldownKey(prov, region, model)
 	t.mu.Lock()
-	delete(t.modelEntries, modelCooldownKey(prov, region, model))
+	delete(t.modelEntries, key)
+	delete(t.modelMissChecked, key)
+	t.modelCount.Store(int64(len(t.modelEntries)))
 	t.mu.Unlock()
 }
 
@@ -408,6 +534,10 @@ func (t *ModelCooldownTracker) ClearAll() {
 	t.mu.Lock()
 	t.modelEntries = make(map[string]*cooldownEntry)
 	t.acctEntries = make(map[string]*cooldownEntry)
+	t.modelMissChecked = make(map[string]time.Time)
+	t.acctMissChecked = make(map[string]time.Time)
+	t.modelCount.Store(0)
+	t.acctCount.Store(0)
 	t.mu.Unlock()
 }
 
@@ -483,11 +613,20 @@ func (t *ModelCooldownTracker) saveSharedEntry(ctx context.Context, sm state.Man
 	_ = sm.SaveCache(ctx, key, raw, ttl)
 }
 
+type sharedCacheDeleter interface {
+	DeleteCache(ctx context.Context, key string) error
+}
+
 func (t *ModelCooldownTracker) clearSharedEntry(ctx context.Context, sm state.Manager, key string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// Overwrite with an already-expired tombstone with minimal TTL so cross-pod readers immediately clear.
+	if deleter, ok := sm.(sharedCacheDeleter); ok {
+		_ = deleter.DeleteCache(ctx, key)
+		return
+	}
+	// Fallback when state.Manager does not implement DeleteCache: overwrite with an
+	// already-expired tombstone with minimal TTL so cross-pod readers immediately clear.
 	tombstone, err := json.Marshal(cooldownEntry{Until: time.Time{}})
 	if err != nil {
 		return

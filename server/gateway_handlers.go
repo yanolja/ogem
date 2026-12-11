@@ -547,7 +547,7 @@ func (s *ModelProxy) settleRealtimeUsage(hookCtx context.Context, model string, 
 
 	s.recordCompletedStats(totalTokens, costUSD)
 
-	if key, ok := auth.IdentityFromContext(hookCtx).VirtualKey(); ok && key != nil && s.authManager != nil {
+	if key, ok := auth.IdentityFromContext(hookCtx).VirtualKeyReadOnly(); ok && key != nil && s.authManager != nil {
 		if err := s.authManager.UpdateUsage(settleCtx, key.Key, totalTokens, costUSD); err != nil && s.logger != nil {
 			s.logger.Warnw("Failed to settle realtime virtual key usage", "error", err, "key_id", key.ID)
 		}
@@ -562,7 +562,7 @@ func (s *ModelProxy) settleRealtimeUsage(hookCtx context.Context, model string, 
 
 	if s.monitor != nil {
 		userID := ""
-		if key, ok := auth.IdentityFromContext(hookCtx).VirtualKey(); ok {
+		if key, ok := auth.IdentityFromContext(hookCtx).VirtualKeyReadOnly(); ok {
 			userID = key.ID
 		} else if auth.IdentityFromContext(hookCtx).IsMaster() {
 			userID = "master"
@@ -638,7 +638,8 @@ func (s *ModelProxy) buildRealtimeProxy(cfg *config.Config) *protocol.RealtimePr
 	}
 
 	return protocol.NewRealtimeProxy(resolver, protocol.RealtimeConfig{
-		AllowedOrigins: cfg.RealtimeAllowedOrigins,
+		AllowedOrigins:       cfg.RealtimeAllowedOrigins,
+		AllowPrivateNetworks: cfg.RealtimeAllowPrivateNetworks,
 		UsageHook: func(hookCtx context.Context, model string, usage protocol.RealtimeUsage) {
 			s.settleRealtimeUsage(hookCtx, model, usage)
 		},
@@ -884,7 +885,7 @@ func (s *ModelProxy) HandleGeminiListModels(w http.ResponseWriter, r *http.Reque
 		offset = parsed
 	}
 
-	vk, hasVK := auth.IdentityFromContext(r.Context()).VirtualKey()
+	vk, hasVK := auth.IdentityFromContext(r.Context()).VirtualKeyReadOnly()
 	models := s.enumerateConfiguredModels()
 	items := make([]protocol.GeminiModelInfo, 0, len(models))
 	for _, m := range models {
@@ -1038,8 +1039,7 @@ func (g *geminiStreamSink) WriteMidStreamError(err error) {
 	if g.sse {
 		frame := []byte(fmt.Sprintf("data: %s\n\n", payload))
 		if g.kw != nil {
-			_, _ = g.kw.Write(frame)
-			g.kw.Flush()
+			_, _ = g.kw.WriteFrame(frame)
 			return
 		}
 		_, _ = g.w.Write(frame)
@@ -1101,7 +1101,7 @@ func (s *ModelProxy) HandleGeminiModelAction(w http.ResponseWriter, r *http.Requ
 			protocol.WriteGeminiError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Model %q not found", modelID))
 			return
 		}
-		if vk, ok := auth.IdentityFromContext(r.Context()).VirtualKey(); ok {
+		if vk, ok := auth.IdentityFromContext(r.Context()).VirtualKeyReadOnly(); ok {
 			if !virtualKeyAllowsModel(vk, modelObj.ID, modelObj.OwnedBy) && !virtualKeyAllowsModel(vk, modelID, modelObj.OwnedBy) {
 				protocol.WriteGeminiError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("Model %q not found", modelID))
 				return

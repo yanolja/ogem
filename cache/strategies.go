@@ -4,17 +4,28 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"strings"
+	"sync"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 )
 
-const maxDecompressedEntryBytes int64 = 32 << 20 // 32 MiB gzip bomb protection
+const (
+	maxDecompressedEntryBytes int64 = 32 << 20 // 32 MiB gzip bomb protection
+	minGzipPoolLevel                = gzip.HuffmanOnly
+	maxGzipPoolLevel                = gzip.BestCompression
+)
+
+var (
+	gzipWriterPools [maxGzipPoolLevel - minGzipPoolLevel + 1]sync.Pool
+	gzipReaderPool  sync.Pool
+)
 
 // lookupExact performs exact cache matching
 func (cm *CacheManager) lookupExact(req *CacheRequest, tenantID string) (*CacheLookupResult, error) {
@@ -257,9 +268,9 @@ func (cm *CacheManager) lookupSemanticMemory(
 	now := time.Now()
 
 	if bucket, ok := cm.semanticIndex[bk]; ok && len(bucket.entries) > 0 {
-		// Evaluate newest candidates first up to bounded maxCand.
-		for i := len(bucket.order) - 1; i >= 0 && evaluated < maxCand; i-- {
-			k := bucket.order[i]
+		// Evaluate newest candidates first up to bounded maxCand using O(1) linked-list traversal.
+		for elem := bucket.order.back(); elem != nil && evaluated < maxCand; elem = elem.Prev() {
+			k, _ := elem.Value.(string)
 			vec, exists := bucket.entries[k]
 			if !exists || now.After(vec.ExpiresAt) {
 				continue
@@ -348,14 +359,15 @@ func (cm *CacheManager) lookupTokenCtx(ctx context.Context, req *CacheRequest, t
 		}, nil
 	}
 
+	// Extract normalized tokens and unique token set from the request once before scanning.
+	reqTokens := cm.extractTokensLocked(req, tokenCfg)
+	reqSet := buildTokenSet(reqTokens)
+
 	cm.mutex.RLock()
 	var bestMatch *CacheEntry
 	var bestSimilarity float64
 	threshold := tokenCfg.TokenSimilarityThreshold
 	now := time.Now()
-
-	// Extract normalized tokens from the request
-	reqTokens := cm.extractTokensLocked(req, tokenCfg)
 
 	for _, entry := range cm.memoryCache {
 		// Enforce tenant isolation unconditionally regardless of PerTenantLimits.
@@ -373,11 +385,20 @@ func (cm *CacheManager) lookupTokenCtx(ctx context.Context, req *CacheRequest, t
 			continue
 		}
 
-		// Extract tokens from cached entry
-		entryTokens := cm.extractTokensLocked(entry.Request, tokenCfg)
+		// Reuse precomputed tokens stored at insert time; fall back only for directly injected entries.
+		entryTokens := entry.Tokens
+		entrySet := entry.tokenSet
+		if len(entryTokens) == 0 {
+			entryTokens = cm.extractTokensLocked(entry.Request, tokenCfg)
+		}
 
-		// Calculate token similarity
-		similarity := cm.calculateTokenSimilarityWithConfig(reqTokens, entryTokens, tokenCfg)
+		minReq := threshold
+		if bestSimilarity > minReq {
+			minReq = bestSimilarity
+		}
+
+		// Calculate token similarity with length-ratio early-exit and bounded 1D edit distance.
+		similarity := cm.calculateTokenSimilarityFast(reqTokens, reqSet, entryTokens, entrySet, tokenCfg, minReq)
 
 		if similarity >= threshold && similarity > bestSimilarity {
 			bestSimilarity = similarity
@@ -645,7 +666,29 @@ func (cm *CacheManager) calculateTokenSimilarity(tokensA, tokensB []string) floa
 	return cm.calculateTokenSimilarityWithConfig(tokensA, tokensB, tokenCfg)
 }
 
+func buildTokenSet(tokens []string) map[string]struct{} {
+	if len(tokens) == 0 {
+		return nil
+	}
+	s := make(map[string]struct{}, len(tokens))
+	for _, token := range tokens {
+		s[token] = struct{}{}
+	}
+	return s
+}
+
 func (cm *CacheManager) calculateTokenSimilarityWithConfig(tokensA, tokensB []string, tokenCfg *TokenConfig) float64 {
+	return cm.calculateTokenSimilarityFast(tokensA, nil, tokensB, nil, tokenCfg, 0)
+}
+
+func (cm *CacheManager) calculateTokenSimilarityFast(
+	tokensA []string,
+	setA map[string]struct{},
+	tokensB []string,
+	setB map[string]struct{},
+	tokenCfg *TokenConfig,
+	minRequired float64,
+) float64 {
 	if len(tokensA) == 0 && len(tokensB) == 0 {
 		return 1.0
 	}
@@ -653,48 +696,79 @@ func (cm *CacheManager) calculateTokenSimilarityWithConfig(tokensA, tokensB []st
 		return 0.0
 	}
 
-	// Create token frequency maps
-	setA := make(map[string]bool)
-	setB := make(map[string]bool)
-
-	for _, token := range tokensA {
-		setA[token] = true
+	if setA == nil {
+		setA = buildTokenSet(tokensA)
 	}
-	for _, token := range tokensB {
-		setB[token] = true
+	if setB == nil {
+		setB = buildTokenSet(tokensB)
 	}
 
-	// Calculate Jaccard similarity
+	lenA := len(setA)
+	lenB := len(setB)
+	if lenA == 0 || lenB == 0 {
+		return 0.0
+	}
+
+	fuzzyEnabled := tokenCfg != nil && tokenCfg.EnableFuzzyMatching
+
+	// Early-exit when set length disparity makes reaching minRequired impossible:
+	// Jaccard <= min(lenA, lenB)/max(lenA, lenB) = 1 - |lenA-lenB|/max(lenA, lenB).
+	if minRequired > 0 {
+		effThreshold := minRequired
+		if fuzzyEnabled {
+			effThreshold -= 0.1
+		}
+		if effThreshold > 0 {
+			diff := lenA - lenB
+			if diff < 0 {
+				diff = -diff
+			}
+			maxLen := max(lenA, lenB)
+			if float64(diff)/float64(maxLen) > 1.0-effThreshold+1e-12 {
+				return 0.0
+			}
+		}
+	}
+
+	// Calculate Jaccard similarity by iterating the smaller set.
+	small, large := setA, setB
+	if lenB < lenA {
+		small, large = setB, setA
+	}
 	intersection := 0
-	for token := range setA {
-		if setB[token] {
+	for token := range small {
+		if _, ok := large[token]; ok {
 			intersection++
 		}
 	}
 
-	union := len(setA) + len(setB) - intersection
-
+	union := lenA + lenB - intersection
 	if union == 0 {
 		return 0.0
 	}
 
 	jaccard := float64(intersection) / float64(union)
 
-	// Apply fuzzy matching if enabled
-	if tokenCfg != nil && tokenCfg.EnableFuzzyMatching {
-		fuzzyBonus := cm.calculateFuzzyMatchBonusWithDistance(tokensA, tokensB, tokenCfg.MaxTokenDistance)
-		jaccard = math.Min(1.0, jaccard+fuzzyBonus*0.1) // Small bonus for fuzzy matches
+	// Apply fuzzy matching if enabled and the max possible bonus (+0.1) could matter.
+	if fuzzyEnabled && jaccard < 1.0 {
+		if minRequired <= 0 || jaccard+0.1 >= minRequired-1e-12 {
+			fuzzyBonus := cm.calculateFuzzyMatchBonusWithDistance(tokensA, tokensB, tokenCfg.MaxTokenDistance)
+			jaccard = math.Min(1.0, jaccard+fuzzyBonus*0.1) // Small bonus for fuzzy matches
+		}
 	}
 
 	return jaccard
 }
 
 func (cm *CacheManager) calculateFuzzyMatchBonusWithDistance(tokensA, tokensB []string, maxDistance int) float64 {
+	if maxDistance <= 0 {
+		return 0.0
+	}
 	var fuzzyMatches int
 
 	for _, tokenA := range tokensA {
 		for _, tokenB := range tokensB {
-			if tokenA != tokenB && cm.editDistance(tokenA, tokenB) <= maxDistance {
+			if tokenA != tokenB && editDistanceWithin(tokenA, tokenB, maxDistance) {
 				fuzzyMatches++
 				break // Count each token A at most once
 			}
@@ -710,7 +784,9 @@ func (cm *CacheManager) calculateFuzzyMatchBonusWithDistance(tokensA, tokensB []
 	return float64(fuzzyMatches) / float64(minLength)
 }
 
-// editDistance calculates the Levenshtein distance between two strings
+// editDistance calculates the exact Levenshtein distance between two strings
+// using an O(min(len(a), len(b))) two-row 1D DP algorithm (zero heap allocation
+// for tokens up to 63 bytes).
 func (cm *CacheManager) editDistance(a, b string) int {
 	if len(a) == 0 {
 		return len(b)
@@ -718,43 +794,113 @@ func (cm *CacheManager) editDistance(a, b string) int {
 	if len(b) == 0 {
 		return len(a)
 	}
+	if a == b {
+		return 0
+	}
+	// Ensure b is the shorter string to minimize row width.
+	if len(a) < len(b) {
+		a, b = b, a
+	}
 
-	// Create a matrix to store distances
-	rows := len(a) + 1
 	cols := len(b) + 1
-	matrix := make([][]int, rows)
-	for i := range matrix {
-		matrix[i] = make([]int, cols)
+	var stackBuf [128]int
+	var prev, curr []int
+	if cols <= 64 {
+		prev = stackBuf[:cols]
+		curr = stackBuf[cols : 2*cols]
+	} else {
+		buf := make([]int, 2*cols)
+		prev = buf[:cols]
+		curr = buf[cols:]
 	}
 
-	// Initialize first row and column
-	for i := 0; i <= len(a); i++ {
-		matrix[i][0] = i
-	}
-	for j := 0; j <= len(b); j++ {
-		matrix[0][j] = j
+	for j := 0; j < cols; j++ {
+		prev[j] = j
 	}
 
-	// Fill the matrix
 	for i := 1; i <= len(a); i++ {
-		for j := 1; j <= len(b); j++ {
+		curr[0] = i
+		ai := a[i-1]
+		for j := 1; j < cols; j++ {
 			cost := 0
-			if a[i-1] != b[j-1] {
+			if ai != b[j-1] {
 				cost = 1
 			}
-
-			deletion := matrix[i-1][j] + 1
-			insertion := matrix[i][j-1] + 1
-			substitution := matrix[i-1][j-1] + cost
-
-			matrix[i][j] = min(deletion, min(insertion, substitution))
+			deletion := prev[j] + 1
+			insertion := curr[j-1] + 1
+			substitution := prev[j-1] + cost
+			curr[j] = min(deletion, min(insertion, substitution))
 		}
+		prev, curr = curr, prev
 	}
 
-	return matrix[len(a)][len(b)]
+	return prev[len(b)]
 }
 
-// updateEntryAccess updates access tracking for a cache entry
+// editDistanceWithin reports whether the Levenshtein distance between a and b is <= maxDist
+// using a two-row 1D DP algorithm with length-difference and per-row early exits.
+func editDistanceWithin(a, b string, maxDist int) bool {
+	if maxDist < 0 {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	diff := len(a) - len(b)
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > maxDist {
+		return false
+	}
+	if len(a) == 0 || len(b) == 0 {
+		return diff <= maxDist
+	}
+	if len(a) < len(b) {
+		a, b = b, a
+	}
+
+	cols := len(b) + 1
+	var stackBuf [128]int
+	var prev, curr []int
+	if cols <= 64 {
+		prev = stackBuf[:cols]
+		curr = stackBuf[cols : 2*cols]
+	} else {
+		buf := make([]int, 2*cols)
+		prev = buf[:cols]
+		curr = buf[cols:]
+	}
+
+	for j := 0; j < cols; j++ {
+		prev[j] = j
+	}
+
+	for i := 1; i <= len(a); i++ {
+		curr[0] = i
+		rowMin := i
+		ai := a[i-1]
+		for j := 1; j < cols; j++ {
+			cost := 0
+			if ai != b[j-1] {
+				cost = 1
+			}
+			v := min(prev[j]+1, min(curr[j-1]+1, prev[j-1]+cost))
+			curr[j] = v
+			if v < rowMin {
+				rowMin = v
+			}
+		}
+		if rowMin > maxDist {
+			return false
+		}
+		prev, curr = curr, prev
+	}
+
+	return prev[len(b)] <= maxDist
+}
+
+// updateEntryAccess updates access tracking for a cache entry in O(1).
 func (cm *CacheManager) updateEntryAccess(entry *CacheEntry) {
 	cm.mutex.Lock()
 	defer cm.mutex.Unlock()
@@ -765,10 +911,12 @@ func (cm *CacheManager) updateEntryAccess(entry *CacheEntry) {
 	entry.AccessCount++
 	entry.LastAccess = now
 
-	// Update LRU order only if present in L1/memory cache.
+	// Update LRU order in O(1) only if present in L1/memory cache.
 	if _, inMem := cm.memoryCache[entry.Key]; inMem {
-		cm.removeFromAccessOrder(entry.Key)
-		cm.accessOrder = append(cm.accessOrder, entry.Key)
+		if cm.accessOrder == nil {
+			cm.accessOrder = newLRUIndex()
+		}
+		cm.accessOrder.touch(entry.Key)
 	}
 }
 
@@ -804,31 +952,41 @@ func (cm *CacheManager) storeEntryMemory(entry *CacheEntry) {
 	cm.mutex.Lock()
 	defer cm.mutex.Unlock()
 
+	if cm.accessOrder == nil {
+		cm.accessOrder = newLRUIndex()
+	}
+
+	// Ensure precomputed token slice & set are populated when token matching is active.
+	if len(entry.Tokens) > 0 && entry.tokenSet == nil {
+		entry.tokenSet = buildTokenSet(entry.Tokens)
+	} else if len(entry.Tokens) == 0 && entry.Request != nil && cm.config != nil && cm.config.TokenConfig != nil &&
+		(cm.strategy == StrategyToken || cm.strategy == StrategyHybrid || cm.strategy == StrategyAdaptive) {
+		entry.Tokens = cm.extractTokensLocked(entry.Request, cm.config.TokenConfig)
+		entry.tokenSet = buildTokenSet(entry.Tokens)
+	}
+
 	if prev, exists := cm.memoryCache[entry.Key]; exists {
 		cm.removeSemanticEntryLocked(prev)
-		cm.removeFromAccessOrder(entry.Key)
 	} else {
 		maxEntries := cm.l1MaxEntriesLocked()
 		if maxEntries > 0 && int64(len(cm.memoryCache)) >= maxEntries {
-			// Evict oldest entry
-			if len(cm.accessOrder) > 0 {
-				oldestKey := cm.accessOrder[0]
-				if evicted, ok := cm.memoryCache[oldestKey]; ok {
+			// Evict oldest entry in O(1)
+			if oldestKey, ok := cm.accessOrder.popOldest(); ok {
+				if evicted, exists := cm.memoryCache[oldestKey]; exists {
 					cm.removeSemanticEntryLocked(evicted)
 				}
 				delete(cm.memoryCache, oldestKey)
-				cm.accessOrder = cm.accessOrder[1:]
 			}
 		}
 	}
 
 	// Store in memory cache and index normalized semantic vector if present.
 	cm.memoryCache[entry.Key] = entry
-	cm.accessOrder = append(cm.accessOrder, entry.Key)
+	cm.accessOrder.touch(entry.Key)
 	cm.indexSemanticEntryLocked(entry)
 }
 
-// compressEntry gzip-compresses a cache entry's serialized response when compression is enabled.
+// compressEntry gzip-compresses a cache entry's serialized response using a pooled gzip.Writer.
 func (cm *CacheManager) compressEntry(entry *CacheEntry) error {
 	if entry == nil || entry.Response == nil {
 		return nil
@@ -844,22 +1002,36 @@ func (cm *CacheManager) compressEntry(entry *CacheEntry) error {
 	}
 
 	level := cfg.CompressionLevel
-	if level == 0 || level < gzip.HuffmanOnly || level > gzip.BestCompression {
+	if level == 0 || level < minGzipPoolLevel || level > maxGzipPoolLevel {
 		level = gzip.DefaultCompression
 	}
+	poolIdx := level - minGzipPoolLevel
 
 	var buf bytes.Buffer
-	gw, err := gzip.NewWriterLevel(&buf, level)
-	if err != nil {
-		return fmt.Errorf("failed to create gzip writer: %w", err)
+	var gw *gzip.Writer
+	if pooled := gzipWriterPools[poolIdx].Get(); pooled != nil {
+		gw = pooled.(*gzip.Writer)
+		gw.Reset(&buf)
+	} else {
+		gw, err = gzip.NewWriterLevel(&buf, level)
+		if err != nil {
+			return fmt.Errorf("failed to create gzip writer: %w", err)
+		}
 	}
+
 	if _, err := gw.Write(responseData); err != nil {
 		_ = gw.Close()
+		gw.Reset(io.Discard)
+		gzipWriterPools[poolIdx].Put(gw)
 		return fmt.Errorf("failed to write gzip payload: %w", err)
 	}
 	if err := gw.Close(); err != nil {
+		gw.Reset(io.Discard)
+		gzipWriterPools[poolIdx].Put(gw)
 		return fmt.Errorf("failed to finalize gzip payload: %w", err)
 	}
+	gw.Reset(io.Discard)
+	gzipWriterPools[poolIdx].Put(gw)
 
 	entry.OriginalSize = int64(len(responseData))
 	entry.CompressedSize = int64(buf.Len())
@@ -870,8 +1042,8 @@ func (cm *CacheManager) compressEntry(entry *CacheEntry) error {
 	return nil
 }
 
-// decompressEntry inflates a gzip-compressed cache entry with a strict 32 MiB cap
-// to guard against gzip bombs.
+// decompressEntry inflates a gzip-compressed cache entry using a pooled gzip.Reader
+// with a strict 32 MiB cap to guard against gzip bombs.
 func (cm *CacheManager) decompressEntry(entry *CacheEntry) (*openai.ChatCompletionResponse, error) {
 	if entry == nil {
 		return nil, fmt.Errorf("cache entry is nil")
@@ -886,16 +1058,31 @@ func (cm *CacheManager) decompressEntry(entry *CacheEntry) (*openai.ChatCompleti
 		return nil, fmt.Errorf("compressed cache entry has no data")
 	}
 
-	gr, err := gzip.NewReader(bytes.NewReader(entry.CompressedData))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
+	br := bytes.NewReader(entry.CompressedData)
+	var (
+		gr  *gzip.Reader
+		err error
+	)
+	if pooled := gzipReaderPool.Get(); pooled != nil {
+		gr = pooled.(*gzip.Reader)
+		if err = gr.Reset(br); err != nil {
+			return nil, fmt.Errorf("failed to create gzip reader: %w", err)
+		}
+	} else {
+		gr, err = gzip.NewReader(br)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create gzip reader: %w", err)
+		}
 	}
-	defer func() { _ = gr.Close() }()
 
 	// Read up to maxDecompressedEntryBytes+1 so oversized payloads are rejected explicitly.
-	data, err := io.ReadAll(io.LimitReader(gr, maxDecompressedEntryBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("failed to decompress cache entry: %w", err)
+	data, readErr := io.ReadAll(io.LimitReader(gr, maxDecompressedEntryBytes+1))
+	closeErr := gr.Close()
+	if readErr == nil && int64(len(data)) <= maxDecompressedEntryBytes && closeErr == nil {
+		gzipReaderPool.Put(gr)
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("failed to decompress cache entry: %w", readErr)
 	}
 	if int64(len(data)) > maxDecompressedEntryBytes {
 		return nil, fmt.Errorf("decompressed cache entry exceeds maximum allowed size (%d bytes)", maxDecompressedEntryBytes)
@@ -929,72 +1116,53 @@ func (cm *CacheManager) materializeEntry(entry *CacheEntry) (*CacheEntry, error)
 	return &entryCopy, nil
 }
 
-// updateLookupStats updates cache lookup statistics
-func (cm *CacheManager) updateLookupStats(result *CacheLookupResult, tenantID string) {
-	cm.mutex.Lock()
-	defer cm.mutex.Unlock()
-
-	if result.Found {
-		cm.stats.Hits++
-
-		// Update strategy-specific stats
-		switch result.Strategy {
-		case StrategyExact:
-			cm.stats.ExactHits++
-		case StrategySemantic:
-			cm.stats.SemanticHits++
-		case StrategyToken:
-			cm.stats.TokenHits++
-		}
-	} else {
-		cm.stats.Misses++
+func (cm *CacheManager) getOrCreateTenantCounters(tenantID string) *tenantAtomicStats {
+	if v, ok := cm.tenantCounters.Load(tenantID); ok {
+		return v.(*tenantAtomicStats)
 	}
-
-	total := cm.stats.Hits + cm.stats.Misses
-	cm.stats.HitRate = safeRatio(cm.stats.Hits, total)
-	if total > 0 && result.Latency >= 0 {
-		// Incremental moving average guarded against zero divisor.
-		cm.stats.AverageLatency += (result.Latency - cm.stats.AverageLatency) / time.Duration(total)
-	}
-
-	// Update tenant-specific stats
-	if cm.config != nil && cm.config.PerTenantLimits && tenantID != "" {
-		tenantStats, exists := cm.stats.TenantStats[tenantID]
-		if !exists {
-			tenantStats = &TenantCacheStats{}
-			cm.stats.TenantStats[tenantID] = tenantStats
-		}
-
-		if result.Found {
-			tenantStats.Hits++
-		} else {
-			tenantStats.Misses++
-		}
-
-		tenantStats.HitRate = safeRatio(tenantStats.Hits, tenantStats.Hits+tenantStats.Misses)
-	}
-
-	// Update total entries count
-	cm.stats.TotalEntries = int64(len(cm.memoryCache))
+	fresh := &tenantAtomicStats{}
+	actual, _ := cm.tenantCounters.LoadOrStore(tenantID, fresh)
+	return actual.(*tenantAtomicStats)
 }
 
-// updateStoreStats updates cache store statistics
-func (cm *CacheManager) updateStoreStats(entry *CacheEntry) {
-	cm.mutex.Lock()
-	defer cm.mutex.Unlock()
-
-	cm.stats.Stores++
-	cm.stats.TotalEntries = int64(len(cm.memoryCache))
-
-	// Update tenant-specific stats
-	if cm.config != nil && cm.config.PerTenantLimits && entry.TenantID != "" {
-		tenantStats, exists := cm.stats.TenantStats[entry.TenantID]
-		if !exists {
-			tenantStats = &TenantCacheStats{}
-			cm.stats.TenantStats[entry.TenantID] = tenantStats
+// updateLookupStats updates cache lookup statistics using lock-free atomic counters
+// so lookup misses and hits never contend on cm.mutex.Lock().
+func (cm *CacheManager) updateLookupStats(result *CacheLookupResult, tenantID string) {
+	if result.Found {
+		cm.statHits.Add(1)
+		switch result.Strategy {
+		case StrategyExact:
+			cm.statExactHits.Add(1)
+		case StrategySemantic:
+			cm.statSemanticHits.Add(1)
+		case StrategyToken:
+			cm.statTokenHits.Add(1)
 		}
+	} else {
+		cm.statMisses.Add(1)
+	}
 
-		tenantStats.Entries++
+	if result.Latency >= 0 {
+		cm.statLatencySumNS.Add(result.Latency.Nanoseconds())
+		cm.statLatencyCount.Add(1)
+	}
+
+	if cm.perTenantLimits.Load() && tenantID != "" {
+		tc := cm.getOrCreateTenantCounters(tenantID)
+		if result.Found {
+			tc.hits.Add(1)
+		} else {
+			tc.misses.Add(1)
+		}
+	}
+}
+
+// updateStoreStats updates cache store statistics using lock-free atomic counters.
+func (cm *CacheManager) updateStoreStats(entry *CacheEntry) {
+	cm.statStores.Add(1)
+	if cm.perTenantLimits.Load() && entry != nil && entry.TenantID != "" {
+		tc := cm.getOrCreateTenantCounters(entry.TenantID)
+		tc.entries.Add(1)
 	}
 }
 

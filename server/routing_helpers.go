@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/yanolja/ogem"
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/cost"
@@ -79,7 +81,11 @@ func (s *ModelProxy) hasExactConfiguredModel(desiredProvider, desiredRegion, mod
 		return false
 	}
 	s.mutex.RLock()
-	defer s.mutex.RUnlock()
+	if s.exactModels != nil {
+		_, found := s.exactModels[desiredProvider+"\x00"+desiredRegion+"\x00"+model]
+		s.mutex.RUnlock()
+		return found
+	}
 
 	found := false
 	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
@@ -100,6 +106,7 @@ func (s *ModelProxy) hasExactConfiguredModel(desiredProvider, desiredRegion, mod
 		}
 		return false
 	})
+	s.mutex.RUnlock()
 	return found
 }
 
@@ -740,8 +747,8 @@ func (s *ModelProxy) sortedEndpointsWithContext(
 		return baseRegionName(endpoints[i].endpoint.Region()) < baseRegionName(endpoints[j].endpoint.Region())
 	})
 
-	if s.logger != nil {
-		s.logger.Infow("Selected endpoint", "endpoints", array.Map(endpoints, func(e *endpointStatus) string {
+	if s.logger != nil && s.logger.Desugar().Core().Enabled(zap.DebugLevel) {
+		s.logger.Debugw("Selected endpoint", "endpoints", array.Map(endpoints, func(e *endpointStatus) string {
 			return fmt.Sprintf("%s/%s/%s", e.endpoint.Provider(), e.endpoint.Region(), e.modelStatus.Name)
 		}), "model", model)
 	}
@@ -898,10 +905,9 @@ func (s *ModelProxy) endpointsForRegionLocked(providerName, baseRegion, desiredR
 		return nil, fmt.Errorf("endpoint not found for provider: %s, region: %s", providerName, baseRegion)
 	}
 	if len(matched) > 1 {
-		s.accountRRMu.Lock()
-		offset := s.accountRRIdx % len(matched)
-		s.accountRRIdx = (s.accountRRIdx + 1) % len(matched)
-		s.accountRRMu.Unlock()
+		idx := s.accountRRIdx.Add(1) - 1
+		// #nosec G115 -- modulo uint64(len(matched)) is strictly bounded by len(matched)-1
+		offset := int(idx % uint64(len(matched)))
 		if offset > 0 {
 			rotated := make([]provider.AiEndpoint, len(matched))
 			copy(rotated, matched[offset:])
@@ -1480,7 +1486,6 @@ func (s *ModelProxy) disableRateLimitedEndpointFor(ctx context.Context, endpoint
 		return
 	}
 	cooldown := clampRateLimitCooldown(retryAfter)
-	s.markAccountCooldown(endpoint.endpoint.Provider(), endpoint.endpoint.Region(), cooldown)
 	if s.stateManager == nil {
 		return
 	}

@@ -857,3 +857,63 @@ func TestPipeline_ConcurrentRaceStress(t *testing.T) {
 	assert.Equal(t, int64(40), stats.Masked)
 	assert.Equal(t, int64(0), stats.Errors)
 }
+
+func TestContentFilterGuardrail(t *testing.T) {
+	var nilRail *ContentFilterGuardrail
+	assert.Equal(t, "content_filter", nilRail.Name())
+	res, err := nilRail.Evaluate(context.Background(), EvaluationInput{Phase: PhasePreCall, Content: "hello"})
+	require.NoError(t, err)
+	assert.Equal(t, ActionAllow, res.Action)
+
+	rail := NewContentFilterGuardrail("", func(_ context.Context, text string) (TextFilterResult, error) {
+		switch {
+		case strings.Contains(text, "BLOCK"):
+			return TextFilterResult{Allowed: false, Reason: "blocked term", Score: 0.9}, nil
+		case strings.Contains(text, "MASK"):
+			return TextFilterResult{
+				Allowed:         true,
+				Redacted:        true,
+				ModifiedContent: strings.ReplaceAll(text, "MASK", "[REDACTED]"),
+				Reason:          "redacted secret",
+				Score:           0.8,
+			}, nil
+		case strings.Contains(text, "FAIL_CLOSED"):
+			return TextFilterResult{Allowed: false, Reason: "moderation unavailable"}, errors.New("upstream 503")
+		case strings.Contains(text, "FAIL_OPEN"):
+			return TextFilterResult{Allowed: true}, errors.New("upstream 503")
+		default:
+			return TextFilterResult{Allowed: true}, nil
+		}
+	}, PhasePreCall, PhasePostCall)
+
+	assert.Equal(t, "content_filter", rail.Name())
+
+	// Phase filter skips PhaseStream when only pre/post phases are configured.
+	streamRes, err := rail.Evaluate(context.Background(), EvaluationInput{Phase: PhaseStream, Content: "BLOCK"})
+	require.NoError(t, err)
+	assert.Equal(t, ActionAllow, streamRes.Action)
+
+	// Block verdict.
+	blockRes, err := rail.Evaluate(context.Background(), EvaluationInput{Phase: PhasePreCall, Content: "please BLOCK this"})
+	require.NoError(t, err)
+	assert.Equal(t, ActionBlock, blockRes.Action)
+	assert.Equal(t, "blocked term", blockRes.Reason)
+	assert.InDelta(t, 0.9, blockRes.Score, 1e-9)
+
+	// Mask verdict.
+	maskRes, err := rail.Evaluate(context.Background(), EvaluationInput{Phase: PhasePostCall, Content: "contains MASK value"})
+	require.NoError(t, err)
+	assert.Equal(t, ActionMask, maskRes.Action)
+	assert.Equal(t, "contains [REDACTED] value", maskRes.ModifiedContent)
+
+	// Fail-open error permits content.
+	openRes, err := rail.Evaluate(context.Background(), EvaluationInput{Phase: PhasePreCall, Content: "FAIL_OPEN"})
+	require.NoError(t, err)
+	assert.Equal(t, ActionAllow, openRes.Action)
+
+	// Fail-closed error returns block + error.
+	closedRes, err := rail.Evaluate(context.Background(), EvaluationInput{Phase: PhasePreCall, Content: "FAIL_CLOSED"})
+	require.Error(t, err)
+	assert.Equal(t, ActionBlock, closedRes.Action)
+	assert.Equal(t, "moderation unavailable", closedRes.Reason)
+}

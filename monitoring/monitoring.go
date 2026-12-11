@@ -219,16 +219,6 @@ func NewMonitoringManager(config *MonitoringConfig, logger *zap.SugaredLogger) (
 	return manager, nil
 }
 
-// AddExporter registers a batched async ExportSink for telemetry fan-out.
-func (m *MonitoringManager) AddExporter(sink ExportSink) {
-	if m == nil || sink == nil {
-		return
-	}
-	m.exportersMu.Lock()
-	m.exporters = append(m.exporters, sink)
-	m.exportersMu.Unlock()
-}
-
 // Exporters returns a snapshot of registered ExportSinks.
 func (m *MonitoringManager) Exporters() []ExportSink {
 	if m == nil {

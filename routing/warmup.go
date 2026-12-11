@@ -64,6 +64,7 @@ func (r *Router) StaleEndpoints(endpoints []*EndpointStatus) []*EndpointStatus {
 	cfg := r.loadConfig()
 	staleAfter := normalizeWarmupConfig(cfg.Warmup).StaleAfter
 	now := time.Now()
+	reg := r.circuitBreakers.Load()
 
 	var stale []*EndpointStatus
 
@@ -73,6 +74,9 @@ func (r *Router) StaleEndpoints(endpoints []*EndpointStatus) []*EndpointStatus {
 	for _, ep := range endpoints {
 		key := endpointStatusKey(ep)
 		if key == "" {
+			continue
+		}
+		if reg != nil && ep != nil && ep.Endpoint != nil && !reg.CanAllow(ep.Endpoint.Provider(), ep.Endpoint.Region()) {
 			continue
 		}
 		metrics, exists := r.endpointMetrics[key]
@@ -87,7 +91,7 @@ func (r *Router) StaleEndpoints(endpoints []*EndpointStatus) []*EndpointStatus {
 		lastUsed := metrics.LastUsed
 		metrics.mutex.RUnlock()
 
-		if circuitState == CircuitOpen {
+		if reg == nil && circuitState == CircuitOpen {
 			if cfg.CircuitBreaker == nil || now.Sub(lastFailure) <= cfg.CircuitBreaker.Timeout {
 				continue
 			}

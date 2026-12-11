@@ -4,15 +4,14 @@ import type { TranslationStrings } from '../i18n';
 import type { ChatParameters, ModelEndpointDescriptor, NormalizedModel } from '../types';
 import { type ApiClientContext, fetchModelEndpoints } from '../lib/api';
 import {
-  type CodeSnippetLang,
   formatCompactNumber,
   formatContext,
   formatDollarSummary,
   formatNumber,
   formatPricePer1M,
-  generateCodeSnippet,
   isChatModel,
 } from '../lib/format';
+import { type CodeSnippetLang, generateCodeSnippet } from '../lib/snippets';
 import { getProviderDisplayName } from '../lib/providers';
 import { HighlightedCode } from './CodeBlock';
 import { ProviderIcon } from './ProviderIcon';

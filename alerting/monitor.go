@@ -11,8 +11,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,8 +22,9 @@ import (
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 
-	"github.com/yanolja/ogem/guardrails"
+	"github.com/yanolja/ogem/diagnostics"
 	"github.com/yanolja/ogem/state"
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 // AlertKind identifies the operational anomaly or recovery event represented by an Alert.
@@ -92,8 +91,6 @@ var creditExhaustionPatterns = []string{
 	"insufficient_balance",
 	"insufficient credits",
 }
-
-var secretTokenPattern = regexp.MustCompile(`(?i)\b(bearer\s+[a-z0-9._\-+/=]{8,}|sk-[a-z0-9_\-]{12,}|xox[baprs]-[a-z0-9\-]{10,})`)
 
 // Config configures the proactive operational alerting monitor.
 type Config struct {
@@ -439,7 +436,7 @@ func NewMonitor(cfg Config, sm state.Manager, logger *zap.SugaredLogger, opts ..
 		ownedTransport  *http.Transport
 	)
 	if trimmedURL := strings.TrimSpace(cfg.WebhookURL); trimmedURL != "" {
-		parsedURL, err := guardrails.ValidateWebhookURL(trimmedURL, cfg.AllowPrivateNetworks)
+		parsedURL, err := safenet.ValidateHTTPURL(trimmedURL, cfg.AllowPrivateNetworks)
 		if err != nil {
 			return nil, fmt.Errorf("%w: webhook_url: %w", ErrInvalidConfig, err)
 		}
@@ -453,7 +450,7 @@ func NewMonitor(cfg Config, sm state.Manager, logger *zap.SugaredLogger, opts ..
 
 	balanceChecks := make([]compiledBalanceCheck, 0, len(cfg.BalanceChecks))
 	for i, bc := range cfg.BalanceChecks {
-		parsedURL, err := guardrails.ValidateWebhookURL(bc.URL, bc.AllowPrivateNetworks)
+		parsedURL, err := safenet.ValidateHTTPURL(bc.URL, bc.AllowPrivateNetworks)
 		if err != nil {
 			closeOwnedTransports(ownedTransport, balanceChecks)
 			return nil, fmt.Errorf("%w: balance_checks[%d].url: %w", ErrInvalidConfig, i, err)
@@ -1480,7 +1477,7 @@ func encodeWebhookPayload(format string, alert Alert) ([]byte, error) {
 }
 
 func newHardenedHTTPClient(timeout time.Duration, allowPrivate bool) (*http.Client, *http.Transport) {
-	transport := guardrails.SafeTransport(allowPrivate)
+	transport := safenet.SafeTransport(allowPrivate)
 	transport.ResponseHeaderTimeout = timeout
 	if allowPrivate {
 		transport.Proxy = http.ProxyFromEnvironment
@@ -1488,22 +1485,13 @@ func newHardenedHTTPClient(timeout time.Duration, allowPrivate bool) (*http.Clie
 		transport.Proxy = nil
 	}
 
-	client := &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > DefaultMaxRedirects {
-				return fmt.Errorf("%w: too many redirects", guardrails.ErrBlockedURL)
-			}
-			if _, err := guardrails.ValidateWebhookURL(req.URL.String(), allowPrivate); err != nil {
-				return err
-			}
-			if len(via) == 0 || !sameOrigin(via[0].URL, req.URL) {
-				return fmt.Errorf("%w: cross-origin redirect is not permitted", guardrails.ErrBlockedURL)
-			}
-			return nil
-		},
-	}
+	client := safenet.SafeHTTPClient(
+		timeout,
+		allowPrivate,
+		safenet.WithMaxRedirects(DefaultMaxRedirects),
+		safenet.WithRejectCrossOriginRedirects(true),
+		safenet.WithTransport(transport),
+	)
 	return client, transport
 }
 
@@ -1651,7 +1639,7 @@ func sanitizeErrorSnippet(errMsg string) string {
 		return ""
 	}
 	collapsed := strings.Join(strings.Fields(trimmed), " ")
-	redacted := secretTokenPattern.ReplaceAllString(collapsed, "[REDACTED]")
+	redacted := diagnostics.ScrubSecrets(collapsed)
 	return truncateRunes(redacted, maxErrorSnippetRunes)
 }
 
@@ -1691,37 +1679,4 @@ func readBoundedBody(r io.Reader, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("response exceeded limit of %d bytes", maxBytes)
 	}
 	return data, nil
-}
-
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http":
-		return "80"
-	case "https":
-		return "443"
-	default:
-		return ""
-	}
-}
-
-func sameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	schemeA := strings.ToLower(a.Scheme)
-	schemeB := strings.ToLower(b.Scheme)
-	if schemeA == "" || schemeA != schemeB {
-		return false
-	}
-	hostA := strings.ToLower(a.Hostname())
-	hostB := strings.ToLower(b.Hostname())
-	if hostA == "" || hostA != hostB {
-		return false
-	}
-	portA := effectivePort(a)
-	portB := effectivePort(b)
-	return portA != "" && portA == portB
 }

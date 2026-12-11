@@ -1072,3 +1072,140 @@ func TestRouter_RecordOutputTokensAndThroughputTPS(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRouter_SetCircuitBreakersIntegration(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	cfg := DefaultRoutingConfig()
+	cfg.Strategy = StrategyLatency
+	cfg.CircuitBreaker = &CircuitBreakerConfig{
+		FailureThreshold: 2,
+		SuccessThreshold: 1,
+		Timeout:          30 * time.Second,
+	}
+	router := NewRouter(cfg, nil, logger)
+
+	clk := newFakeClock(time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC))
+	reg := NewCircuitBreakerRegistry(BreakerConfig{
+		Enabled:             true,
+		FailureThreshold:    2,
+		SuccessThreshold:    1,
+		OpenTimeout:         30 * time.Second,
+		HalfOpenMaxInFlight: 1,
+	})
+	reg.now = clk.Now
+	router.SetCircuitBreakers(reg)
+	assert.Equal(t, reg, router.CircuitBreakers())
+
+	epFast := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "openai", region: "us-east-1"},
+		Latency:  10 * time.Millisecond,
+	}
+	epSlow := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "openai", region: "us-west-2"},
+		Latency:  200 * time.Millisecond,
+	}
+	endpoints := []*EndpointStatus{epFast, epSlow}
+	req := &openai.ChatCompletionRequest{Model: "gpt-5.4"}
+
+	// 1. Repeated 400/429 failures via RecordRequestResult MUST NOT trip legacy CircuitState
+	//    when a hardened CircuitBreakerRegistry is attached!
+	for i := 0; i < 5; i++ {
+		router.RecordRequestResult(epFast, 15*time.Millisecond, 0.001, false, "429 rate limited")
+	}
+	selected, err := router.RouteRequest(context.Background(), endpoints, req)
+	assert.NoError(t, err)
+	assert.Equal(t, epFast, selected, "wired CircuitBreakerRegistry must stay closed despite RecordRequestResult failures")
+	router.ReleaseConnection("openai", "us-east-1")
+
+	// 2. Tripping CircuitBreakerRegistry excludes epFast in RouteRequest.
+	reg.RecordFailure("openai", "us-east-1")
+	reg.RecordFailure("openai", "us-east-1")
+	assert.Equal(t, BreakerOpen, reg.State("openai", "us-east-1"))
+	assert.Equal(t, CircuitOpen, router.GetEndpointMetrics(epFast).CircuitState)
+
+	selected, err = router.RouteRequest(context.Background(), endpoints, req)
+	assert.NoError(t, err)
+	assert.Equal(t, epSlow, selected, "open breaker in registry must exclude epFast")
+	router.ReleaseConnection("openai", "us-west-2")
+
+	// 3. Advancing past OpenTimeout makes epFast routable WITHOUT stealing its HalfOpen probe slot!
+	clk.Advance(30 * time.Second)
+	selected, err = router.RouteRequest(context.Background(), endpoints, req)
+	assert.NoError(t, err)
+	assert.Equal(t, epFast, selected)
+	router.ReleaseConnection("openai", "us-east-1")
+	assert.True(t, reg.Allow("openai", "us-east-1"), "RouteRequest filtering must not consume HalfOpen probe slot")
+	reg.ReleaseProbe("openai", "us-east-1")
+
+	// 4. ResetCircuitBreaker resets BOTH the registry and legacy metrics cleanly.
+	reg.RecordFailure("openai", "us-east-1")
+	assert.Equal(t, BreakerOpen, reg.State("openai", "us-east-1"))
+	assert.True(t, router.ResetCircuitBreaker("openai", "us-east-1"))
+	assert.Equal(t, BreakerClosed, reg.State("openai", "us-east-1"))
+	assert.Equal(t, CircuitClosed, router.GetEndpointMetrics(epFast).CircuitState)
+}
+
+func TestRouter_RouteByCostProviderAware(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(&RoutingConfig{Strategy: StrategyCost}, nil, logger)
+
+	epCloud := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "openai", region: "us-east-1"},
+		Latency:  20 * time.Millisecond,
+	}
+	epLocal := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "ollama", region: "local"},
+		Latency:  100 * time.Millisecond,
+	}
+	msg := "Explain distributed consensus algorithms in detail."
+	req := &openai.ChatCompletionRequest{
+		Model: "gpt-5.4",
+		Messages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: &msg}},
+		},
+	}
+
+	selected, err := router.RouteRequest(context.Background(), []*EndpointStatus{epCloud, epLocal}, req)
+	assert.NoError(t, err)
+	assert.Equal(t, epLocal, selected, "routeByCost must use provider-scoped pricing and select zero-cost local provider")
+	router.ReleaseConnection("ollama", "local")
+}
+
+func TestRouter_ConcurrentHotPathRace(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(&RoutingConfig{Strategy: StrategyLeastConnections}, nil, logger)
+	reg := NewCircuitBreakerRegistry(BreakerConfig{Enabled: true, FailureThreshold: 100})
+	router.SetCircuitBreakers(reg)
+
+	endpoints := []*EndpointStatus{
+		{Endpoint: &mockEndpoint{provider: "openai", region: "us-east-1"}, Latency: 20 * time.Millisecond},
+		{Endpoint: &mockEndpoint{provider: "anthropic", region: "us-west-2"}, Latency: 30 * time.Millisecond},
+		{Endpoint: &mockEndpoint{provider: "vertex", region: "us-central1"}, Latency: 40 * time.Millisecond},
+	}
+	req := &openai.ChatCompletionRequest{Model: "gpt-5.4"}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				ep, err := router.RouteRequest(context.Background(), endpoints, req)
+				assert.NoError(t, err)
+				if (id+i)%3 == 0 {
+					router.ReleaseConnection(ep.Endpoint.Provider(), ep.Endpoint.Region())
+				} else {
+					router.RecordRequestResult(ep, 25*time.Millisecond, 0.002, true, "")
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	for _, ep := range endpoints {
+		m := router.GetEndpointMetrics(ep)
+		if m != nil {
+			assert.Equal(t, int64(0), m.ActiveConnections)
+		}
+	}
+}

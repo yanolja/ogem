@@ -97,7 +97,7 @@ func (s *Store) GetOrganization(ctx context.Context, id string) (*Organization, 
 	query := s.rebind(`SELECT id, name, slug, description, budget_usd, budget_duration, budget_reset_at,
 		soft_budget_pct, spent_usd, allowed_models, metadata, status, created_at, updated_at
 		FROM organizations WHERE id = ?`)
-	return s.scanOrganization(s.db.QueryRowContext(ctx, query, id))
+	return s.scanOrganization(s.reader().QueryRowContext(ctx, query, id))
 }
 
 // GetOrganizationBySlug fetches an organization by unique slug.
@@ -106,7 +106,7 @@ func (s *Store) GetOrganizationBySlug(ctx context.Context, slug string) (*Organi
 	query := s.rebind(`SELECT id, name, slug, description, budget_usd, budget_duration, budget_reset_at,
 		soft_budget_pct, spent_usd, allowed_models, metadata, status, created_at, updated_at
 		FROM organizations WHERE slug = ?`)
-	return s.scanOrganization(s.db.QueryRowContext(ctx, query, slug))
+	return s.scanOrganization(s.reader().QueryRowContext(ctx, query, slug))
 }
 
 type rowScanner interface {
@@ -193,7 +193,7 @@ func (s *Store) ListOrganizations(ctx context.Context, filter OrgFilter) ([]*Org
 	countBuilder.WriteString("SELECT COUNT(*) FROM organizations")
 	countBuilder.WriteString(whereSQL)
 	var total int64
-	if err := s.db.QueryRowContext(ctx, s.rebind(countBuilder.String()), args...).Scan(&total); err != nil {
+	if err := s.reader().QueryRowContext(ctx, s.rebind(countBuilder.String()), args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("store: count organizations: %w", err)
 	}
 
@@ -207,7 +207,7 @@ func (s *Store) ListOrganizations(ctx context.Context, filter OrgFilter) ([]*Org
 	listArgs := append([]any(nil), args...)
 	listArgs = appendPagination(&listBuilder, listArgs, filter.Limit, filter.Offset)
 
-	rows, err := s.db.QueryContext(ctx, s.rebind(listBuilder.String()), listArgs...)
+	rows, err := s.reader().QueryContext(ctx, s.rebind(listBuilder.String()), listArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: list organizations: %w", err)
 	}
@@ -333,6 +333,32 @@ func (s *Store) IncrementOrgSpend(ctx context.Context, orgID string, deltaUSD fl
 	return s.GetOrganization(ctx, orgID)
 }
 
+// AddOrgSpend atomically adds deltaUSD to an organization's spent_usd without reading the row back.
+func (s *Store) AddOrgSpend(ctx context.Context, orgID string, deltaUSD float64) error {
+	ctx = normalizeContext(ctx)
+	deltaUSD = sanitizeCost(deltaUSD)
+	now := time.Now().UTC()
+
+	unlock := s.lockWrite()
+	defer unlock()
+
+	res, err := s.db.ExecContext(ctx,
+		s.rebind("UPDATE organizations SET spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?"),
+		deltaUSD, s.formatTime(now), orgID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: add organization spend: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: add organization spend rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // CreateTeam inserts a new team record.
 func (s *Store) CreateTeam(ctx context.Context, team *Team) error {
 	if team == nil {
@@ -420,7 +446,7 @@ func (s *Store) GetTeam(ctx context.Context, id string) (*Team, error) {
 	query := s.rebind(`SELECT id, org_id, name, description, budget_usd, budget_duration, budget_reset_at,
 		soft_budget_pct, spent_usd, max_rpm, max_tpm, allowed_models, metadata, status, created_at, updated_at
 		FROM teams WHERE id = ?`)
-	return s.scanTeam(s.db.QueryRowContext(ctx, query, id))
+	return s.scanTeam(s.reader().QueryRowContext(ctx, query, id))
 }
 
 func (s *Store) scanTeam(row rowScanner) (*Team, error) {
@@ -521,7 +547,7 @@ func (s *Store) ListTeams(ctx context.Context, filter TeamFilter) ([]*Team, int6
 	countBuilder.WriteString("SELECT COUNT(*) FROM teams")
 	countBuilder.WriteString(whereSQL)
 	var total int64
-	if err := s.db.QueryRowContext(ctx, s.rebind(countBuilder.String()), args...).Scan(&total); err != nil {
+	if err := s.reader().QueryRowContext(ctx, s.rebind(countBuilder.String()), args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("store: count teams: %w", err)
 	}
 
@@ -535,7 +561,7 @@ func (s *Store) ListTeams(ctx context.Context, filter TeamFilter) ([]*Team, int6
 	listArgs := append([]any(nil), args...)
 	listArgs = appendPagination(&listBuilder, listArgs, filter.Limit, filter.Offset)
 
-	rows, err := s.db.QueryContext(ctx, s.rebind(listBuilder.String()), listArgs...)
+	rows, err := s.reader().QueryContext(ctx, s.rebind(listBuilder.String()), listArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: list teams: %w", err)
 	}
@@ -660,6 +686,32 @@ func (s *Store) IncrementTeamSpend(ctx context.Context, teamID string, deltaUSD 
 	return s.GetTeam(ctx, teamID)
 }
 
+// AddTeamSpend atomically adds deltaUSD to a team's spent_usd without reading the row back.
+func (s *Store) AddTeamSpend(ctx context.Context, teamID string, deltaUSD float64) error {
+	ctx = normalizeContext(ctx)
+	deltaUSD = sanitizeCost(deltaUSD)
+	now := time.Now().UTC()
+
+	unlock := s.lockWrite()
+	defer unlock()
+
+	res, err := s.db.ExecContext(ctx,
+		s.rebind("UPDATE teams SET spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?"),
+		deltaUSD, s.formatTime(now), teamID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: add team spend: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: add team spend rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // CreateUser inserts a new user record.
 func (s *Store) CreateUser(ctx context.Context, user *User) error {
 	if user == nil {
@@ -744,7 +796,7 @@ func (s *Store) GetUser(ctx context.Context, id string) (*User, error) {
 	query := s.rebind(`SELECT id, org_id, team_id, email, name, role, sso_sub, budget_usd, budget_duration,
 		budget_reset_at, spent_usd, status, metadata, created_at, updated_at
 		FROM users WHERE id = ?`)
-	return s.scanUser(s.db.QueryRowContext(ctx, query, id))
+	return s.scanUser(s.reader().QueryRowContext(ctx, query, id))
 }
 
 // GetUserByEmail fetches a user by email (case-insensitive).
@@ -753,7 +805,7 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error)
 	query := s.rebind(`SELECT id, org_id, team_id, email, name, role, sso_sub, budget_usd, budget_duration,
 		budget_reset_at, spent_usd, status, metadata, created_at, updated_at
 		FROM users WHERE email = ?`)
-	return s.scanUser(s.db.QueryRowContext(ctx, query, strings.ToLower(strings.TrimSpace(email))))
+	return s.scanUser(s.reader().QueryRowContext(ctx, query, strings.ToLower(strings.TrimSpace(email))))
 }
 
 // GetUserBySSOSub fetches a user by OIDC/SSO subject identifier.
@@ -762,7 +814,7 @@ func (s *Store) GetUserBySSOSub(ctx context.Context, ssoSub string) (*User, erro
 	query := s.rebind(`SELECT id, org_id, team_id, email, name, role, sso_sub, budget_usd, budget_duration,
 		budget_reset_at, spent_usd, status, metadata, created_at, updated_at
 		FROM users WHERE sso_sub = ?`)
-	return s.scanUser(s.db.QueryRowContext(ctx, query, strings.TrimSpace(ssoSub)))
+	return s.scanUser(s.reader().QueryRowContext(ctx, query, strings.TrimSpace(ssoSub)))
 }
 
 func (s *Store) scanUser(row rowScanner) (*User, error) {
@@ -858,7 +910,7 @@ func (s *Store) ListUsers(ctx context.Context, filter UserFilter) ([]*User, int6
 	countBuilder.WriteString("SELECT COUNT(*) FROM users")
 	countBuilder.WriteString(whereSQL)
 	var total int64
-	if err := s.db.QueryRowContext(ctx, s.rebind(countBuilder.String()), args...).Scan(&total); err != nil {
+	if err := s.reader().QueryRowContext(ctx, s.rebind(countBuilder.String()), args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("store: count users: %w", err)
 	}
 
@@ -872,7 +924,7 @@ func (s *Store) ListUsers(ctx context.Context, filter UserFilter) ([]*User, int6
 	listArgs := append([]any(nil), args...)
 	listArgs = appendPagination(&listBuilder, listArgs, filter.Limit, filter.Offset)
 
-	rows, err := s.db.QueryContext(ctx, s.rebind(listBuilder.String()), listArgs...)
+	rows, err := s.reader().QueryContext(ctx, s.rebind(listBuilder.String()), listArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: list users: %w", err)
 	}
@@ -993,6 +1045,32 @@ func (s *Store) IncrementUserSpend(ctx context.Context, userID string, deltaUSD 
 		return nil, ErrNotFound
 	}
 	return s.GetUser(ctx, userID)
+}
+
+// AddUserSpend atomically adds deltaUSD to a user's spent_usd without reading the row back.
+func (s *Store) AddUserSpend(ctx context.Context, userID string, deltaUSD float64) error {
+	ctx = normalizeContext(ctx)
+	deltaUSD = sanitizeCost(deltaUSD)
+	now := time.Now().UTC()
+
+	unlock := s.lockWrite()
+	defer unlock()
+
+	res, err := s.db.ExecContext(ctx,
+		s.rebind("UPDATE users SET spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?"),
+		deltaUSD, s.formatTime(now), userID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: add user spend: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: add user spend rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // CheckAndResetBudgets scans organizations, teams, users, and virtual keys whose budget_reset_at

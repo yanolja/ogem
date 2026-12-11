@@ -26,16 +26,21 @@ import (
 )
 
 func TestNewHTTPClients(t *testing.T) {
+	shared := SharedDefaultTransport()
+	require.NotNil(t, shared)
+	assert.Same(t, shared, SharedDefaultTransport(), "SharedDefaultTransport must return a process-wide singleton")
+
 	c := NewHTTPClient()
 	assert.Zero(t, c.Timeout, "HTTP client must not use a flat total timeout")
 	assert.NotNil(t, c.CheckRedirect, "HTTP client must enforce cross-origin redirect rejection")
 	tr, ok := c.Transport.(*http.Transport)
 	require.True(t, ok)
-	assert.Equal(t, 256, tr.MaxIdleConns)
-	assert.Equal(t, 64, tr.MaxIdleConnsPerHost)
+	assert.Same(t, shared, tr, "NewHTTPClient must share SharedDefaultTransport")
+	assert.Equal(t, 512, tr.MaxIdleConns)
+	assert.Equal(t, 128, tr.MaxIdleConnsPerHost)
 	assert.Equal(t, 90*time.Second, tr.IdleConnTimeout)
 	assert.Equal(t, 10*time.Second, tr.TLSHandshakeTimeout)
-	assert.Equal(t, 60*time.Second, tr.ResponseHeaderTimeout)
+	assert.Equal(t, 120*time.Second, tr.ResponseHeaderTimeout)
 	assert.True(t, tr.ForceAttemptHTTP2)
 
 	sc := NewStreamHTTPClient()
@@ -43,7 +48,26 @@ func TestNewHTTPClients(t *testing.T) {
 	assert.NotNil(t, sc.CheckRedirect, "stream HTTP client must enforce cross-origin redirect rejection")
 	str, ok := sc.Transport.(*http.Transport)
 	require.True(t, ok)
+	assert.Same(t, shared, str, "NewStreamHTTPClient must share SharedDefaultTransport")
 	assert.Equal(t, 120*time.Second, str.ResponseHeaderTimeout)
+
+	// NewHTTPClientWithOptions / NewStreamHTTPClientWithOptions with empty proxy also share SharedDefaultTransport.
+	optDirect, err := NewHTTPClientWithOptions("", map[string]string{"X-Test": "1"})
+	require.NoError(t, err)
+	hrt, ok := optDirect.Transport.(*headerInjectingRoundTripper)
+	require.True(t, ok)
+	assert.Same(t, shared, hrt.base)
+
+	optStreamDirect, err := NewStreamHTTPClientWithOptions("", map[string]string{"X-Test": "1"})
+	require.NoError(t, err)
+	shrt, ok := optStreamDirect.Transport.(*headerInjectingRoundTripper)
+	require.True(t, ok)
+	assert.Same(t, shared, shrt.base)
+
+	// Standalone NewTransport continues to build an isolated transport with requested timeout.
+	customTr := NewTransport(45 * time.Second)
+	assert.NotSame(t, shared, customTr)
+	assert.Equal(t, 45*time.Second, customTr.ResponseHeaderTimeout)
 }
 
 func TestSameOriginAndRejectCrossOriginRedirects(t *testing.T) {
@@ -921,18 +945,27 @@ func TestValidatePathSegmentID(t *testing.T) {
 }
 
 func TestProxyClients_HTTPHTTPSAndSOCKS5(t *testing.T) {
-	t.Run("empty proxy URL falls back cleanly to standard isolated transport", func(t *testing.T) {
+	t.Run("empty proxy URL shares pooled default transport while non-empty proxy stays isolated", func(t *testing.T) {
 		c1, err := NewHTTPClientWithProxy("")
 		require.NoError(t, err)
 		c2, err := NewHTTPClientWithProxy("")
 		require.NoError(t, err)
-		assert.NotSame(t, c1.Transport, c2.Transport)
+		assert.Same(t, SharedDefaultTransport(), c1.Transport)
+		assert.Same(t, c1.Transport, c2.Transport)
 		assert.NotNil(t, c1.CheckRedirect)
 
 		sc, err := NewStreamHTTPClientWithProxy("")
 		require.NoError(t, err)
 		tr := sc.Transport.(*http.Transport)
+		assert.Same(t, SharedDefaultTransport(), tr)
 		assert.Equal(t, 120*time.Second, tr.ResponseHeaderTimeout)
+
+		p1, err := NewHTTPClientWithProxy("http://proxy-1.local:8080")
+		require.NoError(t, err)
+		p2, err := NewHTTPClientWithProxy("http://proxy-1.local:8080")
+		require.NoError(t, err)
+		assert.NotSame(t, SharedDefaultTransport(), p1.Transport)
+		assert.NotSame(t, p1.Transport, p2.Transport)
 	})
 
 	t.Run("invalid proxy URLs fail closed without leaking credentials", func(t *testing.T) {
@@ -1224,4 +1257,65 @@ func TestHeaderInjectingRoundTripperAndOptionsClients(t *testing.T) {
 		_, err = NewStreamHTTPClientWithOptions("ftp://bad:21", headers)
 		require.ErrorIs(t, err, ErrInvalidProxyURL)
 	})
+}
+
+type repeatingByteReader struct {
+	data []byte
+}
+
+func (r *repeatingByteReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	return n, nil
+}
+
+func (r *repeatingByteReader) Close() error { return nil }
+
+func TestIdleTimeoutReadCloser_ZeroAllocsPerRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	src := &repeatingByteReader{data: []byte("data: {\"id\":\"c1\"}\n\n")}
+	rc := newIdleTimeoutReadCloser(ctx, src, time.Second)
+	defer func() { _ = rc.Close() }()
+
+	buf := make([]byte, 64)
+	// Warm up once, then verify every Read() allocates zero heap objects.
+	n, err := rc.Read(buf)
+	require.NoError(t, err)
+	require.Greater(t, n, 0)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_, readErr := rc.Read(buf)
+		if readErr != nil {
+			t.Fatalf("unexpected read error: %v", readErr)
+		}
+	})
+	assert.Zero(t, allocs, "idleTimeoutReadCloser.Read must incur 0 heap allocations per call")
+}
+
+func TestCloseIdleConnectionsIfDedicatedAndPooledSSEScanner(t *testing.T) {
+	// Shared transport clients are skipped; dedicated tracker clients are closed.
+	direct := NewHTTPClient()
+	assert.True(t, isSharedDefaultTransport(direct.Transport))
+	CloseIdleConnectionsIfDedicated(direct)
+
+	directWithHeaders, err := NewHTTPClientWithOptions("", map[string]string{"X-Tag": "a"})
+	require.NoError(t, err)
+	assert.True(t, isSharedDefaultTransport(directWithHeaders.Transport))
+	CloseIdleConnectionsIfDedicated(directWithHeaders)
+
+	tracker := &closeIdleTrackingRT{base: http.DefaultTransport}
+	dedicated := &http.Client{Transport: NewHeaderInjectingRoundTripper(tracker, map[string]string{"X-Tag": "b"})}
+	assert.False(t, isSharedDefaultTransport(dedicated.Transport))
+	CloseIdleConnectionsIfDedicated(dedicated)
+	assert.True(t, tracker.closedIdle.Load())
+
+	// NewPooledSSEScanner handles lines cleanly and release is idempotent.
+	scanner, release := NewPooledSSEScanner(strings.NewReader("data: hello\n"))
+	require.True(t, scanner.Scan())
+	assert.Equal(t, "data: hello", string(scanner.Bytes()))
+	assert.False(t, scanner.Scan())
+	require.NoError(t, scanner.Err())
+	release()
+	release()
 }

@@ -42,30 +42,6 @@ func (f *failingKeyStore) Save(ctx context.Context, keys []*VirtualKey) error {
 	return f.saveErr
 }
 
-type failingCacheStore struct {
-	data    map[string][]byte
-	loadErr error
-	saveErr error
-}
-
-func (f *failingCacheStore) SaveCache(ctx context.Context, key string, value []byte, duration time.Duration) error {
-	if f.saveErr != nil {
-		return f.saveErr
-	}
-	if f.data == nil {
-		f.data = make(map[string][]byte)
-	}
-	f.data[key] = append([]byte(nil), value...)
-	return nil
-}
-
-func (f *failingCacheStore) LoadCache(ctx context.Context, key string) ([]byte, error) {
-	if f.loadErr != nil {
-		return nil, f.loadErr
-	}
-	return f.data[key], nil
-}
-
 type failingAuthResponseWriter struct {
 	header http.Header
 	status int
@@ -167,9 +143,13 @@ func TestMemoryManager_ComprehensiveBranches(t *testing.T) {
 		require.Error(t, err)
 		err = mgr.UpdateUsage(ctx, "missing", 10, 0.1)
 		require.Error(t, err)
-		_, err = mgr.ResetBudget(ctx, "missing")
+		err = mgr.ResetBudget(ctx, "missing")
 		require.Error(t, err)
-		_, err = mgr.RotateKey(ctx, "missing")
+		_, err = mgr.RotateKey(ctx, "missing", 0)
+		require.Error(t, err)
+		err = mgr.BlockKey(ctx, "missing", "reason")
+		require.Error(t, err)
+		err = mgr.UnblockKey(ctx, "missing")
 		require.Error(t, err)
 
 		// Create a real key
@@ -207,10 +187,16 @@ func TestMemoryManager_ComprehensiveBranches(t *testing.T) {
 		err = mgr.UpdateUsage(ctx, k.Key, 50, 0.5)
 		require.Error(t, err)
 
-		_, err = mgr.ResetBudget(ctx, k.ID)
+		err = mgr.ResetBudget(ctx, k.ID)
 		require.Error(t, err)
 
-		_, err = mgr.RotateKey(ctx, k.ID)
+		err = mgr.BlockKey(ctx, k.ID, "should-rollback")
+		require.Error(t, err)
+		got, err = mgr.GetKey(ctx, k.ID)
+		require.NoError(t, err)
+		assert.False(t, got.Blocked)
+
+		_, err = mgr.RotateKey(ctx, k.ID, 0)
 		require.Error(t, err)
 		got, err = mgr.GetKeyByValue(ctx, k.Key)
 		require.NoError(t, err)
@@ -222,12 +208,13 @@ func TestMemoryManager_ComprehensiveBranches(t *testing.T) {
 		mgr.keys[k.ID].UsageStats = nil
 		mgr.mutex.Unlock()
 
-		resetKey, err := mgr.ResetBudget(ctx, k.ID)
+		require.NoError(t, mgr.ResetBudget(ctx, k.ID))
+		resetKey, err := mgr.GetKey(ctx, k.ID)
 		require.NoError(t, err)
 		require.NotNil(t, resetKey.UsageStats)
 		assert.Equal(t, int64(0), resetKey.UsageStats.TotalTokens)
 
-		rotated, err := mgr.RotateKey(ctx, k.ID)
+		rotated, err := mgr.RotateKey(ctx, k.ID, 0)
 		require.NoError(t, err)
 		assert.NotEqual(t, k.Key, rotated.Key)
 		_, err = mgr.GetKeyByValue(ctx, k.Key)
@@ -582,37 +569,6 @@ func TestStore_ErrorBranches(t *testing.T) {
 		}
 		err = blockedSaveStore.Save(ctx, []*VirtualKey{{ID: "k1", Key: "v1"}})
 		require.Error(t, err)
-	})
-
-	t.Run("StateKeyStore validation, nil ctx, and backing errors", func(t *testing.T) {
-		_, err := NewStateKeyStore(nil, "", 0)
-		require.Error(t, err)
-
-		cache := &failingCacheStore{}
-		sks, err := NewStateKeyStore(cache, "", 0)
-		require.NoError(t, err)
-		assert.Equal(t, defaultStateKeyName, sks.storageKey)
-		assert.Equal(t, defaultStateKeyTTL, sks.ttl)
-
-		var nilCtx context.Context
-		require.NoError(t, sks.Save(nilCtx, []*VirtualKey{{ID: "k1", Key: "v1"}}))
-		loaded, err := sks.Load(nilCtx)
-		require.NoError(t, err)
-		require.Len(t, loaded, 1)
-
-		nan := math.NaN()
-		err = sks.Save(ctx, []*VirtualKey{{ID: "k1", Key: "v1", Budget: &nan}})
-		require.Error(t, err)
-
-		cache.loadErr = errors.New("valkey down")
-		_, err = sks.Load(ctx)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to load virtual keys")
-
-		cache.saveErr = errors.New("valkey write error")
-		err = sks.Save(ctx, []*VirtualKey{{ID: "k1", Key: "v1"}})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to save virtual keys")
 	})
 }
 

@@ -1347,7 +1347,7 @@ func (s *ModelProxy) HandleDeleteModel(w http.ResponseWriter, r *http.Request) {
 	switch id.Role() {
 	case auth.RoleMaster:
 	case auth.RoleVirtualKey:
-		vk, ok := id.VirtualKey()
+		vk, ok := id.VirtualKeyReadOnly()
 		if !ok || vk == nil || !virtualKeyAllowsModel(vk, modelID, "") {
 			protocol.WriteOpenAIError(w, http.StatusForbidden, "permission_error", "insufficient_permissions", "Forbidden")
 			return
@@ -2072,7 +2072,7 @@ func (s *ModelProxy) filterOpenRouterModels(r *http.Request) []openRouterModelOb
 	wantOutMods := parseCSVQuery(q.Get("output_modalities"))
 	wantParams := parseCSVQuery(q.Get("supported_parameters"))
 
-	vk, hasVK := auth.IdentityFromContext(r.Context()).VirtualKey()
+	vk, hasVK := auth.IdentityFromContext(r.Context()).VirtualKeyReadOnly()
 	models := s.enumerateConfiguredModels()
 	out := make([]openRouterModelObject, 0, len(models))
 
@@ -2199,7 +2199,7 @@ func (s *ModelProxy) HandleModelEndpoints(w http.ResponseWriter, r *http.Request
 		protocol.WriteOpenAIError(w, http.StatusNotFound, "not_found_error", "model_not_found", fmt.Sprintf("Model %q not found", modelID))
 		return
 	}
-	if vk, ok := auth.IdentityFromContext(r.Context()).VirtualKey(); ok {
+	if vk, ok := auth.IdentityFromContext(r.Context()).VirtualKeyReadOnly(); ok {
 		if !virtualKeyAllowsModel(vk, modelObj.ID, modelObj.OwnedBy) && !virtualKeyAllowsModel(vk, modelID, modelObj.OwnedBy) {
 			protocol.WriteOpenAIError(w, http.StatusNotFound, "not_found_error", "model_not_found", fmt.Sprintf("Model %q not found", modelID))
 			return
@@ -2244,7 +2244,7 @@ func (s *ModelProxy) HandleZDREndpoints(w http.ResponseWriter, r *http.Request) 
 		protocol.WriteOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
-	vk, hasVK := auth.IdentityFromContext(r.Context()).VirtualKey()
+	vk, hasVK := auth.IdentityFromContext(r.Context()).VirtualKeyReadOnly()
 
 	s.mutex.RLock()
 	descriptors := make([]openRouterEndpointDescriptor, 0)
@@ -2319,7 +2319,7 @@ func (s *ModelProxy) HandleLiteLLMModelInfo(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	vk, hasVK := auth.IdentityFromContext(r.Context()).VirtualKey()
+	vk, hasVK := auth.IdentityFromContext(r.Context()).VirtualKeyReadOnly()
 	models := s.enumerateConfiguredModels()
 	data := make([]map[string]any, 0, len(models))
 

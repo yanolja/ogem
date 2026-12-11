@@ -398,7 +398,7 @@ func TestNativeMultiAccountPools_BuildRoundRobinFailoverAndAdminWiring(t *testin
 		require.Len(t, statuses, 1)
 		assert.Equal(t, 0, statuses[0].HealthyKeys)
 
-		proxy.clearAccountCooldown("openai", "openai#acct-1")
+		proxy.CooldownTracker().Clear("openai", "openai#acct-1", "gpt-6.2-sol")
 		proxy.setEndpointPingHealth("openai", "openai#acct-1", false)
 		statuses = proxy.AccountStatuses()
 		assert.Equal(t, 0, statuses[0].HealthyKeys)
@@ -434,8 +434,6 @@ func TestNativeMultiAccountPools_BuildRoundRobinFailoverAndAdminWiring(t *testin
 		assert.Nil(t, nilProxy.getModelAliases())
 		assert.Nil(t, nilProxy.getPresets())
 		assert.False(t, nilProxy.hasLiveConfiguredModel("gpt-6.2-sol"))
-		nilProxy.markAccountCooldown("openai", "openai", time.Second)
-		nilProxy.clearAccountCooldown("openai", "openai")
 		assert.Nil(t, nativeMultiAccountKeys("vertex", &config.Config{}))
 		assert.Nil(t, nativeMultiAccountKeys("openai", &config.Config{ProviderAPIKeys: map[string][]string{"OpenAI": {"only-one", " "}}}))
 	})

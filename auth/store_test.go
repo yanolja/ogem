@@ -11,8 +11,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/yanolja/ogem/state"
 )
 
 func TestMemoryManager_DeepCopyAndRaceFree(t *testing.T) {
@@ -185,21 +183,37 @@ func TestPersistentMemoryManager_FileKeyStore(t *testing.T) {
 	assert.InDelta(t, 0.42, got.UsageStats.TotalCost, 1e-9)
 
 	// RotateKey persists new secret and invalidates old secret across restart.
-	rotated, err := reloaded.RotateKey(ctx, vk.ID)
+	rotated, err := reloaded.RotateKey(ctx, vk.ID, 0)
 	require.NoError(t, err)
 	assert.NotEqual(t, vk.Key, rotated.Key)
 
 	// ResetBudget persists zeroed usage across restart.
-	reset, err := reloaded.ResetBudget(ctx, vk.ID)
+	require.NoError(t, reloaded.ResetBudget(ctx, vk.ID))
+	reset, err := reloaded.GetKey(ctx, vk.ID)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), reset.UsageStats.TotalTokens)
 	assert.Equal(t, 0.0, reset.UsageStats.TotalCost)
+
+	// BlockKey & UnblockKey persist across restart.
+	require.NoError(t, reloaded.BlockKey(ctx, vk.ID, "abuse"))
+	_, err = reloaded.ValidateKey(ctx, rotated.Key, "gpt-6.2-sol")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "abuse")
+	require.NoError(t, reloaded.UnblockKey(ctx, vk.ID))
+
+	// RotateKey with grace period keeps previous secret valid across restart until grace expires.
+	rotatedWithGrace, err := reloaded.RotateKey(ctx, vk.ID, 10*time.Minute)
+	require.NoError(t, err)
+	assert.NotEqual(t, rotated.Key, rotatedWithGrace.Key)
 
 	reloaded3, err := NewPersistentMemoryManager(store2, slog.Default())
 	require.NoError(t, err)
 	_, err = reloaded3.GetKeyByValue(ctx, vk.Key)
 	assert.Error(t, err)
-	gotRotated, err := reloaded3.GetKeyByValue(ctx, rotated.Key)
+	gotGrace, err := reloaded3.GetKeyByValue(ctx, rotated.Key)
+	require.NoError(t, err)
+	assert.Equal(t, vk.ID, gotGrace.ID)
+	gotRotated, err := reloaded3.GetKeyByValue(ctx, rotatedWithGrace.Key)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), gotRotated.UsageStats.TotalTokens)
 
@@ -212,41 +226,35 @@ func TestPersistentMemoryManager_FileKeyStore(t *testing.T) {
 	assert.Empty(t, keys)
 }
 
-func TestPersistentMemoryManager_StateKeyStore(t *testing.T) {
+func TestMemoryManager_CreateKeyEnterpriseFields(t *testing.T) {
 	ctx := context.Background()
-	stateMgr, stop := state.NewMemoryManager(4 * 1024 * 1024)
-	defer stop()
+	mgr := NewMemoryManager()
+	rpm := int64(120)
+	tpm := int64(50000)
 
-	keyStore, err := NewStateKeyStore(stateMgr, "ogem:test:keys", time.Hour)
-	require.NoError(t, err)
-
-	mgr1, err := NewPersistentMemoryManager(keyStore, slog.Default())
-	require.NoError(t, err)
-
-	budget := 5.0
-	vk, err := mgr1.CreateKey(ctx, &KeyRequest{
-		Name:   "ha-replica-tenant",
-		Budget: &budget,
+	vk, err := mgr.CreateKey(ctx, &KeyRequest{
+		Name:          "enterprise-key",
+		OrgID:         "org_1",
+		TeamID:        "team_2",
+		UserID:        "usr_3",
+		MaxRPM:        &rpm,
+		MaxTPM:        &tpm,
+		SoftBudgetPct: 80,
 	})
 	require.NoError(t, err)
-	require.NoError(t, mgr1.UpdateUsage(ctx, vk.Key, 123, 0.12))
-
-	// A second replica sharing the same state.Manager loads the persisted key and spend.
-	mgr2, err := NewPersistentMemoryManager(keyStore, slog.Default())
-	require.NoError(t, err)
-
-	got, err := mgr2.GetKeyByValue(ctx, vk.Key)
-	require.NoError(t, err)
-	assert.Equal(t, vk.ID, got.ID)
-	assert.Equal(t, int64(123), got.UsageStats.TotalTokens)
-	assert.InDelta(t, 0.12, got.UsageStats.TotalCost, 1e-9)
+	assert.Equal(t, FormatKeyPrefix(vk.Key), vk.KeyPrefix)
+	assert.Equal(t, "org_1", vk.OrgID)
+	assert.Equal(t, "team_2", vk.TeamID)
+	assert.Equal(t, "usr_3", vk.UserID)
+	require.NotNil(t, vk.MaxRPM)
+	assert.Equal(t, int64(120), *vk.MaxRPM)
+	require.NotNil(t, vk.MaxTPM)
+	assert.Equal(t, int64(50000), *vk.MaxTPM)
+	assert.InDelta(t, 80.0, vk.SoftBudgetPct, 1e-9)
 }
 
 func TestNewPersistentMemoryManager_NilStoreFailsClosed(t *testing.T) {
 	_, err := NewPersistentMemoryManager(nil, slog.Default())
-	assert.Error(t, err)
-
-	_, err = NewStateKeyStore(nil, "", 0)
 	assert.Error(t, err)
 
 	_, err = NewFileKeyStore("")

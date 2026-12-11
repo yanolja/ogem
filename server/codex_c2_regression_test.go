@@ -1556,14 +1556,15 @@ func TestCodex_P1_24_And_P2_11_RealtimeGAHandshakeAndUsageSettlement(t *testing.
 
 	wsURL := "ws" + strings.TrimPrefix(upstreamWS.URL, "http") + "/v1/realtime"
 	cfg := &config.Config{
-		MasterApiKey:        "master",
-		OpenAiApiKey:        "test-upstream-value",
-		EnableVirtualKeys:   true,
-		EnableTenancyAPI:    true,
-		EnableMetrics:       true,
-		EnableRealtime:      true,
-		RealtimeUpstreamURL: wsURL,
-		RealtimeHeaders:     map[string]string{"X-Realtime-Custom": "custom-val"},
+		MasterApiKey:                 "master",
+		OpenAiApiKey:                 "test-upstream-value",
+		EnableVirtualKeys:            true,
+		EnableTenancyAPI:             true,
+		EnableMetrics:                true,
+		EnableRealtime:               true,
+		RealtimeUpstreamURL:          wsURL,
+		RealtimeAllowPrivateNetworks: true,
+		RealtimeHeaders:              map[string]string{"X-Realtime-Custom": "custom-val"},
 	}
 	proxy, vkm := newGatewayTestProxy(t, cfg, nil)
 	require.NoError(t, proxy.TenantManager().CreateTenant(context.Background(), &tenancy.Tenant{

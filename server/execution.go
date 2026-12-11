@@ -236,7 +236,7 @@ func (s *ModelProxy) resolveTenantID(ctx context.Context) string {
 			return tid
 		}
 	}
-	vk, ok := auth.IdentityFromContext(ctx).VirtualKey()
+	vk, ok := auth.IdentityFromContext(ctx).VirtualKeyReadOnly()
 	if !ok || vk == nil {
 		return ""
 	}
@@ -287,7 +287,7 @@ func (s *ModelProxy) estimateOperationCost(endpointPath, model string, estTokens
 // validateVirtualKeyForModel checks virtual key authorization (active, expiry, model allowlist,
 // budget, max tokens, max requests) and maps failures to typed HTTP errors.
 func (s *ModelProxy) validateVirtualKeyForModel(ctx context.Context, model string) error {
-	key, ok := auth.IdentityFromContext(ctx).VirtualKey()
+	key, ok := auth.IdentityFromContext(ctx).VirtualKeyReadOnly()
 	if !ok || key == nil || key.Key == "" || s.authManager == nil {
 		return nil
 	}
@@ -349,7 +349,7 @@ func (s *ModelProxy) admitAndReserveInference(
 		tenantID: s.resolveTenantID(ctx),
 	}
 
-	if vk, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok && vk != nil && vk.Key != "" && s.authManager != nil {
+	if vk, ok := auth.IdentityFromContext(ctx).VirtualKeyReadOnly(); ok && vk != nil && vk.Key != "" && s.authManager != nil {
 		lease.vk = vk
 		if qr, ok := s.authManager.(auth.QuotaReserver); ok && qr != nil {
 			_, res, err := qr.ReserveUsage(ctx, vk.Key, model, estTokens, estCost)
@@ -443,7 +443,7 @@ func (s *ModelProxy) recordInferenceOutcome(
 
 	if s.monitor != nil {
 		userID := ""
-		if key, ok := auth.IdentityFromContext(ctx).VirtualKey(); ok {
+		if key, ok := auth.IdentityFromContext(ctx).VirtualKeyReadOnly(); ok {
 			userID = key.ID
 		} else if auth.IdentityFromContext(ctx).IsMaster() {
 			userID = "master"
@@ -1212,7 +1212,6 @@ func executeAcrossEndpoints[T any](
 			if s.circuitBreakers != nil {
 				s.circuitBreakers.RecordSuccess(prov, reg)
 			}
-			s.clearAccountCooldown(prov, reg)
 			s.recordEndpointSuccessHealth(ctx, prov, reg, ep.modelStatus.Name)
 			s.recordRouterOutcome(ep, upstreamLatency, callRes.CostUSD, true, "")
 			if s.router != nil && callRes.OutputTokens > 0 && upstreamLatency > 0 {
@@ -1425,7 +1424,6 @@ func executeHedgedPair[T any](
 	if s.circuitBreakers != nil {
 		s.circuitBreakers.RecordSuccess(winnerProv, winnerReg)
 	}
-	s.clearAccountCooldown(winnerProv, winnerReg)
 	s.recordEndpointSuccessHealth(ctx, winnerProv, winnerReg, winnerEP.modelStatus.Name)
 	s.recordRouterOutcome(winnerEP, hedgeRes.Latency, hedgeRes.Value.CostUSD, true, "")
 	if s.router != nil && hedgeRes.Value.OutputTokens > 0 && hedgeRes.Latency > 0 {

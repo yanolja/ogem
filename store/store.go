@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +55,7 @@ type Config struct {
 // Store provides dialect-aware SQL persistence for OGEM control-plane and analytics records.
 type Store struct {
 	db       *sql.DB
+	readDB   *sql.DB
 	dialect  Dialect
 	writeMu  sync.Mutex
 	auditMu  sync.Mutex
@@ -79,6 +81,7 @@ func Open(cfg Config) (*Store, error) {
 		dialect    Dialect
 		db         *sql.DB
 		isMemoryDB bool
+		readDSN    string
 	)
 
 	switch driver {
@@ -92,6 +95,9 @@ func Open(cfg Config) (*Store, error) {
 			return nil, fmt.Errorf("store: prepare sqlite dsn: %w", err)
 		}
 		isMemoryDB = isMem
+		if !isMemoryDB {
+			readDSN = prepareSQLiteReadDSN(dsn)
+		}
 		db, err = sql.Open("sqlite", openDSN)
 		if err != nil {
 			return nil, fmt.Errorf("store: open sqlite database: %w", err)
@@ -113,23 +119,11 @@ func Open(cfg Config) (*Store, error) {
 	// Configure connection pooling safely.
 	switch dialect {
 	case DialectSQLite:
-		if isMemoryDB {
-			// In-memory SQLite databases are per-connection unless shared cache is used;
-			// pinning to 1 connection keeps state consistent and eliminates SQLITE_BUSY.
-			db.SetMaxOpenConns(1)
-			db.SetMaxIdleConns(1)
-		} else {
-			maxOpen := cfg.MaxOpenConns
-			if maxOpen <= 0 {
-				maxOpen = 1
-			}
-			maxIdle := cfg.MaxIdleConns
-			if maxIdle <= 0 || maxIdle > maxOpen {
-				maxIdle = maxOpen
-			}
-			db.SetMaxOpenConns(maxOpen)
-			db.SetMaxIdleConns(maxIdle)
-		}
+		// Pin writer pool to 1 connection for SQLite (both :memory: and file-backed WAL)
+		// to eliminate SQLITE_BUSY writer contention. File-backed SQLite opens a separate
+		// concurrent read-only pool (readDB) after WAL mode and migrations complete.
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
 	case DialectPostgres:
 		maxOpen := cfg.MaxOpenConns
 		if maxOpen <= 0 {
@@ -161,12 +155,35 @@ func Open(cfg Config) (*Store, error) {
 
 	s := &Store{
 		db:      db,
+		readDB:  db,
 		dialect: dialect,
 	}
 
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: run migrations: %w", err)
+	}
+
+	// For file-backed WAL SQLite, open a dedicated concurrent read-only pool
+	// after the DB file, WAL mode, and schema migrations are initialized.
+	if dialect == DialectSQLite && !isMemoryDB && readDSN != "" {
+		readDB, err := sql.Open("sqlite", readDSN)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("store: open sqlite read pool: %w", err)
+		}
+		readMaxOpen := max(4, runtime.NumCPU())
+		if cfg.MaxOpenConns > readMaxOpen {
+			readMaxOpen = cfg.MaxOpenConns
+		}
+		readDB.SetMaxOpenConns(readMaxOpen)
+		readDB.SetMaxIdleConns(readMaxOpen)
+		if err := readDB.PingContext(ctx); err != nil {
+			_ = readDB.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("store: ping sqlite read pool: %w", err)
+		}
+		s.readDB = readDB
 	}
 
 	return s, nil
@@ -236,6 +253,54 @@ func appendSQLitePragmasToURI(uri string) string {
 	return b.String()
 }
 
+func prepareSQLiteReadDSN(rawDSN string) string {
+	var baseURI string
+	if strings.HasPrefix(rawDSN, "file:") {
+		baseURI = rawDSN
+	} else {
+		cleanPath := filepath.Clean(rawDSN)
+		baseURI = (&url.URL{
+			Scheme: "file",
+			Opaque: cleanPath,
+		}).String()
+	}
+
+	pathPart := baseURI
+	rawQuery := ""
+	if idx := strings.IndexByte(baseURI, '?'); idx >= 0 {
+		pathPart = baseURI[:idx]
+		rawQuery = baseURI[idx+1:]
+	}
+
+	var kept []string
+	if rawQuery != "" {
+		for _, part := range strings.Split(rawQuery, "&") {
+			if part == "" {
+				continue
+			}
+			lower := strings.ToLower(part)
+			if strings.HasPrefix(lower, "mode=") || strings.Contains(lower, "journal_mode") {
+				continue
+			}
+			kept = append(kept, part)
+		}
+	}
+
+	required := []string{
+		"mode=ro",
+		"_pragma=busy_timeout(5000)",
+		"_pragma=query_only(ON)",
+		"_pragma=foreign_keys(ON)",
+	}
+	existing := strings.Join(kept, "&")
+	for _, req := range required {
+		if !strings.Contains(existing, req) {
+			kept = append(kept, req)
+		}
+	}
+	return pathPart + "?" + strings.Join(kept, "&")
+}
+
 func applySQLitePragmas(ctx context.Context, db *sql.DB, isMemory bool) error {
 	pragmas := []string{
 		"PRAGMA busy_timeout=5000",
@@ -253,12 +318,39 @@ func applySQLitePragmas(ctx context.Context, db *sql.DB, isMemory bool) error {
 	return nil
 }
 
-// Close closes the underlying database connection pool.
+// Close closes the underlying database connection pool(s).
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	var errs []error
+	if s.readDB != nil && s.readDB != s.db {
+		if err := s.readDB.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Store) reader() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
+// ReadDB returns the underlying read-only *sql.DB handle (separate pool on file-backed SQLite,
+// shared with DB() on in-memory SQLite and Postgres).
+func (s *Store) ReadDB() *sql.DB {
+	return s.reader()
 }
 
 // Ping verifies database connectivity.

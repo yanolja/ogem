@@ -21,8 +21,9 @@ const (
 )
 
 var (
-	_ Manager       = (*ValkeyKeyManager)(nil)
-	_ QuotaReserver = (*ValkeyKeyManager)(nil)
+	_ Manager             = (*ValkeyKeyManager)(nil)
+	_ QuotaReserver       = (*ValkeyKeyManager)(nil)
+	_ KeyLifecycleManager = (*ValkeyKeyManager)(nil)
 )
 
 // ValkeyKeyManagerOption configures a ValkeyKeyManager.
@@ -240,11 +241,15 @@ func (m *ValkeyKeyManager) loadHash(ctx context.Context, keyValue string) (strin
 }
 
 func (m *ValkeyKeyManager) saveHash(ctx context.Context, keyValue string, hr vkHashRecord) error {
+	return m.saveHashByDigest(ctx, hashKeyValue(keyValue), hr)
+}
+
+func (m *ValkeyKeyManager) saveHashByDigest(ctx context.Context, digest string, hr vkHashRecord) error {
 	data, err := json.Marshal(hr)
 	if err != nil {
 		return fmt.Errorf("failed to marshal virtual key hash: %w", err)
 	}
-	if err := m.store.SaveCache(ctx, m.hashKey(keyValue), data, m.ttl); err != nil {
+	if err := m.store.SaveCache(ctx, m.prefix+":hash:"+digest, data, m.ttl); err != nil {
 		return fmt.Errorf("failed to save virtual key hash: %w", err)
 	}
 	return nil
@@ -408,7 +413,14 @@ func (m *ValkeyKeyManager) loadAuthoritativeKeyByValue(ctx context.Context, keyV
 		return nil, nil, nil, err
 	}
 	if subtle.ConstantTimeCompare([]byte(rec.Key.Key), []byte(keyValue)) != 1 {
-		return nil, nil, nil, fmt.Errorf("key not found")
+		// Allow matching a rotated_from hash while still within its active grace window.
+		graceMatch := rec.Key.RotatedFrom != "" &&
+			rec.Key.GraceUntil != nil &&
+			time.Now().UTC().Before(*rec.Key.GraceUntil) &&
+			subtle.ConstantTimeCompare([]byte(rec.Key.RotatedFrom), []byte(hashKeyValue(keyValue))) == 1
+		if !graceMatch {
+			return nil, nil, nil, fmt.Errorf("key not found")
+		}
 	}
 	usage, err := m.loadUsage(ctx, keyID)
 	if err != nil {
@@ -433,13 +445,18 @@ func (m *ValkeyKeyManager) CreateKey(ctx context.Context, req *KeyRequest) (*Vir
 		return nil, fmt.Errorf("failed to generate API key: %w", err)
 	}
 
-	now := time.Now()
+	now := time.Now().UTC()
 	key := &VirtualKey{
 		ID:             keyID,
 		Key:            keyValue,
+		KeyPrefix:      FormatKeyPrefix(keyValue),
 		Name:           req.Name,
 		Description:    req.Description,
+		OrgID:          req.OrgID,
+		TeamID:         req.TeamID,
+		UserID:         req.UserID,
 		BudgetDuration: req.BudgetDuration,
+		SoftBudgetPct:  req.SoftBudgetPct,
 		CreatedAt:      now,
 		IsActive:       true,
 		UsageStats:     &UsageStats{},
@@ -455,6 +472,14 @@ func (m *ValkeyKeyManager) CreateKey(ctx context.Context, req *KeyRequest) (*Vir
 	if req.MaxRequests != nil {
 		v := *req.MaxRequests
 		key.MaxRequests = &v
+	}
+	if req.MaxRPM != nil {
+		v := *req.MaxRPM
+		key.MaxRPM = &v
+	}
+	if req.MaxTPM != nil {
+		v := *req.MaxTPM
+		key.MaxTPM = &v
 	}
 	if req.Budget != nil {
 		v := *req.Budget
@@ -567,7 +592,7 @@ func (m *ValkeyKeyManager) UpdateKey(ctx context.Context, keyID string, updates 
 	}
 
 	merged := mergeKeyWithUsage(rec.Key, usage)
-	applyKeyUpdatesLocked(merged, updates)
+	applySQLKeyUpdates(merged, updates, time.Now().UTC())
 
 	rec.Version++
 	rec.Key = merged
@@ -604,7 +629,8 @@ func (m *ValkeyKeyManager) DeleteKey(ctx context.Context, keyID string) error {
 		return err
 	}
 	oldKeyValue := rec.Key.Key
-	now := time.Now()
+	oldRotatedFrom := rec.Key.RotatedFrom
+	now := time.Now().UTC()
 
 	tombstone := &vkRecord{
 		Version:   rec.Version + 1,
@@ -616,6 +642,9 @@ func (m *ValkeyKeyManager) DeleteKey(ctx context.Context, keyID string) error {
 	}
 	if err := m.saveHash(ctx, oldKeyValue, vkHashRecord{Deleted: true}); err != nil {
 		return fmt.Errorf("failed to persist virtual key hash tombstone: %w", err)
+	}
+	if oldRotatedFrom != "" {
+		_ = m.saveHashByDigest(ctx, oldRotatedFrom, vkHashRecord{Deleted: true})
 	}
 	_ = m.saveReservations(ctx, keyID, &vkReservationsRecord{})
 	for resID, res := range m.localReservations {
@@ -882,8 +911,8 @@ func (m *ValkeyKeyManager) ReleaseReservation(ctx context.Context, res QuotaRese
 	}
 }
 
-// ResetBudget zeroes accumulated usage counters for keyID and advances BudgetResetAt if configured.
-func (m *ValkeyKeyManager) ResetBudget(ctx context.Context, keyID string) (*VirtualKey, error) {
+// BlockKey blocks keyID immediately with an optional reason.
+func (m *ValkeyKeyManager) BlockKey(ctx context.Context, keyID string, reason string) error {
 	ctx = normalizeContext(ctx)
 
 	m.mu.Lock()
@@ -891,26 +920,67 @@ func (m *ValkeyKeyManager) ResetBudget(ctx context.Context, keyID string) (*Virt
 
 	rec, err := m.loadRecord(ctx, keyID)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	rec.Version++
+	rec.Key.Blocked = true
+	rec.Key.BlockedReason = strings.TrimSpace(reason)
+	if err := m.saveRecord(ctx, keyID, rec); err != nil {
+		return fmt.Errorf("failed to persist virtual key block: %w", err)
+	}
+	return nil
+}
+
+// UnblockKey clears the blocked state on keyID.
+func (m *ValkeyKeyManager) UnblockKey(ctx context.Context, keyID string) error {
+	ctx = normalizeContext(ctx)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	rec, err := m.loadRecord(ctx, keyID)
+	if err != nil {
+		return err
+	}
+	rec.Version++
+	rec.Key.Blocked = false
+	rec.Key.BlockedReason = ""
+	if err := m.saveRecord(ctx, keyID, rec); err != nil {
+		return fmt.Errorf("failed to persist virtual key unblock: %w", err)
+	}
+	return nil
+}
+
+// ResetBudget zeroes accumulated usage counters for keyID and advances BudgetResetAt if configured.
+func (m *ValkeyKeyManager) ResetBudget(ctx context.Context, keyID string) error {
+	ctx = normalizeContext(ctx)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	rec, err := m.loadRecord(ctx, keyID)
+	if err != nil {
+		return err
 	}
 	usage := &vkUsageRecord{}
 	if rec.Key.BudgetDuration > 0 {
-		nextReset := time.Now().Add(rec.Key.BudgetDuration)
+		nextReset := time.Now().UTC().Add(rec.Key.BudgetDuration)
 		usage.BudgetResetAt = &nextReset
 		rec.Key.BudgetResetAt = &nextReset
 		rec.Version++
 		if err := m.saveRecord(ctx, keyID, rec); err != nil {
-			return nil, fmt.Errorf("failed to persist virtual key budget reset: %w", err)
+			return fmt.Errorf("failed to persist virtual key budget reset: %w", err)
 		}
 	}
 	if err := m.saveUsage(ctx, keyID, usage); err != nil {
-		return nil, fmt.Errorf("failed to persist virtual key usage reset: %w", err)
+		return fmt.Errorf("failed to persist virtual key usage reset: %w", err)
 	}
-	return mergeKeyWithUsage(rec.Key, usage), nil
+	return nil
 }
 
-// RotateKey replaces the secret API key material for keyID and tombstones the old secret hash.
-func (m *ValkeyKeyManager) RotateKey(ctx context.Context, keyID string) (*VirtualKey, error) {
+// RotateKey replaces the secret API key material for keyID. When gracePeriod > 0,
+// the previous secret remains valid until now + gracePeriod; otherwise its hash is tombstoned immediately.
+func (m *ValkeyKeyManager) RotateKey(ctx context.Context, keyID string, gracePeriod time.Duration) (*VirtualKey, error) {
 	ctx = normalizeContext(ctx)
 
 	newKeyValue, err := GenerateAPIKey()
@@ -926,20 +996,33 @@ func (m *ValkeyKeyManager) RotateKey(ctx context.Context, keyID string) (*Virtua
 		return nil, err
 	}
 	oldKeyValue := rec.Key.Key
+	prevRotatedFrom := rec.Key.RotatedFrom
 
-	// Write new hash first, update authoritative record, then tombstone old hash.
-	// Authentication verifies rec.Key.Key in constant time, so oldKeyValue becomes invalid
-	// atomically once rec is updated even if the subsequent tombstone write fails.
+	// Write new hash first, update authoritative record, then tombstone obsolete hashes.
 	if err := m.saveHash(ctx, newKeyValue, vkHashRecord{KeyID: keyID}); err != nil {
 		return nil, fmt.Errorf("failed to persist rotated virtual key hash: %w", err)
 	}
 	rec.Version++
 	rec.Key.Key = newKeyValue
+	rec.Key.KeyPrefix = FormatKeyPrefix(newKeyValue)
+	if gracePeriod > 0 {
+		t := time.Now().UTC().Add(gracePeriod)
+		rec.Key.RotatedFrom = hashKeyValue(oldKeyValue)
+		rec.Key.GraceUntil = &t
+	} else {
+		rec.Key.RotatedFrom = ""
+		rec.Key.GraceUntil = nil
+	}
 	if err := m.saveRecord(ctx, keyID, rec); err != nil {
 		return nil, fmt.Errorf("failed to persist rotated virtual key: %w", err)
 	}
-	if err := m.saveHash(ctx, oldKeyValue, vkHashRecord{Deleted: true}); err != nil {
-		return nil, fmt.Errorf("failed to tombstone previous virtual key hash: %w", err)
+	if gracePeriod <= 0 {
+		if err := m.saveHash(ctx, oldKeyValue, vkHashRecord{Deleted: true}); err != nil {
+			return nil, fmt.Errorf("failed to tombstone previous virtual key hash: %w", err)
+		}
+	}
+	if prevRotatedFrom != "" && prevRotatedFrom != rec.Key.RotatedFrom {
+		_ = m.saveHashByDigest(ctx, prevRotatedFrom, vkHashRecord{Deleted: true})
 	}
 
 	usage, err := m.loadUsage(ctx, keyID)

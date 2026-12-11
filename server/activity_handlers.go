@@ -189,7 +189,7 @@ func sanitizeActivityError(errMsg string) string {
 
 func ownerScopeFromContext(ctx context.Context) string {
 	id := auth.IdentityFromContext(ctx)
-	if vk, ok := id.VirtualKey(); ok && vk != nil && vk.ID != "" {
+	if vk, ok := id.VirtualKeyReadOnly(); ok && vk != nil && vk.ID != "" {
 		return vk.ID
 	}
 	if projectID := callerProjectIDFromContext(ctx); projectID != "" {
@@ -203,7 +203,7 @@ func ownerScopeFromContext(ctx context.Context) string {
 
 func callerAttributionFromContext(ctx context.Context) (orgID, teamID, userID, keyID, keyName string) {
 	id := auth.IdentityFromContext(ctx)
-	if vk, ok := id.VirtualKey(); ok && vk != nil {
+	if vk, ok := id.VirtualKeyReadOnly(); ok && vk != nil {
 		keyID = vk.ID
 		keyName = vk.Name
 		orgID = vk.OrgID
@@ -406,7 +406,7 @@ func (s *ModelProxy) HandleGetActivity(w http.ResponseWriter, r *http.Request) {
 	case auth.RoleMaster:
 		scopeFilter = ""
 	case auth.RoleVirtualKey:
-		vk, ok := id.VirtualKey()
+		vk, ok := id.VirtualKeyReadOnly()
 		if !ok || vk == nil || vk.ID == "" {
 			protocol.WriteOpenAIError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Unauthorized")
 			return

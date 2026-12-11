@@ -312,3 +312,117 @@ func TestSQLKeyManager_AtRestEncryptionWithSecurityFieldEncryptor(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, rotated.Key, validatedRotated.Key)
 }
+
+func TestSQLKeyManager_TTLCacheInvalidationInPlaceUsageAndStripedConcurrency(t *testing.T) {
+	var clkMu sync.Mutex
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return now
+	}
+
+	st, err := store.Open(store.Config{Driver: "sqlite", DSN: ":memory:"})
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	mgr, err := NewSQLKeyManager(st, nil, WithSQLKeyClock(nowFn), WithKeyCacheTTL(15*time.Second))
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	budget := 10.0
+	vk, err := mgr.CreateKey(ctx, &KeyRequest{
+		Name:   "Cached Key",
+		Models: []string{"gpt-5.4"},
+		Budget: &budget,
+	})
+	require.NoError(t, err)
+
+	// First GetKeyByValue populates the TTL cache.
+	got1, err := mgr.GetKeyByValue(ctx, vk.Key)
+	require.NoError(t, err)
+	assert.Equal(t, "Cached Key", got1.Name)
+
+	// Direct out-of-band SQL mutation is hidden until TTL expires, proving cache hit serves zero SQL.
+	_, err = st.DB().ExecContext(ctx, "UPDATE virtual_keys SET name = 'Direct SQL Edit' WHERE id = ?", vk.ID)
+	require.NoError(t, err)
+	gotCached, err := mgr.GetKeyByValue(ctx, vk.Key)
+	require.NoError(t, err)
+	assert.Equal(t, "Cached Key", gotCached.Name, "hot path must serve from TTL cache")
+
+	// SettleUsage and UpdateUsage update cached UsageStats in-place immediately.
+	_, res, err := mgr.ReserveUsage(ctx, vk.Key, "gpt-5.4", 100, 0.50)
+	require.NoError(t, err)
+	require.NoError(t, mgr.SettleUsage(ctx, res, 120, 0.45))
+	require.NoError(t, mgr.UpdateUsage(ctx, vk.Key, 30, 0.05))
+
+	gotAfterUsage, err := mgr.GetKeyByValue(ctx, vk.Key)
+	require.NoError(t, err)
+	assert.Equal(t, int64(150), gotAfterUsage.UsageStats.TotalTokens)
+	assert.Equal(t, int64(2), gotAfterUsage.UsageStats.TotalRequests)
+	assert.InDelta(t, 0.50, gotAfterUsage.UsageStats.TotalCost, 1e-9)
+
+	// Advancing clock past TTL forces a fresh SQL read.
+	clkMu.Lock()
+	now = now.Add(16 * time.Second)
+	clkMu.Unlock()
+	gotRefreshed, err := mgr.GetKeyByValue(ctx, vk.Key)
+	require.NoError(t, err)
+	assert.Equal(t, "Direct SQL Edit", gotRefreshed.Name)
+
+	// Control-plane mutations invalidate the cache immediately (no stale reads).
+	require.NoError(t, mgr.BlockKey(ctx, vk.ID, "policy"))
+	_, err = mgr.ValidateKey(ctx, vk.Key, "gpt-5.4")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "policy")
+
+	require.NoError(t, mgr.UnblockKey(ctx, vk.ID))
+	_, err = mgr.ValidateKey(ctx, vk.Key, "gpt-5.4")
+	require.NoError(t, err)
+
+	require.NoError(t, mgr.ResetBudget(ctx, vk.ID))
+	gotReset, err := mgr.GetKeyByValue(ctx, vk.Key)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), gotReset.UsageStats.TotalTokens)
+
+	// WithKeyCacheTTL(0) disables caching cleanly.
+	uncachedMgr, err := NewSQLKeyManager(st, nil, WithSQLKeyClock(nowFn), WithKeyCacheTTL(0))
+	require.NoError(t, err)
+	gotUncached, err := uncachedMgr.GetKeyByValue(ctx, vk.Key)
+	require.NoError(t, err)
+	assert.Equal(t, vk.ID, gotUncached.ID)
+
+	// Multi-key concurrent ReserveUsage/SettleUsage/ValidateKey across stripes under -race.
+	var keys []*VirtualKey
+	for i := 0; i < 8; i++ {
+		b := 100.0
+		k, createErr := mgr.CreateKey(ctx, &KeyRequest{
+			Name:   "stripe-key",
+			Budget: &b,
+		})
+		require.NoError(t, createErr)
+		keys = append(keys, k)
+	}
+
+	var wg sync.WaitGroup
+	for _, k := range keys {
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func(target *VirtualKey) {
+				defer wg.Done()
+				for i := 0; i < 20; i++ {
+					_, _ = mgr.GetKeyByValue(ctx, target.Key)
+					_, r, rErr := mgr.ReserveUsage(ctx, target.Key, "gpt-5.4", 10, 0.01)
+					if rErr == nil {
+						if i%3 == 0 {
+							mgr.ReleaseReservation(ctx, r)
+						} else {
+							_ = mgr.SettleUsage(ctx, r, 10, 0.01)
+						}
+					}
+				}
+			}(k)
+		}
+	}
+	wg.Wait()
+}

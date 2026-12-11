@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yanolja/ogem/guardrails"
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 const (
@@ -194,7 +194,7 @@ func NewVaultTransitKMS(cfg *KMSConfig) (*VaultTransitKMS, error) {
 	if cfg == nil {
 		return nil, errors.New("security: KMS configuration is required")
 	}
-	parsedURL, err := guardrails.ValidateWebhookURL(cfg.Endpoint, cfg.AllowPrivateNetworks)
+	parsedURL, err := safenet.ValidateHTTPURL(cfg.Endpoint, cfg.AllowPrivateNetworks)
 	if err != nil {
 		return nil, fmt.Errorf("security: invalid Vault KMS endpoint: %w", err)
 	}
@@ -354,7 +354,7 @@ func (v *VaultTransitKMS) doVaultRequest(ctx context.Context, endpoint string, b
 		req.Header.Set("X-Vault-Namespace", v.namespace)
 	}
 
-	// #nosec G704 -- Vault endpoint validated with guardrails.ValidateWebhookURL and dialed through guardrails.SafeTransport
+	// #nosec G704 -- Vault endpoint validated with safenet.ValidateHTTPURL and dialed through safenet.SafeTransport
 	resp, err := v.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("security: Vault KMS request failed: %w", err)
@@ -405,7 +405,7 @@ func NewHTTPKMS(cfg *KMSConfig) (*HTTPKMS, error) {
 	if cfg == nil {
 		return nil, errors.New("security: KMS configuration is required")
 	}
-	parsedURL, err := guardrails.ValidateWebhookURL(cfg.Endpoint, cfg.AllowPrivateNetworks)
+	parsedURL, err := safenet.ValidateHTTPURL(cfg.Endpoint, cfg.AllowPrivateNetworks)
 	if err != nil {
 		return nil, fmt.Errorf("security: invalid HTTP KMS endpoint: %w", err)
 	}
@@ -581,7 +581,7 @@ func (h *HTTPKMS) doRequest(ctx context.Context, endpoint string, body []byte) (
 		req.Header.Set(k, v)
 	}
 
-	// #nosec G704 -- KMS endpoint validated with guardrails.ValidateWebhookURL and dialed through guardrails.SafeTransport
+	// #nosec G704 -- KMS endpoint validated with safenet.ValidateHTTPURL and dialed through safenet.SafeTransport
 	resp, err := h.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("security: HTTP KMS request failed: %w", err)
@@ -791,21 +791,14 @@ func newKMSHTTPClient(timeout time.Duration, allowPrivate bool) (*http.Client, *
 	if timeout <= 0 {
 		timeout = defaultKMSTimeout
 	}
-	transport := guardrails.SafeTransport(allowPrivate)
+	transport := safenet.SafeTransport(allowPrivate)
 	transport.ResponseHeaderTimeout = timeout
-	client := &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > guardrails.DefaultMaxRedirects {
-				return fmt.Errorf("%w: too many redirects", guardrails.ErrBlockedURL)
-			}
-			if _, err := guardrails.ValidateWebhookURL(req.URL.String(), allowPrivate); err != nil {
-				return err
-			}
-			return nil
-		},
-	}
+	client := safenet.SafeHTTPClient(
+		timeout,
+		allowPrivate,
+		safenet.WithMaxRedirects(3),
+		safenet.WithTransport(transport),
+	)
 	return client, transport
 }
 

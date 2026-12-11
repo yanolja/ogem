@@ -20,8 +20,56 @@ import (
 	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/provider/internal/gemini"
 	"github.com/yanolja/ogem/utils/orderedmap"
 )
+
+const (
+	defaultEmbeddingModel = gemini.DefaultEmbeddingModel
+	maxSchemaDepth        = gemini.MaxSchemaDepth
+	maxSchemaNodes        = gemini.MaxSchemaNodes
+)
+
+var (
+	toGeminiJSONSchema         = gemini.ToGeminiJSONSchema
+	toGeminiConfig             = gemini.ToGeminiConfig
+	toGeminiToolConfig         = gemini.ToGeminiToolConfig
+	toGeminiAllowedToolsConfig = gemini.ToGeminiAllowedToolsConfig
+	toOpenAiResponse           = gemini.ToOpenAIResponse
+	toOpenAiMessage            = gemini.ToOpenAIMessage
+	toOpenAiFinishReason       = gemini.ToOpenAIFinishReason
+	toOpenAiUsage              = gemini.ToOpenAIUsage
+	toOpenAIEmbeddingUsage     = gemini.ToOpenAIEmbeddingUsage
+	mapSizeToAspectRatio       = gemini.MapSizeToAspectRatio
+	mapImageSizeHint           = gemini.MapImageSizeHint
+	wrapGenAIError             = gemini.WrapGenAIError
+	applyGeminiThinkingConfig  = gemini.ApplyGeminiThinkingConfig
+	clampIntToInt32            = gemini.ClampIntToInt32
+	clampInt64ToInt32          = gemini.ClampInt64ToInt32
+	decodeBoundedBase64        = gemini.DecodeBoundedBase64
+	processDocumentPart        = gemini.ProcessDocumentPart
+	processFilePart            = gemini.ProcessFilePart
+	processInputAudioPart      = gemini.ProcessInputAudioPart
+	formatCodeExecutionResult  = gemini.FormatCodeExecutionResult
+	formatExecutableCode       = gemini.FormatExecutableCode
+	inlineDataToDataURI        = gemini.InlineDataToDataURI
+)
+
+func (ep *Endpoint) toGeminiMessages(ctx context.Context, msgs []openai.Message) ([]*genai.Content, *genai.Content, error) {
+	return ep.geminiCore().ToGeminiMessages(ctx, msgs)
+}
+
+func (ep *Endpoint) toGeminiParts(ctx context.Context, msg openai.Message, toolMap map[string]string) ([]*genai.Part, error) {
+	return ep.geminiCore().ToGeminiParts(ctx, msg, toolMap)
+}
+
+func (ep *Endpoint) buildContents(ctx context.Context, msgs []openai.Message) ([]*genai.Content, error) {
+	return ep.geminiCore().BuildContents(ctx, msgs)
+}
+
+func (ep *Endpoint) processImageURL(ctx context.Context, imageURL *openai.ImageURL) (*genai.Part, error) {
+	return ep.geminiCore().ProcessImageURL(ctx, imageURL)
+}
 
 func TestNewEndpoint(t *testing.T) {
 	tests := []struct {
@@ -341,12 +389,12 @@ func TestEndpoint_Ping(t *testing.T) {
 	var pingedModel string
 	endpoint := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 				pingedModel = model
 				return &genai.GenerateContentResponse{}, nil
 			},
-		},
+		}, nil),
 	}
 
 	_, err := endpoint.Ping(context.Background())
@@ -380,7 +428,7 @@ func (m *mockVertexModels) GenerateImages(ctx context.Context, model string, pro
 func TestVertexStreamingAndUsageDetails(t *testing.T) {
 	ep := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 				return func(yield func(*genai.GenerateContentResponse, error) bool) {
 					if !yield(&genai.GenerateContentResponse{
@@ -404,7 +452,7 @@ func TestVertexStreamingAndUsageDetails(t *testing.T) {
 					}, nil)
 				}
 			},
-		},
+		}, nil),
 	}
 
 	respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
@@ -437,10 +485,7 @@ func TestVertexStreamingAndUsageDetails(t *testing.T) {
 }
 
 func TestEndpoint_Shutdown(t *testing.T) {
-	endpoint := &Endpoint{
-		client: nil,
-		region: "us-central1",
-	}
+	endpoint := &Endpoint{region: "us-central1"}
 
 	err := endpoint.Shutdown()
 	assert.NoError(t, err)
@@ -454,7 +499,7 @@ func TestVertexGenerateEmbedding(t *testing.T) {
 
 		ep := &Endpoint{
 			region: "us-central1",
-			models: &mockVertexModels{
+			core: newCore("us-central1", nil, &mockVertexModels{
 				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
 					gotModel = model
 					gotContents = contents
@@ -468,7 +513,7 @@ func TestVertexGenerateEmbedding(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}, nil),
 		}
 
 		dims := int32(768)
@@ -495,7 +540,7 @@ func TestVertexGenerateEmbedding(t *testing.T) {
 	t.Run("batch input with statistics token count", func(t *testing.T) {
 		ep := &Endpoint{
 			region: "us-central1",
-			models: &mockVertexModels{
+			core: newCore("us-central1", nil, &mockVertexModels{
 				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
 					require.Equal(t, "text-embedding-005", model)
 					require.Len(t, contents, 2)
@@ -506,7 +551,7 @@ func TestVertexGenerateEmbedding(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}, nil),
 		}
 
 		resp, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
@@ -523,11 +568,11 @@ func TestVertexGenerateEmbedding(t *testing.T) {
 	t.Run("validation and error cases", func(t *testing.T) {
 		ep := &Endpoint{
 			region: "us-central1",
-			models: &mockVertexModels{
+			core: newCore("us-central1", nil, &mockVertexModels{
 				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
 					return nil, errors.New("vertex embed failed")
 				},
-			},
+			}, nil),
 		}
 
 		_, err := ep.GenerateEmbedding(context.Background(), nil)
@@ -564,7 +609,7 @@ func TestVertexGenerateEmbedding(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		ep := &Endpoint{client: client, models: client.Models, region: "us-central1"}
+		ep := &Endpoint{region: "us-central1", core: newCore("us-central1", client, client.Models, nil)}
 		resp, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
 			Model: "text-embedding-005",
 			Input: []string{"hello vertex"},
@@ -583,7 +628,7 @@ func TestVertexGenerateImage(t *testing.T) {
 		var gotConfig *genai.GenerateImagesConfig
 		ep := &Endpoint{
 			region: "us-central1",
-			models: &mockVertexModels{
+			core: newCore("us-central1", nil, &mockVertexModels{
 				imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
 					gotModel = model
 					gotPrompt = prompt
@@ -597,7 +642,7 @@ func TestVertexGenerateImage(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}, nil),
 		}
 
 		model := "imagen-4.0-generate-001"
@@ -626,7 +671,7 @@ func TestVertexGenerateImage(t *testing.T) {
 	t.Run("imagen model supports GCS URI fallback", func(t *testing.T) {
 		ep := &Endpoint{
 			region: "us-central1",
-			models: &mockVertexModels{
+			core: newCore("us-central1", nil, &mockVertexModels{
 				imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
 					return &genai.GenerateImagesResponse{
 						GeneratedImages: []*genai.GeneratedImage{
@@ -634,7 +679,7 @@ func TestVertexGenerateImage(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}, nil),
 		}
 
 		resp, err := ep.GenerateImage(context.Background(), &openai.ImageGenerationRequest{
@@ -652,7 +697,7 @@ func TestVertexGenerateImage(t *testing.T) {
 		var gotConfig *genai.GenerateContentConfig
 		ep := &Endpoint{
 			region: "us-central1",
-			models: &mockVertexModels{
+			core: newCore("us-central1", nil, &mockVertexModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					gotModel = model
 					gotConfig = config
@@ -668,7 +713,7 @@ func TestVertexGenerateImage(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}, nil),
 		}
 
 		model := "gemini-nano-banana-2.1"
@@ -689,7 +734,7 @@ func TestVertexGenerateImage(t *testing.T) {
 	})
 
 	t.Run("validation errors", func(t *testing.T) {
-		ep := &Endpoint{region: "us-central1", models: &mockVertexModels{}}
+		ep := &Endpoint{region: "us-central1", core: newCore("us-central1", nil, &mockVertexModels{}, nil)}
 
 		_, err := ep.GenerateImage(context.Background(), nil)
 		require.Error(t, err)
@@ -754,11 +799,11 @@ func TestVertexLifecycleUnsupportedMethodsAndInitGuards(t *testing.T) {
 	// Ping error
 	epPingErr := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 				return nil, errors.New("vertex ping failed")
 			},
-		},
+		}, nil),
 	}
 	_, err = epPingErr.Ping(ctx)
 	require.ErrorContains(t, err, "vertex ping failed")
@@ -800,7 +845,7 @@ func TestVertexChatCompletionMultimodalToolsAndHTTPTest(t *testing.T) {
 		var gotConfig *genai.GenerateContentConfig
 		ep := &Endpoint{
 			region: "us-central1",
-			models: &mockVertexModels{
+			core: newCore("us-central1", nil, &mockVertexModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					gotContents = contents
 					gotConfig = config
@@ -828,7 +873,7 @@ func TestVertexChatCompletionMultimodalToolsAndHTTPTest(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}, nil),
 		}
 		ep.SetImageDownloader(image.NewDownloaderWithPolicy(nil, image.Policy{
 			Scheme:  image.SchemeHTTPAndHTTPS,
@@ -901,11 +946,11 @@ func TestVertexChatCompletionMultimodalToolsAndHTTPTest(t *testing.T) {
 	t.Run("GenerateChatCompletion errors and Vertex httptest round-trip", func(t *testing.T) {
 		ep := &Endpoint{
 			region: "us-central1",
-			models: &mockVertexModels{
+			core: newCore("us-central1", nil, &mockVertexModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					return nil, errors.New("vertex upstream error")
 				},
-			},
+			}, nil),
 		}
 
 		_, err := ep.GenerateChatCompletion(ctx, nil)
@@ -929,11 +974,11 @@ func TestVertexChatCompletionMultimodalToolsAndHTTPTest(t *testing.T) {
 
 		epNilResp := &Endpoint{
 			region: "us-central1",
-			models: &mockVertexModels{
+			core: newCore("us-central1", nil, &mockVertexModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					return nil, nil
 				},
-			},
+			}, nil),
 		}
 		_, err = epNilResp.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
 			Model:    "gemini-3.8-flash",
@@ -960,7 +1005,7 @@ func TestVertexChatCompletionMultimodalToolsAndHTTPTest(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		epWire := &Endpoint{client: client, region: "us-central1"}
+		epWire := &Endpoint{region: "us-central1", core: newCore("us-central1", client, nil, nil)}
 		wireResp, err := epWire.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
 			Model:    "gemini-3.8-flash",
 			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
@@ -1210,7 +1255,7 @@ func TestVertexResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 
 	epStream := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 				return func(yield func(*genai.GenerateContentResponse, error) bool) {
 					if !yield(nil, nil) {
@@ -1241,7 +1286,7 @@ func TestVertexResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 					yield(nil, errors.New("vertex mid-stream error"))
 				}
 			},
-		},
+		}, nil),
 	}
 
 	respCh, errCh = epStream.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
@@ -1282,22 +1327,22 @@ func TestVertexResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 	// Embedding edge cases + usage fallbacks + clamps
 	epEmptyEmb := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
 				return &genai.EmbedContentResponse{}, nil
 			},
-		},
+		}, nil),
 	}
 	_, err = epEmptyEmb.GenerateEmbedding(ctx, &openai.EmbeddingRequest{Input: []string{"x"}})
 	require.ErrorContains(t, err, "empty embedding response")
 
 	epNilElem := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
 				return &genai.EmbedContentResponse{Embeddings: []*genai.ContentEmbedding{nil}}, nil
 			},
-		},
+		}, nil),
 	}
 	_, err = epNilElem.GenerateEmbedding(ctx, &openai.EmbeddingRequest{Input: []string{"x"}})
 	require.ErrorContains(t, err, "embedding at index 0 is empty")
@@ -1345,14 +1390,14 @@ func TestVertexResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 
 	epImgErr := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
 				return nil, errors.New("vertex imagen error")
 			},
 			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 				return nil, errors.New("vertex multimodal error")
 			},
-		},
+		}, nil),
 	}
 	_, err = epImgErr.GenerateImage(ctx, &openai.ImageGenerationRequest{Prompt: "fail"})
 	require.ErrorContains(t, err, "vertex imagen error")
@@ -1364,14 +1409,14 @@ func TestVertexResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 
 	epImgEmpty := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
 				return &genai.GenerateImagesResponse{GeneratedImages: []*genai.GeneratedImage{nil, {Image: &genai.Image{}}}}, nil
 			},
 			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 				return &genai.GenerateContentResponse{Candidates: []*genai.Candidate{nil, {Content: &genai.Content{Parts: []*genai.Part{nil}}}}}, nil
 			},
-		},
+		}, nil),
 	}
 	_, err = epImgEmpty.GenerateImage(ctx, &openai.ImageGenerationRequest{Prompt: "empty"})
 	require.ErrorContains(t, err, "no images generated")
@@ -1380,11 +1425,11 @@ func TestVertexResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 
 	epMMNil := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 				return nil, nil
 			},
-		},
+		}, nil),
 	}
 	_, err = epMMNil.GenerateImage(ctx, &openai.ImageGenerationRequest{Model: &mmModel, Prompt: "nil"})
 	require.ErrorContains(t, err, "empty image generation response")
@@ -1497,7 +1542,7 @@ func TestVertexThoughtSignatureRoundTrip(t *testing.T) {
 		var captured []*genai.Content
 		ep := &Endpoint{
 			region: "us-central1",
-			models: &mockVertexModels{
+			core: newCore("us-central1", nil, &mockVertexModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					captured = contents
 					return &genai.GenerateContentResponse{
@@ -1506,7 +1551,7 @@ func TestVertexThoughtSignatureRoundTrip(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}, nil),
 		}
 		_, err = ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
 			Model: "gemini-4-carbon",
@@ -1582,7 +1627,7 @@ func TestVertexThoughtSignatureRoundTrip(t *testing.T) {
 	t.Run("streaming inbound preserves thought signatures on thought, text, and tool call deltas", func(t *testing.T) {
 		ep := &Endpoint{
 			region: "us-central1",
-			models: &mockVertexModels{
+			core: newCore("us-central1", nil, &mockVertexModels{
 				streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 					return func(yield func(*genai.GenerateContentResponse, error) bool) {
 						yield(&genai.GenerateContentResponse{
@@ -1602,7 +1647,7 @@ func TestVertexThoughtSignatureRoundTrip(t *testing.T) {
 						}, nil)
 					}
 				},
-			},
+			}, nil),
 		}
 
 		respCh, errCh := ep.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
@@ -1692,7 +1737,7 @@ func TestVertexWrapGenAIError(t *testing.T) {
 
 	ep := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 				return nil, valErr
 			},
@@ -1707,7 +1752,7 @@ func TestVertexWrapGenAIError(t *testing.T) {
 			imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
 				return nil, ptrErr
 			},
-		},
+		}, nil),
 	}
 
 	req := &openai.ChatCompletionRequest{
@@ -1757,7 +1802,7 @@ func TestVertexWrapGenAIError(t *testing.T) {
 		HTTPOptions: genai.HTTPOptions{BaseURL: srv.URL},
 	})
 	require.NoError(t, err)
-	epWire := &Endpoint{client: client, region: "us-central1"}
+	epWire := &Endpoint{region: "us-central1", core: newCore("us-central1", client, nil, nil)}
 	_, err = epWire.GenerateChatCompletion(ctx, req)
 	require.ErrorAs(t, err, &he)
 	assert.Equal(t, 400, he.StatusCode)
@@ -1806,7 +1851,7 @@ func TestVertexParallelToolsThinkingStructuredMultimodalAndSafety(t *testing.T) 
 	// Streaming tool calls across chunks get monotonic IDs + finish_reason "tool_calls" + ExecutableCode + CodeExecutionResult
 	epStream := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 				return func(yield func(*genai.GenerateContentResponse, error) bool) {
 					if !yield(&genai.GenerateContentResponse{
@@ -1830,7 +1875,7 @@ func TestVertexParallelToolsThinkingStructuredMultimodalAndSafety(t *testing.T) 
 					}, nil)
 				}
 			},
-		},
+		}, nil),
 	}
 	respCh, errCh := epStream.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
 		Model:    "gemini-4-carbon",
@@ -1970,7 +2015,7 @@ func TestVertexParallelToolsThinkingStructuredMultimodalAndSafety(t *testing.T) 
 		HTTPOptions: genai.HTTPOptions{BaseURL: srv.URL},
 	})
 	require.NoError(t, err)
-	epWire := &Endpoint{client: client, region: "us-central1"}
+	epWire := &Endpoint{region: "us-central1", core: newCore("us-central1", client, nil, nil)}
 	_, err = epWire.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
 		Model:          "gemini-4-carbon",
 		SafetySettings: []openai.SafetySetting{{Category: "HARM_CATEGORY_HATE_SPEECH", Threshold: "BLOCK_ONLY_HIGH", Method: "SEVERITY"}},
@@ -2130,7 +2175,7 @@ func TestVertexParallelToolsThinkingStructuredMultimodalAndSafety(t *testing.T) 
 	// Streaming PromptFeedback block reason
 	epPF := &Endpoint{
 		region: "us-central1",
-		models: &mockVertexModels{
+		core: newCore("us-central1", nil, &mockVertexModels{
 			streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 				return func(yield func(*genai.GenerateContentResponse, error) bool) {
 					yield(&genai.GenerateContentResponse{
@@ -2138,7 +2183,7 @@ func TestVertexParallelToolsThinkingStructuredMultimodalAndSafety(t *testing.T) 
 					}, nil)
 				}
 			},
-		},
+		}, nil),
 	}
 	pfCh, pfErrCh := epPF.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
 		Model:    "gemini-3.8-flash",
@@ -2298,7 +2343,7 @@ func TestVertexUnifiedClaudeAndGeminiDelegation(t *testing.T) {
 		claudeMock := &mockVertexClaudeBackend{}
 		ep := &Endpoint{
 			region: "us-east5",
-			models: &mockVertexModels{
+			core: newCore("us-east5", nil, &mockVertexModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					geminiCalls++
 					return &genai.GenerateContentResponse{
@@ -2309,8 +2354,7 @@ func TestVertexUnifiedClaudeAndGeminiDelegation(t *testing.T) {
 						}},
 					}, nil
 				},
-			},
-			claudeEndpoint: claudeMock,
+			}, claudeMock),
 		}
 		assert.Equal(t, "vertex", ep.Provider())
 
@@ -2352,7 +2396,7 @@ func TestVertexUnifiedClaudeAndGeminiDelegation(t *testing.T) {
 		claudeMock := &mockVertexClaudeBackend{}
 		ep := &Endpoint{
 			region: "us-east5",
-			models: &mockVertexModels{
+			core: newCore("us-east5", nil, &mockVertexModels{
 				streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 					geminiStreamCalls++
 					return func(yield func(*genai.GenerateContentResponse, error) bool) {
@@ -2365,8 +2409,7 @@ func TestVertexUnifiedClaudeAndGeminiDelegation(t *testing.T) {
 						}, nil)
 					}
 				},
-			},
-			claudeEndpoint: claudeMock,
+			}, claudeMock),
 		}
 
 		// Claude stream
@@ -2409,12 +2452,12 @@ func TestVertexUnifiedClaudeAndGeminiDelegation(t *testing.T) {
 	t.Run("SetImageDownloader and Shutdown forward to claudeEndpoint", func(t *testing.T) {
 		claudeMock := &mockVertexClaudeBackend{}
 		ep := &Endpoint{
-			region:         "us-east5",
-			claudeEndpoint: claudeMock,
+			region: "us-east5",
+			core:   newCore("us-east5", nil, nil, claudeMock),
 		}
 		dl := &image.Downloader{}
 		ep.SetImageDownloader(dl)
-		assert.Same(t, dl, ep.imageDownloader)
+		assert.Same(t, dl, ep.geminiCore().ImageDownloader())
 		assert.Same(t, dl, claudeMock.gotDownloader)
 
 		require.NoError(t, ep.Shutdown())

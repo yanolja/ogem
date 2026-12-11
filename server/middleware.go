@@ -185,19 +185,6 @@ func clientIPFromRequest(r *http.Request) string {
 	return security.ExtractClientIP(r, false)
 }
 
-func extractMetadataFromBody(bodyBytes []byte) map[string]any {
-	if len(bodyBytes) == 0 {
-		return nil
-	}
-	var env struct {
-		Metadata map[string]any `json:"metadata"`
-	}
-	if err := json.Unmarshal(bodyBytes, &env); err != nil || len(env.Metadata) == 0 {
-		return nil
-	}
-	return env.Metadata
-}
-
 func (s *ModelProxy) sessionAffinityConfig() *routing.SessionAffinityConfig {
 	if s == nil {
 		return nil

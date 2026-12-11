@@ -44,10 +44,11 @@ const (
 )
 
 const (
-	tokensPerMillion    = 1_000_000.0
-	unitsPerThousand    = 1_000.0
-	secondsPerMinute    = 60.0
-	maxPricingFileBytes = 32 << 20 // 32 MiB
+	tokensPerMillion      = 1_000_000.0
+	unitsPerThousand      = 1_000.0
+	secondsPerMinute      = 60.0
+	maxPricingFileBytes   = 32 << 20 // 32 MiB
+	maxLookupCacheEntries = 16384
 )
 
 // ImagePricing contains pricing information for image generation models.
@@ -91,12 +92,19 @@ func cloneModelPricing(p ModelPricing) ModelPricing {
 	return cp
 }
 
+type cachedPricingLookup struct {
+	pricing ModelPricing
+	found   bool
+}
+
 // PricingCatalog is an immutable snapshot of global and provider-scoped model pricing.
 // Readers access the active catalog lock-free; reloads build a fresh snapshot and
-// publish it atomically via SwapDefaultCatalog.
+// publish it atomically via SwapDefaultCatalog (automatically discarding stale memoized lookups).
 type PricingCatalog struct {
-	models    map[string]ModelPricing
-	providers map[string]map[string]ModelPricing
+	models          map[string]ModelPricing
+	providers       map[string]map[string]ModelPricing
+	lookupCache     sync.Map // key: prov + "\x00" + raw -> cachedPricingLookup
+	lookupCacheSize atomic.Int64
 }
 
 func newDefaultCatalog() *PricingCatalog {
@@ -1063,6 +1071,65 @@ func (c *PricingCatalog) lookup(provider, model string) (ModelPricing, bool) {
 	if raw == "" {
 		return ModelPricing{}, false
 	}
+
+	// O(1) direct exact-hit fast-path before provider-prefix scans and normalizeModelName.
+	if prov != "" {
+		if pm, ok := c.providers[prov]; ok {
+			if p, exists := pm[raw]; exists {
+				return cloneModelPricing(p), true
+			}
+		} else if isLocalZeroCostProvider(prov) {
+			if base, exists := c.models[raw]; exists {
+				return ModelPricing{
+					ContextWindow:   base.ContextWindow,
+					MaxOutputTokens: base.MaxOutputTokens,
+				}, true
+			}
+		} else if prov != "azure" {
+			if p, exists := c.models[raw]; exists {
+				return cloneModelPricing(p), true
+			}
+		}
+	} else if strings.IndexByte(raw, '/') < 0 {
+		// Every providerPrefixMappings prefix contains '/', so models without '/'
+		// cannot match inferProviderFromModel and resolve directly via c.models[raw].
+		if p, exists := c.models[raw]; exists {
+			return cloneModelPricing(p), true
+		}
+	}
+
+	// O(1) bounded per-catalog memoization for aliased, dated, prefixed, and unknown model IDs.
+	cacheKey := prov + "\x00" + raw
+	if cached, ok := c.lookupCache.Load(cacheKey); ok {
+		entry := cached.(cachedPricingLookup)
+		if !entry.found {
+			return ModelPricing{}, false
+		}
+		return cloneModelPricing(entry.pricing), true
+	}
+
+	p, found := c.lookupSlow(prov, raw)
+
+	if c.lookupCacheSize.Load() < maxLookupCacheEntries {
+		if c.lookupCacheSize.Add(1) <= maxLookupCacheEntries {
+			if _, loaded := c.lookupCache.LoadOrStore(cacheKey, cachedPricingLookup{
+				pricing: cloneModelPricing(p),
+				found:   found,
+			}); loaded {
+				c.lookupCacheSize.Add(-1)
+			}
+		} else {
+			c.lookupCacheSize.Add(-1)
+		}
+	}
+
+	if !found {
+		return ModelPricing{}, false
+	}
+	return p, true
+}
+
+func (c *PricingCatalog) lookupSlow(prov, raw string) (ModelPricing, bool) {
 	if prov == "" {
 		prov = inferProviderFromModel(raw)
 	}

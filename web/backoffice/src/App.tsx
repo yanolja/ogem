@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
-import { getTranslations } from './i18n';
+import { type TranslationStrings, getCachedLocale, loadLocale } from './i18n';
 import type {
   ActivityData,
   ActivityRequestRecord,
@@ -55,18 +55,52 @@ import {
   replaceNonChatPaneModels,
 } from './lib/format';
 import { TopNav } from './components/TopNav';
-import { CommandPalette } from './components/CommandPalette';
-import { StandaloneConnectModal } from './components/StandaloneConnectModal';
-import { ModelDetailDrawer } from './components/ModelDetailDrawer';
-import { LoginGate } from './components/LoginGate';
-import { OgemMark } from './components/ProviderIcon';
+import { OgemMark } from './components/OgemMark';
 import { Footer } from './components/Footer';
-import { ChatView } from './views/ChatView';
-import { ModelsView } from './views/ModelsView';
-import { ProvidersView } from './views/ProvidersView';
-import { ActivityView } from './views/ActivityView';
-import { AdminView } from './views/AdminView';
-import { DocsView } from './views/DocsView';
+
+const LoginGate = lazy(() =>
+  import('./components/LoginGate').then((m) => ({ default: m.LoginGate })),
+);
+const ChatView = lazy(() =>
+  import('./views/ChatView').then((m) => ({ default: m.ChatView })),
+);
+const ModelsView = lazy(() =>
+  import('./views/ModelsView').then((m) => ({ default: m.ModelsView })),
+);
+const ProvidersView = lazy(() =>
+  import('./views/ProvidersView').then((m) => ({ default: m.ProvidersView })),
+);
+const ActivityView = lazy(() =>
+  import('./views/ActivityView').then((m) => ({ default: m.ActivityView })),
+);
+const AdminView = lazy(() =>
+  import('./views/AdminView').then((m) => ({ default: m.AdminView })),
+);
+const DocsView = lazy(() =>
+  import('./views/DocsView').then((m) => ({ default: m.DocsView })),
+);
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
+const StandaloneConnectModal = lazy(() =>
+  import('./components/StandaloneConnectModal').then((m) => ({
+    default: m.StandaloneConnectModal,
+  })),
+);
+const ModelDetailDrawer = lazy(() =>
+  import('./components/ModelDetailDrawer').then((m) => ({ default: m.ModelDetailDrawer })),
+);
+
+function ViewLoadingFallback({ label }: { label: string }) {
+  return (
+    <div className="view-container">
+      <div className="view-suspense" role="status" aria-live="polite">
+        <span className="view-suspense__dot" aria-hidden="true" />
+        <span>{label}</span>
+      </div>
+    </div>
+  );
+}
 
 const INITIAL_HEALTH: GatewayHealth = {
   status: 'unknown',
@@ -150,6 +184,7 @@ export function App() {
   const [initAttempt, setInitAttempt] = useState(0);
 
   const [locale, setLocale] = useState<Locale>(() => detectBrowserLocale());
+  const [t, setT] = useState<TranslationStrings | null>(() => getCachedLocale(locale));
   const [theme, setTheme] = useState<ThemeMode>(() => resolveInitialTheme());
   // The open view lives in the URL hash (#/models), so a link or a reload opens the same view.
   // Not the path: /models, /providers and the like are API routes of the gateway itself.
@@ -211,7 +246,6 @@ export function App() {
   const currentActiveRoomId =
     rooms.some((r) => r.id === activeRoomId) ? activeRoomId : (rooms[0]?.id ?? '');
 
-  const t = getTranslations(locale);
   const effectiveAuthMode: AuthMode = inIframe ? 'host' : standaloneAuthMode;
   const isUnlocked = inIframe ? hubContext.ready : authStatus === 'authenticated';
   const activeBaseUrl = resolveActiveBaseUrl(effectiveAuthMode, standaloneConfig);
@@ -220,7 +254,7 @@ export function App() {
     if (inIframe) return;
     setAuthUser(null);
     setAuthStatus('unauthenticated');
-    setAuthError(t.login.sessionExpired);
+    setAuthError(t?.login.sessionExpired ?? '');
     setModels([]);
     setProviders([]);
     setServerActivity(INITIAL_ACTIVITY);
@@ -233,9 +267,23 @@ export function App() {
     onUnauthorized: handleSessionExpired,
   };
 
-  // Sync <html lang>
+  // Sync <html lang> and dynamically load only the active locale chunk
   useEffect(() => {
     document.documentElement.lang = locale;
+    const cached = getCachedLocale(locale);
+    if (cached) {
+      setT(cached);
+      return;
+    }
+    let cancelled = false;
+    void loadLocale(locale).then((strings) => {
+      if (!cancelled) {
+        setT(strings);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [locale]);
 
   // Sync theme to documentElement + sessionStorage
@@ -310,7 +358,8 @@ export function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isUnlocked]);
 
-  // Load live models, providers, health, activity, and credits ONLY once unlocked/authenticated
+  // Load live models, gateway health, and credits once unlocked/authenticated.
+  // Secondary tab feeds (providers, activity) are deferred until those views are active.
   useEffect(() => {
     if (!isUnlocked) return;
 
@@ -354,50 +403,19 @@ export function App() {
         setModelsLoading(false);
       });
 
-    setProvidersLoading(true);
-    setProvidersError(null);
-    Promise.allSettled([fetchProviders(ctx), fetchGatewayHealth(ctx)]).then(
-      ([provRes, healthRes]) => {
+    Promise.allSettled([fetchGatewayHealth(ctx), fetchCredits(ctx)]).then(
+      ([healthRes, credRes]) => {
         if (cancelled) return;
-        if (provRes.status === 'fulfilled') {
-          setProviders(provRes.value);
-        } else {
-          setProviders([]);
-          setProvidersError(
-            provRes.reason instanceof Error ? provRes.reason.message : 'Failed to load providers',
-          );
-        }
         if (healthRes.status === 'fulfilled') {
           setHealth(healthRes.value);
         } else {
           setHealth({ ...INITIAL_HEALTH, status: 'offline', checkedAt: Date.now() });
-        }
-        setProvidersLoading(false);
-      },
-    );
-
-    setActivityLoading(true);
-    setActivityError(null);
-    Promise.allSettled([fetchActivity(ctx, { limit: 100 }), fetchCredits(ctx)]).then(
-      ([actRes, credRes]) => {
-        if (cancelled) return;
-        if (actRes.status === 'fulfilled') {
-          setServerActivity(actRes.value);
-          if (actRes.value.serverSupported && actRes.value.records.length > 0) {
-            setSessionRuns([]);
-          }
-        } else {
-          setServerActivity(INITIAL_ACTIVITY);
-          setActivityError(
-            actRes.reason instanceof Error ? actRes.reason.message : 'Failed to load activity',
-          );
         }
         if (credRes.status === 'fulfilled') {
           setCredits(credRes.value);
         } else {
           setCredits(null);
         }
-        setActivityLoading(false);
       },
     );
 
@@ -406,6 +424,87 @@ export function App() {
     };
   }, [
     isUnlocked,
+    effectiveAuthMode,
+    standaloneConfig.baseUrl,
+    standaloneConfig.apiKey,
+    refreshTick,
+  ]);
+
+  // Deferred providers fetch: only runs when visiting the Providers view or refreshing it
+  const isProvidersView = activeView === 'providers';
+  useEffect(() => {
+    if (!isUnlocked || !isProvidersView) return;
+
+    const ctx: ApiClientContext = {
+      mode: effectiveAuthMode,
+      standaloneConfig,
+      onUnauthorized: handleSessionExpired,
+    };
+    let cancelled = false;
+
+    setProvidersLoading(true);
+    setProvidersError(null);
+    fetchProviders(ctx)
+      .then((list) => {
+        if (cancelled) return;
+        setProviders(list);
+        setProvidersLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setProviders([]);
+        setProvidersError(err instanceof Error ? err.message : 'Failed to load providers');
+        setProvidersLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isUnlocked,
+    isProvidersView,
+    effectiveAuthMode,
+    standaloneConfig.baseUrl,
+    standaloneConfig.apiKey,
+    refreshTick,
+  ]);
+
+  // Deferred activity fetch: only runs when visiting the Activity view or refreshing it
+  const isActivityView = activeView === 'activity';
+  useEffect(() => {
+    if (!isUnlocked || !isActivityView) return;
+
+    const ctx: ApiClientContext = {
+      mode: effectiveAuthMode,
+      standaloneConfig,
+      onUnauthorized: handleSessionExpired,
+    };
+    let cancelled = false;
+
+    setActivityLoading(true);
+    setActivityError(null);
+    fetchActivity(ctx, { limit: 100 })
+      .then((data) => {
+        if (cancelled) return;
+        setServerActivity(data);
+        if (data.serverSupported && data.records.length > 0) {
+          setSessionRuns([]);
+        }
+        setActivityLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setServerActivity(INITIAL_ACTIVITY);
+        setActivityError(err instanceof Error ? err.message : 'Failed to load activity');
+        setActivityLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isUnlocked,
+    isActivityView,
     effectiveAuthMode,
     standaloneConfig.baseUrl,
     standaloneConfig.apiKey,
@@ -619,6 +718,19 @@ export function App() {
     setRefreshTick((n) => n + 1);
   };
 
+  // 0. Wait for the active locale chunk so zero untranslated keys flash on first paint
+  if (!t) {
+    return (
+      <div className="app-shell">
+        <div className="init-screen">
+          <div className="init-card init-card--centered">
+            <OgemMark size={24} className="topnav__mark" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // 1. Iframe handshake pending or failed screen
   if (inIframe && !hubContext.ready) {
     return (
@@ -673,17 +785,29 @@ export function App() {
   // 3. Standalone unauthenticated Enterprise SSO Gate (ZERO workbench leaked!)
   if (!inIframe && authStatus === 'unauthenticated') {
     return (
-      <LoginGate
-        authConfig={authConfig}
-        authError={authError}
-        standaloneConfig={standaloneConfig}
-        locale={locale}
-        onChangeLocale={setLocale}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
-        t={t}
-        onConnectApiKey={handleConnectApiKey}
-      />
+      <Suspense
+        fallback={
+          <div className="app-shell">
+            <div className="init-screen">
+              <div className="init-card init-card--centered">
+                <OgemMark size={24} className="topnav__mark" />
+              </div>
+            </div>
+          </div>
+        }
+      >
+        <LoginGate
+          authConfig={authConfig}
+          authError={authError}
+          standaloneConfig={standaloneConfig}
+          locale={locale}
+          onChangeLocale={setLocale}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          t={t}
+          onConnectApiKey={handleConnectApiKey}
+        />
+      </Suspense>
     );
   }
 
@@ -708,80 +832,82 @@ export function App() {
       />
 
       <main className="app-main">
-        {activeView === 'chat' && (
-          <ChatView
-            models={models}
-            rooms={rooms}
-            activeRoomId={currentActiveRoomId}
-            onSelectRoom={setActiveRoomId}
-            onCreateRoom={handleCreateRoom}
-            onDeleteRoom={handleDeleteRoom}
-            onUpdateRoomPanes={handleUpdateRoomPanes}
-            onRunMatchup={handleRunComparePreset}
-            params={params}
-            setParams={setParams}
-            apiCtx={apiCtx}
-            baseUrl={activeBaseUrl}
-            t={t}
-            onRecordSessionRun={handleRecordSessionRun}
-          />
-        )}
+        <Suspense fallback={<ViewLoadingFallback label={t.admin.loading} />}>
+          {activeView === 'chat' && (
+            <ChatView
+              models={models}
+              rooms={rooms}
+              activeRoomId={currentActiveRoomId}
+              onSelectRoom={setActiveRoomId}
+              onCreateRoom={handleCreateRoom}
+              onDeleteRoom={handleDeleteRoom}
+              onUpdateRoomPanes={handleUpdateRoomPanes}
+              onRunMatchup={handleRunComparePreset}
+              params={params}
+              setParams={setParams}
+              apiCtx={apiCtx}
+              baseUrl={activeBaseUrl}
+              t={t}
+              onRecordSessionRun={handleRecordSessionRun}
+            />
+          )}
 
-        {activeView === 'models' && (
-          <ModelsView
-            models={models}
-            loading={modelsLoading}
-            error={modelsError}
-            t={t}
-            onInspectModel={(model) => setInspectedModel(model)}
-            onOpenInChat={handleOpenModelInChat}
-            onOpenCompareBatch={handleOpenCompareBatch}
-          />
-        )}
+          {activeView === 'models' && (
+            <ModelsView
+              models={models}
+              loading={modelsLoading}
+              error={modelsError}
+              t={t}
+              onInspectModel={(model) => setInspectedModel(model)}
+              onOpenInChat={handleOpenModelInChat}
+              onOpenCompareBatch={handleOpenCompareBatch}
+            />
+          )}
 
-        {activeView === 'providers' && (
-          <ProvidersView
-            providers={providers}
-            models={models}
-            health={health}
-            loading={providersLoading}
-            error={providersError}
-            t={t}
-            onRefresh={handleRefreshAll}
-          />
-        )}
+          {activeView === 'providers' && (
+            <ProvidersView
+              providers={providers}
+              models={models}
+              health={health}
+              loading={providersLoading}
+              error={providersError}
+              t={t}
+              onRefresh={handleRefreshAll}
+            />
+          )}
 
-        {activeView === 'activity' && (
-          <ActivityView
-            serverActivity={serverActivity}
-            sessionRuns={sessionRuns}
-            credits={credits}
-            loading={activityLoading}
-            error={activityError}
-            t={t}
-            onRefresh={handleRefreshAll}
-            onGoToPlayground={() => setActiveView('chat')}
-          />
-        )}
+          {activeView === 'activity' && (
+            <ActivityView
+              serverActivity={serverActivity}
+              sessionRuns={sessionRuns}
+              credits={credits}
+              loading={activityLoading}
+              error={activityError}
+              t={t}
+              onRefresh={handleRefreshAll}
+              onGoToPlayground={() => setActiveView('chat')}
+            />
+          )}
 
-        {activeView === 'admin' && (
-          <AdminView
-            apiCtx={apiCtx}
-            authUser={authUser}
-            t={t}
-            onGoToChat={() => setActiveView('chat')}
-          />
-        )}
+          {activeView === 'admin' && (
+            <AdminView
+              apiCtx={apiCtx}
+              authUser={authUser}
+              t={t}
+              onGoToChat={() => setActiveView('chat')}
+            />
+          )}
 
-        {activeView === 'docs' && (
-          <DocsView
-            activeBaseUrl={activeBaseUrl}
-            models={models}
-            params={params}
-            locale={locale}
-            t={t}
-          />
-        )}
+          {activeView === 'docs' && (
+            <DocsView
+              activeBaseUrl={activeBaseUrl}
+              models={models}
+              params={params}
+              locale={locale}
+              t={t}
+            />
+          )}
+        </Suspense>
       </main>
 
       <Footer
@@ -792,42 +918,52 @@ export function App() {
         t={t}
       />
 
-      <CommandPalette
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        models={models}
-        showAdmin={canAccessAdmin(authUser)}
-        t={t}
-        onSelectView={setActiveView}
-        onInspectModel={(model) => {
-          setActiveView('models');
-          setInspectedModel(model);
-        }}
-        onOpenModelInChat={handleOpenModelInChat}
-        onRunComparePreset={handleRunComparePreset}
-      />
-
-      {effectiveAuthMode === 'apikey' && (
-        <StandaloneConnectModal
-          open={connectOpen}
-          config={standaloneConfig}
-          t={t}
-          onSave={handleSaveStandalone}
-          onDisconnect={() => void handleSignOut()}
-          onClose={() => setConnectOpen(false)}
-        />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            onClose={() => setPaletteOpen(false)}
+            models={models}
+            showAdmin={canAccessAdmin(authUser)}
+            t={t}
+            onSelectView={setActiveView}
+            onInspectModel={(model) => {
+              setActiveView('models');
+              setInspectedModel(model);
+            }}
+            onOpenModelInChat={handleOpenModelInChat}
+            onRunComparePreset={handleRunComparePreset}
+          />
+        </Suspense>
       )}
 
-      <ModelDetailDrawer
-        model={inspectedModel}
-        onClose={() => setInspectedModel(null)}
-        apiCtx={apiCtx}
-        baseUrl={activeBaseUrl}
-        defaultParams={params}
-        t={t}
-        onOpenInChat={handleOpenModelInChat}
-        onAddToCompare={handleAddModelToCompare}
-      />
+      {effectiveAuthMode === 'apikey' && connectOpen && (
+        <Suspense fallback={null}>
+          <StandaloneConnectModal
+            open={connectOpen}
+            config={standaloneConfig}
+            t={t}
+            onSave={handleSaveStandalone}
+            onDisconnect={() => void handleSignOut()}
+            onClose={() => setConnectOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {inspectedModel && (
+        <Suspense fallback={null}>
+          <ModelDetailDrawer
+            model={inspectedModel}
+            onClose={() => setInspectedModel(null)}
+            apiCtx={apiCtx}
+            baseUrl={activeBaseUrl}
+            defaultParams={params}
+            t={t}
+            onOpenInChat={handleOpenModelInChat}
+            onAddToCompare={handleAddModelToCompare}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -304,3 +304,39 @@ func TestEstimateChatTokensWaveA2_NewPartTypesAndTools(t *testing.T) {
 
 	assert.Greater(t, EstimateChatTokens(rich), EstimateChatTokens(base)+100)
 }
+
+func TestEstimateSchemaValueTokens_FastPath(t *testing.T) {
+	raw := json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}`)
+	rawTokens := estimateSchemaValueTokens(raw)
+	assert.Greater(t, rawTokens, 10)
+	assert.Equal(t, rawTokens, estimateSchemaValueTokens([]byte(raw)))
+	assert.Equal(t, 0, estimateSchemaValueTokens(json.RawMessage(nil)))
+	assert.Equal(t, 0, estimateSchemaValueTokens((*orderedmap.Map)(nil)))
+
+	// Direct RawMessage estimation must not allocate or call json.Marshal.
+	allocsDirect := testing.AllocsPerRun(50, func() {
+		_ = estimateRawJSONBytesTokens(raw)
+	})
+	assert.Zero(t, allocsDirect)
+
+	var rawAny any = raw
+	allocsAny := testing.AllocsPerRun(50, func() {
+		_ = estimateSchemaValueTokens(rawAny)
+	})
+	assert.Zero(t, allocsAny)
+
+	// *orderedmap.Map estimation walks entries directly without marshaling.
+	om := orderedmap.New()
+	props := orderedmap.New()
+	qProp := orderedmap.New()
+	qProp.Set("type", "string")
+	props.Set("query", qProp)
+	om.Set("type", "object")
+	om.Set("properties", props)
+	om.Set("required", []any{"query"})
+	assert.Greater(t, estimateSchemaValueTokens(om), 10)
+	allocsOM := testing.AllocsPerRun(50, func() {
+		_ = estimateSchemaValueTokens(om)
+	})
+	assert.Zero(t, allocsOM)
+}

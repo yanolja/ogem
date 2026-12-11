@@ -67,6 +67,9 @@ type AccountStatusProvider interface {
 	AccountStatuses() []AccountPoolStatus
 }
 
+// AuditFunc receives control-plane audit events emitted by AdminServer mutations.
+type AuditFunc func(r *http.Request, action, resourceType, resourceID, result string, details map[string]any)
+
 type AdminServer struct {
 	virtualKeyManager auth.Manager
 	guard             auth.Guard
@@ -77,6 +80,7 @@ type AdminServer struct {
 	reloader        Reloader
 	providerCatalog ProviderCatalogProvider
 	accountStatus   AccountStatusProvider
+	OnAudit         AuditFunc
 }
 
 type DashboardData struct {
@@ -149,11 +153,32 @@ func (a *AdminServer) SetAccountStatusProvider(p AccountStatusProvider) {
 	a.mu.Unlock()
 }
 
+// SetAuditFunc attaches an optional audit callback invoked on mutating admin operations.
+func (a *AdminServer) SetAuditFunc(fn AuditFunc) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.OnAudit = fn
+	a.mu.Unlock()
+}
+
+func (a *AdminServer) emitAudit(r *http.Request, action, resourceType, resourceID, result string, details map[string]any) {
+	if a == nil {
+		return
+	}
+	a.mu.RLock()
+	fn := a.OnAudit
+	a.mu.RUnlock()
+	if fn != nil {
+		fn(r, action, resourceType, resourceID, result, details)
+	}
+}
+
 func (a *AdminServer) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin", auth.Protect(a.guard, a.handleDashboard))
 	mux.HandleFunc("/admin/", auth.Protect(a.guard, a.handleDashboard))
 	mux.HandleFunc("/admin/api/stats", auth.Protect(a.guard, a.handleAPIStats))
-	mux.HandleFunc("/admin/api/keys", auth.Protect(a.guard, a.handleAPIKeys))
 	mux.HandleFunc("/admin/api/keys/create", auth.Protect(a.guard, a.handleCreateKey))
 	mux.HandleFunc("/admin/api/keys/delete", auth.Protect(a.guard, a.handleDeleteKey))
 	mux.HandleFunc("/admin/api/reload", auth.Protect(a.guard, a.handleReload))
@@ -228,72 +253,6 @@ func (a *AdminServer) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *AdminServer) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
-	if !auth.Enforce(a.guard, w, r) {
-		return
-	}
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if a.virtualKeyManager == nil {
-		writeAdminJSONError(w, http.StatusServiceUnavailable, "virtual key manager not configured", "server_error")
-		return
-	}
-
-	keys, err := a.virtualKeyManager.ListKeys(r.Context())
-	if err != nil {
-		http.Error(w, "Failed to list keys", http.StatusInternalServerError)
-		return
-	}
-
-	type KeyInfo struct {
-		ID          string     `json:"id"`
-		Name        string     `json:"name,omitempty"`
-		VirtualKey  string     `json:"virtual_key"`
-		Budget      *float64   `json:"budget"`
-		MaxRequests *int64     `json:"max_requests,omitempty"`
-		Used        float64    `json:"used"`
-		Requests    int64      `json:"requests,omitempty"`
-		Models      []string   `json:"models,omitempty"`
-		CreatedAt   time.Time  `json:"created_at"`
-		LastUsed    *time.Time `json:"last_used"`
-	}
-
-	keyInfos := make([]KeyInfo, 0, len(keys))
-	for _, key := range keys {
-		var used float64
-		var requests int64
-		var lastUsed *time.Time
-		if key.UsageStats != nil {
-			used = key.UsageStats.TotalCost
-			requests = key.UsageStats.TotalRequests
-			lastUsed = key.UsageStats.LastUsed
-		}
-		keyInfos = append(keyInfos, KeyInfo{
-			ID:          key.ID,
-			Name:        key.Name,
-			VirtualKey:  auth.MaskKey(key.Key),
-			Budget:      key.Budget,
-			MaxRequests: key.MaxRequests,
-			Used:        used,
-			Requests:    requests,
-			Models:      key.Models,
-			CreatedAt:   key.CreatedAt,
-			LastUsed:    lastUsed,
-		})
-	}
-	slices.SortFunc(keyInfos, func(a, b KeyInfo) int {
-		return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), cmp.Compare(a.ID, b.ID))
-	})
-
-	setAdminSecurityHeaders(w)
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(keyInfos); err != nil {
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-	}
-}
-
 func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	if !auth.Enforce(a.guard, w, r) {
 		return
@@ -361,6 +320,10 @@ func (a *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.emitAudit(r, "create", "virtual_key", virtualKey.ID, "success", map[string]any{
+		"name": virtualKey.Name,
+	})
+
 	setAdminSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(map[string]interface{}{
@@ -400,6 +363,8 @@ func (a *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.emitAudit(r, "delete", "virtual_key", keyID, "success", nil)
+
 	setAdminSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(map[string]string{"status": "deleted"}); err != nil {
@@ -429,6 +394,8 @@ func (a *AdminServer) handleReload(w http.ResponseWriter, r *http.Request) {
 		writeAdminJSONError(w, http.StatusInternalServerError, "config reload failed", "server_error")
 		return
 	}
+
+	a.emitAudit(r, "reload", "config", "runtime", "success", nil)
 
 	setAdminSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json")

@@ -475,235 +475,219 @@ func TestLookupPresetNormalizationAndImmutability(t *testing.T) {
 	assert.Equal(t, "mutated", cloned.DefaultHeaders["X-Org"])
 }
 
-func TestKeyPoolEmptyDedupAndNilSafety(t *testing.T) {
-	var nilPool *KeyPool
-	idx, key, ok := nilPool.Acquire()
-	assert.Equal(t, -1, idx)
-	assert.Empty(t, key)
-	assert.False(t, ok)
-	assert.Equal(t, 0, nilPool.Len())
-	assert.Equal(t, 0, nilPool.HealthyCount())
-	assert.Empty(t, nilPool.Snapshot())
-	nilPool.ReportSuccess(0)
-	nilPool.ReportRateLimited(0, time.Second)
-	nilPool.ReportAuthFailure(0)
-
-	empty := NewKeyPool([]string{"", "   ", "\t"})
-	assert.Equal(t, 0, empty.Len())
-	assert.Equal(t, 0, empty.HealthyCount())
-	idx, key, ok = empty.Acquire()
-	assert.Equal(t, -1, idx)
-	assert.Empty(t, key)
-	assert.False(t, ok)
-
-	dedup := NewKeyPool([]string{"  acct-alpha-1111 ", "", "acct-beta-2222", "acct-alpha-1111", "   "})
-	assert.Equal(t, 2, dedup.Len())
-	assert.Equal(t, 2, dedup.HealthyCount())
-	// Out-of-bounds report calls must be ignored cleanly.
-	dedup.ReportSuccess(-1)
-	dedup.ReportSuccess(99)
-	dedup.ReportRateLimited(-1, 0)
-	dedup.ReportRateLimited(99, 0)
-	dedup.ReportAuthFailure(-1)
-	dedup.ReportAuthFailure(99)
-	assert.Equal(t, 2, dedup.HealthyCount())
+func countHealthySnapshot(snap []KeyPoolEntryStatus) int {
+	n := 0
+	for _, entry := range snap {
+		if entry.Healthy {
+			n++
+		}
+	}
+	return n
 }
 
-func TestKeyPoolRoundRobinRateLimitBackoffAndRetryAfter(t *testing.T) {
-	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
+func TestEndpointKeyDedupMaskedSnapshotAndNilSafety(t *testing.T) {
+	var nilEp *Endpoint
+	assert.Nil(t, nilEp.CredentialPool())
+	assert.Nil(t, nilEp.CredentialSnapshot())
+	assert.Empty(t, nilEp.KeyPoolSnapshot())
 
-	pool := NewKeyPoolWithClock([]string{
-		"sk-acct-one-1111",
-		"sk-acct-two-2222",
-		"sk-acct-thr-3333",
-	}, clock)
+	// Blank-only keys behave as empty pool (rejected when RequiresAPIKey=true, accepted when false).
+	_, err := NewEndpoint(Config{
+		ProviderName:   "deepseek",
+		BaseURL:        "https://api.deepseek.com/v1",
+		APIKeys:        []string{"", "   ", "\t"},
+		RequiresAPIKey: true,
+	})
+	require.Error(t, err)
 
-	// Pure round-robin across 3 healthy keys.
-	var order []int
-	for range 6 {
-		idx, _, ok := pool.Acquire()
-		require.True(t, ok)
-		order = append(order, idx)
-	}
-	assert.Equal(t, []int{0, 1, 2, 0, 1, 2}, order)
+	localEp, err := NewEndpoint(Config{
+		ProviderName:   "ollama",
+		BaseURL:        "http://localhost:11434/v1",
+		APIKeys:        []string{"", "   ", "\t"},
+		RequiresAPIKey: false,
+	})
+	require.NoError(t, err)
+	defer func() { _ = localEp.Shutdown() }()
+	assert.Empty(t, localEp.KeyPoolSnapshot())
 
-	// Rate-limit key 0 with exponential backoff (starts at 15s).
-	pool.ReportRateLimited(0, 0)
-	assert.Equal(t, 2, pool.HealthyCount())
-
-	snap := pool.Snapshot()
-	require.Len(t, snap, 3)
-	assert.False(t, snap[0].Healthy)
-	assert.Equal(t, KeyCoolingDown, snap[0].Health)
-	assert.Equal(t, 1, snap[0].ConsecutiveErrors)
-	assert.Equal(t, now.Add(15*time.Second), snap[0].CooldownUntil)
-
-	// Immediate acquires skip key 0 and alternate between keys 1 and 2.
-	for range 4 {
-		idx, _, ok := pool.Acquire()
-		require.True(t, ok)
-		assert.NotEqual(t, 0, idx)
-	}
-
-	// Just before expiry, key 0 is still cooling down.
-	now = now.Add(14 * time.Second)
-	assert.Equal(t, 2, pool.HealthyCount())
-
-	// At exact 15s mark, key 0 recovers to KeyHealthy.
-	now = now.Add(1 * time.Second)
-	assert.Equal(t, 3, pool.HealthyCount())
-
-	// Escalating backoff on repeated rate limits: 30s, 60s, 120s, 240s, 300s (capped), 300s.
-	expectedBackoffs := []time.Duration{
-		30 * time.Second,
-		60 * time.Second,
-		120 * time.Second,
-		240 * time.Second,
-		5 * time.Minute,
-		5 * time.Minute,
-	}
-	for _, want := range expectedBackoffs {
-		pool.ReportRateLimited(0, 0)
-		s := pool.Snapshot()[0]
-		assert.Equal(t, now.Add(want), s.CooldownUntil)
-	}
-
-	// ReportSuccess resets consecutive errors and restores immediate health.
-	pool.ReportSuccess(0)
-	s0 := pool.Snapshot()[0]
-	assert.True(t, s0.Healthy)
-	assert.Equal(t, KeyHealthy, s0.Health)
-	assert.Equal(t, 0, s0.ConsecutiveErrors)
-	assert.True(t, s0.CooldownUntil.IsZero())
-
-	// Explicit Retry-After honored and extreme Retry-After capped at 24h.
-	pool.ReportRateLimited(1, 45*time.Second)
-	assert.Equal(t, now.Add(45*time.Second), pool.Snapshot()[1].CooldownUntil)
-
-	pool.ReportRateLimited(2, 48*time.Hour)
-	assert.Equal(t, now.Add(24*time.Hour), pool.Snapshot()[2].CooldownUntil)
-}
-
-func TestKeyPoolAuthFailureAndAllCoolingDownFallback(t *testing.T) {
-	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
-
-	pool := NewKeyPoolWithClock([]string{
-		"sk-revoked-0001",
-		"sk-valid-0002",
-		"sk-valid-0003",
-	}, clock)
-
-	// Auth failure sidelines key 0 for 10 minutes.
-	pool.ReportAuthFailure(0)
-	assert.Equal(t, 2, pool.HealthyCount())
-	assert.Equal(t, now.Add(10*time.Minute), pool.Snapshot()[0].CooldownUntil)
-
-	for range 4 {
-		idx, _, ok := pool.Acquire()
-		require.True(t, ok)
-		assert.NotEqual(t, 0, idx)
-	}
-
-	// Put remaining keys into cooldown with different expiry times.
-	pool.ReportRateLimited(1, 60*time.Second)
-	pool.ReportRateLimited(2, 10*time.Second)
-	assert.Equal(t, 0, pool.HealthyCount())
-
-	// When all keys are cooling down, Acquire fails closed and AcquireWithRetry reports earliest expiry (+10s).
-	idx, key, ok := pool.Acquire()
-	assert.False(t, ok)
-	assert.Equal(t, -1, idx)
-	assert.Empty(t, key)
-
-	idx, key, retryAfter, ok := pool.AcquireWithRetry()
-	assert.False(t, ok)
-	assert.Equal(t, -1, idx)
-	assert.Empty(t, key)
-	assert.Equal(t, 10*time.Second, retryAfter)
-
-	// After 10 seconds key 2 recovers while keys 0 and 1 remain cooling down.
-	now = now.Add(10 * time.Second)
-	idx, key, retryAfter, ok = pool.AcquireWithRetry()
-	require.True(t, ok)
-	assert.Equal(t, 2, idx)
-	assert.Equal(t, "sk-valid-0003", key)
-	assert.Zero(t, retryAfter)
-
-	// After 10 minutes all keys are healthy again.
-	now = now.Add(10 * time.Minute)
-	assert.Equal(t, 3, pool.HealthyCount())
-}
-
-func TestKeyPoolMaskedSnapshotNeverLeaksRawKeys(t *testing.T) {
+	// Duplicate and whitespace-padded keys are deduplicated preserving order, and raw keys never leak.
 	rawKeys := []string{
-		"sk-proj-secretvalue-1234",
+		"  sk-proj-secretvalue-1234 ",
+		"",
 		"mid-key-99",
+		"sk-proj-secretvalue-1234",
 		"short8ch",
+		"   ",
 	}
-	pool := NewKeyPool(rawKeys)
-	snap := pool.Snapshot()
-	require.Len(t, snap, 3)
+	ep, err := NewEndpoint(Config{
+		ProviderName:   "deepseek",
+		BaseURL:        "https://api.deepseek.com/v1",
+		APIKeys:        rawKeys,
+		RequiresAPIKey: true,
+	})
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
 
-	assert.Equal(t, "sk-...1234", snap[0].MaskedKey)
-	assert.Equal(t, "mi...99", snap[1].MaskedKey)
-	assert.Equal(t, "***", snap[2].MaskedKey)
+	snap := ep.KeyPoolSnapshot()
+	require.Len(t, snap, 3)
+	assert.Equal(t, 3, countHealthySnapshot(snap))
+	assert.Equal(t, "sk-p...1234", snap[0].MaskedKey)
+	assert.Equal(t, "mid-...y-99", snap[1].MaskedKey)
+	assert.Equal(t, "****", snap[2].MaskedKey)
 
 	encoded, err := json.Marshal(snap)
 	require.NoError(t, err)
 	body := string(encoded)
-	for _, raw := range rawKeys {
+	for _, raw := range []string{"sk-proj-secretvalue-1234", "mid-key-99", "short8ch"} {
 		assert.NotContains(t, body, raw, "snapshot must never leak raw credential")
 	}
-
-	assert.Equal(t, "healthy", KeyHealthy.String())
-	assert.Equal(t, "cooling_down", KeyCoolingDown.String())
-	assert.Equal(t, "unknown", KeyHealth(99).String())
-	assert.Equal(t, "", maskAPIKey(""))
 }
 
-func TestKeyPoolConcurrentRace(t *testing.T) {
-	pool := NewKeyPool([]string{
-		"sk-race-key-0001",
-		"sk-race-key-0002",
-		"sk-race-key-0003",
-		"sk-race-key-0004",
-	})
+func TestEndpointModelScopedRateLimitVsAccountAuthCooldown(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		auth := r.Header.Get("Authorization")
+		seen = append(seen, auth+":"+body.Model)
 
+		// Rate-limit key-1 ONLY for model-a; model-b remains healthy on key-1!
+		if auth == "Bearer sk-acct-11111111" && body.Model == "model-a" {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"model-a rate limit"}}`))
+			return
+		}
+		// Revoke key-2 on model-c via 401 -> account-wide cooldown across all models.
+		if auth == "Bearer sk-acct-22222222" && body.Model == "model-c" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"revoked key"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		respPayload, _ := json.Marshal(map[string]any{
+			"id":     "ok",
+			"object": "chat.completion",
+			"model":  body.Model,
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": "ok:" + auth},
+					"finish_reason": "stop",
+				},
+			},
+		})
+		_, _ = w.Write(respPayload)
+	}))
+	defer srv.Close()
+
+	ep, err := NewEndpoint(Config{
+		ProviderName:   "deepseek",
+		BaseURL:        srv.URL + "/v1",
+		APIKeys:        []string{"sk-acct-11111111", "sk-acct-22222222"},
+		RequiresAPIKey: true,
+		HTTPClient:     srv.Client(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	msg := "hi"
+	// 1. model-a hits 429 on key-1 and fails over cleanly to key-2.
+	respA, err := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "model-a",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &msg}}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ok:Bearer sk-acct-22222222", *respA.Choices[0].Message.Content.String)
+
+	// 2. model-b on the SAME endpoint STILL uses key-1 because 429 cooldown is model-scoped!
+	respB, err := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "model-b",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &msg}}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ok:Bearer sk-acct-11111111", *respB.Choices[0].Message.Content.String)
+
+	// Verify CredentialSnapshot shows model-a cooldown ONLY on key-0, with account NOT cooled down.
+	credSnaps := ep.CredentialSnapshot()
+	require.Len(t, credSnaps, 2)
+	assert.False(t, credSnaps[0].AccountCooledDown)
+	assert.Contains(t, credSnaps[0].ModelCooldowns, "model-a")
+	assert.NotContains(t, credSnaps[0].ModelCooldowns, "model-b")
+
+	// 3. Round-robin strategy rotates across healthy credentials cleanly.
+	rrEp, err := NewEndpoint(Config{
+		ProviderName:       "deepseek",
+		BaseURL:            srv.URL + "/v1",
+		APIKeys:            []string{"sk-acct-11111111", "sk-acct-22222222"},
+		CredentialStrategy: provider.CredentialStrategyRoundRobin,
+		RequiresAPIKey:     true,
+		HTTPClient:         srv.Client(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = rrEp.Shutdown() }()
+
+	r1, err := rrEp.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "model-b",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &msg}}},
+	})
+	require.NoError(t, err)
+	r2, err := rrEp.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "model-b",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &msg}}},
+	})
+	require.NoError(t, err)
+	assert.NotEqual(t, *r1.Choices[0].Message.Content.String, *r2.Choices[0].Message.Content.String)
+}
+
+func TestEndpointConcurrentMultiKeyFailoverRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer sk-race-key-0001" {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"busy"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"race-ok","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	ep, err := NewEndpoint(Config{
+		ProviderName:       "deepseek",
+		BaseURL:            srv.URL + "/v1",
+		APIKeys:            []string{"sk-race-key-0001", "sk-race-key-0002", "sk-race-key-0003", "sk-race-key-0004"},
+		CredentialStrategy: provider.CredentialStrategyRoundRobin,
+		RequiresAPIKey:     true,
+		HTTPClient:         srv.Client(),
+	})
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	msg := "hi"
 	var wg sync.WaitGroup
-	for g := range 16 {
+	for range 8 {
 		wg.Add(1)
-		go func(worker int) {
+		go func() {
 			defer wg.Done()
-			for i := range 200 {
-				idx, key, retryAfter, ok := pool.AcquireWithRetry()
-				if !ok {
-					if retryAfter <= 0 {
-						t.Errorf("expected positive retryAfter when pool exhausted in worker %d", worker)
-						return
-					}
-					continue
-				}
-				if key == "" {
-					t.Errorf("unexpected empty key in worker %d", worker)
+			for range 10 {
+				resp, reqErr := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+					Model:    "m",
+					Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &msg}}},
+				})
+				if reqErr != nil || resp == nil {
+					t.Errorf("unexpected error during concurrent failover: %v", reqErr)
 					return
 				}
-				switch (worker + i) % 5 {
-				case 0:
-					pool.ReportRateLimited(idx, 5*time.Millisecond)
-				case 1:
-					pool.ReportAuthFailure(idx)
-				default:
-					pool.ReportSuccess(idx)
-				}
-				_ = pool.HealthyCount()
-				_ = pool.Snapshot()
+				_ = ep.KeyPoolSnapshot()
+				_ = ep.CredentialSnapshot()
 			}
-		}(g)
+		}()
 	}
 	wg.Wait()
-	assert.Equal(t, 4, pool.Len())
+	assert.Len(t, ep.KeyPoolSnapshot(), 4)
 }
 
 func TestNewEndpointValidationAndURLNormalization(t *testing.T) {
@@ -887,9 +871,6 @@ func TestEndpointChatCompletionStreamSSE(t *testing.T) {
 }
 
 func TestEndpointMultiKeyAutomaticFailover(t *testing.T) {
-	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
-
 	t.Run("429 on key 1 transparently rotates to key 2", func(t *testing.T) {
 		var seenAuth []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -906,15 +887,16 @@ func TestEndpointMultiKeyAutomaticFailover(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		pool := NewKeyPoolWithClock([]string{"sk-key-alpha-1111", "sk-key-beta-2222"}, clock)
+		before := time.Now()
 		ep, err := NewEndpoint(Config{
 			ProviderName:   "perplexity",
 			BaseURL:        srv.URL,
-			KeyPool:        pool,
+			APIKeys:        []string{"sk-key-alpha-1111", "sk-key-beta-2222"},
 			RequiresAPIKey: true,
 			HTTPClient:     srv.Client(),
 		})
 		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
 
 		msg := "hi"
 		resp, err := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
@@ -927,10 +909,11 @@ func TestEndpointMultiKeyAutomaticFailover(t *testing.T) {
 
 		snap := ep.KeyPoolSnapshot()
 		assert.False(t, snap[0].Healthy)
-		assert.Equal(t, 1, snap[0].ConsecutiveErrors)
-		assert.Equal(t, now.Add(45*time.Second), snap[0].CooldownUntil)
+		assert.Equal(t, int64(1), snap[0].FailureCount)
+		assert.True(t, snap[0].CooldownUntil.After(before.Add(40*time.Second)))
+		assert.Contains(t, snap[0].ModelCooldowns, "sonar")
 		assert.True(t, snap[1].Healthy)
-		assert.Equal(t, 0, snap[1].ConsecutiveErrors)
+		assert.Equal(t, int64(0), snap[1].FailureCount)
 	})
 
 	t.Run("401 and 403 isolate revoked keys and succeed on healthy key", func(t *testing.T) {
@@ -949,19 +932,20 @@ func TestEndpointMultiKeyAutomaticFailover(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		pool := NewKeyPoolWithClock([]string{
-			"sk-revoked-1111",
-			"sk-forbidden-2222",
-			"sk-healthy-3333",
-		}, clock)
+		before := time.Now()
 		ep, err := NewEndpoint(Config{
-			ProviderName:   "zhipu",
-			BaseURL:        srv.URL,
-			KeyPool:        pool,
+			ProviderName: "zhipu",
+			BaseURL:      srv.URL,
+			APIKeys: []string{
+				"sk-revoked-1111",
+				"sk-forbidden-2222",
+				"sk-healthy-3333",
+			},
 			RequiresAPIKey: true,
 			HTTPClient:     srv.Client(),
 		})
 		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
 
 		msg := "hi"
 		resp, err := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
@@ -973,9 +957,9 @@ func TestEndpointMultiKeyAutomaticFailover(t *testing.T) {
 
 		snap := ep.KeyPoolSnapshot()
 		assert.False(t, snap[0].Healthy)
-		assert.Equal(t, now.Add(10*time.Minute), snap[0].CooldownUntil)
+		assert.True(t, snap[0].CooldownUntil.After(before.Add(9*time.Minute)))
 		assert.False(t, snap[1].Healthy)
-		assert.Equal(t, now.Add(10*time.Minute), snap[1].CooldownUntil)
+		assert.True(t, snap[1].CooldownUntil.After(before.Add(9*time.Minute)))
 		assert.True(t, snap[2].Healthy)
 	})
 
@@ -996,6 +980,7 @@ func TestEndpointMultiKeyAutomaticFailover(t *testing.T) {
 			HTTPClient:     srv.Client(),
 		})
 		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
 
 		msg := "hi"
 		_, err = ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
@@ -1005,12 +990,12 @@ func TestEndpointMultiKeyAutomaticFailover(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "400")
 		assert.Equal(t, int32(1), calls.Load())
-		assert.Equal(t, 2, ep.keyPool.HealthyCount())
+		assert.Equal(t, 2, countHealthySnapshot(ep.KeyPoolSnapshot()))
 	})
 
 	t.Run("all keys rate-limited caps attempts at 3 and surfaces quota error", func(t *testing.T) {
 		var calls atomic.Int32
-		retryDate := now.Add(2 * time.Minute).UTC().Format(http.TimeFormat)
+		retryDate := time.Now().Add(2 * time.Minute).UTC().Format(http.TimeFormat)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			calls.Add(1)
 			w.Header().Set("Retry-After", retryDate)
@@ -1019,20 +1004,20 @@ func TestEndpointMultiKeyAutomaticFailover(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		pool := NewKeyPoolWithClock([]string{
-			"sk-cap-11111111",
-			"sk-cap-22222222",
-			"sk-cap-33333333",
-			"sk-cap-44444444",
-		}, clock)
 		ep, err := NewEndpoint(Config{
-			ProviderName:   "together",
-			BaseURL:        srv.URL,
-			KeyPool:        pool,
+			ProviderName: "together",
+			BaseURL:      srv.URL,
+			APIKeys: []string{
+				"sk-cap-11111111",
+				"sk-cap-22222222",
+				"sk-cap-33333333",
+				"sk-cap-44444444",
+			},
 			RequiresAPIKey: true,
 			HTTPClient:     srv.Client(),
 		})
 		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
 
 		msg := "hi"
 		_, err = ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
@@ -1042,7 +1027,7 @@ func TestEndpointMultiKeyAutomaticFailover(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "quota")
 		assert.Equal(t, int32(3), calls.Load())
-		assert.Equal(t, 1, pool.HealthyCount(), "4th key remains untouched after 3-attempt cap")
+		assert.Equal(t, 1, countHealthySnapshot(ep.KeyPoolSnapshot()), "4th key remains untouched after 3-attempt cap")
 	})
 }
 
@@ -1475,15 +1460,11 @@ func TestEndpointErrorPathsAndEdgeCases(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Nil clock falls back to time.Now cleanly.
-	pool := NewKeyPoolWithClock([]string{"sk-edge-key-1234"}, nil)
-	assert.Equal(t, 1, pool.Len())
-
 	ep, err := NewEndpoint(Config{
 		ProviderName:     "custom",
 		Region:           "eu",
 		BaseURL:          srv.URL + "/v1?api-version=2026",
-		KeyPool:          pool,
+		APIKeys:          []string{"sk-edge-key-1234"},
 		RequiresAPIKey:   true,
 		HTTPClient:       srv.Client(),
 		StreamHTTPClient: srv.Client(),
@@ -1574,7 +1555,7 @@ func TestEndpointErrorPathsAndEdgeCases(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "401")
-	assert.Equal(t, 0, authEp.keyPool.HealthyCount())
+	assert.Equal(t, 0, countHealthySnapshot(authEp.KeyPoolSnapshot()))
 
 	// Streaming upstream error propagates onto errCh.
 	respCh, errCh := authEp.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
@@ -1645,24 +1626,28 @@ func TestNewPresetEndpointZDROriginClearing(t *testing.T) {
 }
 
 func TestEndpointExhaustedKeyPoolReturnsTyped429RetryAfter(t *testing.T) {
-	now := time.Date(2026, 12, 8, 16, 0, 0, 0, time.UTC)
-	clock := func() time.Time { return now }
-
 	var upstreamCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls.Add(1)
-		w.WriteHeader(http.StatusOK)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok-other-model","object":"chat.completion","model":"llama-4-scout","choices":[{"index":0,"message":{"role":"assistant","content":"other model ok"},"finish_reason":"stop"}]}`))
 	}))
 	defer srv.Close()
 
-	pool := NewKeyPoolWithClock([]string{"sk-cool-11111111", "sk-cool-22222222"}, clock)
-	pool.ReportRateLimited(0, 45*time.Second)
-	pool.ReportRateLimited(1, 12*time.Second)
+	pool, err := provider.NewCredentialPool([]provider.CredentialConfig{
+		{ID: "cool-0", APIKey: "sk-cool-11111111"},
+		{ID: "cool-1", APIKey: "sk-cool-22222222"},
+	}, provider.CredentialStrategyFillFirst)
+	require.NoError(t, err)
+	defer pool.CloseIdleConnections()
+
+	pool.RecordModelCooldown("cool-0", "llama-4", 45*time.Second, "rate_limited")
+	pool.RecordModelCooldown("cool-1", "llama-4", 12*time.Second, "rate_limited")
 
 	ep, err := NewEndpoint(Config{
 		ProviderName:     "fireworks",
 		BaseURL:          srv.URL + "/v1",
-		KeyPool:          pool,
+		CredentialPool:   pool,
 		RequiresAPIKey:   true,
 		HTTPClient:       srv.Client(),
 		StreamHTTPClient: srv.Client(),
@@ -1682,12 +1667,14 @@ func TestEndpointExhaustedKeyPoolReturnsTyped429RetryAfter(t *testing.T) {
 	require.ErrorAs(t, err, &statusErr)
 	assert.Equal(t, http.StatusTooManyRequests, statusErr.StatusCode)
 	assert.Equal(t, "key_pool_exhausted", statusErr.Code)
-	assert.Equal(t, 12*time.Second, statusErr.RetryAfter)
+	assert.Greater(t, statusErr.RetryAfter, 10*time.Second)
+	assert.LessOrEqual(t, statusErr.RetryAfter, 12*time.Second)
 	assert.True(t, statusErr.IsRateLimit())
 
 	retryAfter, isRL := provider.IsRateLimitError(err)
 	assert.True(t, isRL)
-	assert.Equal(t, 12*time.Second, retryAfter)
+	assert.Greater(t, retryAfter, 10*time.Second)
+	assert.LessOrEqual(t, retryAfter, 12*time.Second)
 
 	// Streaming call also fails fast with typed 429 without touching upstream.
 	respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), req)
@@ -1697,9 +1684,19 @@ func TestEndpointExhaustedKeyPoolReturnsTyped429RetryAfter(t *testing.T) {
 	streamErr := <-errCh
 	require.ErrorAs(t, streamErr, &statusErr)
 	assert.Equal(t, http.StatusTooManyRequests, statusErr.StatusCode)
-	assert.Equal(t, 12*time.Second, statusErr.RetryAfter)
+	assert.Greater(t, statusErr.RetryAfter, 10*time.Second)
+	assert.LessOrEqual(t, statusErr.RetryAfter, 12*time.Second)
 
 	assert.Zero(t, upstreamCalls.Load(), "endpoint must never call upstream with credentials known to be in cooldown")
+
+	// A different model on the same pool succeeds immediately thanks to model-scoped cooldowns.
+	otherResp, err := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "llama-4-scout",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &msg}}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "other model ok", *otherResp.Choices[0].Message.Content.String)
+	assert.Equal(t, int32(1), upstreamCalls.Load())
 }
 
 func TestMaxCompletionTokensAsMaxTokensWireTranslation(t *testing.T) {

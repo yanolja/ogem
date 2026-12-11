@@ -5,12 +5,12 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
 	"time"
 
+	json "github.com/goccy/go-json"
 	"github.com/valkey-io/valkey-go"
 )
 
@@ -312,32 +312,30 @@ type semanticVectorEntry struct {
 }
 
 // semanticBucket maintains a bounded FIFO/LRU ring of pre-normalized vectors
-// for a single (tenant, model, policy) partition.
+// for a single (tenant, model, policy) partition with O(1) upsert and removal.
 type semanticBucket struct {
 	entries map[string]*semanticVectorEntry
-	order   []string
+	order   *lruIndex
 }
 
 func (b *semanticBucket) upsert(vec *semanticVectorEntry, maxCandidates int) {
 	if b.entries == nil {
 		b.entries = make(map[string]*semanticVectorEntry)
 	}
-	if _, exists := b.entries[vec.Key]; exists {
-		for i, k := range b.order {
-			if k == vec.Key {
-				b.order = append(b.order[:i], b.order[i+1:]...)
+	if b.order == nil {
+		b.order = newLRUIndex()
+	}
+	if _, exists := b.entries[vec.Key]; !exists && maxCandidates > 0 && len(b.entries) >= maxCandidates {
+		for len(b.entries) >= maxCandidates {
+			oldest, ok := b.order.popOldest()
+			if !ok {
 				break
 			}
-		}
-	} else if maxCandidates > 0 && len(b.entries) >= maxCandidates {
-		for len(b.entries) >= maxCandidates && len(b.order) > 0 {
-			oldest := b.order[0]
-			b.order = b.order[1:]
 			delete(b.entries, oldest)
 		}
 	}
 	b.entries[vec.Key] = vec
-	b.order = append(b.order, vec.Key)
+	b.order.touch(vec.Key)
 }
 
 func (b *semanticBucket) remove(key string) {
@@ -345,12 +343,7 @@ func (b *semanticBucket) remove(key string) {
 		return
 	}
 	delete(b.entries, key)
-	for i, k := range b.order {
-		if k == key {
-			b.order = append(b.order[:i], b.order[i+1:]...)
-			break
-		}
-	}
+	b.order.remove(key)
 }
 
 // normalizeEmbedding returns a pre-normalized unit vector and its L2 norm.
@@ -709,6 +702,7 @@ func (cm *CacheManager) lookupTokenRedis(ctx context.Context, req *CacheRequest,
 	}
 	pattern := cm.redisKeyPrefix() + "entry:" + tenantKeyNamespace(tenantID) + ":*"
 	reqTokens := cm.extractTokensLocked(req, tokenCfg)
+	reqSet := buildTokenSet(reqTokens)
 	threshold := tokenCfg.TokenSimilarityThreshold
 
 	var (
@@ -743,8 +737,15 @@ func (cm *CacheManager) lookupTokenRedis(ctx context.Context, req *CacheRequest,
 			if entry.Request == nil || entry.Request.Model != req.Model || entry.Request.PolicyVersion != req.PolicyVersion {
 				continue
 			}
-			entryTokens := cm.extractTokensLocked(entry.Request, tokenCfg)
-			sim := cm.calculateTokenSimilarityWithConfig(reqTokens, entryTokens, tokenCfg)
+			entryTokens := entry.Tokens
+			if len(entryTokens) == 0 {
+				entryTokens = cm.extractTokensLocked(entry.Request, tokenCfg)
+			}
+			minReq := threshold
+			if bestSimilarity > minReq {
+				minReq = bestSimilarity
+			}
+			sim := cm.calculateTokenSimilarityFast(reqTokens, reqSet, entryTokens, nil, tokenCfg, minReq)
 			if sim >= threshold && sim > bestSimilarity {
 				bestSimilarity = sim
 				bestEntry = entry

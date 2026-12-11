@@ -718,6 +718,10 @@ func geminiCandidatesHaveContent(rawCandidates json.RawMessage) bool {
 // BootstrappedChatStream holds pre-buffered canonical OpenAI stream chunks
 // together with the remaining live chunk/error channels returned by
 // BootstrapChatStream.
+//
+// Callers on the hot path can consume Buffered in order and then read directly
+// from Chunks and Errs with zero extra relay goroutines, or call Replay(ctx)
+// when a unified (chunks, errs) channel pair is preferred.
 type BootstrappedChatStream struct {
 	Buffered         []*openai.ChatCompletionStreamResponse
 	Chunks           <-chan *openai.ChatCompletionStreamResponse
@@ -729,11 +733,16 @@ type BootstrappedChatStream struct {
 // Buffered chunks in order and then forwards remaining items from Chunks and
 // Errs cleanly while honoring ctx cancellation without leaking goroutines.
 func (b *BootstrappedChatStream) Replay(ctx context.Context) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
-	// Unbuffered outChunks enforces strict happens-before ordering so every
-	// emitted chunk is delivered to the consumer before any subsequent error
-	// on outErrs can be selected.
-	outChunks := make(chan *openai.ChatCompletionStreamResponse)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	outChunks := make(chan *openai.ChatCompletionStreamResponse, 16)
 	outErrs := make(chan error, 1)
+	if b == nil {
+		close(outChunks)
+		close(outErrs)
+		return outChunks, outErrs
+	}
 
 	go func() {
 		defer close(outChunks)

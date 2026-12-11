@@ -1,9 +1,11 @@
 package cost
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -1540,4 +1542,117 @@ func TestExpanded138ProviderFlagshipCatalog(t *testing.T) {
 		assert.InDelta(t, 0.80, CalculateCost("upstage/solar-pro2", 1_000_000, 1_000_000), 1e-9)
 		assert.InDelta(t, 1.00, CalculateCost("solar-pro2", 1_000_000, 1_000_000), 1e-9)
 	})
+}
+
+func TestPricingCatalog_FastPathMemoizationAndBound(t *testing.T) {
+	t.Cleanup(resetDefaultPricing)
+	resetDefaultPricing()
+
+	cat := newDefaultCatalog()
+
+	cases := []struct {
+		provider string
+		model    string
+	}{
+		{"", "gpt-5.4"},
+		{"openai", "gpt-5.4"},
+		{"", "openai/gpt-5.4-2026-01-01"},
+		{"", "anthropic/claude-sonnet-4-6"},
+		{"anthropic", "claude-sonnet-4-6"},
+		{"groq", "qwen/qwen3.8-27b"},
+		{"", "groq/qwen/qwen3.8-27b"},
+		{"ollama", "gpt-5.4"},
+		{"", "ollama/gpt-5.4"},
+		{"azure", "gpt-5.4"},
+		{"", "azure-gpt-5.4"},
+		{"", "nonexistent-model-xyz"},
+		{"", ""},
+	}
+
+	// Verify fast-path + first-hit + memoized repeat-hit ALL match lookupSlow identically.
+	for _, tc := range cases {
+		prov := strings.ToLower(strings.TrimSpace(tc.provider))
+		raw := strings.ToLower(strings.TrimSpace(tc.model))
+
+		var wantPricing ModelPricing
+		var wantFound bool
+		if raw != "" {
+			wantPricing, wantFound = cat.lookupSlow(prov, raw)
+		}
+
+		got1, found1 := cat.lookup(tc.provider, tc.model)
+		got2, found2 := cat.lookup(tc.provider, tc.model)
+		assert.Equal(t, wantFound, found1, "1st lookup found mismatch for (%q,%q)", tc.provider, tc.model)
+		assert.Equal(t, wantPricing, got1, "1st lookup pricing mismatch for (%q,%q)", tc.provider, tc.model)
+		assert.Equal(t, wantFound, found2, "2nd lookup found mismatch for (%q,%q)", tc.provider, tc.model)
+		assert.Equal(t, wantPricing, got2, "2nd lookup pricing mismatch for (%q,%q)", tc.provider, tc.model)
+	}
+
+	// Verify bounded lookupCache prevents unbounded memory growth on arbitrary model spray.
+	boundedCat := newDefaultCatalog()
+	sprayCount := maxLookupCacheEntries + 512
+	for i := 0; i < sprayCount; i++ {
+		_, found := boundedCat.lookup("openai", fmt.Sprintf("adversarial/unknown-model-%d", i))
+		assert.False(t, found)
+	}
+	assert.LessOrEqual(t, boundedCat.lookupCacheSize.Load(), int64(maxLookupCacheEntries),
+		"lookupCacheSize must stay strictly bounded at maxLookupCacheEntries")
+
+	var actualEntries int64
+	boundedCat.lookupCache.Range(func(_, _ any) bool {
+		actualEntries++
+		return true
+	})
+	assert.Equal(t, int64(maxLookupCacheEntries), actualEntries,
+		"actual sync.Map entry count must equal maxLookupCacheEntries after spray")
+
+	// Verify SwapDefaultCatalog / UpdateModelPricing discards stale memoized lookups.
+	pBefore, ok := lookupPricing("", "openai/gpt-5.4-2026-01-01")
+	require.True(t, ok)
+
+	UpdateModelPricing("", "gpt-5.4", ModelPricing{
+		InputTokenPrice:  99.0,
+		OutputTokenPrice: 199.0,
+		ContextWindow:    128000,
+	})
+	pAfter, ok := lookupPricing("", "openai/gpt-5.4-2026-01-01")
+	require.True(t, ok)
+	assert.NotEqual(t, pBefore.InputTokenPrice, pAfter.InputTokenPrice)
+	assert.InDelta(t, 99.0, pAfter.InputTokenPrice, 1e-9)
+
+	// Verify concurrent lookup + UpdateModelPricing is race-free.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				_, _ = lookupPricing("", "gpt-5.4")
+				_, _ = lookupPricing("", "openai/gpt-5.4-2026-01-01")
+				_, _ = lookupPricing("groq", "qwen/qwen3.8-27b")
+				if id == 0 && i%25 == 0 {
+					UpdateModelPricing("custom", fmt.Sprintf("m-%d", i), ModelPricing{InputTokenPrice: 1.0})
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func BenchmarkPricingCatalogLookup_Exact(b *testing.B) {
+	cat := newDefaultCatalog()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = cat.lookup("openai", "gpt-5.4")
+	}
+}
+
+func BenchmarkPricingCatalogLookup_AliasedMemoized(b *testing.B) {
+	cat := newDefaultCatalog()
+	// Warm memoized entry once.
+	_, _ = cat.lookup("", "openai/gpt-5.4-2026-01-01")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = cat.lookup("", "openai/gpt-5.4-2026-01-01")
+	}
 }

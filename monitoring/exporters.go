@@ -24,7 +24,7 @@ import (
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"go.uber.org/zap"
 
-	"github.com/yanolja/ogem/guardrails"
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 const (
@@ -522,7 +522,7 @@ func isRetriableExportErr(err error) bool {
 	if errors.As(err, &nonRet) {
 		return false
 	}
-	if errors.Is(err, guardrails.ErrBlockedURL) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, safenet.ErrBlockedURL) || errors.Is(err, context.Canceled) {
 		return false
 	}
 	var dnsErr *net.DNSError
@@ -536,21 +536,14 @@ func newExporterHTTPClient(timeout time.Duration, allowPrivate bool) (*http.Clie
 	if timeout <= 0 {
 		timeout = defaultExporterTimeout
 	}
-	transport := guardrails.SafeTransport(allowPrivate)
+	transport := safenet.SafeTransport(allowPrivate)
 	transport.ResponseHeaderTimeout = timeout
-	client := &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > guardrails.DefaultMaxRedirects {
-				return fmt.Errorf("%w: too many redirects", guardrails.ErrBlockedURL)
-			}
-			if _, err := guardrails.ValidateWebhookURL(req.URL.String(), allowPrivate); err != nil {
-				return err
-			}
-			return nil
-		},
-	}
+	client := safenet.SafeHTTPClient(
+		timeout,
+		allowPrivate,
+		safenet.WithMaxRedirects(3),
+		safenet.WithTransport(transport),
+	)
 	return client, transport
 }
 
@@ -618,7 +611,7 @@ func NewLangfuseExporter(cfg LangfuseExporterConfig, logger *zap.SugaredLogger) 
 		return nil, fmt.Errorf("monitoring: unsupported langfuse mode %q (expected ingestion or otlp)", cfg.Mode)
 	}
 
-	if _, err := guardrails.ValidateWebhookURL(targetURL, cfg.AllowPrivateNetworks); err != nil {
+	if _, err := safenet.ValidateHTTPURL(targetURL, cfg.AllowPrivateNetworks); err != nil {
 		return nil, fmt.Errorf("monitoring: invalid langfuse endpoint: %w", err)
 	}
 	headers, err := validateHeaders(cfg.Headers)
@@ -653,7 +646,7 @@ func NewLangfuseExporter(cfg LangfuseExporterConfig, logger *zap.SugaredLogger) 
 			req.Header.Set(k, v)
 		}
 
-		// #nosec G704 -- URL validated with guardrails.ValidateWebhookURL and dialed through guardrails.SafeTransport
+		// #nosec G704 -- URL validated with safenet.ValidateHTTPURL and dialed through safenet.SafeTransport
 		resp, doErr := client.Do(req)
 		if doErr != nil {
 			return fmt.Errorf("langfuse request failed: %w", doErr)
@@ -871,7 +864,7 @@ func NewClickHouseExporter(cfg ClickHouseExporterConfig, logger *zap.SugaredLogg
 	queryBuilder.WriteString(table)
 	queryBuilder.WriteString(" FORMAT JSONEachRow")
 	insertSQL := queryBuilder.String()
-	parsedBase, err := guardrails.ValidateWebhookURL(endpoint, cfg.AllowPrivateNetworks)
+	parsedBase, err := safenet.ValidateHTTPURL(endpoint, cfg.AllowPrivateNetworks)
 	if err != nil {
 		return nil, fmt.Errorf("monitoring: invalid clickhouse endpoint: %w", err)
 	}
@@ -941,7 +934,7 @@ func NewClickHouseExporter(cfg ClickHouseExporterConfig, logger *zap.SugaredLogg
 			req.Header.Set(k, v)
 		}
 
-		// #nosec G704 -- URL validated with guardrails.ValidateWebhookURL and dialed through guardrails.SafeTransport
+		// #nosec G704 -- URL validated with safenet.ValidateHTTPURL and dialed through safenet.SafeTransport
 		resp, doErr := client.Do(req)
 		if doErr != nil {
 			return fmt.Errorf("clickhouse insert failed: %w", doErr)
@@ -1011,7 +1004,7 @@ func NewS3JSONLExporter(cfg S3JSONLExporterConfig, logger *zap.SugaredLogger) (*
 	if endpoint == "" {
 		return nil, errors.New("monitoring: s3/jsonl exporter endpoint is required")
 	}
-	if _, err := guardrails.ValidateWebhookURL(endpoint, cfg.AllowPrivateNetworks); err != nil {
+	if _, err := safenet.ValidateHTTPURL(endpoint, cfg.AllowPrivateNetworks); err != nil {
 		return nil, fmt.Errorf("monitoring: invalid s3/jsonl exporter endpoint: %w", err)
 	}
 	headers, err := validateHeaders(cfg.Headers)
@@ -1093,7 +1086,7 @@ func NewS3JSONLExporter(cfg S3JSONLExporterConfig, logger *zap.SugaredLogger) (*
 			}
 		}
 
-		// #nosec G704 -- URL validated with guardrails.ValidateWebhookURL and dialed through guardrails.SafeTransport
+		// #nosec G704 -- URL validated with safenet.ValidateHTTPURL and dialed through safenet.SafeTransport
 		resp, doErr := client.Do(req)
 		if doErr != nil {
 			return fmt.Errorf("s3/jsonl PUT failed: %w", doErr)

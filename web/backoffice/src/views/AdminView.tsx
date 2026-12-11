@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Suspense, lazy, useState } from 'react';
 import {
   Building2,
   FileSearch,
@@ -11,10 +11,19 @@ import type { TranslationStrings } from '../i18n';
 import type { ApiClientContext } from '../lib/api';
 import { getEffectiveRole, hasAnyPermission, hasPermission } from '../lib/auth';
 import type { AuthUser } from '../types';
-import { KeysPanel } from '../components/admin/KeysPanel';
-import { OrgTeamPanel } from '../components/admin/OrgTeamPanel';
-import { GovernancePanel } from '../components/admin/GovernancePanel';
-import { OperationsPanel } from '../components/admin/OperationsPanel';
+
+const KeysPanel = lazy(() =>
+  import('../components/admin/KeysPanel').then((m) => ({ default: m.KeysPanel })),
+);
+const OrgTeamPanel = lazy(() =>
+  import('../components/admin/OrgTeamPanel').then((m) => ({ default: m.OrgTeamPanel })),
+);
+const GovernancePanel = lazy(() =>
+  import('../components/admin/GovernancePanel').then((m) => ({ default: m.GovernancePanel })),
+);
+const OperationsPanel = lazy(() =>
+  import('../components/admin/OperationsPanel').then((m) => ({ default: m.OperationsPanel })),
+);
 
 interface AdminViewProps {
   apiCtx: ApiClientContext;
@@ -126,14 +135,23 @@ export function AdminView({ apiCtx, authUser, t, onGoToChat }: AdminViewProps) {
         ))}
       </nav>
 
-      {activeTab === 'keys' && <KeysPanel apiCtx={apiCtx} authUser={authUser} t={t} />}
-      {activeTab === 'orgs' && <OrgTeamPanel apiCtx={apiCtx} authUser={authUser} t={t} />}
-      {activeTab === 'governance' && (
-        <GovernancePanel apiCtx={apiCtx} authUser={authUser} t={t} />
-      )}
-      {activeTab === 'operations' && (
-        <OperationsPanel apiCtx={apiCtx} authUser={authUser} t={t} />
-      )}
+      <Suspense
+        fallback={
+          <div className="view-suspense" role="status" aria-live="polite">
+            <span className="view-suspense__dot" aria-hidden="true" />
+            <span>{t.admin.loading}</span>
+          </div>
+        }
+      >
+        {activeTab === 'keys' && <KeysPanel apiCtx={apiCtx} authUser={authUser} t={t} />}
+        {activeTab === 'orgs' && <OrgTeamPanel apiCtx={apiCtx} authUser={authUser} t={t} />}
+        {activeTab === 'governance' && (
+          <GovernancePanel apiCtx={apiCtx} authUser={authUser} t={t} />
+        )}
+        {activeTab === 'operations' && (
+          <OperationsPanel apiCtx={apiCtx} authUser={authUser} t={t} />
+        )}
+      </Suspense>
     </div>
   );
 }

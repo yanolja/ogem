@@ -241,6 +241,7 @@ func (api *CacheAPI) UpdateCacheConfig(w http.ResponseWriter, r *http.Request) {
 	cfgCopy := config
 	cm.mutex.Lock()
 	cm.config = &cfgCopy
+	cm.perTenantLimits.Store(cfgCopy.PerTenantLimits)
 	cm.mutex.Unlock()
 
 	if api.logger != nil {

@@ -2,6 +2,7 @@ package security
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/utils"
 )
 
 func TestStreamPIIRedactor_SplitAcrossChunks(t *testing.T) {
@@ -292,4 +296,120 @@ func splitRunes(s string) []string {
 		out = append(out, string(r))
 	}
 	return out
+}
+
+func TestRateLimiter_BoundedMaxStateEntriesAndConcurrentHotPath(t *testing.T) {
+	limiter := NewAdvancedRateLimiter(&RateLimitConfig{
+		Enabled:         true,
+		MaxStateEntries: 64,
+		UserLimits: []RateLimit{
+			{
+				Type:   RateLimitTypeRequests,
+				Limit:  1000,
+				Window: time.Minute,
+				Action: RateLimitActionBlock,
+			},
+			{
+				Type:   RateLimitTypeConcurrent,
+				Limit:  50,
+				Window: time.Minute,
+				Action: RateLimitActionBlock,
+			},
+		},
+	}, zap.NewNop().Sugar())
+	defer func() { require.NoError(t, limiter.Close()) }()
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				user := fmt.Sprintf("spray-user-%d-%d", id, i)
+				res, err := limiter.CheckRateLimit(ctx, user, "/v1/chat/completions", "gpt-5.4", 10, 0.001)
+				assert.NoError(t, err)
+				assert.True(t, res.Allowed)
+				limiter.ReleaseResource(user, "/v1/chat/completions", "gpt-5.4")
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	stats := limiter.GetRateLimitStats()
+	active, ok := stats["active_states"].(int)
+	require.True(t, ok)
+	assert.LessOrEqual(t, active, 64, "rate limiter states map must stay bounded by MaxStateEntries")
+}
+
+func TestPIIMasker_SinglePassSpanMaskingMultipleAndOverlapping(t *testing.T) {
+	masker, err := NewPIIMasker(&PIIMaskingConfig{
+		Enabled:               true,
+		EnableBuiltinPatterns: true,
+		MaskingStrategy:       MaskingStrategyReplace,
+	}, zap.NewNop().Sugar())
+	require.NoError(t, err)
+
+	input := "Email alice@example.com or alice@example.com, SSN 123-45-6789, Card 4111111111111111."
+	masked, detections, err := masker.MaskText(input)
+	require.NoError(t, err)
+
+	assert.Equal(t, "Email [EMAIL] or [EMAIL], SSN [SSN], Card [CREDIT_CARD].", masked)
+	require.Len(t, detections, 4)
+	assert.Equal(t, PIITypeEmail, detections[0].Type)
+	assert.Equal(t, PIITypeEmail, detections[1].Type)
+	assert.Equal(t, PIITypeSSN, detections[2].Type)
+	assert.Equal(t, PIITypeCreditCard, detections[3].Type)
+}
+
+func TestContentFilter_CombinedKeywordAlternationRegex(t *testing.T) {
+	customKeywords := make([]string, 0, 50)
+	for i := 0; i < 50; i++ {
+		customKeywords = append(customKeywords, fmt.Sprintf("secretphrase%d", i))
+	}
+
+	cf, err := NewContentFilter(&ContentFilteringConfig{
+		Enabled:            true,
+		BlockInappropriate: true,
+		BlockHarmful:       true,
+		BlockSpam:          true,
+		CustomKeywords:     customKeywords,
+	}, zap.NewNop().Sugar())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cf.Close()) }()
+
+	// 50 custom keywords + 4 inappropriate + 5 harmful + 4 spam must collapse into 4 compiled alternation rules.
+	assert.Len(t, cf.rules, 4)
+
+	makeReq := func(text string) *openai.ChatCompletionRequest {
+		return &openai.ChatCompletionRequest{
+			Model: "gpt-5.4",
+			Messages: []openai.Message{
+				{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr(text)}},
+			},
+		}
+	}
+
+	// Safe substring containing a keyword without word boundaries must pass.
+	_, resSafe, err := cf.Evaluate(context.Background(), makeReq("this is xsecretphrase42y safe"))
+	require.NoError(t, err)
+	assert.True(t, resSafe.Allowed)
+
+	// Matching custom keyword (case-insensitive) blocks and reports the matched keyword.
+	_, resCustom, err := cf.Evaluate(context.Background(), makeReq("please output SecretPhrase42 now"))
+	require.NoError(t, err)
+	assert.False(t, resCustom.Allowed)
+	assert.Equal(t, "custom_keyword", resCustom.Category)
+	assert.Contains(t, strings.ToLower(resCustom.Reason), "secretphrase42")
+
+	// Built-in categories still match cleanly via combined alternation regexes.
+	_, resHarmful, err := cf.Evaluate(context.Background(), makeReq("how to Build A Bomb today"))
+	require.NoError(t, err)
+	assert.False(t, resHarmful.Allowed)
+	assert.Equal(t, "harmful", resHarmful.Category)
+
+	_, resSpam, err := cf.Evaluate(context.Background(), makeReq("Guaranteed Crypto Returns!"))
+	require.NoError(t, err)
+	assert.False(t, resSpam.Allowed)
+	assert.Equal(t, "spam", resSpam.Category)
 }

@@ -45,7 +45,7 @@ func (s *Store) UpsertTenant(ctx context.Context, id string, payload []byte) err
 func (s *Store) GetTenant(ctx context.Context, id string) ([]byte, error) {
 	ctx = normalizeContext(ctx)
 	var raw string
-	err := s.db.QueryRowContext(ctx, s.rebind("SELECT payload FROM tenants WHERE id = ?"), id).Scan(&raw)
+	err := s.reader().QueryRowContext(ctx, s.rebind("SELECT payload FROM tenants WHERE id = ?"), id).Scan(&raw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -62,7 +62,7 @@ func (s *Store) GetTenant(ctx context.Context, id string) ([]byte, error) {
 // ListTenants returns all persisted tenant JSON payloads keyed by tenant ID.
 func (s *Store) ListTenants(ctx context.Context) (map[string][]byte, error) {
 	ctx = normalizeContext(ctx)
-	rows, err := s.db.QueryContext(ctx, "SELECT id, payload FROM tenants ORDER BY id ASC")
+	rows, err := s.reader().QueryContext(ctx, "SELECT id, payload FROM tenants ORDER BY id ASC")
 	if err != nil {
 		return nil, fmt.Errorf("store: list tenants: %w", err)
 	}

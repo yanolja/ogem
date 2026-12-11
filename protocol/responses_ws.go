@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -22,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 const (
@@ -41,29 +41,6 @@ var (
 	// scheme, credential, or SSRF private-network policy.
 	ErrResponsesWSBlockedURL = errors.New("responses websocket upstream URL blocked by SSRF policy")
 )
-
-var wsBlockedPrefixes = mustParseWSPrefixes(
-	"100.64.0.0/10",   // CGNAT (RFC 6598)
-	"169.254.0.0/16",  // Link-local & cloud metadata (AWS/GCP/Azure IMDS)
-	"192.0.0.0/24",    // IETF protocol assignments
-	"192.0.2.0/24",    // TEST-NET-1
-	"198.18.0.0/15",   // Benchmarking
-	"198.51.100.0/24", // TEST-NET-2
-	"203.0.113.0/24",  // TEST-NET-3
-	"240.0.0.0/4",     // Reserved IPv4
-	"64:ff9b::/96",    // NAT64 well-known prefix
-	"64:ff9b:1::/48",  // NAT64 local-use prefix
-	"100::/64",        // Discard-only IPv6
-	"2001:db8::/32",   // Documentation IPv6
-)
-
-func mustParseWSPrefixes(cidrs ...string) []netip.Prefix {
-	out := make([]netip.Prefix, 0, len(cidrs))
-	for _, c := range cidrs {
-		out = append(out, netip.MustParsePrefix(c))
-	}
-	return out
-}
 
 // ResponsesWSMode selects whether a resolved candidate relays natively over an
 // upstream WebSocket or bridges client WebSocket events to HTTP/SSE execution.
@@ -210,20 +187,10 @@ func NewResponsesWSProxy(resolver ResponsesWSTargetResolver, cfg ResponsesWSConf
 		normalized.WriteTimeout = defaultResponsesWSWriteTimeout
 	}
 
-	var origins map[string]struct{}
-	if len(cfg.AllowedOrigins) > 0 {
-		origins = make(map[string]struct{}, len(cfg.AllowedOrigins))
-		for _, raw := range cfg.AllowedOrigins {
-			if trimmed := strings.TrimSpace(raw); trimmed != "" {
-				origins[trimmed] = struct{}{}
-			}
-		}
-	}
-
 	return &ResponsesWSProxy{
 		resolver:       resolver,
 		cfg:            normalized,
-		allowedOrigins: origins,
+		allowedOrigins: normalizeAllowedOrigins(cfg.AllowedOrigins),
 	}
 }
 
@@ -444,8 +411,29 @@ func (p *ResponsesWSProxy) upgradeAndRunBridge(w http.ResponseWriter, r *http.Re
 }
 
 func (p *ResponsesWSProxy) isOriginAllowed(r *http.Request) bool {
+	return isOriginAllowed(r, p.allowedOrigins)
+}
+
+func normalizeAllowedOrigins(rawOrigins []string) map[string]struct{} {
+	if len(rawOrigins) == 0 {
+		return nil
+	}
+	origins := make(map[string]struct{}, len(rawOrigins))
+	for _, raw := range rawOrigins {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			origins[trimmed] = struct{}{}
+		}
+	}
+	if len(origins) == 0 {
+		return nil
+	}
+	return origins
+}
+
+func isOriginAllowed(r *http.Request, allowedOrigins map[string]struct{}) bool {
 	origins := r.Header.Values("Origin")
 	if len(origins) == 0 {
+		// Non-browser CLI/SDK clients typically omit the Origin header.
 		return true
 	}
 	if len(origins) > 1 {
@@ -455,10 +443,11 @@ func (p *ResponsesWSProxy) isOriginAllowed(r *http.Request) bool {
 	if origin == "" || strings.EqualFold(origin, "null") {
 		return false
 	}
-	if len(p.allowedOrigins) > 0 {
-		_, ok := p.allowedOrigins[origin]
+	if len(allowedOrigins) > 0 {
+		_, ok := allowedOrigins[origin]
 		return ok
 	}
+	// Default policy when AllowedOrigins is empty: strict same-origin check.
 	if r.Host == "" {
 		return false
 	}
@@ -476,80 +465,20 @@ func (p *ResponsesWSProxy) isOriginAllowed(r *http.Request) bool {
 }
 
 func validateWSUpstreamURL(rawURL string, allowPrivate bool) (*url.URL, error) {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return nil, fmt.Errorf("%w: empty upstream URL", ErrResponsesWSBlockedURL)
-	}
-	parsed, err := url.Parse(trimmed)
+	parsed, err := safenet.ValidateURL(rawURL, safenet.URLOptions{
+		AllowedSchemes: []string{"ws", "wss"},
+		AllowPrivate:   allowPrivate,
+		AllowUserInfo:  false,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid upstream URL", ErrResponsesWSBlockedURL)
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "ws" && scheme != "wss" {
-		return nil, fmt.Errorf("%w: unsupported scheme %q", ErrResponsesWSBlockedURL, parsed.Scheme)
-	}
-	if parsed.User != nil {
-		return nil, fmt.Errorf("%w: embedded credentials are not permitted", ErrResponsesWSBlockedURL)
-	}
-	host := parsed.Hostname()
-	if host == "" {
-		return nil, fmt.Errorf("%w: missing upstream host", ErrResponsesWSBlockedURL)
-	}
-	parsed.Scheme = scheme
-
-	if !allowPrivate {
-		if addr, err := netip.ParseAddr(host); err == nil {
-			if isBlockedWSAddr(addr) {
-				return nil, fmt.Errorf("%w: target address is not permitted", ErrResponsesWSBlockedURL)
-			}
-		} else if isBlockedWSHostname(host) {
-			return nil, fmt.Errorf("%w: target host is not permitted", ErrResponsesWSBlockedURL)
-		}
+		return nil, fmt.Errorf("%w: %w", ErrResponsesWSBlockedURL, err)
 	}
 	return parsed, nil
 }
 
-func isBlockedWSAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
-		return true
-	}
-	for _, prefix := range wsBlockedPrefixes {
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-func isBlockedWSHostname(host string) bool {
-	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return true
-	}
-	return h == "metadata.google.internal" || h == "metadata.goog" || strings.HasSuffix(h, ".internal")
-}
-
-func safeWSDialControl(_ string, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return fmt.Errorf("%w: invalid dial address", ErrResponsesWSBlockedURL)
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return fmt.Errorf("%w: invalid dial IP", ErrResponsesWSBlockedURL)
-	}
-	if isBlockedWSAddr(addr) {
-		return fmt.Errorf("%w: dial to non-public IP denied", ErrResponsesWSBlockedURL)
+func safeWSDialControl(network, address string, c syscall.RawConn) error {
+	if err := safenet.DialControl(false)(network, address, c); err != nil {
+		return fmt.Errorf("%w: %w", ErrResponsesWSBlockedURL, err)
 	}
 	return nil
 }

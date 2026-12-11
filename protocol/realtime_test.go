@@ -97,7 +97,8 @@ func TestRealtimeProxyBidirectionalTextAndBinary(t *testing.T) {
 			},
 		}, nil
 	}, RealtimeConfig{
-		PingInterval: 50 * time.Millisecond,
+		AllowPrivateNetworks: true,
+		PingInterval:         50 * time.Millisecond,
 	})
 
 	proxySrv := httptest.NewServer(proxy)
@@ -223,6 +224,7 @@ func TestRealtimeProxyModelQueryOverrideAndUsageHook(t *testing.T) {
 			},
 		}, nil
 	}, RealtimeConfig{
+		AllowPrivateNetworks: true,
 		UsageHook: func(_ context.Context, model string, usage RealtimeUsage) {
 			usageCh <- capturedUsage{model: model, usage: usage}
 		},
@@ -293,6 +295,7 @@ func TestRealtimeProxyUsageHookPanicIsolated(t *testing.T) {
 	proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
 		return RealtimeUpstream{URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime"}, nil
 	}, RealtimeConfig{
+		AllowPrivateNetworks: true,
 		UsageHook: func(_ context.Context, _ string, _ RealtimeUsage) {
 			hookCalled.Store(true)
 			panic("boom in usage hook")
@@ -340,7 +343,8 @@ func TestRealtimeProxyOriginPolicy(t *testing.T) {
 
 	t.Run("explicit allowlist", func(t *testing.T) {
 		proxy := NewRealtimeProxy(resolver, RealtimeConfig{
-			AllowedOrigins: []string{"https://app.example.com"},
+			AllowPrivateNetworks: true,
+			AllowedOrigins:       []string{"https://app.example.com"},
 		})
 		proxySrv := httptest.NewServer(proxy)
 		defer proxySrv.Close()
@@ -392,7 +396,7 @@ func TestRealtimeProxyOriginPolicy(t *testing.T) {
 	})
 
 	t.Run("default same-origin when AllowedOrigins empty", func(t *testing.T) {
-		proxy := NewRealtimeProxy(resolver, RealtimeConfig{})
+		proxy := NewRealtimeProxy(resolver, RealtimeConfig{AllowPrivateNetworks: true})
 		proxySrv := httptest.NewServer(proxy)
 		defer proxySrv.Close()
 
@@ -499,7 +503,7 @@ func TestRealtimeProxyErrorResponses(t *testing.T) {
 
 		proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
 			return RealtimeUpstream{URL: deadURL}, nil
-		}, RealtimeConfig{HandshakeTimeout: 2 * time.Second})
+		}, RealtimeConfig{AllowPrivateNetworks: true, HandshakeTimeout: 2 * time.Second})
 		proxySrv := httptest.NewServer(proxy)
 		defer proxySrv.Close()
 
@@ -528,7 +532,7 @@ func TestRealtimeProxyErrorResponses(t *testing.T) {
 
 		proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
 			return RealtimeUpstream{URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime"}, nil
-		}, RealtimeConfig{})
+		}, RealtimeConfig{AllowPrivateNetworks: true})
 		proxySrv := httptest.NewServer(proxy)
 		defer proxySrv.Close()
 
@@ -565,7 +569,7 @@ func TestRealtimeProxyGracefulClosePropagation(t *testing.T) {
 
 		proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
 			return RealtimeUpstream{URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime"}, nil
-		}, RealtimeConfig{})
+		}, RealtimeConfig{AllowPrivateNetworks: true})
 		proxySrv := httptest.NewServer(proxy)
 		defer proxySrv.Close()
 
@@ -607,7 +611,7 @@ func TestRealtimeProxyGracefulClosePropagation(t *testing.T) {
 
 		proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
 			return RealtimeUpstream{URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime"}, nil
-		}, RealtimeConfig{})
+		}, RealtimeConfig{AllowPrivateNetworks: true})
 		proxySrv := httptest.NewServer(proxy)
 		defer proxySrv.Close()
 
@@ -661,7 +665,8 @@ func TestRealtimeProxyMaxMessageBytesEnforcement(t *testing.T) {
 	proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
 		return RealtimeUpstream{URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime"}, nil
 	}, RealtimeConfig{
-		MaxMessageBytes: 64,
+		AllowPrivateNetworks: true,
+		MaxMessageBytes:      64,
 	})
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
@@ -715,7 +720,7 @@ func TestRealtimeProxyConcurrentSessionsZeroLeak(t *testing.T) {
 
 	proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
 		return RealtimeUpstream{URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime"}, nil
-	}, RealtimeConfig{})
+	}, RealtimeConfig{AllowPrivateNetworks: true})
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 
@@ -824,7 +829,7 @@ func TestRealtimeProxyOriginEdgeCasesAndPingPong(t *testing.T) {
 
 	proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
 		return RealtimeUpstream{URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime"}, nil
-	}, RealtimeConfig{})
+	}, RealtimeConfig{AllowPrivateNetworks: true})
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 
@@ -889,7 +894,7 @@ func TestRealtimeProxyServerContextCancel(t *testing.T) {
 
 	proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
 		return RealtimeUpstream{URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime"}, nil
-	}, RealtimeConfig{})
+	}, RealtimeConfig{AllowPrivateNetworks: true})
 
 	reqCtx, cancelReq := context.WithCancel(context.Background())
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -942,7 +947,7 @@ func TestRealtimeProxyWaveA2_CallIDIntentAndSubprotocol(t *testing.T) {
 			resolvedModels = append(resolvedModels, model)
 			mu.Unlock()
 			return RealtimeUpstream{URL: httpToWSURL(upstreamSrv.URL) + "/v1/realtime"}, nil
-		}, RealtimeConfig{})
+		}, RealtimeConfig{AllowPrivateNetworks: true})
 		proxySrv := httptest.NewServer(proxy)
 		defer proxySrv.Close()
 
@@ -997,4 +1002,41 @@ func TestRealtimeProxyWaveA2_CallIDIntentAndSubprotocol(t *testing.T) {
 		require.NotNil(t, env.Error.Code)
 		assert.Equal(t, "missing_model", *env.Error.Code)
 	})
+}
+
+func TestRealtimeProxySSRFProtectionDefaultDeny(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var upstreamHit atomic.Bool
+	localUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHit.Store(true)
+		conn, _ := upgrader.Upgrade(w, r, nil)
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}))
+	defer localUpstream.Close()
+
+	// Default AllowPrivateNetworks == false blocks loopback, 0.0.0.0/8, private, metadata, and embedded creds.
+	for _, blockedURL := range []string{
+		httpToWSURL(localUpstream.URL) + "/v1/realtime",
+		"ws://localhost:8080/v1/realtime",
+		"ws://0.1.2.3:8080/v1/realtime",
+		"ws://169.254.169.254/latest/meta-data",
+		"ws://10.0.0.5:8080/v1/realtime",
+		"ws://[::1]:8080/v1/realtime",
+		"wss://user:pass@api.openai.com/v1/realtime",
+	} {
+		proxy := NewRealtimeProxy(func(_ context.Context, _ string) (RealtimeUpstream, error) {
+			return RealtimeUpstream{URL: blockedURL}, nil
+		}, RealtimeConfig{})
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/v1/realtime?model=gpt-realtime", nil)
+		proxy.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadGateway, rec.Code, "expected SSRF block for %s", blockedURL)
+		env := decodeOpenAIError(t, rec.Result())
+		require.NotNil(t, env.Error.Code)
+		assert.Equal(t, "upstream_blocked", *env.Error.Code, "url=%s", blockedURL)
+	}
+	assert.False(t, upstreamHit.Load(), "SSRF-blocked realtime upstream must never be contacted")
 }

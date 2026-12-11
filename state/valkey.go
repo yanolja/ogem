@@ -11,6 +11,8 @@ import (
 var (
 	_ Manager         = (*ValkeyManager)(nil)
 	_ RateLimitPeeker = (*ValkeyManager)(nil)
+	_ CacheDeleter    = (*ValkeyManager)(nil)
+	_ EndpointEnabler = (*ValkeyManager)(nil)
 )
 
 type ValkeyManager struct {
@@ -132,9 +134,33 @@ func (r *ValkeyManager) Disable(ctx context.Context, provider string, region str
 	return resp.Error()
 }
 
+// Enable immediately clears any disabled/cooldown state for provider/region/model.
+func (r *ValkeyManager) Enable(ctx context.Context, provider string, region string, model string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if r == nil || r.client == nil {
+		return fmt.Errorf("valkey client is not initialized")
+	}
+	key := fmt.Sprintf("ogem:disabled:%s:%s:%s", provider, region, model)
+	return r.client.Do(ctx, r.client.B().Del().Key(key).Build()).Error()
+}
+
 func (r *ValkeyManager) SaveCache(
 	ctx context.Context, key string, value []byte, duration time.Duration,
 ) error {
+	if duration > 0 && duration < time.Second {
+		px := time.Duration(durationToPositiveMillis(duration)) * time.Millisecond
+		return r.client.Do(
+			ctx, r.client.B().Set().
+				Key(key).
+				Value(valkey.BinaryString(value)).
+				Px(px).
+				Build(),
+		).Error()
+	}
 	return r.client.Do(
 		ctx, r.client.B().Set().
 			Key(key).
@@ -142,6 +168,19 @@ func (r *ValkeyManager) SaveCache(
 			Ex(duration).
 			Build(),
 	).Error()
+}
+
+// DeleteCache removes a single cached key from Valkey.
+func (r *ValkeyManager) DeleteCache(ctx context.Context, key string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if r == nil || r.client == nil {
+		return fmt.Errorf("valkey client is not initialized")
+	}
+	return r.client.Do(ctx, r.client.B().Del().Key(key).Build()).Error()
 }
 
 func (r *ValkeyManager) LoadCache(ctx context.Context, key string) ([]byte, error) {

@@ -485,7 +485,8 @@ func (p *PrometheusMonitor) recordSummary(metric *Metric) error {
 	return nil
 }
 
-// RecordRequestMetrics records request-specific metrics with bounded label cardinality.
+// RecordRequestMetrics records request-specific metrics with bounded label cardinality
+// using positional WithLabelValues to avoid per-request prometheus.Labels map allocations.
 func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 	model := p.modelCap.bound(metrics.Model)
 	endpoint := p.endpointCap.bound(normalizeEndpointPath(metrics.Endpoint))
@@ -494,83 +495,50 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 		userID = p.userCap.bound(metrics.UserID)
 	}
 	teamID := p.teamCap.bound(metrics.TeamID)
+	statusCode := strconv.Itoa(metrics.StatusCode)
+	durationSecs := metrics.Duration.Seconds()
 
-	labels := prometheus.Labels{
-		"provider":    metrics.Provider,
-		"model":       model,
-		"endpoint":    endpoint,
-		"method":      metrics.Method,
-		"status_code": strconv.Itoa(metrics.StatusCode),
-		"user_id":     userID,
-		"team_id":     teamID,
-	}
+	// Record request count: ["provider", "model", "endpoint", "method", "status_code", "user_id", "team_id"]
+	p.requestsTotal.WithLabelValues(
+		metrics.Provider,
+		model,
+		endpoint,
+		metrics.Method,
+		statusCode,
+		userID,
+		teamID,
+	).Inc()
 
-	// Record request count
-	p.requestsTotal.With(labels).Inc()
+	// Record request duration: ["provider", "model", "endpoint", "method"]
+	p.requestDuration.WithLabelValues(
+		metrics.Provider,
+		model,
+		endpoint,
+		metrics.Method,
+	).Observe(durationSecs)
 
-	// Record request duration
-	durationLabels := prometheus.Labels{
-		"provider": metrics.Provider,
-		"model":    model,
-		"endpoint": endpoint,
-		"method":   metrics.Method,
-	}
-	p.requestDuration.With(durationLabels).Observe(metrics.Duration.Seconds())
-
-	// Record token metrics
-	tokenLabels := prometheus.Labels{
-		"provider": metrics.Provider,
-		"model":    model,
-		"user_id":  userID,
-		"team_id":  teamID,
-	}
-
+	// Record token metrics: ["provider", "model", "type", "user_id", "team_id"]
 	if metrics.InputTokens > 0 {
-		inputLabels := make(prometheus.Labels, len(tokenLabels)+1)
-		for k, v := range tokenLabels {
-			inputLabels[k] = v
-		}
-		inputLabels["type"] = "input"
-		p.tokensTotal.With(inputLabels).Add(float64(metrics.InputTokens))
+		p.tokensTotal.WithLabelValues(metrics.Provider, model, "input", userID, teamID).Add(float64(metrics.InputTokens))
 	}
-
 	if metrics.OutputTokens > 0 {
-		outputLabels := make(prometheus.Labels, len(tokenLabels)+1)
-		for k, v := range tokenLabels {
-			outputLabels[k] = v
-		}
-		outputLabels["type"] = "output"
-		p.tokensTotal.With(outputLabels).Add(float64(metrics.OutputTokens))
+		p.tokensTotal.WithLabelValues(metrics.Provider, model, "output", userID, teamID).Add(float64(metrics.OutputTokens))
 	}
-
 	if metrics.TotalTokens > 0 {
-		totalLabels := make(prometheus.Labels, len(tokenLabels)+1)
-		for k, v := range tokenLabels {
-			totalLabels[k] = v
-		}
-		totalLabels["type"] = "total"
-		p.tokensTotal.With(totalLabels).Add(float64(metrics.TotalTokens))
+		p.tokensTotal.WithLabelValues(metrics.Provider, model, "total", userID, teamID).Add(float64(metrics.TotalTokens))
 	}
 
-	// Record cost
+	// Record cost: ["provider", "model", "user_id", "team_id"]
 	if metrics.Cost > 0 {
-		p.costTotal.With(tokenLabels).Add(metrics.Cost)
+		p.costTotal.WithLabelValues(metrics.Provider, model, userID, teamID).Add(metrics.Cost)
 	}
 
-	// Record cache hit
-	cacheLabels := prometheus.Labels{
-		"cache_type": "response",
-		"hit":        strconv.FormatBool(metrics.CacheHit),
-	}
-	p.cacheHitsTotal.With(cacheLabels).Inc()
+	// Record cache hit: ["cache_type", "hit"]
+	p.cacheHitsTotal.WithLabelValues("response", strconv.FormatBool(metrics.CacheHit)).Inc()
 
-	// Record provider latency
+	// Record provider latency: ["provider", "model"]
 	if metrics.Provider != "" {
-		providerLabels := prometheus.Labels{
-			"provider": metrics.Provider,
-			"model":    model,
-		}
-		p.providerLatency.With(providerLabels).Observe(metrics.Duration.Seconds())
+		p.providerLatency.WithLabelValues(metrics.Provider, model).Observe(durationSecs)
 	}
 
 	return nil
@@ -578,14 +546,12 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 
 // RecordError records error metrics with bounded label cardinality.
 func (p *PrometheusMonitor) RecordError(errorMsg string, labels map[string]string) error {
-	errorLabels := prometheus.Labels{
-		"provider":   getLabel(labels, "provider"),
-		"model":      p.modelCap.bound(getLabel(labels, "model")),
-		"endpoint":   p.endpointCap.bound(normalizeEndpointPath(getLabel(labels, "endpoint"))),
-		"error_type": p.errorTypeCap.bound(errorMsg),
-	}
-
-	p.errorsTotal.With(errorLabels).Inc()
+	p.errorsTotal.WithLabelValues(
+		getLabel(labels, "provider"),
+		p.modelCap.bound(getLabel(labels, "model")),
+		p.endpointCap.bound(normalizeEndpointPath(getLabel(labels, "endpoint"))),
+		p.errorTypeCap.bound(errorMsg),
+	).Inc()
 	return nil
 }
 

@@ -15,8 +15,8 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/yanolja/ogem/guardrails"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 const (
@@ -49,13 +49,14 @@ var (
 )
 
 type compiledFilterRule struct {
-	name        string
-	regex       *regexp.Regexp
-	action      string // "block", "redact", "log"
-	severity    string
-	description string
-	confidence  float64
-	replacement string
+	name               string
+	regex              *regexp.Regexp
+	action             string // "block", "redact", "log"
+	severity           string
+	description        string
+	includeMatchInDesc bool
+	confidence         float64
+	replacement        string
 }
 
 // ContentFilter evaluates requests against compiled regex rules, keyword lists, and an
@@ -118,39 +119,36 @@ func NewContentFilter(cfg *ContentFilteringConfig, logger *zap.SugaredLogger) (*
 		})
 	}
 
-	// 2. Compile custom keywords (word-boundary case-insensitive).
-	for _, kw := range cfg.CustomKeywords {
-		if re := compileKeywordRegex(kw); re != nil {
-			cf.rules = append(cf.rules, compiledFilterRule{
-				name:        "custom_keyword",
-				regex:       re,
-				action:      "block",
-				severity:    string(AuditSeverityWarning),
-				description: fmt.Sprintf("Blocked keyword detected: %s", strings.TrimSpace(kw)),
-				confidence:  0.9,
-				replacement: defaultContentFilterRedactText,
-			})
-		}
+	// 2. Compile all custom keywords into a single word-boundary alternation regex.
+	if re := compileKeywordListRegex(cfg.CustomKeywords); re != nil {
+		cf.rules = append(cf.rules, compiledFilterRule{
+			name:               "custom_keyword",
+			regex:              re,
+			action:             "block",
+			severity:           string(AuditSeverityWarning),
+			description:        "Blocked keyword detected",
+			includeMatchInDesc: true,
+			confidence:         0.9,
+			replacement:        defaultContentFilterRedactText,
+		})
 	}
 
-	// 3. Built-in / overridable category keyword rules.
+	// 3. Built-in / overridable category keyword rules (one combined alternation regex per category).
 	if cfg.BlockInappropriate {
 		terms := cfg.InappropriateTerms
 		if len(terms) == 0 {
 			terms = defaultInappropriateKeywords
 		}
-		for _, term := range terms {
-			if re := compileKeywordRegex(term); re != nil {
-				cf.rules = append(cf.rules, compiledFilterRule{
-					name:        "inappropriate",
-					regex:       re,
-					action:      "block",
-					severity:    string(AuditSeverityWarning),
-					description: "Inappropriate content detected",
-					confidence:  0.85,
-					replacement: defaultContentFilterRedactText,
-				})
-			}
+		if re := compileKeywordListRegex(terms); re != nil {
+			cf.rules = append(cf.rules, compiledFilterRule{
+				name:        "inappropriate",
+				regex:       re,
+				action:      "block",
+				severity:    string(AuditSeverityWarning),
+				description: "Inappropriate content detected",
+				confidence:  0.85,
+				replacement: defaultContentFilterRedactText,
+			})
 		}
 	}
 	if cfg.BlockHarmful {
@@ -158,18 +156,16 @@ func NewContentFilter(cfg *ContentFilteringConfig, logger *zap.SugaredLogger) (*
 		if len(terms) == 0 {
 			terms = defaultHarmfulKeywords
 		}
-		for _, term := range terms {
-			if re := compileKeywordRegex(term); re != nil {
-				cf.rules = append(cf.rules, compiledFilterRule{
-					name:        "harmful",
-					regex:       re,
-					action:      "block",
-					severity:    string(AuditSeverityError),
-					description: "Potentially harmful content detected",
-					confidence:  0.9,
-					replacement: defaultContentFilterRedactText,
-				})
-			}
+		if re := compileKeywordListRegex(terms); re != nil {
+			cf.rules = append(cf.rules, compiledFilterRule{
+				name:        "harmful",
+				regex:       re,
+				action:      "block",
+				severity:    string(AuditSeverityError),
+				description: "Potentially harmful content detected",
+				confidence:  0.9,
+				replacement: defaultContentFilterRedactText,
+			})
 		}
 	}
 	if cfg.BlockSpam {
@@ -177,24 +173,22 @@ func NewContentFilter(cfg *ContentFilteringConfig, logger *zap.SugaredLogger) (*
 		if len(terms) == 0 {
 			terms = defaultSpamKeywords
 		}
-		for _, term := range terms {
-			if re := compileKeywordRegex(term); re != nil {
-				cf.rules = append(cf.rules, compiledFilterRule{
-					name:        "spam",
-					regex:       re,
-					action:      "block",
-					severity:    string(AuditSeverityInfo),
-					description: "Spam or promotional content detected",
-					confidence:  0.8,
-					replacement: defaultContentFilterRedactText,
-				})
-			}
+		if re := compileKeywordListRegex(terms); re != nil {
+			cf.rules = append(cf.rules, compiledFilterRule{
+				name:        "spam",
+				regex:       re,
+				action:      "block",
+				severity:    string(AuditSeverityInfo),
+				description: "Spam or promotional content detected",
+				confidence:  0.8,
+				replacement: defaultContentFilterRedactText,
+			})
 		}
 	}
 
 	// 4. Optional OpenAI-compatible external moderation API client.
 	if cfg.ModerationAPI != nil && cfg.ModerationAPI.Enabled {
-		parsedURL, err := guardrails.ValidateWebhookURL(cfg.ModerationAPI.Endpoint, cfg.ModerationAPI.AllowPrivateNetworks)
+		parsedURL, err := safenet.ValidateHTTPURL(cfg.ModerationAPI.Endpoint, cfg.ModerationAPI.AllowPrivateNetworks)
 		if err != nil {
 			return nil, fmt.Errorf("invalid moderation API endpoint: %w", err)
 		}
@@ -202,24 +196,16 @@ func NewContentFilter(cfg *ContentFilteringConfig, logger *zap.SugaredLogger) (*
 		if timeout <= 0 {
 			timeout = defaultModerationTimeout
 		}
-		transport := guardrails.SafeTransport(cfg.ModerationAPI.AllowPrivateNetworks)
+		transport := safenet.SafeTransport(cfg.ModerationAPI.AllowPrivateNetworks)
 		transport.ResponseHeaderTimeout = timeout
-		allowPrivate := cfg.ModerationAPI.AllowPrivateNetworks
 		cf.moderationURL = parsedURL.String()
 		cf.moderationTrans = transport
-		cf.moderationClient = &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) > guardrails.DefaultMaxRedirects {
-					return fmt.Errorf("%w: too many redirects", guardrails.ErrBlockedURL)
-				}
-				if _, vErr := guardrails.ValidateWebhookURL(req.URL.String(), allowPrivate); vErr != nil {
-					return vErr
-				}
-				return nil
-			},
-		}
+		cf.moderationClient = safenet.SafeHTTPClient(
+			timeout,
+			cfg.ModerationAPI.AllowPrivateNetworks,
+			safenet.WithMaxRedirects(3),
+			safenet.WithTransport(transport),
+		)
 	}
 
 	return cf, nil
@@ -233,6 +219,118 @@ func (cf *ContentFilter) Close() error {
 	return nil
 }
 
+// HasLocalRules reports whether compiled local regex/keyword rules are active.
+func (cf *ContentFilter) HasLocalRules() bool {
+	return cf != nil && cf.config != nil && cf.config.Enabled && len(cf.rules) > 0
+}
+
+// HasModerationAPI reports whether an external moderation HTTP endpoint is configured.
+func (cf *ContentFilter) HasModerationAPI() bool {
+	return cf != nil && cf.config != nil && cf.config.Enabled && cf.moderationClient != nil
+}
+
+// EvaluateLocalText evaluates plain text against compiled local regex and keyword rules without
+// making external HTTP calls. If any rule specifies action="redact", it returns the redacted text.
+func (cf *ContentFilter) EvaluateLocalText(text string) (string, *ContentFilterResult) {
+	if cf == nil || cf.config == nil || !cf.config.Enabled || text == "" {
+		return text, &ContentFilterResult{Allowed: true}
+	}
+
+	var (
+		current       = text
+		redactedRules []string
+		loggedRules   []string
+		highestConf   float64
+		matchedCat    string
+		matchedReason string
+		matchedAction string
+	)
+
+	for _, rule := range cf.rules {
+		if !rule.regex.MatchString(current) {
+			continue
+		}
+		switch rule.action {
+		case "block":
+			reason := rule.description
+			if rule.includeMatchInDesc {
+				if matched := rule.regex.FindString(current); matched != "" {
+					reason = fmt.Sprintf("%s: %s", rule.description, matched)
+				}
+			}
+			return current, &ContentFilterResult{
+				Allowed:    false,
+				Action:     "block",
+				Reason:     reason,
+				Category:   rule.name,
+				Confidence: rule.confidence,
+				Matches:    []string{rule.name},
+			}
+		case "redact":
+			current = rule.regex.ReplaceAllString(current, rule.replacement)
+			redactedRules = append(redactedRules, rule.name)
+			if rule.confidence > highestConf {
+				highestConf = rule.confidence
+				matchedCat = rule.name
+				matchedReason = rule.description
+				matchedAction = "redact"
+			}
+		case "log":
+			loggedRules = append(loggedRules, rule.name)
+			if rule.confidence > highestConf && matchedAction == "" {
+				highestConf = rule.confidence
+				matchedCat = rule.name
+				matchedReason = rule.description
+				matchedAction = "log"
+			}
+		}
+	}
+
+	allMatches := append(append([]string(nil), redactedRules...), loggedRules...)
+	return current, &ContentFilterResult{
+		Allowed:    true,
+		Action:     matchedAction,
+		Reason:     matchedReason,
+		Category:   matchedCat,
+		Confidence: highestConf,
+		Redacted:   len(redactedRules) > 0,
+		Matches:    allMatches,
+	}
+}
+
+// EvaluateText evaluates plain text against compiled local rules and the optional external
+// moderation API. It is safe for concurrent use across pre-call and post-call guardrail phases.
+func (cf *ContentFilter) EvaluateText(ctx context.Context, text string) (string, *ContentFilterResult, error) {
+	if cf == nil || cf.config == nil || !cf.config.Enabled || text == "" {
+		return text, &ContentFilterResult{Allowed: true}, nil
+	}
+
+	current, res := cf.EvaluateLocalText(text)
+	if !res.Allowed {
+		return current, res, nil
+	}
+
+	if cf.moderationClient != nil && current != "" {
+		modRes, err := cf.callModerationAPI(ctx, current)
+		if err != nil {
+			if cf.config.ModerationAPI != nil && cf.config.ModerationAPI.FailClosed {
+				return current, &ContentFilterResult{
+					Allowed:  false,
+					Action:   "block",
+					Category: "moderation_api_error",
+					Reason:   "content moderation service unavailable",
+				}, err
+			}
+			return current, &ContentFilterResult{Allowed: true}, err
+		}
+		if modRes != nil && !modRes.Allowed {
+			return current, modRes, nil
+		}
+	}
+
+	return current, res, nil
+}
+
 func compileRuleRegex(pattern string, strictRegex bool) (*regexp.Regexp, error) {
 	if strictRegex {
 		return regexp.Compile(pattern)
@@ -244,12 +342,38 @@ func compileRuleRegex(pattern string, strictRegex bool) (*regexp.Regexp, error) 
 	return regexp.Compile("(?i)" + regexp.QuoteMeta(pattern))
 }
 
-func compileKeywordRegex(keyword string) *regexp.Regexp {
-	trimmed := strings.TrimSpace(keyword)
-	if trimmed == "" {
+// compileKeywordListRegex combines plain keyword terms into a single
+// case-insensitive word-boundary alternation regex: (?i)\b(?:kw1|kw2|...)\b.
+func compileKeywordListRegex(keywords []string) *regexp.Regexp {
+	if len(keywords) == 0 {
 		return nil
 	}
-	re, err := regexp.Compile(`(?i)\b` + regexp.QuoteMeta(trimmed) + `\b`)
+	seen := make(map[string]struct{}, len(keywords))
+	trimmedTerms := make([]string, 0, len(keywords))
+	for _, kw := range keywords {
+		trimmed := strings.TrimSpace(kw)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		trimmedTerms = append(trimmedTerms, trimmed)
+	}
+	if len(trimmedTerms) == 0 {
+		return nil
+	}
+	// Sort longest-first so multi-word phrases precede shorter prefixes in leftmost-first RE2.
+	sort.SliceStable(trimmedTerms, func(i, j int) bool {
+		return len(trimmedTerms[i]) > len(trimmedTerms[j])
+	})
+	quoted := make([]string, len(trimmedTerms))
+	for i, term := range trimmedTerms {
+		quoted[i] = regexp.QuoteMeta(term)
+	}
+	re, err := regexp.Compile(`(?i)\b(?:` + strings.Join(quoted, `|`) + `)\b`)
 	if err != nil {
 		return nil
 	}
@@ -297,10 +421,16 @@ func (cf *ContentFilter) Evaluate(ctx context.Context, request *openai.ChatCompl
 		}
 		switch rule.action {
 		case "block":
+			reason := rule.description
+			if rule.includeMatchInDesc {
+				if matched := rule.regex.FindString(fullText); matched != "" {
+					reason = fmt.Sprintf("%s: %s", rule.description, matched)
+				}
+			}
 			return request, &ContentFilterResult{
 				Allowed:    false,
 				Action:     "block",
-				Reason:     rule.description,
+				Reason:     reason,
 				Category:   rule.name,
 				Confidence: rule.confidence,
 				Matches:    []string{rule.name},
@@ -408,7 +538,7 @@ func (cf *ContentFilter) callModerationAPI(ctx context.Context, text string) (*C
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	// #nosec G704 -- moderationURL is validated by guardrails.ValidateWebhookURL and dialed through guardrails.SafeTransport
+	// #nosec G704 -- moderationURL is validated by safenet.ValidateHTTPURL and dialed through safenet.SafeTransport
 	resp, err := cf.moderationClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("moderation API request failed: %w", err)

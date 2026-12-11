@@ -3,6 +3,7 @@ package routing
 import (
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -128,7 +129,7 @@ type CircuitSnapshot struct {
 type circuitEntry struct {
 	state                BreakerState
 	consecutiveFailures  int
-	consecutiveSuccesses int
+	consecutiveSuccesses atomic.Int64
 	halfOpenInFlight     int
 	totalTrips           int64
 	lastStateChange      time.Time
@@ -138,7 +139,8 @@ type circuitEntry struct {
 // CircuitBreakerRegistry tracks independent 3-state circuit breakers per
 // (provider, region) endpoint. All exported methods are safe for concurrent use.
 type CircuitBreakerRegistry struct {
-	mu      sync.Mutex
+	enabled atomic.Bool
+	mu      sync.RWMutex
 	cfg     BreakerConfig
 	entries map[string]*circuitEntry
 	now     func() time.Time
@@ -146,11 +148,14 @@ type CircuitBreakerRegistry struct {
 
 // NewCircuitBreakerRegistry creates a thread-safe per-endpoint circuit breaker registry.
 func NewCircuitBreakerRegistry(cfg BreakerConfig) *CircuitBreakerRegistry {
-	return &CircuitBreakerRegistry{
-		cfg:     normalizeBreakerConfig(cfg),
+	normalized := normalizeBreakerConfig(cfg)
+	reg := &CircuitBreakerRegistry{
+		cfg:     normalized,
 		entries: make(map[string]*circuitEntry),
 		now:     time.Now,
 	}
+	reg.enabled.Store(normalized.Enabled)
+	return reg
 }
 
 // UpdateConfig hot-reloads the circuit breaker configuration safely.
@@ -164,6 +169,7 @@ func (r *CircuitBreakerRegistry) UpdateConfig(cfg BreakerConfig) {
 	defer r.mu.Unlock()
 
 	r.cfg = normalized
+	r.enabled.Store(normalized.Enabled)
 	for _, entry := range r.entries {
 		if !normalized.Enabled {
 			entry.halfOpenInFlight = 0
@@ -174,14 +180,69 @@ func (r *CircuitBreakerRegistry) UpdateConfig(cfg BreakerConfig) {
 	}
 }
 
+// CanAllow performs a non-mutating readiness check reporting whether (provider, region)
+// would currently permit traffic (either Closed, Open past OpenTimeout, or HalfOpen
+// with spare probe capacity). Safe for Router candidate filtering without consuming
+// HalfOpen probe slots.
+func (r *CircuitBreakerRegistry) CanAllow(provider, region string) bool {
+	if r == nil || !r.enabled.Load() {
+		return true
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if !r.cfg.Enabled {
+		return true
+	}
+
+	entry, exists := r.entries[circuitEndpointKey(provider, region)]
+	if !exists {
+		return true
+	}
+
+	switch entry.state {
+	case BreakerClosed:
+		return true
+	case BreakerOpen:
+		return !r.currentTime().Before(entry.openedUntil)
+	case BreakerHalfOpen:
+		return entry.halfOpenInFlight < r.cfg.HalfOpenMaxInFlight
+	default:
+		return false
+	}
+}
+
 // Allow reports whether a request to (provider, region) is permitted.
 // It returns true when the registry is nil, disabled, or the circuit is Closed.
 // When Open and OpenTimeout has elapsed, it transitions to HalfOpen and grants
 // up to HalfOpenMaxInFlight concurrent probe requests.
 func (r *CircuitBreakerRegistry) Allow(provider, region string) bool {
-	if r == nil {
+	if r == nil || !r.enabled.Load() {
 		return true
 	}
+
+	key := circuitEndpointKey(provider, region)
+
+	// RLock fast-path for already-tracked Closed (or still-Open) circuits.
+	r.mu.RLock()
+	if !r.cfg.Enabled {
+		r.mu.RUnlock()
+		return true
+	}
+	if entry, exists := r.entries[key]; exists {
+		switch entry.state {
+		case BreakerClosed:
+			r.mu.RUnlock()
+			return true
+		case BreakerOpen:
+			if r.currentTime().Before(entry.openedUntil) {
+				r.mu.RUnlock()
+				return false
+			}
+		}
+	}
+	r.mu.RUnlock()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -200,7 +261,7 @@ func (r *CircuitBreakerRegistry) Allow(provider, region string) bool {
 		if !now.Before(entry.openedUntil) {
 			entry.state = BreakerHalfOpen
 			entry.consecutiveFailures = 0
-			entry.consecutiveSuccesses = 0
+			entry.consecutiveSuccesses.Store(0)
 			entry.halfOpenInFlight = 1
 			entry.lastStateChange = now
 			entry.openedUntil = time.Time{}
@@ -246,9 +307,24 @@ func (r *CircuitBreakerRegistry) ReleaseProbe(provider, region string) {
 // it releases a probe slot and closes the circuit once SuccessThreshold
 // consecutive successes are observed.
 func (r *CircuitBreakerRegistry) RecordSuccess(provider, region string) {
-	if r == nil {
+	if r == nil || !r.enabled.Load() {
 		return
 	}
+
+	key := circuitEndpointKey(provider, region)
+
+	// RLock fast-path when circuit is already Closed with zero consecutive failures.
+	r.mu.RLock()
+	if !r.cfg.Enabled {
+		r.mu.RUnlock()
+		return
+	}
+	if entry, exists := r.entries[key]; exists && entry.state == BreakerClosed && entry.consecutiveFailures == 0 {
+		entry.consecutiveSuccesses.Add(1)
+		r.mu.RUnlock()
+		return
+	}
+	r.mu.RUnlock()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -263,17 +339,17 @@ func (r *CircuitBreakerRegistry) RecordSuccess(provider, region string) {
 	switch entry.state {
 	case BreakerClosed:
 		entry.consecutiveFailures = 0
-		entry.consecutiveSuccesses++
+		entry.consecutiveSuccesses.Add(1)
 	case BreakerHalfOpen:
 		if entry.halfOpenInFlight > 0 {
 			entry.halfOpenInFlight--
 		}
 		entry.consecutiveFailures = 0
-		entry.consecutiveSuccesses++
-		if entry.consecutiveSuccesses >= r.cfg.SuccessThreshold {
+		succ := entry.consecutiveSuccesses.Add(1)
+		if int(succ) >= r.cfg.SuccessThreshold {
 			entry.state = BreakerClosed
 			entry.consecutiveFailures = 0
-			entry.consecutiveSuccesses = 0
+			entry.consecutiveSuccesses.Store(0)
 			entry.halfOpenInFlight = 0
 			entry.lastStateChange = now
 			entry.openedUntil = time.Time{}
@@ -287,7 +363,7 @@ func (r *CircuitBreakerRegistry) RecordSuccess(provider, region string) {
 // In Closed state it trips to Open once FailureThreshold consecutive failures
 // occur; in HalfOpen state a single probe failure immediately re-trips to Open.
 func (r *CircuitBreakerRegistry) RecordFailure(provider, region string) {
-	if r == nil {
+	if r == nil || !r.enabled.Load() {
 		return
 	}
 
@@ -303,7 +379,7 @@ func (r *CircuitBreakerRegistry) RecordFailure(provider, region string) {
 
 	switch entry.state {
 	case BreakerClosed:
-		entry.consecutiveSuccesses = 0
+		entry.consecutiveSuccesses.Store(0)
 		entry.consecutiveFailures++
 		if entry.consecutiveFailures >= r.cfg.FailureThreshold {
 			entry.state = BreakerOpen
@@ -314,7 +390,7 @@ func (r *CircuitBreakerRegistry) RecordFailure(provider, region string) {
 		}
 	case BreakerHalfOpen:
 		entry.state = BreakerOpen
-		entry.consecutiveSuccesses = 0
+		entry.consecutiveSuccesses.Store(0)
 		entry.consecutiveFailures++
 		entry.halfOpenInFlight = 0
 		entry.totalTrips++
@@ -331,8 +407,8 @@ func (r *CircuitBreakerRegistry) State(provider, region string) BreakerState {
 		return BreakerClosed
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
 	entry, exists := r.entries[circuitEndpointKey(provider, region)]
 	if !exists {
@@ -362,7 +438,7 @@ func (r *CircuitBreakerRegistry) resetExisting(provider, region string) bool {
 
 	entry.state = BreakerClosed
 	entry.consecutiveFailures = 0
-	entry.consecutiveSuccesses = 0
+	entry.consecutiveSuccesses.Store(0)
 	entry.halfOpenInFlight = 0
 	entry.openedUntil = time.Time{}
 	entry.lastStateChange = r.currentTime()
@@ -374,8 +450,8 @@ func (r *CircuitBreakerRegistry) snapshotEndpoint(provider, region string) (Circ
 		return CircuitSnapshot{}, false
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
 	key := circuitEndpointKey(provider, region)
 	entry, exists := r.entries[key]
@@ -391,8 +467,8 @@ func (r *CircuitBreakerRegistry) Snapshot() map[string]CircuitSnapshot {
 		return map[string]CircuitSnapshot{}
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
 	out := make(map[string]CircuitSnapshot, len(r.entries))
 	for key, entry := range r.entries {
@@ -406,7 +482,7 @@ func snapshotFromEntry(key string, entry *circuitEntry) CircuitSnapshot {
 		Endpoint:             key,
 		State:                entry.state,
 		ConsecutiveFailures:  entry.consecutiveFailures,
-		ConsecutiveSuccesses: entry.consecutiveSuccesses,
+		ConsecutiveSuccesses: int(entry.consecutiveSuccesses.Load()),
 		TotalTrips:           entry.totalTrips,
 		LastStateChange:      entry.lastStateChange,
 	}

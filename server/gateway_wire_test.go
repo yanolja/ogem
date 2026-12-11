@@ -994,12 +994,13 @@ func TestMCPGatewayAndRealtimeProxyWiring(t *testing.T) {
 	wsUpstreamURL := "ws" + strings.TrimPrefix(rtUpstream.URL, "http")
 
 	cfg := &config.Config{
-		OgemApiKey:          "test-master",
-		MasterApiKey:        "test-master",
-		OpenAiApiKey:        "test-openai-rt",
-		EnableVirtualKeys:   true,
-		EnableRealtime:      true,
-		RealtimeUpstreamURL: wsUpstreamURL,
+		OgemApiKey:                   "test-master",
+		MasterApiKey:                 "test-master",
+		OpenAiApiKey:                 "test-openai-rt",
+		EnableVirtualKeys:            true,
+		EnableRealtime:               true,
+		RealtimeUpstreamURL:          wsUpstreamURL,
+		RealtimeAllowPrivateNetworks: true,
 		MCPServers: []config.MCPServerConfig{
 			{
 				Name:                 "docs",

@@ -20,9 +20,65 @@ import (
 	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/provider/internal/gemini"
 	"github.com/yanolja/ogem/utils"
 	"github.com/yanolja/ogem/utils/orderedmap"
 )
+
+const (
+	defaultEmbeddingModel = gemini.DefaultEmbeddingModel
+	maxSchemaDepth        = gemini.MaxSchemaDepth
+	maxSchemaNodes        = gemini.MaxSchemaNodes
+)
+
+var (
+	toGeminiJSONSchema         = gemini.ToGeminiJSONSchema
+	toGeminiConfig             = gemini.ToGeminiConfig
+	toGeminiSystemInstruction  = gemini.ToGeminiSystemInstruction
+	toGeminiToolConfig         = gemini.ToGeminiToolConfig
+	toGeminiAllowedToolsConfig = gemini.ToGeminiAllowedToolsConfig
+	toOpenAiResponse           = gemini.ToOpenAIResponse
+	toOpenAiMessage            = gemini.ToOpenAIMessage
+	toOpenAiFinishReason       = gemini.ToOpenAIFinishReason
+	toOpenAIEmbeddingUsage     = gemini.ToOpenAIEmbeddingUsage
+	mapSizeToAspectRatio       = gemini.MapSizeToAspectRatio
+	mapImageSizeHint           = gemini.MapImageSizeHint
+	isGeminiFileURI            = gemini.IsGeminiFileURI
+	wrapGenAIError             = gemini.WrapGenAIError
+	applyGeminiThinkingConfig  = gemini.ApplyGeminiThinkingConfig
+	usesGeminiThinkingLevel    = gemini.UsesGeminiThinkingLevel
+	clampIntToInt32            = gemini.ClampIntToInt32
+	clampInt64ToInt32          = gemini.ClampInt64ToInt32
+	decodeBoundedBase64        = gemini.DecodeBoundedBase64
+	parseInlineDataURI         = gemini.ParseInlineDataURI
+	parseToolResponsePayload   = gemini.ParseToolResponsePayload
+	processDocumentPart        = gemini.ProcessDocumentPart
+	processFilePart            = gemini.ProcessFilePart
+	processInputAudioPart      = gemini.ProcessInputAudioPart
+	formatCodeExecutionResult  = gemini.FormatCodeExecutionResult
+	formatExecutableCode       = gemini.FormatExecutableCode
+	inlineDataToDataURI        = gemini.InlineDataToDataURI
+)
+
+func (ep *Endpoint) toGeminiMessages(ctx context.Context, msgs []openai.Message) ([]*genai.Content, *genai.Content, error) {
+	return ep.geminiCore().ToGeminiMessages(ctx, msgs)
+}
+
+func (ep *Endpoint) toGeminiParts(ctx context.Context, msg openai.Message, toolMap map[string]string) ([]*genai.Part, error) {
+	return ep.geminiCore().ToGeminiParts(ctx, msg, toolMap)
+}
+
+func (ep *Endpoint) buildContents(ctx context.Context, msgs []openai.Message) ([]*genai.Content, error) {
+	return ep.geminiCore().BuildContents(ctx, msgs)
+}
+
+func (ep *Endpoint) processImageURL(ctx context.Context, imageURL *openai.ImageURL) (*genai.Part, error) {
+	return ep.geminiCore().ProcessImageURL(ctx, imageURL)
+}
+
+func (ep *Endpoint) getModels() (gemini.Models, error) {
+	return ep.geminiCore().GetModels()
+}
 
 func TestToGeminiJSONSchema(t *testing.T) {
 	tests := []struct {
@@ -200,7 +256,7 @@ func TestStudioPanicGuardsAndNilSafety(t *testing.T) {
 func TestStudioStreamThinkingUsageAndPing(t *testing.T) {
 	var pingedModel string
 	ep := &Endpoint{
-		models: &mockStudioModels{
+		core: newCore(nil, &mockStudioModels{
 			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 				pingedModel = model
 				return &genai.GenerateContentResponse{
@@ -250,7 +306,7 @@ func TestStudioStreamThinkingUsageAndPing(t *testing.T) {
 					}, nil)
 				}
 			},
-		},
+		}),
 	}
 
 	// Real iterator streaming
@@ -297,7 +353,7 @@ func TestStudioGenerateEmbedding(t *testing.T) {
 		var gotContents []*genai.Content
 		var gotConfig *genai.EmbedContentConfig
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
 					gotModel = model
 					gotContents = contents
@@ -312,7 +368,7 @@ func TestStudioGenerateEmbedding(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}),
 		}
 
 		dims := int32(256)
@@ -340,7 +396,7 @@ func TestStudioGenerateEmbedding(t *testing.T) {
 
 	t.Run("batch input with statistics usage", func(t *testing.T) {
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
 					require.Equal(t, "gemini-embedding-001", model)
 					require.Len(t, contents, 2)
@@ -352,7 +408,7 @@ func TestStudioGenerateEmbedding(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}),
 		}
 
 		resp, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
@@ -370,11 +426,11 @@ func TestStudioGenerateEmbedding(t *testing.T) {
 
 	t.Run("validation and error handling", func(t *testing.T) {
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
 					return nil, errors.New("upstream embed error")
 				},
-			},
+			}),
 		}
 
 		_, err := ep.GenerateEmbedding(context.Background(), nil)
@@ -410,7 +466,7 @@ func TestStudioGenerateEmbedding(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		ep := &Endpoint{client: client, models: client.Models}
+		ep := &Endpoint{core: newCore(client, client.Models)}
 		resp, err := ep.GenerateEmbedding(context.Background(), &openai.EmbeddingRequest{
 			Model: "gemini-embedding-2",
 			Input: []string{"embed over http"},
@@ -429,7 +485,7 @@ func TestStudioGenerateImage(t *testing.T) {
 		var gotConfig *genai.GenerateImagesConfig
 
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
 					gotModel = model
 					gotPrompt = prompt
@@ -443,7 +499,7 @@ func TestStudioGenerateImage(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}),
 		}
 
 		model := "imagen-4.0-generate-001"
@@ -477,7 +533,7 @@ func TestStudioGenerateImage(t *testing.T) {
 		var gotModel string
 		var gotConfig *genai.GenerateContentConfig
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					gotModel = model
 					gotConfig = config
@@ -493,7 +549,7 @@ func TestStudioGenerateImage(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}),
 		}
 
 		model := "gemini-nano-banana-2.1"
@@ -515,7 +571,7 @@ func TestStudioGenerateImage(t *testing.T) {
 	})
 
 	t.Run("validation errors", func(t *testing.T) {
-		ep := &Endpoint{models: &mockStudioModels{}}
+		ep := &Endpoint{core: newCore(nil, &mockStudioModels{})}
 
 		_, err := ep.GenerateImage(context.Background(), nil)
 		require.Error(t, err)
@@ -600,7 +656,7 @@ func TestStudioNewEndpointLifecycleAndUnsupportedMethods(t *testing.T) {
 	assert.NoError(t, ep.Shutdown())
 
 	// getModels falls back to client.Models when ep.models is nil
-	epClientOnly := &Endpoint{client: ep.client}
+	epClientOnly := &Endpoint{core: newCore(ep.core.Client(), nil)}
 	m, err := epClientOnly.getModels()
 	require.NoError(t, err)
 	assert.NotNil(t, m)
@@ -622,11 +678,11 @@ func TestStudioNewEndpointLifecycleAndUnsupportedMethods(t *testing.T) {
 
 	// Ping error path
 	epPingErr := &Endpoint{
-		models: &mockStudioModels{
+		core: newCore(nil, &mockStudioModels{
 			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 				return nil, errors.New("ping timeout")
 			},
-		},
+		}),
 	}
 	_, err = epPingErr.Ping(ctx)
 	require.ErrorContains(t, err, "ping timeout")
@@ -667,7 +723,7 @@ func TestStudioChatCompletionMultimodalToolsAndHTTPTest(t *testing.T) {
 		var gotContents []*genai.Content
 		var gotConfig *genai.GenerateContentConfig
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					gotContents = contents
 					gotConfig = config
@@ -695,7 +751,7 @@ func TestStudioChatCompletionMultimodalToolsAndHTTPTest(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}),
 		}
 		ep.SetImageDownloader(image.NewDownloaderWithPolicy(nil, image.Policy{
 			Scheme:  image.SchemeHTTPAndHTTPS,
@@ -764,11 +820,11 @@ func TestStudioChatCompletionMultimodalToolsAndHTTPTest(t *testing.T) {
 
 	t.Run("GenerateChatCompletion errors and httptest round-trip", func(t *testing.T) {
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					return nil, errors.New("studio upstream error")
 				},
-			},
+			}),
 		}
 
 		_, err := ep.GenerateChatCompletion(ctx, nil)
@@ -792,11 +848,11 @@ func TestStudioChatCompletionMultimodalToolsAndHTTPTest(t *testing.T) {
 
 		// Nil response conversion error
 		epNilResp := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					return nil, nil
 				},
-			},
+			}),
 		}
 		_, err = epNilResp.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
 			Model:    "gemini-3.8-flash",
@@ -821,7 +877,7 @@ func TestStudioChatCompletionMultimodalToolsAndHTTPTest(t *testing.T) {
 			HTTPOptions: genai.HTTPOptions{BaseURL: srv.URL},
 		})
 		require.NoError(t, err)
-		epWire := &Endpoint{client: client, models: client.Models}
+		epWire := &Endpoint{core: newCore(client, client.Models)}
 		wireResp, err := epWire.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
 			Model:    "gemini-3.8-flash",
 			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
@@ -1034,7 +1090,7 @@ func TestStudioResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 	require.ErrorContains(t, <-errCh, "not initialized")
 
 	epStream := &Endpoint{
-		models: &mockStudioModels{
+		core: newCore(nil, &mockStudioModels{
 			streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 				return func(yield func(*genai.GenerateContentResponse, error) bool) {
 					if !yield(nil, nil) {
@@ -1065,7 +1121,7 @@ func TestStudioResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 					yield(nil, errors.New("mid-stream error"))
 				}
 			},
-		},
+		}),
 	}
 
 	// Config error in stream
@@ -1108,21 +1164,21 @@ func TestStudioResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 
 	// Embedding edge cases: empty response, nil element, usage fallbacks, clamps
 	epEmptyEmb := &Endpoint{
-		models: &mockStudioModels{
+		core: newCore(nil, &mockStudioModels{
 			embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
 				return &genai.EmbedContentResponse{}, nil
 			},
-		},
+		}),
 	}
 	_, err = epEmptyEmb.GenerateEmbedding(ctx, &openai.EmbeddingRequest{Input: []string{"x"}})
 	require.ErrorContains(t, err, "empty embedding response")
 
 	epNilElem := &Endpoint{
-		models: &mockStudioModels{
+		core: newCore(nil, &mockStudioModels{
 			embedFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.EmbedContentConfig) (*genai.EmbedContentResponse, error) {
 				return &genai.EmbedContentResponse{Embeddings: []*genai.ContentEmbedding{nil}}, nil
 			},
-		},
+		}),
 	}
 	_, err = epNilElem.GenerateEmbedding(ctx, &openai.EmbeddingRequest{Input: []string{"x"}})
 	require.ErrorContains(t, err, "embedding at index 0 is empty")
@@ -1143,7 +1199,7 @@ func TestStudioResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 
 	// GenerateImage edge cases: GCSURI, upstream error, empty generated images, multimodal errors + n > 1
 	epImgGCS := &Endpoint{
-		models: &mockStudioModels{
+		core: newCore(nil, &mockStudioModels{
 			imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
 				return &genai.GenerateImagesResponse{
 					GeneratedImages: []*genai.GeneratedImage{
@@ -1153,7 +1209,7 @@ func TestStudioResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 					},
 				}, nil
 			},
-		},
+		}),
 	}
 	imgResp, err := epImgGCS.GenerateImage(ctx, &openai.ImageGenerationRequest{Prompt: "gcs"})
 	require.NoError(t, err)
@@ -1161,14 +1217,14 @@ func TestStudioResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 	assert.Equal(t, "gs://bucket/a.png", *imgResp.Data[0].URL)
 
 	epImgErr := &Endpoint{
-		models: &mockStudioModels{
+		core: newCore(nil, &mockStudioModels{
 			imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
 				return nil, errors.New("imagen error")
 			},
 			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 				return nil, errors.New("multimodal error")
 			},
-		},
+		}),
 	}
 	_, err = epImgErr.GenerateImage(ctx, &openai.ImageGenerationRequest{Prompt: "fail"})
 	require.ErrorContains(t, err, "imagen error")
@@ -1179,14 +1235,14 @@ func TestStudioResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 	require.ErrorContains(t, err, "multimodal error")
 
 	epImgEmpty := &Endpoint{
-		models: &mockStudioModels{
+		core: newCore(nil, &mockStudioModels{
 			imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
 				return &genai.GenerateImagesResponse{GeneratedImages: []*genai.GeneratedImage{{Image: &genai.Image{}}}}, nil
 			},
 			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 				return &genai.GenerateContentResponse{Candidates: []*genai.Candidate{nil, {Content: &genai.Content{Parts: []*genai.Part{nil}}}}}, nil
 			},
-		},
+		}),
 	}
 	_, err = epImgEmpty.GenerateImage(ctx, &openai.ImageGenerationRequest{Prompt: "empty"})
 	require.ErrorContains(t, err, "no images generated")
@@ -1194,11 +1250,11 @@ func TestStudioResponseStreamingEmbeddingImageEdgeCases(t *testing.T) {
 	require.ErrorContains(t, err, "no images generated")
 
 	epMMNil := &Endpoint{
-		models: &mockStudioModels{
+		core: newCore(nil, &mockStudioModels{
 			genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 				return nil, nil
 			},
-		},
+		}),
 	}
 	_, err = epMMNil.GenerateImage(ctx, &openai.ImageGenerationRequest{Model: &mmModel, Prompt: "nil"})
 	require.ErrorContains(t, err, "empty image generation response")
@@ -1317,7 +1373,7 @@ func TestStudioThoughtSignatureRoundTrip(t *testing.T) {
 		// Outbound: echo assistant turn back to Gemini -> signatures decoded onto exact originating parts
 		var captured []*genai.Content
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					captured = contents
 					return &genai.GenerateContentResponse{
@@ -1326,7 +1382,7 @@ func TestStudioThoughtSignatureRoundTrip(t *testing.T) {
 						},
 					}, nil
 				},
-			},
+			}),
 		}
 		_, err = ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
 			Model: "gemini-4-carbon",
@@ -1404,7 +1460,7 @@ func TestStudioThoughtSignatureRoundTrip(t *testing.T) {
 
 	t.Run("streaming inbound preserves thought signatures on thought, text, and tool call deltas", func(t *testing.T) {
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 					return func(yield func(*genai.GenerateContentResponse, error) bool) {
 						if !yield(&genai.GenerateContentResponse{
@@ -1426,7 +1482,7 @@ func TestStudioThoughtSignatureRoundTrip(t *testing.T) {
 						}
 					}
 				},
-			},
+			}),
 		}
 
 		respCh, errCh := ep.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
@@ -1524,7 +1580,7 @@ func TestStudioWrapGenAIError(t *testing.T) {
 		api400 := genai.APIError{Code: 400, Status: "INVALID_ARGUMENT", Message: "bad input"}
 		api429 := &genai.APIError{Code: 429, Status: "RESOURCE_EXHAUSTED", Message: "quota hit"}
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				genFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error) {
 					return nil, api400
 				},
@@ -1539,7 +1595,7 @@ func TestStudioWrapGenAIError(t *testing.T) {
 				imageFunc: func(ctx context.Context, model string, prompt string, config *genai.GenerateImagesConfig) (*genai.GenerateImagesResponse, error) {
 					return nil, api429
 				},
-			},
+			}),
 		}
 
 		req := &openai.ChatCompletionRequest{
@@ -1592,7 +1648,7 @@ func TestStudioWrapGenAIError(t *testing.T) {
 			HTTPOptions: genai.HTTPOptions{BaseURL: srv.URL},
 		})
 		require.NoError(t, err)
-		ep := &Endpoint{client: client, models: client.Models}
+		ep := &Endpoint{core: newCore(client, client.Models)}
 		_, err = ep.GenerateChatCompletion(ctx, &openai.ChatCompletionRequest{
 			Model:    "gemini-3.8-flash",
 			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
@@ -1679,7 +1735,7 @@ func TestStudioParallelToolResponsesNonObjectAndIDs(t *testing.T) {
 
 	// Streaming: multiple tool calls across separate chunks get unique monotonic IDs + finish_reason "tool_calls"
 	epStream := &Endpoint{
-		models: &mockStudioModels{
+		core: newCore(nil, &mockStudioModels{
 			streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 				return func(yield func(*genai.GenerateContentResponse, error) bool) {
 					if !yield(&genai.GenerateContentResponse{
@@ -1713,7 +1769,7 @@ func TestStudioParallelToolResponsesNonObjectAndIDs(t *testing.T) {
 					}, nil)
 				}
 			},
-		},
+		}),
 	}
 
 	respCh, errCh := epStream.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
@@ -1943,7 +1999,7 @@ func TestStudioStructuredOutputsBuiltInToolsAndCodeExecution(t *testing.T) {
 		assert.Contains(t, syncResp.Choices[0].Message.Content.Parts[1].GetText(), "```output\n4\n```")
 
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 					return func(yield func(*genai.GenerateContentResponse, error) bool) {
 						yield(&genai.GenerateContentResponse{
@@ -1962,7 +2018,7 @@ func TestStudioStructuredOutputsBuiltInToolsAndCodeExecution(t *testing.T) {
 						}, nil)
 					}
 				},
-			},
+			}),
 		}
 		respCh, errCh := ep.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
 			Model:    "gemini-3.8-flash",
@@ -1997,7 +2053,7 @@ func TestStudioStructuredOutputsBuiltInToolsAndCodeExecution(t *testing.T) {
 			HTTPOptions: genai.HTTPOptions{BaseURL: srv.URL},
 		})
 		require.NoError(t, err)
-		ep := &Endpoint{client: client, models: client.Models}
+		ep := &Endpoint{core: newCore(client, client.Models)}
 
 		var respSchema orderedmap.Map
 		require.NoError(t, json.Unmarshal([]byte(`{"type":"object","properties":{"score":{"type":"number","minimum":0}},"additionalProperties":false}`), &respSchema))
@@ -2104,7 +2160,7 @@ func TestStudioSafetyBlockedWhitespaceDeveloperAndExtraParams(t *testing.T) {
 
 		// Streaming PromptFeedback block reason
 		ep := &Endpoint{
-			models: &mockStudioModels{
+			core: newCore(nil, &mockStudioModels{
 				streamFunc: func(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) iter.Seq2[*genai.GenerateContentResponse, error] {
 					return func(yield func(*genai.GenerateContentResponse, error) bool) {
 						yield(&genai.GenerateContentResponse{
@@ -2114,7 +2170,7 @@ func TestStudioSafetyBlockedWhitespaceDeveloperAndExtraParams(t *testing.T) {
 						}, nil)
 					}
 				},
-			},
+			}),
 		}
 		respCh, errCh := ep.GenerateChatCompletionStream(ctx, &openai.ChatCompletionRequest{
 			Model:    "gemini-3.8-flash",

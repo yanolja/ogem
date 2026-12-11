@@ -340,10 +340,11 @@ type Config struct {
 	MCPServers []MCPServerConfig `yaml:"mcp_servers,omitempty"`
 
 	// WebSocket Realtime API proxy (/v1/realtime).
-	EnableRealtime         bool              `yaml:"enable_realtime"`
-	RealtimeUpstreamURL    string            `yaml:"realtime_upstream_url"`
-	RealtimeAllowedOrigins []string          `yaml:"realtime_allowed_origins,omitempty"`
-	RealtimeHeaders        map[string]string `yaml:"realtime_headers,omitempty"`
+	EnableRealtime               bool              `yaml:"enable_realtime"`
+	RealtimeUpstreamURL          string            `yaml:"realtime_upstream_url"`
+	RealtimeAllowedOrigins       []string          `yaml:"realtime_allowed_origins,omitempty"`
+	RealtimeHeaders              map[string]string `yaml:"realtime_headers,omitempty"`
+	RealtimeAllowPrivateNetworks bool              `yaml:"realtime_allow_private_networks,omitempty" json:"realtime_allow_private_networks,omitempty"`
 
 	// OpenTelemetry distributed tracing configuration.
 	EnableOTelTracing bool   `yaml:"enable_otel_tracing"`
@@ -1076,6 +1077,8 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	if rtOriginsEnv := env.OptionalStringVariable("REALTIME_ALLOWED_ORIGINS", ""); rtOriginsEnv != "" {
 		config.RealtimeAllowedOrigins = splitTrimmedCSV(rtOriginsEnv)
 	}
+	config.RealtimeAllowPrivateNetworks = env.OptionalBoolVariable("REALTIME_ALLOW_PRIVATE_NETWORKS", config.RealtimeAllowPrivateNetworks)
+	config.RealtimeAllowPrivateNetworks = env.OptionalBoolVariable("OGEM_REALTIME_ALLOW_PRIVATE_NETWORKS", config.RealtimeAllowPrivateNetworks)
 
 	// OpenTelemetry distributed tracing environment overrides.
 	config.EnableOTelTracing = env.OptionalBoolVariable("ENABLE_OTEL_TRACING", config.EnableOTelTracing)

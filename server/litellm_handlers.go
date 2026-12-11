@@ -81,7 +81,7 @@ func (s *ModelProxy) HandleListModels(httpResponse http.ResponseWriter, httpRequ
 		return
 	}
 
-	vk, hasVK := auth.IdentityFromContext(httpRequest.Context()).VirtualKey()
+	vk, hasVK := auth.IdentityFromContext(httpRequest.Context()).VirtualKeyReadOnly()
 
 	models := s.enumerateConfiguredModels()
 	filtered := make([]openai.ModelObject, 0, len(models))
@@ -219,7 +219,7 @@ func (s *ModelProxy) HandleGetModel(httpResponse http.ResponseWriter, httpReques
 		return
 	}
 
-	if vk, ok := auth.IdentityFromContext(httpRequest.Context()).VirtualKey(); ok {
+	if vk, ok := auth.IdentityFromContext(httpRequest.Context()).VirtualKeyReadOnly(); ok {
 		if !virtualKeyAllowsModel(vk, modelObj.ID, modelObj.OwnedBy) && !virtualKeyAllowsModel(vk, modelID, modelObj.OwnedBy) {
 			if isAnthropic {
 				protocol.WriteAnthropicError(httpResponse, http.StatusNotFound, "not_found_error", fmt.Sprintf("Model %q not found", modelID))
@@ -797,6 +797,10 @@ func (s *anthropicStreamSink) Close() {
 var anthropicPingFrame = []byte("event: ping\ndata: {\"type\":\"ping\"}\n\n")
 
 func (s *anthropicStreamSink) writeFrames(frames [][]byte) error {
+	if s.kw != nil && len(frames) == 1 && len(frames[0]) > 0 {
+		_, err := s.kw.WriteFrame(frames[0])
+		return err
+	}
 	for _, f := range frames {
 		if len(f) == 0 {
 			continue
@@ -931,11 +935,7 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 		reqCtx = withRequestedModel(reqCtx, rawModel)
 	}
 	if routing.SessionIDFromContext(reqCtx) == "" {
-		meta := anthReq.Metadata
-		if len(meta) == 0 {
-			meta = extractMetadataFromBody(bodyBytes)
-		}
-		if sid := routing.ExtractSessionID(httpRequest.Header, meta, "", s.sessionAffinityConfig()); sid != "" {
+		if sid := routing.ExtractSessionID(httpRequest.Header, anthReq.Metadata, "", s.sessionAffinityConfig()); sid != "" {
 			reqCtx = routing.WithSessionID(reqCtx, sid)
 		}
 	}
@@ -1091,6 +1091,10 @@ func (s *responsesStreamSink) Close() {
 }
 
 func (s *responsesStreamSink) writeFrames(frames [][]byte) error {
+	if s.kw != nil && len(frames) == 1 && len(frames[0]) > 0 {
+		_, err := s.kw.WriteFrame(frames[0])
+		return err
+	}
 	for _, f := range frames {
 		if len(f) == 0 {
 			continue
@@ -1267,7 +1271,7 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 		reqCtx = withRequestedModel(reqCtx, rawModel)
 	}
 	if routing.SessionIDFromContext(reqCtx) == "" {
-		if sid := routing.ExtractSessionID(httpRequest.Header, extractMetadataFromBody(bodyBytes), "", s.sessionAffinityConfig()); sid != "" {
+		if sid := routing.ExtractSessionID(httpRequest.Header, sessionMetadataFromStringMap(respReq.Metadata), "", s.sessionAffinityConfig()); sid != "" {
 			reqCtx = routing.WithSessionID(reqCtx, sid)
 		}
 	}
@@ -1542,7 +1546,7 @@ func (s *ModelProxy) HandleGetCredits(w http.ResponseWriter, r *http.Request) {
 	id := auth.IdentityFromContext(r.Context())
 	switch id.Role() {
 	case auth.RoleVirtualKey:
-		vk, ok := id.VirtualKey()
+		vk, ok := id.VirtualKeyReadOnly()
 		if !ok || vk == nil {
 			protocol.WriteOpenAIError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Unauthorized")
 			return

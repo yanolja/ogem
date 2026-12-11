@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
 import type { ChatParameters, OpenAIMessagePayload } from '../types';
-import { type CodeSnippetLang, generateCodeSnippet } from '../lib/format';
+import { type CodeSnippetLang, generateCodeSnippet } from '../lib/snippets';
 import { HighlightedCode } from './CodeBlock';
 
 interface ViewCodeModalProps {

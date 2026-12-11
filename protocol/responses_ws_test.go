@@ -397,8 +397,10 @@ func TestResponsesWSProxyHTTPBridgeChatStreamAndPreviousResponseIDChaining(t *te
 }
 
 func TestResponsesWSProxySSRFOriginAndErrorGates(t *testing.T) {
-	// SSRF blocks loopback, private, and cloud metadata endpoints by default!
+	// SSRF blocks loopback, 0.0.0.0/8, private, and cloud metadata endpoints by default!
 	for _, blocked := range []string{
+		"ws://0.0.0.0:8080/v1/responses",
+		"ws://0.1.2.3:8080/v1/responses",
 		"ws://127.0.0.1:8080/v1/responses",
 		"ws://localhost:8080/v1/responses",
 		"ws://169.254.169.254/latest/meta-data",

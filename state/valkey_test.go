@@ -264,6 +264,62 @@ func TestValkeyManager(t *testing.T) {
 			assert.NoError(t, err)
 		})
 
+		t.Run("SaveCache uses PX for sub-second durations", func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockClient := valkeymock.NewClient(ctrl)
+			manager := NewValkeyManager(mockClient)
+			ctx := context.Background()
+
+			mockClient.EXPECT().
+				Do(ctx, valkeymock.Match("SET", "k-1ms", "v1", "PX", "1")).
+				Return(valkeymock.Result(valkeymock.ValkeyString("OK")))
+			assert.NoError(t, manager.SaveCache(ctx, "k-1ms", []byte("v1"), time.Millisecond))
+
+			mockClient.EXPECT().
+				Do(ctx, valkeymock.Match("SET", "k-250ms", "v2", "PX", "250")).
+				Return(valkeymock.Result(valkeymock.ValkeyString("OK")))
+			assert.NoError(t, manager.SaveCache(ctx, "k-250ms", []byte("v2"), 250*time.Millisecond))
+
+			// Sub-millisecond positive duration clamps to 1ms instead of 0.
+			mockClient.EXPECT().
+				Do(ctx, valkeymock.Match("SET", "k-subms", "v3", "PX", "1")).
+				Return(valkeymock.Result(valkeymock.ValkeyString("OK")))
+			assert.NoError(t, manager.SaveCache(ctx, "k-subms", []byte("v3"), 500*time.Microsecond))
+		})
+
+		t.Run("DeleteCache and Enable send DEL commands", func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockClient := valkeymock.NewClient(ctrl)
+			manager := NewValkeyManager(mockClient)
+			var deleter CacheDeleter = manager
+			var enabler EndpointEnabler = manager
+			ctx := context.Background()
+
+			mockClient.EXPECT().
+				Do(ctx, valkeymock.Match("DEL", "cache-key-1")).
+				Return(valkeymock.Result(valkeymock.ValkeyInt64(1)))
+			assert.NoError(t, deleter.DeleteCache(ctx, "cache-key-1"))
+
+			mockClient.EXPECT().
+				Do(ctx, valkeymock.Match("DEL", "ogem:disabled:openai:us-east-1:gpt-5.4")).
+				Return(valkeymock.Result(valkeymock.ValkeyInt64(1)))
+			assert.NoError(t, enabler.Enable(ctx, "openai", "us-east-1", "gpt-5.4"))
+
+			// Canceled context & nil client fail closed.
+			canceledCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			assert.ErrorIs(t, deleter.DeleteCache(canceledCtx, "k"), context.Canceled)
+			assert.ErrorIs(t, enabler.Enable(canceledCtx, "p", "r", "m"), context.Canceled)
+
+			nilClientMgr := NewValkeyManager(nil)
+			assert.Error(t, nilClientMgr.DeleteCache(ctx, "k"))
+			assert.Error(t, nilClientMgr.Enable(ctx, "p", "r", "m"))
+		})
+
 		t.Run("LoadCache success", func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()

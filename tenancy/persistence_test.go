@@ -3,7 +3,10 @@ package tenancy
 import (
 	"context"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -128,4 +131,108 @@ func TestTenantManager_SharedStoreInjectionAndFileFallback(t *testing.T) {
 	usage, err := tmFile2.GetUsageMetrics(ctx, "file-1")
 	require.NoError(t, err)
 	assert.Equal(t, int64(123), usage.TokensThisDay)
+}
+
+type countingTenantPersistence struct {
+	mu      sync.Mutex
+	saves   atomic.Int64
+	records map[string]*TenantSnapshot
+}
+
+func (c *countingTenantPersistence) SaveTenant(_ context.Context, tenant *Tenant, usage *UsageMetrics) error {
+	c.saves.Add(1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.records == nil {
+		c.records = make(map[string]*TenantSnapshot)
+	}
+	c.records[tenant.ID] = &TenantSnapshot{
+		Tenant: cloneTenant(tenant),
+		Usage:  cloneUsage(usage),
+	}
+	return nil
+}
+
+func (c *countingTenantPersistence) DeleteTenant(_ context.Context, tenantID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.records, tenantID)
+	return nil
+}
+
+func (c *countingTenantPersistence) LoadAll(_ context.Context) ([]*TenantSnapshot, error) {
+	return nil, nil
+}
+
+func (c *countingTenantPersistence) Close() error {
+	return nil
+}
+
+func TestTenantManager_AsyncDirtyUsagePersistenceAndStopFlush(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop().Sugar()
+	backing := &countingTenantPersistence{}
+
+	tm, err := NewTenantManagerWithPersistence(DefaultTenantConfig(), backing, nil, nil, logger)
+	require.NoError(t, err)
+
+	// CreateTenant persists immediately (1 save).
+	require.NoError(t, tm.CreateTenant(ctx, &Tenant{
+		ID:     "async-t1",
+		Name:   "Async Tenant",
+		Type:   TenantTypeEnterprise,
+		Status: TenantStatusActive,
+	}))
+	assert.Equal(t, int64(1), backing.saves.Load())
+
+	// 50 concurrent RecordInferenceUsage calls must NOT synchronously persist per request.
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				assert.NoError(t, tm.RecordInferenceUsage(ctx, "async-t1", "gpt-5.4", 10, 0.01))
+				assert.NoError(t, tm.AdmitRequest(ctx, "async-t1", "gpt-5.4", 10, 0.01))
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Still well below 51 saves because hot-path usage marks dirty instead of calling SaveTenant per call.
+	assert.Less(t, backing.saves.Load(), int64(10))
+
+	// Close()/Stop() flushes dirty tenant usage synchronously before returning.
+	require.NoError(t, tm.Close())
+
+	backing.mu.Lock()
+	snap := backing.records["async-t1"]
+	backing.mu.Unlock()
+	require.NotNil(t, snap)
+	require.NotNil(t, snap.Usage)
+	assert.Equal(t, int64(50), snap.Usage.RequestsThisMonth)
+	assert.Equal(t, int64(500), snap.Usage.TokensThisMonth)
+	assert.InDelta(t, 0.50, snap.Usage.CostThisMonth, 1e-9)
+
+	// Verify background ticker also flushes dirty usage without calling Stop().
+	backing2 := &countingTenantPersistence{}
+	tm2, err := NewTenantManagerWithPersistence(DefaultTenantConfig(), backing2, nil, nil, logger)
+	require.NoError(t, err)
+	defer tm2.Stop()
+
+	require.NoError(t, tm2.CreateTenant(ctx, &Tenant{
+		ID:     "async-t2",
+		Name:   "Ticker Tenant",
+		Type:   TenantTypeTeam,
+		Status: TenantStatusActive,
+	}))
+	require.NoError(t, tm2.RecordInferenceUsage(ctx, "async-t2", "gpt-5.4", 77, 0.07))
+
+	// Wait up to 3.5s for the 2s background flush ticker to persist the dirty tenant.
+	require.Eventually(t, func() bool {
+		backing2.mu.Lock()
+		defer backing2.mu.Unlock()
+		s := backing2.records["async-t2"]
+		return s != nil && s.Usage != nil && s.Usage.TokensThisMonth == 77
+	}, 3500*time.Millisecond, 50*time.Millisecond)
 }

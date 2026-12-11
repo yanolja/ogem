@@ -13,9 +13,16 @@ import (
 	"github.com/yanolja/ogem/store"
 )
 
+const (
+	defaultSQLKeyCacheTTL = 15 * time.Second
+	keyLockStripeCount    = 64
+	maxSQLKeyCacheEntries = 10000
+)
+
 var (
-	_ Manager       = (*SQLKeyManager)(nil)
-	_ QuotaReserver = (*SQLKeyManager)(nil)
+	_ Manager             = (*SQLKeyManager)(nil)
+	_ QuotaReserver       = (*SQLKeyManager)(nil)
+	_ KeyLifecycleManager = (*SQLKeyManager)(nil)
 )
 
 // SQLKeyManagerOption configures a SQLKeyManager.
@@ -30,16 +37,94 @@ func WithSQLKeyClock(now func() time.Time) SQLKeyManagerOption {
 	}
 }
 
-// SQLKeyManager implements Manager, QuotaReserver, and full virtual key lifecycle operations
-// (rotation with grace period, block/unblock, budget reset, org/team/user scoping) backed by *store.Store.
-type SQLKeyManager struct {
-	store        *store.Store
-	logger       *slog.Logger
-	now          func() time.Time
+// WithKeyCacheTTL configures the in-memory virtual key lookup cache TTL.
+// Passing d <= 0 disables caching. Defaults to 15s.
+func WithKeyCacheTTL(d time.Duration) SQLKeyManagerOption {
+	return func(m *SQLKeyManager) {
+		m.cacheTTL = d
+	}
+}
+
+type cachedKeyEntry struct {
+	vk        *VirtualKey
+	expiresAt time.Time
+}
+
+type keyLockStripe struct {
 	mu           sync.Mutex
 	reservations map[string]QuotaReservation
 	reserved     map[string]*keyReservationTotals
-	resSeq       atomic.Uint64
+}
+
+func (s *keyLockStripe) addReservationLocked(res QuotaReservation) {
+	if s.reservations == nil {
+		s.reservations = make(map[string]QuotaReservation)
+	}
+	if s.reserved == nil {
+		s.reserved = make(map[string]*keyReservationTotals)
+	}
+	s.reservations[res.ID] = res
+	totals := s.reserved[res.KeyID]
+	if totals == nil {
+		totals = &keyReservationTotals{}
+		s.reserved[res.KeyID] = totals
+	}
+	totals.requests += res.ReservedRequests
+	totals.tokens += res.ReservedTokens
+	totals.cost += res.ReservedCost
+}
+
+func (s *keyLockStripe) removeReservationLocked(resID string) (QuotaReservation, bool) {
+	if resID == "" || s.reservations == nil {
+		return QuotaReservation{}, false
+	}
+	active, ok := s.reservations[resID]
+	if !ok {
+		return QuotaReservation{}, false
+	}
+	delete(s.reservations, resID)
+	if totals, exists := s.reserved[active.KeyID]; exists && totals != nil {
+		totals.requests -= active.ReservedRequests
+		totals.tokens -= active.ReservedTokens
+		totals.cost -= active.ReservedCost
+		if totals.requests < 0 {
+			totals.requests = 0
+		}
+		if totals.tokens < 0 {
+			totals.tokens = 0
+		}
+		if totals.cost < 1e-12 {
+			totals.cost = 0
+		}
+		if totals.requests == 0 && totals.tokens == 0 && totals.cost == 0 {
+			delete(s.reserved, active.KeyID)
+		}
+	}
+	return active, true
+}
+
+func (s *keyLockStripe) clearKeyLocked(keyID string) {
+	delete(s.reserved, keyID)
+	for resID, res := range s.reservations {
+		if res.KeyID == keyID {
+			delete(s.reservations, resID)
+		}
+	}
+}
+
+// SQLKeyManager implements Manager, QuotaReserver, and full virtual key lifecycle operations
+// (rotation with grace period, block/unblock, budget reset, org/team/user scoping) backed by *store.Store.
+type SQLKeyManager struct {
+	store         *store.Store
+	logger        *slog.Logger
+	now           func() time.Time
+	stripes       [keyLockStripeCount]keyLockStripe
+	cacheMu       sync.RWMutex
+	cacheTTL      time.Duration
+	keyCache      map[string]cachedKeyEntry
+	keyIDToHashes map[string]map[string]struct{}
+	writeGen      atomic.Uint64
+	resSeq        atomic.Uint64
 }
 
 // NewSQLKeyManager creates a SQLKeyManager backed by st. Fails closed if st is nil.
@@ -48,11 +133,12 @@ func NewSQLKeyManager(st *store.Store, logger *slog.Logger, opts ...SQLKeyManage
 		return nil, errors.New("sql store must not be nil")
 	}
 	m := &SQLKeyManager{
-		store:        st,
-		logger:       logger,
-		now:          time.Now,
-		reservations: make(map[string]QuotaReservation),
-		reserved:     make(map[string]*keyReservationTotals),
+		store:         st,
+		logger:        logger,
+		now:           time.Now,
+		cacheTTL:      defaultSQLKeyCacheTTL,
+		keyCache:      make(map[string]cachedKeyEntry),
+		keyIDToHashes: make(map[string]map[string]struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -60,6 +146,159 @@ func NewSQLKeyManager(st *store.Store, logger *slog.Logger, opts ...SQLKeyManage
 		}
 	}
 	return m, nil
+}
+
+func (m *SQLKeyManager) stripeFor(keyID string) *keyLockStripe {
+	var h uint32 = 2166136261
+	for i := 0; i < len(keyID); i++ {
+		h ^= uint32(keyID[i])
+		h *= 16777619
+	}
+	return &m.stripes[h%keyLockStripeCount]
+}
+
+func (m *SQLKeyManager) cacheGet(keyHash string, now time.Time) (*VirtualKey, bool) {
+	if m.cacheTTL <= 0 || keyHash == "" {
+		return nil, false
+	}
+	m.cacheMu.RLock()
+	entry, ok := m.keyCache[keyHash]
+	if !ok || !now.Before(entry.expiresAt) {
+		m.cacheMu.RUnlock()
+		return nil, false
+	}
+	if entry.vk == nil {
+		m.cacheMu.RUnlock()
+		return nil, false
+	}
+	if entry.vk.RotatedFrom == keyHash && (entry.vk.GraceUntil == nil || !now.Before(*entry.vk.GraceUntil)) {
+		m.cacheMu.RUnlock()
+		return nil, false
+	}
+	cloned := cloneVirtualKey(entry.vk)
+	m.cacheMu.RUnlock()
+	return cloned, true
+}
+
+func (m *SQLKeyManager) cacheGetByKeyID(keyID string, now time.Time) (*VirtualKey, bool) {
+	if m.cacheTTL <= 0 || keyID == "" {
+		return nil, false
+	}
+	m.cacheMu.RLock()
+	hashes := m.keyIDToHashes[keyID]
+	for h := range hashes {
+		if entry, ok := m.keyCache[h]; ok && entry.vk != nil && now.Before(entry.expiresAt) {
+			cloned := cloneVirtualKey(entry.vk)
+			m.cacheMu.RUnlock()
+			return cloned, true
+		}
+	}
+	m.cacheMu.RUnlock()
+	return nil, false
+}
+
+func (m *SQLKeyManager) cachePut(keyHash string, vk *VirtualKey, now time.Time) {
+	if m.cacheTTL <= 0 || keyHash == "" || vk == nil || vk.ID == "" {
+		return
+	}
+	exp := now.Add(m.cacheTTL)
+	if vk.RotatedFrom == keyHash && vk.GraceUntil != nil && vk.GraceUntil.Before(exp) {
+		exp = *vk.GraceUntil
+	}
+	if !now.Before(exp) {
+		return
+	}
+
+	m.cacheMu.Lock()
+	if len(m.keyCache) >= maxSQLKeyCacheEntries {
+		for h, entry := range m.keyCache {
+			if !now.Before(entry.expiresAt) {
+				delete(m.keyCache, h)
+				if entry.vk != nil {
+					if set := m.keyIDToHashes[entry.vk.ID]; set != nil {
+						delete(set, h)
+						if len(set) == 0 {
+							delete(m.keyIDToHashes, entry.vk.ID)
+						}
+					}
+				}
+			}
+		}
+		if len(m.keyCache) >= maxSQLKeyCacheEntries {
+			m.keyCache = make(map[string]cachedKeyEntry)
+			m.keyIDToHashes = make(map[string]map[string]struct{})
+		}
+	}
+	m.keyCache[keyHash] = cachedKeyEntry{
+		vk:        cloneVirtualKey(vk),
+		expiresAt: exp,
+	}
+	set := m.keyIDToHashes[vk.ID]
+	if set == nil {
+		set = make(map[string]struct{}, 2)
+		m.keyIDToHashes[vk.ID] = set
+	}
+	set[keyHash] = struct{}{}
+	m.cacheMu.Unlock()
+}
+
+func (m *SQLKeyManager) cacheInvalidateByKeyID(keyID string) {
+	if keyID == "" {
+		return
+	}
+	m.cacheMu.Lock()
+	if hashes, ok := m.keyIDToHashes[keyID]; ok {
+		for h := range hashes {
+			delete(m.keyCache, h)
+		}
+		delete(m.keyIDToHashes, keyID)
+	}
+	m.cacheMu.Unlock()
+}
+
+func (m *SQLKeyManager) cacheUpdateUsageByKeyID(
+	keyID string,
+	tokens, requests int64,
+	cost float64,
+	usedAt time.Time,
+	updateLastUsed bool,
+	rolledOver bool,
+	newResetAt *time.Time,
+) {
+	if m.cacheTTL <= 0 || keyID == "" {
+		return
+	}
+	m.cacheMu.Lock()
+	if hashes, ok := m.keyIDToHashes[keyID]; ok {
+		for h := range hashes {
+			entry, exists := m.keyCache[h]
+			if !exists || entry.vk == nil {
+				continue
+			}
+			if entry.vk.UsageStats == nil {
+				entry.vk.UsageStats = &UsageStats{}
+			}
+			if rolledOver {
+				entry.vk.UsageStats.TotalTokens = 0
+				entry.vk.UsageStats.TotalRequests = 0
+				entry.vk.UsageStats.TotalCost = 0
+				if newResetAt != nil {
+					t := *newResetAt
+					entry.vk.BudgetResetAt = &t
+				} else {
+					entry.vk.BudgetResetAt = nil
+				}
+			}
+			entry.vk.UsageStats.TotalTokens += tokens
+			entry.vk.UsageStats.TotalRequests += requests
+			entry.vk.UsageStats.TotalCost += cost
+			if updateLastUsed {
+				ts := usedAt
+				entry.vk.UsageStats.LastUsed = &ts
+			}
+		}
+	}
+	m.cacheMu.Unlock()
 }
 
 func recordToVirtualKey(rec *store.VirtualKeyRecord) *VirtualKey {
@@ -299,19 +538,32 @@ func (m *SQLKeyManager) GetKey(ctx context.Context, keyID string) (*VirtualKey, 
 }
 
 // GetKeyByValue retrieves a virtual key by its secret API key value (including during rotation grace period).
+// Uses the in-memory TTL cache on the hot path with zero SQL queries.
 func (m *SQLKeyManager) GetKeyByValue(ctx context.Context, keyValue string) (*VirtualKey, error) {
 	ctx = normalizeContext(ctx)
 	if strings.TrimSpace(keyValue) == "" {
 		return nil, fmt.Errorf("key not found")
 	}
-	rec, err := m.store.GetVirtualKeyByHash(ctx, hashKeyValue(keyValue), m.now().UTC())
+	now := m.now().UTC()
+	hash := hashKeyValue(keyValue)
+
+	if cached, ok := m.cacheGet(hash, now); ok {
+		return cached, nil
+	}
+
+	g0 := m.writeGen.Load()
+	rec, err := m.store.GetVirtualKeyByHash(ctx, hash, now)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("key not found")
 		}
 		return nil, err
 	}
-	return recordToVirtualKey(rec), nil
+	vk := recordToVirtualKey(rec)
+	if m.writeGen.Load() == g0 {
+		m.cachePut(hash, vk, now)
+	}
+	return vk, nil
 }
 
 // ListKeys returns all persisted virtual keys.
@@ -337,8 +589,9 @@ func (m *SQLKeyManager) ListKeysFiltered(ctx context.Context, filter store.Virtu
 func (m *SQLKeyManager) UpdateKey(ctx context.Context, keyID string, updates map[string]interface{}) (*VirtualKey, error) {
 	ctx = normalizeContext(ctx)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	stripe := m.stripeFor(keyID)
+	stripe.mu.Lock()
+	defer stripe.mu.Unlock()
 
 	rec, err := m.store.GetVirtualKeyByID(ctx, keyID)
 	if err != nil {
@@ -358,6 +611,8 @@ func (m *SQLKeyManager) UpdateKey(ctx context.Context, keyID string, updates map
 		}
 		return nil, fmt.Errorf("failed to persist virtual key update: %w", err)
 	}
+	m.writeGen.Add(1)
+	m.cacheInvalidateByKeyID(keyID)
 	return cloneVirtualKey(vk), nil
 }
 
@@ -474,8 +729,9 @@ func applySQLKeyUpdates(key *VirtualKey, updates map[string]interface{}, now tim
 func (m *SQLKeyManager) DeleteKey(ctx context.Context, keyID string) error {
 	ctx = normalizeContext(ctx)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	stripe := m.stripeFor(keyID)
+	stripe.mu.Lock()
+	defer stripe.mu.Unlock()
 
 	if err := m.store.DeleteVirtualKey(ctx, keyID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -484,12 +740,9 @@ func (m *SQLKeyManager) DeleteKey(ctx context.Context, keyID string) error {
 		return fmt.Errorf("failed to delete virtual key: %w", err)
 	}
 
-	delete(m.reserved, keyID)
-	for resID, res := range m.reservations {
-		if res.KeyID == keyID {
-			delete(m.reservations, resID)
-		}
-	}
+	stripe.clearKeyLocked(keyID)
+	m.writeGen.Add(1)
+	m.cacheInvalidateByKeyID(keyID)
 	return nil
 }
 
@@ -511,8 +764,9 @@ func (m *SQLKeyManager) RotateKey(ctx context.Context, keyID string, gracePeriod
 		graceUntil = &t
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	stripe := m.stripeFor(keyID)
+	stripe.mu.Lock()
+	defer stripe.mu.Unlock()
 
 	rec, err := m.store.RotateVirtualKey(ctx, keyID, newHash, newPrefix, newKeyValue, graceUntil)
 	if err != nil {
@@ -521,14 +775,18 @@ func (m *SQLKeyManager) RotateKey(ctx context.Context, keyID string, gracePeriod
 		}
 		return nil, fmt.Errorf("failed to rotate virtual key: %w", err)
 	}
+	m.writeGen.Add(1)
+	m.cacheInvalidateByKeyID(keyID)
 	return recordToVirtualKey(rec), nil
 }
 
 // BlockKey blocks keyID immediately with an optional reason.
 func (m *SQLKeyManager) BlockKey(ctx context.Context, keyID string, reason string) error {
 	ctx = normalizeContext(ctx)
-	m.mu.Lock()
-	defer m.mu.Unlock()
+
+	stripe := m.stripeFor(keyID)
+	stripe.mu.Lock()
+	defer stripe.mu.Unlock()
 
 	if err := m.store.BlockVirtualKey(ctx, keyID, true, strings.TrimSpace(reason)); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -536,14 +794,18 @@ func (m *SQLKeyManager) BlockKey(ctx context.Context, keyID string, reason strin
 		}
 		return fmt.Errorf("failed to block virtual key: %w", err)
 	}
+	m.writeGen.Add(1)
+	m.cacheInvalidateByKeyID(keyID)
 	return nil
 }
 
 // UnblockKey clears the blocked state on keyID.
 func (m *SQLKeyManager) UnblockKey(ctx context.Context, keyID string) error {
 	ctx = normalizeContext(ctx)
-	m.mu.Lock()
-	defer m.mu.Unlock()
+
+	stripe := m.stripeFor(keyID)
+	stripe.mu.Lock()
+	defer stripe.mu.Unlock()
 
 	if err := m.store.BlockVirtualKey(ctx, keyID, false, ""); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -551,6 +813,8 @@ func (m *SQLKeyManager) UnblockKey(ctx context.Context, keyID string) error {
 		}
 		return fmt.Errorf("failed to unblock virtual key: %w", err)
 	}
+	m.writeGen.Add(1)
+	m.cacheInvalidateByKeyID(keyID)
 	return nil
 }
 
@@ -558,8 +822,10 @@ func (m *SQLKeyManager) UnblockKey(ctx context.Context, keyID string) error {
 // budget_reset_at if budget_duration is configured.
 func (m *SQLKeyManager) ResetBudget(ctx context.Context, keyID string) error {
 	ctx = normalizeContext(ctx)
-	m.mu.Lock()
-	defer m.mu.Unlock()
+
+	stripe := m.stripeFor(keyID)
+	stripe.mu.Lock()
+	defer stripe.mu.Unlock()
 
 	rec, err := m.store.GetVirtualKeyByID(ctx, keyID)
 	if err != nil {
@@ -579,17 +845,96 @@ func (m *SQLKeyManager) ResetBudget(ctx context.Context, keyID string) error {
 		}
 		return fmt.Errorf("failed to reset virtual key budget: %w", err)
 	}
+	m.writeGen.Add(1)
+	m.cacheInvalidateByKeyID(keyID)
 	return nil
 }
 
-func (m *SQLKeyManager) rolloverIfNeededLocked(ctx context.Context, vk *VirtualKey, now time.Time) {
+func (m *SQLKeyManager) rolloverIfNeededLocked(ctx context.Context, vk *VirtualKey, now time.Time) bool {
 	if !needsBudgetRollover(vk, now) {
-		return
+		return false
 	}
 	rolloverBudgetWindowLocked(vk, now)
 	if _, err := m.store.ResetVirtualKeyBudget(ctx, vk.ID, vk.BudgetResetAt); err != nil && m.logger != nil {
 		m.logger.Warn("failed to persist virtual key budget rollover", "key_id", vk.ID, "error", err)
 	}
+	m.writeGen.Add(1)
+	m.cacheUpdateUsageByKeyID(vk.ID, 0, 0, 0, now, false, true, vk.BudgetResetAt)
+	return true
+}
+
+func (m *SQLKeyManager) loadAndLockByHash(
+	ctx context.Context,
+	keyValue string,
+	now time.Time,
+) (*VirtualKey, *keyLockStripe, func(), error) {
+	if strings.TrimSpace(keyValue) == "" {
+		return nil, nil, nil, fmt.Errorf("key not found")
+	}
+	hash := hashKeyValue(keyValue)
+
+	// Fast path: cache hit avoids SQL I/O entirely and acquires only the per-keyID stripe lock.
+	if cached, ok := m.cacheGet(hash, now); ok {
+		stripe := m.stripeFor(cached.ID)
+		stripe.mu.Lock()
+		if fresh, ok2 := m.cacheGet(hash, now); ok2 {
+			return fresh, stripe, stripe.mu.Unlock, nil
+		}
+		// Cache entry was invalidated while acquiring the stripe lock; refresh from SQL.
+		rec, err := m.store.GetVirtualKeyByHash(ctx, hash, now)
+		if err != nil {
+			stripe.mu.Unlock()
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, nil, nil, fmt.Errorf("key not found")
+			}
+			return nil, nil, nil, err
+		}
+		vk := recordToVirtualKey(rec)
+		if vk.ID != cached.ID {
+			stripe.mu.Unlock()
+			stripe = m.stripeFor(vk.ID)
+			stripe.mu.Lock()
+		}
+		m.cachePut(hash, vk, now)
+		return vk, stripe, stripe.mu.Unlock, nil
+	}
+
+	// Cold path: query SQL without holding any stripe lock, then acquire only this key's stripe.
+	g0 := m.writeGen.Load()
+	rec, err := m.store.GetVirtualKeyByHash(ctx, hash, now)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil, nil, fmt.Errorf("key not found")
+		}
+		return nil, nil, nil, err
+	}
+	vk := recordToVirtualKey(rec)
+	stripe := m.stripeFor(vk.ID)
+	stripe.mu.Lock()
+
+	if fresh, ok := m.cacheGet(hash, now); ok {
+		return fresh, stripe, stripe.mu.Unlock, nil
+	}
+	if m.writeGen.Load() != g0 {
+		// A write occurred concurrently during the unlocked SQL read; reload authoritatively.
+		rec, err = m.store.GetVirtualKeyByHash(ctx, hash, now)
+		if err != nil {
+			stripe.mu.Unlock()
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, nil, nil, fmt.Errorf("key not found")
+			}
+			return nil, nil, nil, err
+		}
+		prevID := vk.ID
+		vk = recordToVirtualKey(rec)
+		if vk.ID != prevID {
+			stripe.mu.Unlock()
+			stripe = m.stripeFor(vk.ID)
+			stripe.mu.Lock()
+		}
+	}
+	m.cachePut(hash, vk, now)
+	return vk, stripe, stripe.mu.Unlock, nil
 }
 
 func validateSQLVirtualKeyLocked(
@@ -616,20 +961,15 @@ func (m *SQLKeyManager) ValidateKey(ctx context.Context, keyValue string, modelN
 	ctx = normalizeContext(ctx)
 	now := m.now().UTC()
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	rec, err := m.store.GetVirtualKeyByHash(ctx, hashKeyValue(keyValue), now)
+	vk, stripe, unlock, err := m.loadAndLockByHash(ctx, keyValue, now)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, fmt.Errorf("key not found")
-		}
 		return nil, err
 	}
-	vk := recordToVirtualKey(rec)
+	defer unlock()
+
 	m.rolloverIfNeededLocked(ctx, vk, now)
 
-	if err := validateSQLVirtualKeyLocked(vk, modelName, now, m.reserved[vk.ID], 0, 0, 0); err != nil {
+	if err := validateSQLVirtualKeyLocked(vk, modelName, now, stripe.reserved[vk.ID], 0, 0, 0); err != nil {
 		return nil, err
 	}
 	return cloneVirtualKey(vk), nil
@@ -642,17 +982,12 @@ func (m *SQLKeyManager) UpdateUsage(ctx context.Context, keyValue string, tokens
 	cost = sanitizeNonNegativeFloat64(cost)
 	now := m.now().UTC()
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	rec, err := m.store.GetVirtualKeyByHash(ctx, hashKeyValue(keyValue), now)
+	vk, _, unlock, err := m.loadAndLockByHash(ctx, keyValue, now)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return fmt.Errorf("key not found")
-		}
 		return err
 	}
-	vk := recordToVirtualKey(rec)
+	defer unlock()
+
 	m.rolloverIfNeededLocked(ctx, vk, now)
 
 	if err := m.store.AddVirtualKeyUsage(ctx, vk.ID, tokens, 1, cost, now); err != nil {
@@ -661,6 +996,8 @@ func (m *SQLKeyManager) UpdateUsage(ctx context.Context, keyValue string, tokens
 		}
 		return fmt.Errorf("failed to persist virtual key usage: %w", err)
 	}
+	m.writeGen.Add(1)
+	m.cacheUpdateUsageByKeyID(vk.ID, tokens, 1, cost, now, true, false, nil)
 	return nil
 }
 
@@ -671,20 +1008,15 @@ func (m *SQLKeyManager) ReserveUsage(ctx context.Context, keyValue, model string
 	estCost = sanitizeNonNegativeFloat64(estCost)
 	now := m.now().UTC()
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	rec, err := m.store.GetVirtualKeyByHash(ctx, hashKeyValue(keyValue), now)
+	vk, stripe, unlock, err := m.loadAndLockByHash(ctx, keyValue, now)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, QuotaReservation{}, fmt.Errorf("key not found")
-		}
 		return nil, QuotaReservation{}, err
 	}
-	vk := recordToVirtualKey(rec)
+	defer unlock()
+
 	m.rolloverIfNeededLocked(ctx, vk, now)
 
-	if err := validateSQLVirtualKeyLocked(vk, model, now, m.reserved[vk.ID], 1, estTokens, estCost); err != nil {
+	if err := validateSQLVirtualKeyLocked(vk, model, now, stripe.reserved[vk.ID], 1, estTokens, estCost); err != nil {
 		return nil, QuotaReservation{}, err
 	}
 
@@ -695,46 +1027,9 @@ func (m *SQLKeyManager) ReserveUsage(ctx context.Context, keyValue, model string
 		ReservedCost:     estCost,
 		ReservedRequests: 1,
 	}
-	m.reservations[res.ID] = res
-	totals := m.reserved[vk.ID]
-	if totals == nil {
-		totals = &keyReservationTotals{}
-		m.reserved[vk.ID] = totals
-	}
-	totals.requests += res.ReservedRequests
-	totals.tokens += res.ReservedTokens
-	totals.cost += res.ReservedCost
+	stripe.addReservationLocked(res)
 
 	return cloneVirtualKey(vk), res, nil
-}
-
-func (m *SQLKeyManager) removeReservationLocked(resID string) (QuotaReservation, bool) {
-	if resID == "" {
-		return QuotaReservation{}, false
-	}
-	active, ok := m.reservations[resID]
-	if !ok {
-		return QuotaReservation{}, false
-	}
-	delete(m.reservations, resID)
-	if totals, exists := m.reserved[active.KeyID]; exists && totals != nil {
-		totals.requests -= active.ReservedRequests
-		totals.tokens -= active.ReservedTokens
-		totals.cost -= active.ReservedCost
-		if totals.requests < 0 {
-			totals.requests = 0
-		}
-		if totals.tokens < 0 {
-			totals.tokens = 0
-		}
-		if totals.cost < 1e-12 {
-			totals.cost = 0
-		}
-		if totals.requests == 0 && totals.tokens == 0 && totals.cost == 0 {
-			delete(m.reserved, active.KeyID)
-		}
-	}
-	return active, true
 }
 
 // SettleUsage releases an active reservation and commits actual usage atomically to SQL.
@@ -748,12 +1043,13 @@ func (m *SQLKeyManager) SettleUsage(ctx context.Context, res QuotaReservation, a
 
 	now := m.now().UTC()
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	stripe := m.stripeFor(res.KeyID)
+	stripe.mu.Lock()
+	defer stripe.mu.Unlock()
 
 	reqDelta := res.ReservedRequests
 	if res.ID != "" {
-		active, ok := m.removeReservationLocked(res.ID)
+		active, ok := stripe.removeReservationLocked(res.ID)
 		if !ok {
 			return nil
 		}
@@ -763,6 +1059,21 @@ func (m *SQLKeyManager) SettleUsage(ctx context.Context, res QuotaReservation, a
 	}
 	if reqDelta <= 0 {
 		reqDelta = 1
+	}
+
+	// Fast path: if key is cached and no budget rollover is due, skip the extra SQL SELECT.
+	if cached, ok := m.cacheGetByKeyID(res.KeyID, now); ok && !needsBudgetRollover(cached, now) {
+		if err := m.store.AddVirtualKeyUsage(ctx, res.KeyID, actualTokens, reqDelta, actualCost, now); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				m.writeGen.Add(1)
+				m.cacheInvalidateByKeyID(res.KeyID)
+				return fmt.Errorf("key not found")
+			}
+			return fmt.Errorf("failed to persist settled virtual key usage: %w", err)
+		}
+		m.writeGen.Add(1)
+		m.cacheUpdateUsageByKeyID(res.KeyID, actualTokens, reqDelta, actualCost, now, true, false, nil)
+		return nil
 	}
 
 	rec, err := m.store.GetVirtualKeyByID(ctx, res.KeyID)
@@ -781,6 +1092,8 @@ func (m *SQLKeyManager) SettleUsage(ctx context.Context, res QuotaReservation, a
 		}
 		return fmt.Errorf("failed to persist settled virtual key usage: %w", err)
 	}
+	m.writeGen.Add(1)
+	m.cacheUpdateUsageByKeyID(res.KeyID, actualTokens, reqDelta, actualCost, now, true, false, nil)
 	return nil
 }
 
@@ -789,7 +1102,20 @@ func (m *SQLKeyManager) ReleaseReservation(_ context.Context, res QuotaReservati
 	if res.ID == "" {
 		return
 	}
-	m.mu.Lock()
-	m.removeReservationLocked(res.ID)
-	m.mu.Unlock()
+	if res.KeyID != "" {
+		stripe := m.stripeFor(res.KeyID)
+		stripe.mu.Lock()
+		stripe.removeReservationLocked(res.ID)
+		stripe.mu.Unlock()
+		return
+	}
+	for i := range m.stripes {
+		stripe := &m.stripes[i]
+		stripe.mu.Lock()
+		_, removed := stripe.removeReservationLocked(res.ID)
+		stripe.mu.Unlock()
+		if removed {
+			return
+		}
+	}
 }

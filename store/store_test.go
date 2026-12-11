@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
@@ -793,4 +794,248 @@ func TestStore_KMSFieldEncryptionAndFailClosedWithoutCipher(t *testing.T) {
 	pgPlain, err := pgHelper.decryptJSONField(pgStored)
 	require.NoError(t, err)
 	assert.Equal(t, `{"kms":true}`, pgPlain)
+}
+
+func TestStore_SQLiteWALReadWritePoolSplitAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+
+	// In-memory SQLite shares a single DB handle.
+	memStore := openTestStore(t)
+	assert.Same(t, memStore.DB(), memStore.ReadDB())
+
+	// File-backed SQLite opens a distinct read-only pool alongside the 1-conn writer.
+	dbPath := filepath.Join(t.TempDir(), "wal-pool.db")
+	st, err := Open(Config{Driver: "sqlite", DSN: dbPath})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, st.Close()) }()
+
+	assert.NotSame(t, st.DB(), st.ReadDB(), "file-backed SQLite must open separate readDB pool")
+
+	// Read pool must refuse write statements (mode=ro / query_only=ON).
+	_, writeOnReadErr := st.ReadDB().ExecContext(ctx, "DELETE FROM organizations")
+	require.Error(t, writeOnReadErr)
+
+	// Seed org, team, user, key, and tenant.
+	org := &Organization{ID: "org_wal", Name: "WAL Org", Slug: "wal-org"}
+	require.NoError(t, st.CreateOrganization(ctx, org))
+	team := &Team{ID: "team_wal", OrgID: org.ID, Name: "WAL Team"}
+	require.NoError(t, st.CreateTeam(ctx, team))
+	usr := &User{ID: "usr_wal", OrgID: org.ID, TeamID: team.ID, Email: "wal@example.com", Name: "WAL User"}
+	require.NoError(t, st.CreateUser(ctx, usr))
+	require.NoError(t, st.InsertVirtualKey(ctx, &VirtualKeyRecord{
+		ID:          "key_wal",
+		KeyHash:     "hash_wal_1",
+		KeyPrefix:   "ogem-wal1",
+		KeyEncOrRaw: "ogem-wal-secret",
+		Name:        "WAL Key",
+		OrgID:       org.ID,
+		TeamID:      team.ID,
+		UserID:      usr.ID,
+		IsActive:    true,
+	}))
+	require.NoError(t, st.UpsertTenant(ctx, "tenant_wal", []byte(`{"id":"tenant_wal"}`)))
+
+	// Run concurrent writers (spend batches, usage, audit, spend adds) alongside heavy readers under -race.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				if err := st.AddOrgSpend(ctx, org.ID, 0.01); err != nil {
+					errCh <- err
+					return
+				}
+				if err := st.AddTeamSpend(ctx, team.ID, 0.01); err != nil {
+					errCh <- err
+					return
+				}
+				if err := st.AddUserSpend(ctx, usr.ID, 0.01); err != nil {
+					errCh <- err
+					return
+				}
+				if err := st.InsertSpendLog(ctx, &SpendLog{
+					RequestID: fmt.Sprintf("req-%d-%d", worker, i),
+					OrgID:     org.ID,
+					TeamID:    team.ID,
+					UserID:    usr.ID,
+					KeyID:     "key_wal",
+					Provider:  "openai",
+					Model:     "gpt-5.4",
+					CostUSD:   0.01,
+				}); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(w)
+	}
+
+	for r := 0; r < 8; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 30; i++ {
+				if _, err := st.GetVirtualKeyByHash(ctx, "hash_wal_1", time.Now().UTC()); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := st.GetOrganization(ctx, org.ID); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := st.GetTeam(ctx, team.ID); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := st.GetUser(ctx, usr.ID); err != nil {
+					errCh <- err
+					return
+				}
+				if _, _, err := st.QuerySpendLogs(ctx, SpendFilter{OrgID: org.ID, Limit: 10}); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := st.AggregateSpend(ctx, SpendAggregateFilter{OrgID: org.ID, GroupBy: "model"}); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := st.GetTenant(ctx, "tenant_wal"); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		require.NoError(t, e)
+	}
+
+	gotOrg, err := st.GetOrganization(ctx, org.ID)
+	require.NoError(t, err)
+	assert.InDelta(t, 0.60, gotOrg.SpentUSD, 1e-6)
+
+	gotTeam, err := st.GetTeam(ctx, team.ID)
+	require.NoError(t, err)
+	assert.InDelta(t, 0.60, gotTeam.SpentUSD, 1e-6)
+
+	gotUser, err := st.GetUser(ctx, usr.ID)
+	require.NoError(t, err)
+	assert.InDelta(t, 0.60, gotUser.SpentUSD, 1e-6)
+
+	// Missing IDs return ErrNotFound on write-only spend helpers.
+	assert.ErrorIs(t, st.AddOrgSpend(ctx, "missing", 1.0), ErrNotFound)
+	assert.ErrorIs(t, st.AddTeamSpend(ctx, "missing", 1.0), ErrNotFound)
+	assert.ErrorIs(t, st.AddUserSpend(ctx, "missing", 1.0), ErrNotFound)
+}
+
+func TestStore_ApplySpendBatch(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "batch.db")
+	st, err := Open(Config{Driver: "sqlite", DSN: dbPath})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, st.Close()) }()
+
+	// Empty batch is a clean no-op.
+	require.NoError(t, st.ApplySpendBatch(ctx, nil, nil, nil, nil))
+
+	org1 := &Organization{ID: "org_b1", Name: "Batch Org 1", Slug: "batch-org-1"}
+	org2 := &Organization{ID: "org_b2", Name: "Batch Org 2", Slug: "batch-org-2"}
+	require.NoError(t, st.CreateOrganization(ctx, org1))
+	require.NoError(t, st.CreateOrganization(ctx, org2))
+
+	team1 := &Team{ID: "team_b1", OrgID: org1.ID, Name: "Batch Team 1"}
+	require.NoError(t, st.CreateTeam(ctx, team1))
+
+	user1 := &User{ID: "usr_b1", OrgID: org1.ID, TeamID: team1.ID, Email: "b1@example.com", Name: "Batch User 1"}
+	require.NoError(t, st.CreateUser(ctx, user1))
+
+	const nLogs = 100
+	logs := make([]*SpendLog, 0, nLogs)
+	orgDeltas := map[string]float64{
+		org1.ID: 0,
+		org2.ID: 0,
+		"":      99.0, // ignored empty key
+	}
+	teamDeltas := map[string]float64{
+		team1.ID: 0,
+		"zero":   0,
+		"neg":    -5.0,
+	}
+	userDeltas := map[string]float64{
+		user1.ID: 0,
+	}
+
+	for i := 0; i < nLogs; i++ {
+		orgID := org1.ID
+		teamID := team1.ID
+		userID := user1.ID
+		cost := 0.02
+		if i%4 == 0 {
+			orgID = org2.ID
+			teamID = ""
+			userID = ""
+			cost = 0.05
+		}
+		logs = append(logs, &SpendLog{
+			RequestID:        fmt.Sprintf("batch-req-%03d", i),
+			OrgID:            orgID,
+			TeamID:           teamID,
+			UserID:           userID,
+			Provider:         "openai",
+			Model:            "gpt-5.4",
+			PromptTokens:     100,
+			CompletionTokens: 50,
+			TotalTokens:      150,
+			CostUSD:          cost,
+			StatusCode:       200,
+			Metadata:         map[string]string{"batch": "1"},
+		})
+		orgDeltas[orgID] += cost
+		if teamID != "" {
+			teamDeltas[teamID] += cost
+		}
+		if userID != "" {
+			userDeltas[userID] += cost
+		}
+	}
+
+	require.NoError(t, st.ApplySpendBatch(ctx, logs, orgDeltas, teamDeltas, userDeltas))
+
+	// Verify all 100 logs persisted with generated IDs.
+	queried, total, err := st.QuerySpendLogs(ctx, SpendFilter{Limit: 150})
+	require.NoError(t, err)
+	assert.Equal(t, int64(nLogs), total)
+	assert.Len(t, queried, nLogs)
+	for _, l := range logs {
+		assert.True(t, strings.HasPrefix(l.ID, "spnd_"))
+	}
+
+	// Verify aggregated deltas (25 logs for org2 @ 0.05 = 1.25; 75 logs for org1/team1/user1 @ 0.02 = 1.50).
+	gotOrg1, err := st.GetOrganization(ctx, org1.ID)
+	require.NoError(t, err)
+	assert.InDelta(t, 1.50, gotOrg1.SpentUSD, 1e-6)
+
+	gotOrg2, err := st.GetOrganization(ctx, org2.ID)
+	require.NoError(t, err)
+	assert.InDelta(t, 1.25, gotOrg2.SpentUSD, 1e-6)
+
+	gotTeam1, err := st.GetTeam(ctx, team1.ID)
+	require.NoError(t, err)
+	assert.InDelta(t, 1.50, gotTeam1.SpentUSD, 1e-6)
+
+	gotUser1, err := st.GetUser(ctx, user1.ID)
+	require.NoError(t, err)
+	assert.InDelta(t, 1.50, gotUser1.SpentUSD, 1e-6)
+
+	// Verify spend aggregate matches sum (1.50 + 1.25 = 2.75).
+	agg, err := st.AggregateSpend(ctx, SpendAggregateFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(nLogs), agg.TotalRequests)
+	assert.InDelta(t, 2.75, agg.TotalCostUSD, 1e-6)
 }

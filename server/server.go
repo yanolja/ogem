@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goccy/go-json"
 	"github.com/gorilla/mux"
 	"go.uber.org/zap"
 
@@ -117,6 +118,9 @@ type ModelProxy struct {
 	// Status of the endpoints. Used for latency checking and rate limiting.
 	endpointStatus ogem.ProvidersStatus
 
+	// Precomputed immutable exact configured model lookup index ("provider\x00region\x00model").
+	exactModels map[string]struct{}
+
 	// Programmatically registered in-process custom endpoints preserved across Reload().
 	customEndpoints []customEndpointRegistration
 
@@ -162,10 +166,8 @@ type ModelProxy struct {
 	passthrough   *passthroughRouter
 	bgCancel      context.CancelFunc
 
-	// Per-account cooldown deadlines (key: "provider/region") and round-robin index for multi-account native pools.
-	accountCooldowns map[string]time.Time
-	accountRRMu      sync.Mutex
-	accountRRIdx     int
+	// Lock-free round-robin counter for multi-account native pools.
+	accountRRIdx atomic.Uint64
 
 	// Logger for the proxy server.
 	logger *zap.SugaredLogger
@@ -766,7 +768,7 @@ func attachImageDownloader(endpoint provider.AiEndpoint, imageDownloader *image.
 	if studioEndpoint, ok := raw.(*studio.Endpoint); ok {
 		studioEndpoint.SetImageDownloader(imageDownloader)
 	}
-	if vclaudeEndpoint, ok := raw.(*vclaude.Endpoint); ok {
+	if vclaudeEndpoint, ok := raw.(*vclaude.Endpoint); ok { //nolint:staticcheck // SA1019: retained for backwards-compatible legacy vclaude configs.
 		vclaudeEndpoint.SetImageDownloader(imageDownloader)
 	}
 	if vertexEndpoint, ok := raw.(*vertex.Endpoint); ok {
@@ -885,7 +887,7 @@ func newEndpointWithImageDownloader(
 		}
 		return openrouter.NewEndpoint(region, "", cfg.OpenRouterApiKey)
 	case "vclaude":
-		return vclaude.NewEndpoint(cfg.GoogleCloudProject, region)
+		return vclaude.NewEndpoint(cfg.GoogleCloudProject, region) //nolint:staticcheck // SA1019: retained for backwards-compatible legacy vclaude configs.
 	case "vertex":
 		return vertex.NewEndpoint(cfg.GoogleCloudProject, region)
 	case "studio":
@@ -1156,6 +1158,9 @@ func computePolicyVersion(cfg *config.Config, hasPipeline bool, epoch uint64) st
 		} else {
 			writeField("guardrails_enabled", "false")
 		}
+		cfEnabled := (cfg.ContentFilter != nil && cfg.ContentFilter.Enabled) ||
+			(cfg.Security != nil && cfg.Security.ContentFiltering != nil && cfg.Security.ContentFiltering.Enabled)
+		writeField("content_filter_enabled", fmt.Sprintf("%t", cfEnabled))
 	}
 	writeField("has_pipeline", fmt.Sprintf("%t", hasPipeline))
 	writeField("epoch", fmt.Sprintf("%d", epoch))
@@ -1848,15 +1853,82 @@ func buildAuditLogger(cfg *config.Config, sqlStore *store.Store, logger *zap.Sug
 	return nil, nil
 }
 
+func resolveContentFilterConfig(cfg *config.Config) *security.ContentFilteringConfig {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.ContentFilter != nil && cfg.ContentFilter.Enabled {
+		return cfg.ContentFilter
+	}
+	if cfg.Security != nil && cfg.Security.ContentFiltering != nil && cfg.Security.ContentFiltering.Enabled {
+		return cfg.Security.ContentFiltering
+	}
+	return nil
+}
+
 func buildContentFilter(cfg *config.Config, logger *zap.SugaredLogger) (*security.ContentFilter, error) {
-	if cfg == nil || cfg.ContentFilter == nil || !cfg.ContentFilter.Enabled {
+	cfCfg := resolveContentFilterConfig(cfg)
+	if cfCfg == nil {
 		return nil, nil
 	}
-	cf, err := security.NewContentFilter(cfg.ContentFilter, logger)
+	cf, err := security.NewContentFilter(cfCfg, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize content filter: %w", err)
 	}
 	return cf, nil
+}
+
+func attachContentFilterToGuardrails(pipeline *guardrails.Pipeline, cf *security.ContentFilter, logger *zap.SugaredLogger) *guardrails.Pipeline {
+	if cf == nil {
+		return pipeline
+	}
+	if pipeline == nil {
+		pipeline = guardrails.NewPipeline(guardrails.FailureModeClosed)
+		if logger != nil {
+			pipeline.SetLogger(logger)
+		}
+	}
+	fullFilter := func(ctx context.Context, text string) (guardrails.TextFilterResult, error) {
+		modified, res, err := cf.EvaluateText(ctx, text)
+		if res == nil {
+			return guardrails.TextFilterResult{Allowed: err == nil}, err
+		}
+		return guardrails.TextFilterResult{
+			Allowed:         res.Allowed,
+			Redacted:        res.Redacted,
+			ModifiedContent: modified,
+			Reason:          res.Reason,
+			Score:           res.Confidence,
+		}, err
+	}
+	if !cf.HasModerationAPI() {
+		pipeline.AddWithFailureMode(guardrails.NewContentFilterGuardrail("content_filter", fullFilter), guardrails.FailureModeClosed)
+		return pipeline
+	}
+	pipeline.AddWithFailureMode(
+		guardrails.NewContentFilterGuardrail("content_filter", fullFilter, guardrails.PhasePreCall, guardrails.PhasePostCall),
+		guardrails.FailureModeClosed,
+	)
+	if cf.HasLocalRules() {
+		localFilter := func(_ context.Context, text string) (guardrails.TextFilterResult, error) {
+			modified, res := cf.EvaluateLocalText(text)
+			if res == nil {
+				return guardrails.TextFilterResult{Allowed: true}, nil
+			}
+			return guardrails.TextFilterResult{
+				Allowed:         res.Allowed,
+				Redacted:        res.Redacted,
+				ModifiedContent: modified,
+				Reason:          res.Reason,
+				Score:           res.Confidence,
+			}, nil
+		}
+		pipeline.AddWithFailureMode(
+			guardrails.NewContentFilterGuardrail("content_filter_stream", localFilter, guardrails.PhaseStream),
+			guardrails.FailureModeClosed,
+		)
+	}
+	return pipeline
 }
 
 func resolveEncryptionConfig(cfg *config.Config) *security.EncryptionConfig {
@@ -1892,7 +1964,23 @@ func buildSecurityManager(cfg *config.Config, sqlStore *store.Store, logger *zap
 	if cfg == nil || cfg.Security == nil {
 		return nil, nil
 	}
-	secMgr, err := security.NewSecurityManager(cfg.Security, logger)
+	// Shallow-copy SecurityConfig and omit subsystems already owned by top-level
+	// ModelProxy instances so we never spawn duplicate ticker/flush goroutines or
+	// redundant HTTP transports.
+	secCfg := *cfg.Security
+	if cfg.EnablePIIMasking || cfg.EnableStreamPIIRedaction {
+		secCfg.PIIMasking = nil
+	}
+	if (cfg.AuditLog != nil && cfg.AuditLog.Enabled) || sqlStore != nil {
+		secCfg.AuditLogging = nil
+	}
+	if cfg.EnableRateLimiting {
+		secCfg.RateLimiting = nil
+	}
+	if resolveContentFilterConfig(cfg) != nil {
+		secCfg.ContentFiltering = nil
+	}
+	secMgr, err := security.NewSecurityManager(&secCfg, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize security manager: %w", err)
 	}
@@ -2279,6 +2367,8 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		return nil, err
 	}
 	cooldownTracker := routing.NewModelCooldownTracker(routing.CooldownConfig{}, stateManager)
+	router.SetCooldownTracker(cooldownTracker)
+	router.SetCircuitBreakers(circuitBreakers)
 
 	// Initialize security subsystems (PII masker, inbound rate limiters, audit logger, content filter, encryptor)
 	var piiMasker *security.PIIMasker
@@ -2296,6 +2386,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	if err != nil {
 		return nil, err
 	}
+	guardrailPipeline = attachContentFilterToGuardrails(guardrailPipeline, contentFilter, logger)
 
 	// Initialize declarative payload transformation engine, error wire spool, and remote pricing syncer.
 	payloadEngine, err = buildPayloadEngine(cfg)
@@ -2382,6 +2473,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	proxy := &ModelProxy{
 		endpoints:           endpoints,
 		endpointStatus:      endpointStatus,
+		exactModels:         buildExactModelsIndex(endpointStatus),
 		stateManager:        stateManager,
 		cleanup:             cleanup,
 		retryInterval:       retryInterval,
@@ -2397,7 +2489,6 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		vertexBatch:         vertexBatch,
 		passthrough:         passthrough,
 		bgCancel:            bgCancel,
-		accountCooldowns:    make(map[string]time.Time),
 		logger:              logger,
 		authManager:         authManager,
 		authGate:            authGate,
@@ -2480,6 +2571,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	adminServer.SetReloader(proxy)
 	adminServer.SetProviderCatalog(proxy)
 	adminServer.SetAccountStatusProvider(proxy)
+	adminServer.SetAuditFunc(proxy.emitControlPlaneAudit)
 	proxy.adminServer = adminServer
 
 	committed = true
@@ -2677,6 +2769,12 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		return err
 	}
 
+	newContentFilter, err = buildContentFilter(newCfg, s.logger)
+	if err != nil {
+		return err
+	}
+	newGuardrails = attachContentFilterToGuardrails(newGuardrails, newContentFilter, s.logger)
+
 	newCacheManager, err = buildCacheManager(newCfg, currentMonitor, s.logger)
 	if err != nil {
 		return err
@@ -2694,11 +2792,6 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	var newResponsesWSProxy *protocol.ResponsesWSProxy
 	if newCfg.EnableResponsesWS || strings.TrimSpace(newCfg.ResponsesWSUpstreamURL) != "" {
 		newResponsesWSProxy = s.buildResponsesWSProxy(newCfg)
-	}
-
-	newContentFilter, err = buildContentFilter(newCfg, s.logger)
-	if err != nil {
-		return err
 	}
 
 	newSecurityManager, err = buildSecurityManager(newCfg, currentSQLStore, s.logger)
@@ -2748,6 +2841,8 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 
 	if s.router != nil {
 		s.router.SetResidencyRegistry(newResidencyGroups)
+		s.router.SetCooldownTracker(s.cooldownTracker)
+		s.router.SetCircuitBreakers(s.circuitBreakers)
 		if newCfg.Routing != nil {
 			patch := routing.ConfigPatch{}
 			if routing.IsValidStrategy(newCfg.Routing.Strategy) {
@@ -2811,6 +2906,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 
 	s.endpoints = newEndpoints
 	s.endpointStatus = newStatus
+	s.exactModels = buildExactModelsIndex(newStatus)
 	finalEndpointCount := len(newEndpoints)
 	s.config = newCfg
 	setCostResponseHeaders(newCfg.CostResponseHeaders)
@@ -2849,7 +2945,6 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.requestSpool = newRequestSpool
 	s.remotePricingSyncer = newRemotePricingSyncer
 	s.pingUnhealthy = make(map[string]bool)
-	s.accountCooldowns = make(map[string]time.Time)
 	if s.modelAliases == nil {
 		s.modelAliases = routing.NewModelAliasResolver(newCfg.ModelAliases)
 	} else {
@@ -2944,30 +3039,35 @@ func (s *ModelProxy) Stats() admin.StatsSnapshot {
 	}
 }
 
-func (s *ModelProxy) markAccountCooldown(providerName, region string, cooldown time.Duration) {
-	if s == nil || providerName == "" || region == "" || cooldown <= 0 {
-		return
+// buildExactModelsIndex precomputes an immutable O(1) lookup set for all four
+// (provider, region, model) filter combinations used by hasExactConfiguredModel.
+func buildExactModelsIndex(status ogem.ProvidersStatus) map[string]struct{} {
+	idx := make(map[string]struct{})
+	if status == nil {
+		return idx
 	}
-	key := providerName + "/" + region
-	until := time.Now().Add(cooldown)
-	s.mutex.Lock()
-	if s.accountCooldowns == nil {
-		s.accountCooldowns = make(map[string]time.Time)
+	addModel := func(prov, reg, name string) {
+		if name == "" {
+			return
+		}
+		idx["\x00\x00"+name] = struct{}{}
+		idx[prov+"\x00\x00"+name] = struct{}{}
+		idx["\x00"+reg+"\x00"+name] = struct{}{}
+		idx[prov+"\x00"+reg+"\x00"+name] = struct{}{}
 	}
-	s.accountCooldowns[key] = until
-	s.mutex.Unlock()
-}
-
-func (s *ModelProxy) clearAccountCooldown(providerName, region string) {
-	if s == nil || providerName == "" || region == "" {
-		return
-	}
-	key := providerName + "/" + region
-	s.mutex.Lock()
-	if s.accountCooldowns != nil {
-		delete(s.accountCooldowns, key)
-	}
-	s.mutex.Unlock()
+	status.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+		for _, m := range models {
+			if m == nil {
+				continue
+			}
+			addModel(providerName, region, m.Name)
+			for _, other := range m.OtherNames {
+				addModel(providerName, region, other)
+			}
+		}
+		return false
+	})
+	return idx
 }
 
 // AccountStatuses implements admin.AccountStatusProvider, returning non-sensitive
@@ -2985,11 +3085,20 @@ func (s *ModelProxy) AccountStatuses() []admin.AccountPoolStatus {
 	for k, v := range s.pingUnhealthy {
 		unhealthy[k] = v
 	}
-	cooldowns := make(map[string]time.Time, len(s.accountCooldowns))
-	for k, v := range s.accountCooldowns {
-		cooldowns[k] = v
-	}
 	s.mutex.RUnlock()
+
+	cooldowns := make(map[string]time.Time)
+	if ct := s.CooldownTracker(); ct != nil {
+		for _, snap := range ct.Snapshot() {
+			if snap.Provider == "" || snap.Region == "" {
+				continue
+			}
+			key := snap.Provider + "/" + snap.Region
+			if prev, exists := cooldowns[key]; !exists || snap.Until.After(prev) {
+				cooldowns[key] = snap.Until
+			}
+		}
+	}
 
 	var breakerSnaps map[string]routing.CircuitSnapshot
 	if s.circuitBreakers != nil {
@@ -3279,26 +3388,167 @@ func (s *ModelProxy) MasterGuard() auth.Guard {
 	})
 }
 
-// RegisterAdminRoutes registers admin UI and reload API routes guarded by the master key
-// (and mounts /admin/api/keys with full RBAC GET+POST support without colliding with RegisterControlPlaneRoutes).
+func (s *ModelProxy) hasBackofficeUI() bool {
+	if s == nil {
+		return false
+	}
+	s.mutex.RLock()
+	cfg := s.config
+	s.mutex.RUnlock()
+	return cfg != nil && strings.TrimSpace(cfg.UIDir) != ""
+}
+
+// HandleLegacyAdminCreateKey serves POST /admin/api/keys/create through unified RBAC
+// (PermKeysWrite) and control-plane audit logging while preserving the legacy response shape.
+func (s *ModelProxy) HandleLegacyAdminCreateKey(w http.ResponseWriter, r *http.Request) {
+	setControlPlaneSecurityHeaders(w)
+	if !auth.Enforce(s.RequirePermission(auth.PermKeysWrite), w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	authMgr := s.getAuthManager()
+	if authMgr == nil {
+		protocol.WriteOpenAIError(w, http.StatusServiceUnavailable, "server_error", "virtual_keys_disabled", "virtual key manager not configured")
+		return
+	}
+
+	bodyBytes, err := readBoundedBody(w, r, maxControlBodyBytes)
+	if err != nil {
+		writeBodyReadError(w, err)
+		return
+	}
+
+	var req struct {
+		Name        string   `json:"name"`
+		Description string   `json:"description"`
+		Budget      *float64 `json:"budget"`
+		MaxRequests *int64   `json:"max_requests"`
+		Models      []string `json:"models"`
+		Permissions []string `json:"permissions"`
+	}
+	if err := json.Unmarshal(bodyBytes, &req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if req.Budget != nil && (math.IsNaN(*req.Budget) || math.IsInf(*req.Budget, 0) || *req.Budget < 0) {
+		http.Error(w, "Budget must be non-negative", http.StatusBadRequest)
+		return
+	}
+	if req.MaxRequests != nil && *req.MaxRequests < 0 {
+		http.Error(w, "Max requests must be non-negative", http.StatusBadRequest)
+		return
+	}
+
+	name := req.Name
+	if name == "" {
+		name = "API Key"
+	}
+	description := req.Description
+	if description == "" {
+		description = "Generated via admin UI"
+	}
+	var allowedModels []string
+	if len(req.Models) > 0 {
+		allowedModels = append([]string(nil), req.Models...)
+	}
+
+	virtualKey, err := authMgr.CreateKey(r.Context(), &auth.KeyRequest{
+		Name:        name,
+		Description: description,
+		Models:      allowedModels,
+		MaxRequests: req.MaxRequests,
+		Budget:      req.Budget,
+	})
+	if err != nil {
+		http.Error(w, "Failed to create key", http.StatusInternalServerError)
+		return
+	}
+
+	s.emitControlPlaneAudit(r, "create", "virtual_key", virtualKey.ID, "success", map[string]any{
+		"name": virtualKey.Name,
+	})
+
+	if err := writeJSON(w, map[string]any{
+		"id":           virtualKey.ID,
+		"name":         virtualKey.Name,
+		"virtual_key":  virtualKey.Key,
+		"budget":       virtualKey.Budget,
+		"max_requests": virtualKey.MaxRequests,
+		"models":       virtualKey.Models,
+		"created_at":   virtualKey.CreatedAt,
+	}); err != nil && s.logger != nil {
+		s.logger.Errorw("Failed to encode legacy admin create key response", "error", err)
+	}
+}
+
+// HandleLegacyAdminDeleteKey serves DELETE /admin/api/keys/delete?key=<id> through unified RBAC
+// (PermKeysWrite) and control-plane audit logging while preserving the legacy response shape.
+func (s *ModelProxy) HandleLegacyAdminDeleteKey(w http.ResponseWriter, r *http.Request) {
+	setControlPlaneSecurityHeaders(w)
+	if !auth.Enforce(s.RequirePermission(auth.PermKeysWrite), w, r) {
+		return
+	}
+	if r.Method != http.MethodDelete {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	authMgr := s.getAuthManager()
+	if authMgr == nil {
+		protocol.WriteOpenAIError(w, http.StatusServiceUnavailable, "server_error", "virtual_keys_disabled", "virtual key manager not configured")
+		return
+	}
+
+	keyID := strings.TrimSpace(r.URL.Query().Get("key"))
+	if keyID == "" {
+		http.Error(w, "Missing 'key' parameter", http.StatusBadRequest)
+		return
+	}
+	if err := authMgr.DeleteKey(r.Context(), keyID); err != nil {
+		http.Error(w, "Failed to delete key", http.StatusInternalServerError)
+		return
+	}
+
+	s.emitControlPlaneAudit(r, "delete", "virtual_key", keyID, "success", nil)
+
+	if err := writeJSON(w, map[string]string{"status": "deleted"}); err != nil && s.logger != nil {
+		s.logger.Errorw("Failed to encode legacy admin delete key response", "error", err)
+	}
+}
+
+// RegisterAdminRoutes registers admin UI and reload API routes guarded by RBAC/master auth
+// (routing legacy /admin/api/keys/create & /admin/api/keys/delete through PermKeysWrite + audit,
+// and redirecting GET /admin(/) to /#/admin when the modern backoffice UI is served).
 func (s *ModelProxy) RegisterAdminRoutes(m *http.ServeMux) {
 	if s == nil || m == nil || s.adminServer == nil {
 		return
 	}
 	adminMux := http.NewServeMux()
 	s.adminServer.RegisterRoutes(adminMux)
+
+	handleAdminRoot := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && (r.URL.Path == "/admin" || r.URL.Path == "/admin/") && s.hasBackofficeUI() {
+			setControlPlaneSecurityHeaders(w)
+			http.Redirect(w, r, "/#/admin", http.StatusFound)
+			return
+		}
+		adminMux.ServeHTTP(w, r)
+	}
+	m.HandleFunc("/admin", handleAdminRoot)
+	m.HandleFunc("/admin/", handleAdminRoot)
+
 	for _, pattern := range []string{
-		"/admin",
-		"/admin/",
 		"/admin/api/stats",
-		"/admin/api/keys/create",
-		"/admin/api/keys/delete",
 		"/admin/api/reload",
 		"/admin/api/providers",
 		"/admin/api/accounts",
 	} {
 		m.Handle(pattern, adminMux)
 	}
+	m.HandleFunc("/admin/api/keys/create", s.HandleLegacyAdminCreateKey)
+	m.HandleFunc("/admin/api/keys/delete", s.HandleLegacyAdminDeleteKey)
 	if !muxHasExactPattern(m, "/admin/api/keys") {
 		m.HandleFunc("/admin/api/keys", s.HandleAdminKeysCollection)
 	}
@@ -3677,15 +3927,6 @@ func (s *ModelProxy) SessionManager() *security.SessionManager {
 	return nil
 }
 
-func (s *ModelProxy) getContentFilter() *security.ContentFilter {
-	if s == nil {
-		return nil
-	}
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-	return s.contentFilter
-}
-
 // FieldEncryptor returns the active AES-256-GCM field encryptor, or nil when disabled.
 func (s *ModelProxy) FieldEncryptor() *security.FieldEncryptor {
 	if s == nil {
@@ -3817,6 +4058,11 @@ func (s *ModelProxy) getStreamBootstrapConfig() (protocol.BootstrapBufferConfig,
 	return protocol.BootstrapBufferConfig{MaxFrames: protocol.DefaultBootstrapMaxFrames}, true
 }
 
+const (
+	spendLogBatchSize     = 128
+	spendLogFlushInterval = 75 * time.Millisecond
+)
+
 func (s *ModelProxy) startSpendLogWriter() {
 	if s == nil || s.sqlStore == nil {
 		return
@@ -3835,32 +4081,96 @@ func (s *ModelProxy) startSpendLogWriter() {
 
 	go func() {
 		defer close(done)
-		for rec := range ch {
-			if rec == nil {
-				continue
+
+		batch := make([]*store.SpendLog, 0, spendLogBatchSize)
+		flush := func() {
+			if len(batch) == 0 {
+				return
 			}
-			wCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if err := st.InsertSpendLog(wCtx, rec); err != nil && s.logger != nil {
-				s.logger.Warnw("Failed to persist async spend log", "request_id", rec.RequestID, "error", err)
-			}
-			if rec.CostUSD > 0 {
+			var (
+				orgDeltas  map[string]float64
+				teamDeltas map[string]float64
+				userDeltas map[string]float64
+			)
+			for _, rec := range batch {
+				if rec.CostUSD <= 0 {
+					continue
+				}
 				if rec.OrgID != "" {
-					if _, err := st.IncrementOrgSpend(wCtx, rec.OrgID, rec.CostUSD); err != nil && s.logger != nil {
-						s.logger.Debugw("Failed to increment org spend", "org_id", rec.OrgID, "error", err)
+					if orgDeltas == nil {
+						orgDeltas = make(map[string]float64)
 					}
+					orgDeltas[rec.OrgID] += rec.CostUSD
 				}
 				if rec.TeamID != "" {
-					if _, err := st.IncrementTeamSpend(wCtx, rec.TeamID, rec.CostUSD); err != nil && s.logger != nil {
-						s.logger.Debugw("Failed to increment team spend", "team_id", rec.TeamID, "error", err)
+					if teamDeltas == nil {
+						teamDeltas = make(map[string]float64)
 					}
+					teamDeltas[rec.TeamID] += rec.CostUSD
 				}
 				if rec.UserID != "" {
-					if _, err := st.IncrementUserSpend(wCtx, rec.UserID, rec.CostUSD); err != nil && s.logger != nil {
-						s.logger.Debugw("Failed to increment user spend", "user_id", rec.UserID, "error", err)
+					if userDeltas == nil {
+						userDeltas = make(map[string]float64)
 					}
+					userDeltas[rec.UserID] += rec.CostUSD
 				}
 			}
+			wCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := st.ApplySpendBatch(wCtx, batch, orgDeltas, teamDeltas, userDeltas); err != nil && s.logger != nil {
+				s.logger.Warnw("Failed to persist async spend log batch", "count", len(batch), "error", err)
+			}
 			cancel()
+			clear(batch)
+			batch = batch[:0]
+		}
+
+		var (
+			timer  *time.Timer
+			timerC <-chan time.Time
+		)
+		stopTimer := func() {
+			if timer != nil {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timerC = nil
+			}
+		}
+		startTimer := func() {
+			if timer == nil {
+				timer = time.NewTimer(spendLogFlushInterval)
+			} else {
+				timer.Reset(spendLogFlushInterval)
+			}
+			timerC = timer.C
+		}
+		defer stopTimer()
+
+		for {
+			select {
+			case rec, ok := <-ch:
+				if !ok {
+					flush()
+					return
+				}
+				if rec == nil {
+					continue
+				}
+				if len(batch) == 0 {
+					startTimer()
+				}
+				batch = append(batch, rec)
+				if len(batch) >= spendLogBatchSize {
+					stopTimer()
+					flush()
+				}
+			case <-timerC:
+				timerC = nil
+				flush()
+			}
 		}
 	}()
 }

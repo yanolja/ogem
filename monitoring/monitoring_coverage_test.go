@@ -3,7 +3,6 @@ package monitoring
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -22,14 +22,13 @@ import (
 	"go.uber.org/zap"
 )
 
-// newInMemoryOTelMonitor creates an OpenTelemetryMonitor backed by in-memory SDK
-// providers so ForceFlush, Shutdown, spans, and metrics execute deterministically
+// newInMemoryOTelMonitor creates an OpenTelemetryMonitor backed by an in-memory SDK
+// meter provider so ForceFlush, Shutdown, and metrics execute deterministically
 // without external network I/O.
 func newInMemoryOTelMonitor(t *testing.T) (*OpenTelemetryMonitor, *sdkmetric.ManualReader) {
 	t.Helper()
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
 
 	mon := &OpenTelemetryMonitor{
 		config: &OpenTelemetryConfig{
@@ -41,9 +40,7 @@ func newInMemoryOTelMonitor(t *testing.T) (*OpenTelemetryMonitor, *sdkmetric.Man
 		},
 		logger:           zap.NewNop().Sugar(),
 		meterProvider:    mp,
-		tracerProvider:   tp,
 		meter:            mp.Meter("ogem-proxy-test"),
-		tracer:           tp.Tracer("ogem-proxy-test"),
 		customCounters:   make(map[string]metric.Int64Counter),
 		customGauges:     make(map[string]metric.Float64UpDownCounter),
 		customHistograms: make(map[string]metric.Float64Histogram),
@@ -116,13 +113,18 @@ func TestOpenTelemetryMonitor_FullLifecycle(t *testing.T) {
 	require.NoError(t, mon.RecordError("rate_limit", map[string]string{"provider": "openai"}))
 	mon.UpdateSystemMetrics(5, 12)
 
-	// StartRequest, CreateSpan, AddSpanEvent, SetSpanError.
+	// StartRequest delegates to global TracerProvider without overwriting it.
+	prevTP := otel.GetTracerProvider()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	otel.SetTracerProvider(tp)
+	defer func() {
+		otel.SetTracerProvider(prevTP)
+		_ = tp.Shutdown(context.Background())
+	}()
 	ctx, finish := mon.StartRequest(context.Background(), "chat_completion")
-	spanCtx, span := mon.CreateSpan(ctx, "upstream_call", map[string]string{"provider": "openai"})
-	mon.AddSpanEvent(spanCtx, "first_token", map[string]string{"latency_ms": "42"})
-	mon.SetSpanError(spanCtx, errors.New("upstream timeout"))
-	span.End()
+	assert.NotNil(t, ctx)
 	finish()
+	assert.Same(t, tp, otel.GetTracerProvider(), "OpenTelemetryMonitor must never overwrite global TracerProvider")
 
 	// Verify metrics were collected in the manual reader.
 	var rm metricdata.ResourceMetrics

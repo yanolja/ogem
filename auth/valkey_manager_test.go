@@ -126,8 +126,8 @@ func TestValkeyKeyManager_RotateResetAndBudgetRolloverAcrossReplicas(t *testing.
 	require.NoError(t, err)
 	oldSecret := vk.Key
 
-	// Rotate on Replica A; Replica B must reject old secret and accept new secret immediately.
-	rotated, err := replicaA.RotateKey(ctx, vk.ID)
+	// Rotate on Replica A with zero grace; Replica B must reject old secret and accept new secret immediately.
+	rotated, err := replicaA.RotateKey(ctx, vk.ID, 0)
 	require.NoError(t, err)
 	assert.NotEqual(t, oldSecret, rotated.Key)
 
@@ -136,6 +136,22 @@ func TestValkeyKeyManager_RotateResetAndBudgetRolloverAcrossReplicas(t *testing.
 	gotNew, err := replicaB.GetKeyByValue(ctx, rotated.Key)
 	require.NoError(t, err)
 	assert.Equal(t, vk.ID, gotNew.ID)
+
+	// BlockKey on Replica A immediately blocks Replica B; UnblockKey restores access.
+	require.NoError(t, replicaA.BlockKey(ctx, vk.ID, "rate abuse"))
+	_, err = replicaB.ValidateKey(ctx, rotated.Key, "claude-sonnet-5-5")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rate abuse")
+	require.NoError(t, replicaA.UnblockKey(ctx, vk.ID))
+
+	// Rotate with grace period keeps previous secret valid across replicas during grace window.
+	rotatedGrace, err := replicaA.RotateKey(ctx, vk.ID, 5*time.Minute)
+	require.NoError(t, err)
+	_, err = replicaB.ValidateKey(ctx, rotated.Key, "claude-sonnet-5-5")
+	require.NoError(t, err)
+	_, err = replicaB.ValidateKey(ctx, rotatedGrace.Key, "claude-sonnet-5-5")
+	require.NoError(t, err)
+	rotated = rotatedGrace
 
 	// Exhaust budget on Replica B.
 	require.NoError(t, replicaB.UpdateUsage(ctx, rotated.Key, 1000, 1.25))
@@ -156,9 +172,7 @@ func TestValkeyKeyManager_RotateResetAndBudgetRolloverAcrossReplicas(t *testing.
 
 	// Explicit ResetBudget on Replica A clears spend visible on Replica B.
 	require.NoError(t, replicaB.UpdateUsage(ctx, rotated.Key, 200, 0.5))
-	reset, err := replicaA.ResetBudget(ctx, vk.ID)
-	require.NoError(t, err)
-	assert.Equal(t, 0.0, reset.UsageStats.TotalCost)
+	require.NoError(t, replicaA.ResetBudget(ctx, vk.ID))
 
 	gotAfterReset, err := replicaB.GetKey(ctx, vk.ID)
 	require.NoError(t, err)

@@ -12,8 +12,9 @@ import (
 )
 
 var (
-	_ Manager       = (*MemoryManager)(nil)
-	_ QuotaReserver = (*MemoryManager)(nil)
+	_ Manager             = (*MemoryManager)(nil)
+	_ QuotaReserver       = (*MemoryManager)(nil)
+	_ KeyLifecycleManager = (*MemoryManager)(nil)
 )
 
 type keyReservationTotals struct {
@@ -25,6 +26,7 @@ type keyReservationTotals struct {
 type MemoryManager struct {
 	keys         map[string]*VirtualKey
 	keyMap       map[string]string
+	graceHashMap map[string]string
 	reservations map[string]QuotaReservation
 	reserved     map[string]*keyReservationTotals
 	resSeq       atomic.Uint64
@@ -38,6 +40,7 @@ func NewMemoryManager() *MemoryManager {
 	return &MemoryManager{
 		keys:         make(map[string]*VirtualKey),
 		keyMap:       make(map[string]string),
+		graceHashMap: make(map[string]string),
 		reservations: make(map[string]QuotaReservation),
 		reserved:     make(map[string]*keyReservationTotals),
 	}
@@ -61,6 +64,7 @@ func NewPersistentMemoryManager(store KeyPersistence, logger *slog.Logger) (*Mem
 	m := &MemoryManager{
 		keys:         make(map[string]*VirtualKey, len(loaded)),
 		keyMap:       make(map[string]string, len(loaded)),
+		graceHashMap: make(map[string]string),
 		reservations: make(map[string]QuotaReservation),
 		reserved:     make(map[string]*keyReservationTotals),
 		store:        store,
@@ -75,8 +79,14 @@ func NewPersistentMemoryManager(store KeyPersistence, logger *slog.Logger) (*Mem
 		if cloned.UsageStats == nil {
 			cloned.UsageStats = &UsageStats{}
 		}
+		if cloned.KeyPrefix == "" {
+			cloned.KeyPrefix = FormatKeyPrefix(cloned.Key)
+		}
 		m.keys[cloned.ID] = cloned
 		m.keyMap[cloned.Key] = cloned.ID
+		if cloned.RotatedFrom != "" && cloned.GraceUntil != nil {
+			m.graceHashMap[cloned.RotatedFrom] = cloned.ID
+		}
 	}
 
 	return m, nil
@@ -117,9 +127,14 @@ func (m *MemoryManager) CreateKey(ctx context.Context, req *KeyRequest) (*Virtua
 	key := &VirtualKey{
 		ID:             keyID,
 		Key:            keyValue,
+		KeyPrefix:      FormatKeyPrefix(keyValue),
 		Name:           req.Name,
 		Description:    req.Description,
+		OrgID:          req.OrgID,
+		TeamID:         req.TeamID,
+		UserID:         req.UserID,
 		BudgetDuration: req.BudgetDuration,
+		SoftBudgetPct:  req.SoftBudgetPct,
 		CreatedAt:      now,
 		IsActive:       true,
 		UsageStats: &UsageStats{
@@ -139,6 +154,14 @@ func (m *MemoryManager) CreateKey(ctx context.Context, req *KeyRequest) (*Virtua
 	if req.MaxRequests != nil {
 		v := *req.MaxRequests
 		key.MaxRequests = &v
+	}
+	if req.MaxRPM != nil {
+		v := *req.MaxRPM
+		key.MaxRPM = &v
+	}
+	if req.MaxTPM != nil {
+		v := *req.MaxTPM
+		key.MaxTPM = &v
 	}
 	if req.Budget != nil {
 		v := *req.Budget
@@ -197,16 +220,29 @@ func (m *MemoryManager) GetKey(ctx context.Context, keyID string) (*VirtualKey, 
 	return cloneVirtualKey(key), nil
 }
 
+func (m *MemoryManager) lookupKeyByValueLocked(keyValue string, now time.Time) (*VirtualKey, string, bool) {
+	if keyID, exists := m.keyMap[keyValue]; exists {
+		if key, ok := m.keys[keyID]; ok {
+			return key, keyID, true
+		}
+		return nil, "", false
+	}
+	if len(m.graceHashMap) > 0 && keyValue != "" {
+		h := hashKeyValue(keyValue)
+		if keyID, exists := m.graceHashMap[h]; exists {
+			if key, ok := m.keys[keyID]; ok && key.RotatedFrom == h && key.GraceUntil != nil && now.Before(*key.GraceUntil) {
+				return key, keyID, true
+			}
+		}
+	}
+	return nil, "", false
+}
+
 func (m *MemoryManager) GetKeyByValue(ctx context.Context, keyValue string) (*VirtualKey, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
-	keyID, exists := m.keyMap[keyValue]
-	if !exists {
-		return nil, fmt.Errorf("key not found")
-	}
-
-	key, exists := m.keys[keyID]
+	key, _, exists := m.lookupKeyByValueLocked(keyValue, time.Now().UTC())
 	if !exists {
 		return nil, fmt.Errorf("key not found")
 	}
@@ -238,7 +274,7 @@ func (m *MemoryManager) UpdateKey(ctx context.Context, keyID string, updates map
 	}
 
 	previous := cloneVirtualKey(key)
-	applyKeyUpdatesLocked(key, updates)
+	applySQLKeyUpdates(key, updates, time.Now().UTC())
 
 	var snapshot []*VirtualKey
 	if m.store != nil {
@@ -367,6 +403,9 @@ func (m *MemoryManager) DeleteKey(ctx context.Context, keyID string) error {
 	previous := cloneVirtualKey(key)
 	delete(m.keys, keyID)
 	delete(m.keyMap, key.Key)
+	if key.RotatedFrom != "" {
+		delete(m.graceHashMap, key.RotatedFrom)
+	}
 	delete(m.reserved, keyID)
 	for resID, res := range m.reservations {
 		if res.KeyID == keyID {
@@ -384,6 +423,9 @@ func (m *MemoryManager) DeleteKey(ctx context.Context, keyID string) error {
 			m.mutex.Lock()
 			m.keys[keyID] = previous
 			m.keyMap[previous.Key] = keyID
+			if previous.RotatedFrom != "" && previous.GraceUntil != nil {
+				m.graceHashMap[previous.RotatedFrom] = keyID
+			}
 			m.mutex.Unlock()
 			return fmt.Errorf("failed to persist virtual key deletion: %w", err)
 		}
@@ -393,15 +435,10 @@ func (m *MemoryManager) DeleteKey(ctx context.Context, keyID string) error {
 }
 
 func (m *MemoryManager) ValidateKey(ctx context.Context, keyValue string, modelName string) (*VirtualKey, error) {
-	now := time.Now()
+	now := time.Now().UTC()
 
 	m.mutex.RLock()
-	keyID, exists := m.keyMap[keyValue]
-	if !exists {
-		m.mutex.RUnlock()
-		return nil, fmt.Errorf("key not found")
-	}
-	key, exists := m.keys[keyID]
+	key, keyID, exists := m.lookupKeyByValueLocked(keyValue, now)
 	if !exists {
 		m.mutex.RUnlock()
 		return nil, fmt.Errorf("key not found")
@@ -424,12 +461,7 @@ func (m *MemoryManager) ValidateKey(ctx context.Context, keyValue string, modelN
 	defer unlockPersist()
 
 	m.mutex.Lock()
-	keyID, exists = m.keyMap[keyValue]
-	if !exists {
-		m.mutex.Unlock()
-		return nil, fmt.Errorf("key not found")
-	}
-	key, exists = m.keys[keyID]
+	key, keyID, exists = m.lookupKeyByValueLocked(keyValue, now)
 	if !exists {
 		m.mutex.Unlock()
 		return nil, fmt.Errorf("key not found")
@@ -536,15 +568,10 @@ func (m *MemoryManager) removeReservationLocked(resID string) (QuotaReservation,
 func (m *MemoryManager) ReserveUsage(ctx context.Context, keyValue, model string, estTokens int64, estCost float64) (*VirtualKey, QuotaReservation, error) {
 	estTokens = sanitizeNonNegativeInt64(estTokens)
 	estCost = sanitizeNonNegativeFloat64(estCost)
-	now := time.Now()
+	now := time.Now().UTC()
 
 	m.mutex.Lock()
-	keyID, exists := m.keyMap[keyValue]
-	if !exists {
-		m.mutex.Unlock()
-		return nil, QuotaReservation{}, fmt.Errorf("key not found")
-	}
-	key, exists := m.keys[keyID]
+	key, keyID, exists := m.lookupKeyByValueLocked(keyValue, now)
 	if !exists {
 		m.mutex.Unlock()
 		return nil, QuotaReservation{}, fmt.Errorf("key not found")
@@ -570,12 +597,7 @@ func (m *MemoryManager) ReserveUsage(ctx context.Context, keyValue, model string
 	defer unlockPersist()
 
 	m.mutex.Lock()
-	keyID, exists = m.keyMap[keyValue]
-	if !exists {
-		m.mutex.Unlock()
-		return nil, QuotaReservation{}, fmt.Errorf("key not found")
-	}
-	key, exists = m.keys[keyID]
+	key, keyID, exists = m.lookupKeyByValueLocked(keyValue, now)
 	if !exists {
 		m.mutex.Unlock()
 		return nil, QuotaReservation{}, fmt.Errorf("key not found")
@@ -711,6 +733,13 @@ func validateVirtualKeyWithReservationLocked(
 	addTokens int64,
 	addCost float64,
 ) error {
+	if key.Blocked {
+		if key.BlockedReason != "" {
+			return fmt.Errorf("key is blocked: %s", key.BlockedReason)
+		}
+		return fmt.Errorf("key is blocked")
+	}
+
 	if !key.IsActive {
 		return fmt.Errorf("key is inactive")
 	}
@@ -773,20 +802,15 @@ func (m *MemoryManager) UpdateUsage(ctx context.Context, keyValue string, tokens
 	unlockPersist := m.lockPersist()
 	defer unlockPersist()
 
+	now := time.Now().UTC()
+
 	m.mutex.Lock()
-	keyID, exists := m.keyMap[keyValue]
+	key, _, exists := m.lookupKeyByValueLocked(keyValue, now)
 	if !exists {
 		m.mutex.Unlock()
 		return fmt.Errorf("key not found")
 	}
 
-	key, exists := m.keys[keyID]
-	if !exists {
-		m.mutex.Unlock()
-		return fmt.Errorf("key not found")
-	}
-
-	now := time.Now()
 	if key.UsageStats == nil {
 		key.UsageStats = &UsageStats{}
 	}
@@ -814,8 +838,8 @@ func (m *MemoryManager) UpdateUsage(ctx context.Context, keyValue string, tokens
 	return nil
 }
 
-// ResetBudget zeroes accumulated usage counters for keyID and advances BudgetResetAt if configured.
-func (m *MemoryManager) ResetBudget(ctx context.Context, keyID string) (*VirtualKey, error) {
+// BlockKey blocks keyID immediately with an optional reason.
+func (m *MemoryManager) BlockKey(ctx context.Context, keyID string, reason string) error {
 	unlockPersist := m.lockPersist()
 	defer unlockPersist()
 
@@ -823,7 +847,73 @@ func (m *MemoryManager) ResetBudget(ctx context.Context, keyID string) (*Virtual
 	key, exists := m.keys[keyID]
 	if !exists {
 		m.mutex.Unlock()
-		return nil, fmt.Errorf("key not found")
+		return fmt.Errorf("key not found")
+	}
+
+	previous := cloneVirtualKey(key)
+	key.Blocked = true
+	key.BlockedReason = strings.TrimSpace(reason)
+
+	var snapshot []*VirtualKey
+	if m.store != nil {
+		snapshot = m.snapshotLocked()
+	}
+	m.mutex.Unlock()
+
+	if m.store != nil {
+		if err := m.store.Save(ctx, snapshot); err != nil {
+			m.mutex.Lock()
+			m.keys[keyID] = previous
+			m.mutex.Unlock()
+			return fmt.Errorf("failed to persist virtual key block: %w", err)
+		}
+	}
+	return nil
+}
+
+// UnblockKey clears the blocked state on keyID.
+func (m *MemoryManager) UnblockKey(ctx context.Context, keyID string) error {
+	unlockPersist := m.lockPersist()
+	defer unlockPersist()
+
+	m.mutex.Lock()
+	key, exists := m.keys[keyID]
+	if !exists {
+		m.mutex.Unlock()
+		return fmt.Errorf("key not found")
+	}
+
+	previous := cloneVirtualKey(key)
+	key.Blocked = false
+	key.BlockedReason = ""
+
+	var snapshot []*VirtualKey
+	if m.store != nil {
+		snapshot = m.snapshotLocked()
+	}
+	m.mutex.Unlock()
+
+	if m.store != nil {
+		if err := m.store.Save(ctx, snapshot); err != nil {
+			m.mutex.Lock()
+			m.keys[keyID] = previous
+			m.mutex.Unlock()
+			return fmt.Errorf("failed to persist virtual key unblock: %w", err)
+		}
+	}
+	return nil
+}
+
+// ResetBudget zeroes accumulated usage counters for keyID and advances BudgetResetAt if configured.
+func (m *MemoryManager) ResetBudget(ctx context.Context, keyID string) error {
+	unlockPersist := m.lockPersist()
+	defer unlockPersist()
+
+	m.mutex.Lock()
+	key, exists := m.keys[keyID]
+	if !exists {
+		m.mutex.Unlock()
+		return fmt.Errorf("key not found")
 	}
 
 	previous := cloneVirtualKey(key)
@@ -834,7 +924,7 @@ func (m *MemoryManager) ResetBudget(ctx context.Context, keyID string) (*Virtual
 	key.UsageStats.TotalRequests = 0
 	key.UsageStats.TotalCost = 0
 	if key.BudgetDuration > 0 {
-		nextReset := time.Now().Add(key.BudgetDuration)
+		nextReset := time.Now().UTC().Add(key.BudgetDuration)
 		key.BudgetResetAt = &nextReset
 	}
 
@@ -842,7 +932,6 @@ func (m *MemoryManager) ResetBudget(ctx context.Context, keyID string) (*Virtual
 	if m.store != nil {
 		snapshot = m.snapshotLocked()
 	}
-	cloned := cloneVirtualKey(key)
 	m.mutex.Unlock()
 
 	if m.store != nil {
@@ -850,15 +939,16 @@ func (m *MemoryManager) ResetBudget(ctx context.Context, keyID string) (*Virtual
 			m.mutex.Lock()
 			m.keys[keyID] = previous
 			m.mutex.Unlock()
-			return nil, fmt.Errorf("failed to persist virtual key budget reset: %w", err)
+			return fmt.Errorf("failed to persist virtual key budget reset: %w", err)
 		}
 	}
 
-	return cloned, nil
+	return nil
 }
 
 // RotateKey replaces the secret API key material for keyID with a newly generated key.
-func (m *MemoryManager) RotateKey(ctx context.Context, keyID string) (*VirtualKey, error) {
+// When gracePeriod > 0, the previous secret remains valid until now + gracePeriod.
+func (m *MemoryManager) RotateKey(ctx context.Context, keyID string, gracePeriod time.Duration) (*VirtualKey, error) {
 	newKeyValue, err := GenerateAPIKey()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate API key: %w", err)
@@ -874,10 +964,33 @@ func (m *MemoryManager) RotateKey(ctx context.Context, keyID string) (*VirtualKe
 		return nil, fmt.Errorf("key not found")
 	}
 
+	previous := cloneVirtualKey(key)
 	oldKeyValue := key.Key
+	prevRotatedFrom := key.RotatedFrom
+
 	delete(m.keyMap, oldKeyValue)
+	if prevRotatedFrom != "" {
+		delete(m.graceHashMap, prevRotatedFrom)
+	}
+
 	key.Key = newKeyValue
+	key.KeyPrefix = FormatKeyPrefix(newKeyValue)
 	m.keyMap[newKeyValue] = keyID
+
+	var newGraceHash string
+	if gracePeriod > 0 {
+		t := time.Now().UTC().Add(gracePeriod)
+		newGraceHash = hashKeyValue(oldKeyValue)
+		key.RotatedFrom = newGraceHash
+		key.GraceUntil = &t
+		if m.graceHashMap == nil {
+			m.graceHashMap = make(map[string]string)
+		}
+		m.graceHashMap[newGraceHash] = keyID
+	} else {
+		key.RotatedFrom = ""
+		key.GraceUntil = nil
+	}
 
 	var snapshot []*VirtualKey
 	if m.store != nil {
@@ -890,8 +1003,14 @@ func (m *MemoryManager) RotateKey(ctx context.Context, keyID string) (*VirtualKe
 		if err := m.store.Save(ctx, snapshot); err != nil {
 			m.mutex.Lock()
 			delete(m.keyMap, newKeyValue)
-			key.Key = oldKeyValue
+			if newGraceHash != "" {
+				delete(m.graceHashMap, newGraceHash)
+			}
+			m.keys[keyID] = previous
 			m.keyMap[oldKeyValue] = keyID
+			if prevRotatedFrom != "" && previous.GraceUntil != nil {
+				m.graceHashMap[prevRotatedFrom] = keyID
+			}
 			m.mutex.Unlock()
 			return nil, fmt.Errorf("failed to persist virtual key rotation: %w", err)
 		}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
@@ -93,6 +94,8 @@ type Endpoint struct {
 	batchJobs          map[string]*BatchJob
 	batchJobMutex      sync.RWMutex
 	batchChan          chan *BatchJob
+	batchStartOnce     sync.Once
+	batchStopped       bool
 	stopOnce           sync.Once
 	stopBatchSignal    chan struct{}
 	batchWG            sync.WaitGroup
@@ -129,7 +132,7 @@ func NewEndpointWithOptions(providerName string, region string, baseUrl string, 
 		organization:       sanitizeHeaderValue(opts.Organization),
 		project:            sanitizeHeaderValue(opts.Project),
 		batchJobs:          make(map[string]*BatchJob),
-		batchChan:          make(chan *BatchJob),
+		batchChan:          make(chan *BatchJob, 16),
 		stopBatchSignal:    make(chan struct{}),
 		batchCtx:           batchCtx,
 		batchCancel:        batchCancel,
@@ -137,8 +140,6 @@ func NewEndpointWithOptions(providerName string, region string, baseUrl string, 
 		batchPollInterval:  defaultBatchPollInterval,
 	}
 
-	endpoint.batchWG.Add(1)
-	go endpoint.batchManager()
 	return endpoint, nil
 }
 
@@ -163,15 +164,11 @@ func (p *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
 		return
 	}
 	if client != nil && p.client != client {
-		if p.client != nil {
-			p.client.CloseIdleConnections()
-		}
+		provider.CloseIdleConnectionsIfDedicated(p.client)
 		p.client = client
 	}
 	if streamClient != nil && p.streamClient != streamClient {
-		if p.streamClient != nil {
-			p.streamClient.CloseIdleConnections()
-		}
+		provider.CloseIdleConnectionsIfDedicated(p.streamClient)
 		p.streamClient = streamClient
 	}
 }
@@ -301,7 +298,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 }
 
 func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
-	responseCh := make(chan *openai.ChatCompletionStreamResponse)
+	responseCh := make(chan *openai.ChatCompletionStreamResponse, 16)
 	errorCh := make(chan error, 1)
 
 	go func() {
@@ -376,7 +373,7 @@ func (p *Endpoint) GenerateCompletion(ctx context.Context, req *openai.LegacyCom
 
 // GenerateCompletionStream implements provider.TextCompletionStreamEndpoint for SSE streaming /v1/completions calls.
 func (p *Endpoint) GenerateCompletionStream(ctx context.Context, req *openai.LegacyCompletionRequest) (<-chan *openai.LegacyCompletionResponse, <-chan error) {
-	responseCh := make(chan *openai.LegacyCompletionResponse)
+	responseCh := make(chan *openai.LegacyCompletionResponse, 16)
 	errorCh := make(chan error, 1)
 
 	go func() {
@@ -438,46 +435,55 @@ func streamLegacyCompletionSSE(
 	respCh chan<- *openai.LegacyCompletionResponse,
 	errCh chan<- error,
 ) {
-	scanner := provider.NewSSEScanner(body)
-	var sawDone, sawFinish, sawAnyChunk bool
+	scanner, releaseScanner := provider.NewPooledSSEScanner(body)
+	defer releaseScanner()
+	var (
+		sawDone, sawFinish, sawAnyChunk bool
+		prefixSpace                     = []byte("data: ")
+		prefixBare                      = []byte("data:")
+		doneMarker                      = []byte("[DONE]")
+		nullLiteral                     = []byte("null")
+		errorNeedle                     = []byte(`"error"`)
+	)
 
 	for scanner.Scan() {
 		if ctx.Err() != nil {
 			return
 		}
-		line := strings.TrimRight(scanner.Text(), "\r")
-		if line == "" || strings.HasPrefix(line, ":") {
+		line := bytes.TrimRight(scanner.Bytes(), "\r")
+		if len(line) == 0 || line[0] == ':' {
 			continue
 		}
-		var data string
+		var data []byte
 		switch {
-		case strings.HasPrefix(line, "data: "):
-			data = strings.TrimPrefix(line, "data: ")
-		case strings.HasPrefix(line, "data:"):
-			data = strings.TrimPrefix(line, "data:")
+		case bytes.HasPrefix(line, prefixSpace):
+			data = line[len(prefixSpace):]
+		case bytes.HasPrefix(line, prefixBare):
+			data = line[len(prefixBare):]
 		default:
 			continue
 		}
-		data = strings.TrimSpace(data)
-		if data == "" {
+		raw := bytes.TrimSpace(data)
+		if len(raw) == 0 {
 			continue
 		}
-		if data == "[DONE]" {
+		if bytes.Equal(raw, doneMarker) {
 			sawDone = true
 			break
 		}
 
-		raw := []byte(data)
-		var errProbe struct {
-			Error json.RawMessage `json:"error"`
-		}
-		if err := json.Unmarshal(raw, &errProbe); err != nil {
-			errCh <- fmt.Errorf("upstream stream decode error: %w", err)
-			return
-		}
-		if trimmedErr := bytes.TrimSpace(errProbe.Error); len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, []byte("null")) {
-			errCh <- fmt.Errorf("upstream stream error: %s", string(trimmedErr))
-			return
+		if bytes.Contains(raw, errorNeedle) {
+			var errProbe struct {
+				Error json.RawMessage `json:"error"`
+			}
+			if err := json.Unmarshal(raw, &errProbe); err != nil {
+				errCh <- fmt.Errorf("upstream stream decode error: %w", err)
+				return
+			}
+			if trimmedErr := bytes.TrimSpace(errProbe.Error); len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, nullLiteral) {
+				errCh <- fmt.Errorf("upstream stream error: %s", string(trimmedErr))
+				return
+			}
 		}
 
 		var chunk openai.LegacyCompletionResponse
@@ -606,9 +612,26 @@ func (p *Endpoint) CancelBatch(ctx context.Context, batchID string) (*openai.Bat
 	return &batch, nil
 }
 
+func (p *Endpoint) ensureBatchManagerStarted() error {
+	p.batchJobMutex.Lock()
+	if p.batchStopped {
+		p.batchJobMutex.Unlock()
+		return fmt.Errorf("endpoint is shutting down")
+	}
+	p.batchStartOnce.Do(func() {
+		p.batchWG.Add(1)
+		go p.batchManager()
+	})
+	p.batchJobMutex.Unlock()
+	return nil
+}
+
 func (p *Endpoint) GenerateBatchChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 	if openaiRequest == nil {
 		return nil, fmt.Errorf("request is required")
+	}
+	if err := p.ensureBatchManagerStarted(); err != nil {
+		return nil, err
 	}
 	sanitized := prepareOutboundChatRequest(openaiRequest)
 	job, waiter, err := p.registerOrJoinBatchJob(ctx, sanitized)
@@ -2087,16 +2110,42 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 
 func (p *Endpoint) Shutdown() error {
 	p.stopOnce.Do(func() {
-		p.batchCancel()
-		close(p.stopBatchSignal)
+		p.batchJobMutex.Lock()
+		p.batchStopped = true
+		p.batchJobMutex.Unlock()
+
+		if p.batchCancel != nil {
+			p.batchCancel()
+		}
+		if p.stopBatchSignal != nil {
+			close(p.stopBatchSignal)
+		}
 	})
 	p.batchWG.Wait()
-	if p.client != nil {
-		p.client.CloseIdleConnections()
+
+	if p.batchChan != nil {
+		var pending []*BatchJob
+	drainLoop:
+		for {
+			select {
+			case job, ok := <-p.batchChan:
+				if !ok {
+					break drainLoop
+				}
+				if job != nil {
+					pending = append(pending, job)
+				}
+			default:
+				break drainLoop
+			}
+		}
+		if len(pending) > 0 {
+			p.handleBatchError(pending, fmt.Errorf("endpoint shutting down"))
+		}
 	}
-	if p.streamClient != nil {
-		p.streamClient.CloseIdleConnections()
-	}
+
+	provider.CloseIdleConnectionsIfDedicated(p.client)
+	provider.CloseIdleConnectionsIfDedicated(p.streamClient)
 	return nil
 }
 

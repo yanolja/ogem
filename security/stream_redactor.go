@@ -5,9 +5,13 @@ import (
 	"unicode/utf8"
 )
 
-// DefaultStreamLookaheadBytes is the default bounded lookahead window retained by
-// StreamPIIRedactor to catch PII split across streaming SSE token boundaries.
-const DefaultStreamLookaheadBytes = 64
+const (
+	// DefaultStreamLookaheadBytes is the default bounded lookahead window retained by
+	// StreamPIIRedactor to catch PII split across streaming SSE token boundaries.
+	DefaultStreamLookaheadBytes = 64
+
+	streamRedactorMaxRetainedCap = 4096
+)
 
 // StreamPIIRedactor incrementally detects and redacts PII across streaming text deltas
 // (such as SSE chunks) using a bounded lookahead buffer.
@@ -17,7 +21,7 @@ type StreamPIIRedactor struct {
 	maxHoldback    int
 
 	mu         sync.Mutex
-	buf        string
+	buf        []byte
 	offset     int
 	detections []PIIDetection
 }
@@ -37,6 +41,7 @@ func NewStreamPIIRedactor(masker *PIIMasker, lookaheadBytes int) *StreamPIIRedac
 		masker:         masker,
 		lookaheadBytes: lookaheadBytes,
 		maxHoldback:    maxHoldback,
+		buf:            make([]byte, 0, maxHoldback),
 	}
 }
 
@@ -53,7 +58,7 @@ func (r *StreamPIIRedactor) Push(chunk string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.buf += chunk
+	r.buf = append(r.buf, chunk...)
 	if len(r.buf) <= r.lookaheadBytes {
 		return ""
 	}
@@ -63,8 +68,15 @@ func (r *StreamPIIRedactor) Push(chunk string) string {
 		return ""
 	}
 
-	prefix := r.buf[:cut]
-	r.buf = r.buf[cut:]
+	prefix := string(r.buf[:cut])
+	rem := copy(r.buf, r.buf[cut:])
+	if cap(r.buf) > streamRedactorMaxRetainedCap && rem < cap(r.buf)/4 {
+		next := make([]byte, rem, max(rem*2, r.maxHoldback))
+		copy(next, r.buf[:rem])
+		r.buf = next
+	} else {
+		r.buf = r.buf[:rem]
+	}
 
 	masked, detections, err := r.masker.maskText(prefix)
 	if err != nil {
@@ -87,12 +99,12 @@ func (r *StreamPIIRedactor) Flush() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.buf == "" {
+	if len(r.buf) == 0 {
 		return ""
 	}
 
-	remaining := r.buf
-	r.buf = ""
+	remaining := string(r.buf)
+	r.buf = r.buf[:0]
 
 	if r.masker == nil || r.masker.config == nil || !r.masker.config.Enabled {
 		r.offset += len(remaining)
@@ -129,50 +141,51 @@ func (r *StreamPIIRedactor) recordDetectionsLocked(detections []PIIDetection) {
 	}
 }
 
-func (r *StreamPIIRedactor) computeSafeCut(buf string) int {
-	cut := len(buf) - r.lookaheadBytes
-	cut = alignUTF8Start(buf, cut)
+func (r *StreamPIIRedactor) computeSafeCut(buf []byte) int {
+	n := len(buf)
+	cut := alignUTF8StartBytes(buf, n-r.lookaheadBytes)
+	checkGrowing := n < r.maxHoldback
 
 	extended := false
-	// Pass 1: if a complete match straddles cut and ends strictly before len(buf),
-	// extend cut to include the full match so it is redacted intact.
+	minTailStart := -1
+
+	// Single pass over compiled patterns:
+	// - Complete matches straddling cut (end < n) extend cut so they are redacted intact.
+	// - Growing matches reaching the end of buf (end == n) are tracked via minTailStart
+	//   and held back when within maxHoldback.
 	for _, pattern := range r.masker.patterns {
-		indices := pattern.regex.FindAllStringIndex(buf, -1)
+		indices := pattern.regex.FindAllIndex(buf, -1)
 		for _, idx := range indices {
 			start, end := idx[0], idx[1]
-			if start < cut && end > cut && end < len(buf) {
-				cut = end
-				extended = true
-			}
-		}
-	}
-
-	// Pass 2: if a match reaches the very end of buf, it may still be growing
-	// (e.g. "alice@example.co" before "m"). Hold it back while within maxHoldback.
-	if len(buf) < r.maxHoldback {
-		for _, pattern := range r.masker.patterns {
-			indices := pattern.regex.FindAllStringIndex(buf, -1)
-			for _, idx := range indices {
-				start, end := idx[0], idx[1]
-				if start < cut && end == len(buf) {
-					cut = start
-					extended = false
+			if end < n {
+				if start < cut && end > cut {
+					cut = end
+					extended = true
+				}
+			} else if checkGrowing && end == n {
+				if minTailStart < 0 || start < minTailStart {
+					minTailStart = start
 				}
 			}
 		}
 	}
 
-	cut = alignUTF8Start(buf, cut)
+	if minTailStart >= 0 && minTailStart < cut {
+		cut = minTailStart
+		extended = false
+	}
+
+	cut = alignUTF8StartBytes(buf, cut)
 
 	// Avoid splitting a non-whitespace token in half when not already aligned to a match boundary.
-	if !extended && cut > 0 && cut < len(buf) && !isStreamDelimiter(buf[cut-1]) && !isStreamDelimiter(buf[cut]) {
+	if !extended && cut > 0 && cut < n && !isStreamDelimiter(buf[cut-1]) && !isStreamDelimiter(buf[cut]) {
 		wsCut := cut
 		for wsCut > 0 && !isStreamDelimiter(buf[wsCut-1]) {
 			wsCut--
 		}
-		if wsCut > 0 && len(buf)-wsCut <= r.maxHoldback {
+		if wsCut > 0 && n-wsCut <= r.maxHoldback {
 			cut = wsCut
-		} else if wsCut == 0 && len(buf) <= r.maxHoldback {
+		} else if wsCut == 0 && n <= r.maxHoldback {
 			cut = 0
 		}
 	}
@@ -180,14 +193,14 @@ func (r *StreamPIIRedactor) computeSafeCut(buf string) int {
 	return cut
 }
 
-func alignUTF8Start(s string, pos int) int {
+func alignUTF8StartBytes(b []byte, pos int) int {
 	if pos <= 0 {
 		return 0
 	}
-	if pos >= len(s) {
-		return len(s)
+	if pos >= len(b) {
+		return len(b)
 	}
-	for pos > 0 && !utf8.RuneStart(s[pos]) {
+	for pos > 0 && !utf8.RuneStart(b[pos]) {
 		pos--
 	}
 	return pos

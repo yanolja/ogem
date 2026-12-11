@@ -15,7 +15,7 @@ import type { TranslationStrings } from '../i18n';
 import type { AuthConfig, Locale, StandaloneConfig, ThemeMode } from '../types';
 import { DEFAULT_OGEM_BASE_URL } from '../lib/host';
 import { verifyApiKeyConnection } from '../lib/auth';
-import { OgemMark } from './ProviderIcon';
+import { OgemMark } from './OgemMark';
 
 interface LoginGateProps {
   authConfig: AuthConfig;

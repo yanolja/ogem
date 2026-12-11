@@ -2,7 +2,6 @@ package cost
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 const (
@@ -44,134 +44,35 @@ var (
 	ErrPricingShrinkage = errors.New("remote pricing catalog failed anti-shrinkage validation")
 )
 
-var remoteSyncBlockedPrefixes = parseBlockedPrefixes(
-	"0.0.0.0/8",       // RFC 1122 "this network"
-	"100.64.0.0/10",   // RFC 6598 shared/CGNAT and cloud-internal ranges
-	"169.254.0.0/16",  // Link-local and cloud IMDS (169.254.169.254)
-	"192.0.0.0/24",    // IETF protocol assignments
-	"192.0.2.0/24",    // TEST-NET-1
-	"198.18.0.0/15",   // Benchmarking
-	"198.51.100.0/24", // TEST-NET-2
-	"203.0.113.0/24",  // TEST-NET-3
-	"240.0.0.0/4",     // Reserved / broadcast
-	"64:ff9b::/96",    // NAT64 well-known prefix
-	"64:ff9b:1::/48",  // NAT64 local-use prefix
-	"100::/64",        // Discard-only IPv6
-	"2001:db8::/32",   // Documentation IPv6
-)
-
-func parseBlockedPrefixes(cidrs ...string) []netip.Prefix {
-	out := make([]netip.Prefix, 0, len(cidrs))
-	for _, c := range cidrs {
-		out = append(out, netip.MustParsePrefix(c))
-	}
-	return out
-}
-
-func isBlockedRemoteAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
-		return true
-	}
-	for _, prefix := range remoteSyncBlockedPrefixes {
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-func isBlockedRemoteHostname(host string) bool {
-	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return true
-	}
-	if h == "metadata.google.internal" || h == "metadata.goog" || strings.HasSuffix(h, ".internal") {
-		return true
-	}
-	return false
-}
-
 func validateRemotePricingURL(rawURL string, allowPrivate bool) (*url.URL, error) {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return nil, fmt.Errorf("%w: URL is required", ErrBlockedRemoteURL)
-	}
-	parsed, err := url.Parse(trimmed)
+	parsed, err := safenet.ValidateHTTPURL(rawURL, allowPrivate)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid URL", ErrBlockedRemoteURL)
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("%w: unsupported scheme %q", ErrBlockedRemoteURL, parsed.Scheme)
-	}
-	if parsed.User != nil {
-		return nil, fmt.Errorf("%w: embedded credentials are not permitted", ErrBlockedRemoteURL)
-	}
-	host := parsed.Hostname()
-	if host == "" {
-		return nil, fmt.Errorf("%w: missing host", ErrBlockedRemoteURL)
-	}
-	if !allowPrivate {
-		if ip, err := netip.ParseAddr(host); err == nil {
-			if isBlockedRemoteAddr(ip) {
-				return nil, fmt.Errorf("%w: target address is not permitted", ErrBlockedRemoteURL)
-			}
-		} else if isBlockedRemoteHostname(host) {
-			return nil, fmt.Errorf("%w: target host is not permitted", ErrBlockedRemoteURL)
-		}
+		return nil, fmt.Errorf("%w: %w", ErrBlockedRemoteURL, err)
 	}
 	return parsed, nil
 }
 
-func safeRemoteDialControl(_ string, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return fmt.Errorf("%w: invalid dial address", ErrBlockedRemoteURL)
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return fmt.Errorf("%w: invalid dial IP", ErrBlockedRemoteURL)
-	}
-	if isBlockedRemoteAddr(addr) {
-		return fmt.Errorf("%w: dial to non-public IP denied", ErrBlockedRemoteURL)
+func safeRemoteDialControl(network, address string, c syscall.RawConn) error {
+	if err := safenet.DialControl(false)(network, address, c); err != nil {
+		return fmt.Errorf("%w: %w", ErrBlockedRemoteURL, err)
 	}
 	return nil
 }
 
 func newRemoteSyncHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
-	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	if !allowPrivate {
-		dialer.Control = safeRemoteDialControl
-	}
-	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		Proxy:                 nil, // Never allow ambient proxies to bypass dial-time SSRF controls
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          4,
-		MaxIdleConnsPerHost:   2,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		ResponseHeaderTimeout: timeout,
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		},
-	}
+	transport := safenet.SafeTransport(allowPrivate)
+	transport.MaxIdleConns = 4
+	transport.MaxIdleConnsPerHost = 2
+	transport.ResponseHeaderTimeout = timeout
 	if allowPrivate {
 		transport.Proxy = http.ProxyFromEnvironment
+	} else {
+		dialer := &net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+			Control:   safeRemoteDialControl,
+		}
+		transport.DialContext = dialer.DialContext
 	}
 
 	return &http.Client{

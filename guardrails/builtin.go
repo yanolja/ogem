@@ -381,6 +381,110 @@ func (g *MaxContentLengthGuardrail) Evaluate(_ context.Context, input Evaluation
 	return EvaluationResult{Action: ActionAllow, Guardrail: g.name}, nil
 }
 
+// TextFilterResult captures the verdict of an adapted text filter (e.g. security.ContentFilter).
+type TextFilterResult struct {
+	Allowed         bool
+	Redacted        bool
+	ModifiedContent string
+	Reason          string
+	Score           float64
+}
+
+// TextFilterFunc evaluates plain text and returns a TextFilterResult.
+type TextFilterFunc func(ctx context.Context, text string) (TextFilterResult, error)
+
+// ContentFilterGuardrail adapts a text-level ContentFilter into the Guardrail interface so
+// content filtering runs uniformly across pre-call, post-call, streaming, and all inference endpoints.
+type ContentFilterGuardrail struct {
+	name   string
+	filter TextFilterFunc
+	phases map[Phase]struct{}
+}
+
+// NewContentFilterGuardrail creates an immutable Guardrail backed by filter.
+// If phases is empty, the guardrail applies to all phases.
+func NewContentFilterGuardrail(name string, filter TextFilterFunc, phases ...Phase) *ContentFilterGuardrail {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		trimmed = "content_filter"
+	}
+	return &ContentFilterGuardrail{
+		name:   trimmed,
+		filter: filter,
+		phases: buildPhaseFilter(phases),
+	}
+}
+
+// Name returns the guardrail identifier.
+func (g *ContentFilterGuardrail) Name() string {
+	if g == nil || g.name == "" {
+		return "content_filter"
+	}
+	return g.name
+}
+
+// Evaluate delegates input.Content to the adapted text filter and translates blocks, redactions,
+// and fail-closed/fail-open errors into a canonical EvaluationResult.
+func (g *ContentFilterGuardrail) Evaluate(ctx context.Context, input EvaluationInput) (EvaluationResult, error) {
+	if g == nil || g.filter == nil {
+		return EvaluationResult{Action: ActionAllow, Guardrail: g.Name()}, nil
+	}
+	if !phaseAllowed(g.phases, input.Phase) || input.Content == "" {
+		return EvaluationResult{Action: ActionAllow, Guardrail: g.name}, nil
+	}
+
+	res, err := g.filter(ctx, input.Content)
+	if err != nil {
+		if res.Allowed {
+			return EvaluationResult{Action: ActionAllow, Guardrail: g.name}, nil
+		}
+		reason := res.Reason
+		if reason == "" {
+			reason = "request blocked by content filter"
+		}
+		return EvaluationResult{
+			Action:    ActionBlock,
+			Guardrail: g.name,
+			Reason:    reason,
+			Score:     1.0,
+		}, err
+	}
+	if !res.Allowed {
+		reason := res.Reason
+		if reason == "" {
+			reason = "request blocked by content filter"
+		}
+		score := res.Score
+		if score <= 0 {
+			score = 1.0
+		}
+		return EvaluationResult{
+			Action:    ActionBlock,
+			Guardrail: g.name,
+			Reason:    reason,
+			Score:     score,
+		}, nil
+	}
+	if res.Redacted {
+		score := res.Score
+		if score <= 0 {
+			score = 1.0
+		}
+		return EvaluationResult{
+			Action:          ActionMask,
+			Guardrail:       g.name,
+			Reason:          res.Reason,
+			ModifiedContent: res.ModifiedContent,
+			Score:           score,
+		}, nil
+	}
+	return EvaluationResult{
+		Action:    ActionAllow,
+		Guardrail: g.name,
+		Score:     res.Score,
+	}, nil
+}
+
 func buildPhaseFilter(phases []Phase) map[Phase]struct{} {
 	if len(phases) == 0 {
 		return nil

@@ -13,7 +13,7 @@ import type { TranslationStrings } from '../i18n';
 import { HOST_NAME } from '../lib/host';
 import type { AuthMode, AuthUser, GatewayHealth, Locale, ThemeMode, ViewId } from '../types';
 import { canAccessAdmin, getEffectiveRole, getUserInitials } from '../lib/auth';
-import { OgemMark } from './ProviderIcon';
+import { OgemMark } from './OgemMark';
 
 interface TopNavProps {
   activeView: ViewId;

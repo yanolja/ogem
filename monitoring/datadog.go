@@ -46,16 +46,6 @@ type DatadogEvent struct {
 	AlertType string   `json:"alert_type,omitempty"`
 }
 
-// DatadogLog represents a Datadog log entry
-type DatadogLog struct {
-	Timestamp int64                  `json:"timestamp"`
-	Level     string                 `json:"level"`
-	Message   string                 `json:"message"`
-	Service   string                 `json:"service"`
-	Source    string                 `json:"source"`
-	Tags      map[string]interface{} `json:"tags,omitempty"`
-}
-
 // NewDatadogMonitor creates a new Datadog monitor
 func NewDatadogMonitor(config *DatadogConfig, logger *zap.SugaredLogger) (*DatadogMonitor, error) {
 	if config.APIKey == "" {

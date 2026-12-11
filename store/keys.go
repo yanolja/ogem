@@ -215,7 +215,7 @@ func (s *Store) scanVirtualKey(row rowScanner) (*VirtualKeyRecord, error) {
 func (s *Store) GetVirtualKeyByID(ctx context.Context, id string) (*VirtualKeyRecord, error) {
 	ctx = normalizeContext(ctx)
 	query := s.rebind("SELECT " + virtualKeySelectColumns + " FROM virtual_keys WHERE id = ?")
-	return s.scanVirtualKey(s.db.QueryRowContext(ctx, query, id))
+	return s.scanVirtualKey(s.reader().QueryRowContext(ctx, query, id))
 }
 
 // GetVirtualKeyByHash fetches a virtual key matching either the primary key_hash
@@ -226,7 +226,7 @@ func (s *Store) GetVirtualKeyByHash(ctx context.Context, keyHash string, now tim
 		now = time.Now().UTC()
 	}
 	query := s.rebind("SELECT " + virtualKeySelectColumns + " FROM virtual_keys WHERE key_hash = ?")
-	rec, err := s.scanVirtualKey(s.db.QueryRowContext(ctx, query, keyHash))
+	rec, err := s.scanVirtualKey(s.reader().QueryRowContext(ctx, query, keyHash))
 	if err == nil {
 		return rec, nil
 	}
@@ -236,7 +236,7 @@ func (s *Store) GetVirtualKeyByHash(ctx context.Context, keyHash string, now tim
 
 	// Check rotation grace window.
 	graceQuery := s.rebind("SELECT " + virtualKeySelectColumns + " FROM virtual_keys WHERE rotated_from = ? AND grace_until IS NOT NULL AND grace_until > ?")
-	return s.scanVirtualKey(s.db.QueryRowContext(ctx, graceQuery, keyHash, s.formatTime(now)))
+	return s.scanVirtualKey(s.reader().QueryRowContext(ctx, graceQuery, keyHash, s.formatTime(now)))
 }
 
 // ListVirtualKeys returns virtual keys matching filter.
@@ -275,7 +275,7 @@ func (s *Store) ListVirtualKeys(ctx context.Context, filter VirtualKeyFilter) ([
 	b.WriteString(" ORDER BY created_at DESC, id ASC")
 	args = appendPagination(&b, args, filter.Limit, filter.Offset)
 
-	rows, err := s.db.QueryContext(ctx, s.rebind(b.String()), args...)
+	rows, err := s.reader().QueryContext(ctx, s.rebind(b.String()), args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list virtual keys: %w", err)
 	}

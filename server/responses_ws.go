@@ -182,7 +182,7 @@ func (s *ModelProxy) settleResponsesWSUsage(ctx context.Context, usage protocol.
 	defer cancel()
 
 	if authMgr := s.getAuthManager(); authMgr != nil {
-		if key, ok := auth.IdentityFromContext(hookCtx).VirtualKey(); ok && key != nil {
+		if key, ok := auth.IdentityFromContext(hookCtx).VirtualKeyReadOnly(); ok && key != nil {
 			if err := authMgr.UpdateUsage(hookCtx, key.Key, totalTokens, costUSD); err != nil && s.logger != nil {
 				s.logger.Warnw("Failed to update virtual key usage for Responses WS turn", "error", err)
 			}
@@ -199,7 +199,7 @@ func (s *ModelProxy) settleResponsesWSUsage(ctx context.Context, usage protocol.
 
 	if mon := s.getMonitor(); mon != nil {
 		userID := ""
-		if key, ok := auth.IdentityFromContext(hookCtx).VirtualKey(); ok {
+		if key, ok := auth.IdentityFromContext(hookCtx).VirtualKeyReadOnly(); ok {
 			userID = key.ID
 		} else if auth.IdentityFromContext(hookCtx).IsMaster() {
 			userID = "master"

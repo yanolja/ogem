@@ -356,6 +356,7 @@ func TestSandboxE2E_OpenAIProtocolsAndRealtime(t *testing.T) {
 allow_unauthenticated: false
 enable_virtual_keys: true
 enable_realtime: true
+realtime_allow_private_networks: true
 ping_interval: "0"
 providers:
   openai:

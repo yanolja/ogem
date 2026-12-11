@@ -2,33 +2,27 @@ package monitoring
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
-	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 )
 
-// OpenTelemetryMonitor implements monitoring using OpenTelemetry
+// OpenTelemetryMonitor implements metrics monitoring using OpenTelemetry.
+// Distributed tracing TracerProvider ownership lives exclusively in tracing.go.
 type OpenTelemetryMonitor struct {
-	config         *OpenTelemetryConfig
-	logger         *zap.SugaredLogger
-	meterProvider  *sdkmetric.MeterProvider
-	tracerProvider *sdktrace.TracerProvider
-	meter          metric.Meter
-	tracer         trace.Tracer
+	config        *OpenTelemetryConfig
+	logger        *zap.SugaredLogger
+	meterProvider *sdkmetric.MeterProvider
+	meter         metric.Meter
 
 	// Standard metrics
 	requestCounter    metric.Int64Counter
@@ -75,14 +69,9 @@ func NewOpenTelemetryMonitor(config *OpenTelemetryConfig, logger *zap.SugaredLog
 		return nil, fmt.Errorf("failed to create resource: %w", err)
 	}
 
-	// Initialize metrics
+	// Initialize metrics (tracing TracerProvider is owned solely by InitTracerProvider in tracing.go)
 	if err := otelMonitor.initializeMetrics(res); err != nil {
 		return nil, fmt.Errorf("failed to initialize metrics: %w", err)
-	}
-
-	// Initialize tracing
-	if err := otelMonitor.initializeTracing(res); err != nil {
-		return nil, fmt.Errorf("failed to initialize tracing: %w", err)
 	}
 
 	return otelMonitor, nil
@@ -117,37 +106,6 @@ func (o *OpenTelemetryMonitor) initializeMetrics(res *resource.Resource) error {
 
 	// Initialize standard metrics
 	return o.createStandardMetrics()
-}
-
-// initializeTracing initializes OpenTelemetry tracing
-func (o *OpenTelemetryMonitor) initializeTracing(res *resource.Resource) error {
-	// Create OTLP trace exporter honoring Insecure config flag
-	opts := []otlptracehttp.Option{
-		otlptracehttp.WithEndpoint(o.config.Endpoint),
-		otlptracehttp.WithHeaders(o.config.Headers),
-	}
-	if o.config.Insecure {
-		opts = append(opts, otlptracehttp.WithInsecure())
-	}
-	exporter, err := otlptracehttp.New(context.Background(), opts...)
-	if err != nil {
-		return fmt.Errorf("failed to create OTLP trace exporter: %w", err)
-	}
-
-	// Create tracer provider
-	o.tracerProvider = sdktrace.NewTracerProvider(
-		sdktrace.WithResource(res),
-		sdktrace.WithBatcher(exporter),
-		sdktrace.WithSampler(sdktrace.TraceIDRatioBased(0.1)), // 10% sampling
-	)
-
-	// Set global tracer provider
-	otel.SetTracerProvider(o.tracerProvider)
-
-	// Create tracer
-	o.tracer = o.tracerProvider.Tracer("ogem-proxy")
-
-	return nil
 }
 
 // createStandardMetrics creates standard metrics
@@ -404,10 +362,10 @@ func (o *OpenTelemetryMonitor) RecordError(errorMsg string, labels map[string]st
 	return nil
 }
 
-// StartRequest starts request tracing
+// StartRequest starts a span using the global OpenTelemetry TracerProvider
+// configured by InitTracerProvider (or the global no-op provider when disabled).
 func (o *OpenTelemetryMonitor) StartRequest(ctx context.Context, operation string) (context.Context, func()) {
-	ctx, span := o.tracer.Start(ctx, operation)
-
+	ctx, span := otel.Tracer("ogem-proxy").Start(ctx, operation)
 	return ctx, func() {
 		span.End()
 	}
@@ -432,39 +390,7 @@ func (o *OpenTelemetryMonitor) UpdateSystemMetrics(activeConns int, queueSize in
 	o.queueSize.Add(ctx, int64(queueSize))
 }
 
-// CreateSpan creates a new span
-func (o *OpenTelemetryMonitor) CreateSpan(ctx context.Context, name string, attrs map[string]string) (context.Context, trace.Span) {
-	spanAttrs := make([]attribute.KeyValue, 0, len(attrs))
-	for key, value := range attrs {
-		spanAttrs = append(spanAttrs, attribute.String(key, value))
-	}
-
-	ctx, span := o.tracer.Start(ctx, name, trace.WithAttributes(spanAttrs...))
-	return ctx, span
-}
-
-// AddSpanEvent adds an event to the current span
-func (o *OpenTelemetryMonitor) AddSpanEvent(ctx context.Context, name string, attrs map[string]string) {
-	span := trace.SpanFromContext(ctx)
-	if span != nil {
-		spanAttrs := make([]attribute.KeyValue, 0, len(attrs))
-		for key, value := range attrs {
-			spanAttrs = append(spanAttrs, attribute.String(key, value))
-		}
-		span.AddEvent(name, trace.WithAttributes(spanAttrs...))
-	}
-}
-
-// SetSpanError sets an error on the current span
-func (o *OpenTelemetryMonitor) SetSpanError(ctx context.Context, err error) {
-	span := trace.SpanFromContext(ctx)
-	if span != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-	}
-}
-
-// Flush flushes metrics and traces
+// Flush flushes metrics
 func (o *OpenTelemetryMonitor) Flush() error {
 	if o == nil {
 		return nil
@@ -479,17 +405,10 @@ func (o *OpenTelemetryMonitor) Flush() error {
 		}
 	}
 
-	// Flush traces
-	if o.tracerProvider != nil {
-		if err := o.tracerProvider.ForceFlush(ctx); err != nil {
-			return fmt.Errorf("failed to flush traces: %w", err)
-		}
-	}
-
 	return nil
 }
 
-// Shutdown gracefully shuts down OpenTelemetry meter and tracer providers idempotently.
+// Shutdown gracefully shuts down the OpenTelemetry meter provider idempotently.
 func (o *OpenTelemetryMonitor) Shutdown(ctx context.Context) error {
 	if o == nil {
 		return nil
@@ -498,19 +417,10 @@ func (o *OpenTelemetryMonitor) Shutdown(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	o.shutdownOnce.Do(func() {
-		var errs []error
 		if o.meterProvider != nil {
 			if err := o.meterProvider.Shutdown(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("failed to shutdown meter provider: %w", err))
+				o.shutdownErr = fmt.Errorf("failed to shutdown meter provider: %w", err)
 			}
-		}
-		if o.tracerProvider != nil {
-			if err := o.tracerProvider.Shutdown(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("failed to shutdown tracer provider: %w", err))
-			}
-		}
-		if len(errs) > 0 {
-			o.shutdownErr = errors.Join(errs...)
 		}
 	})
 	return o.shutdownErr

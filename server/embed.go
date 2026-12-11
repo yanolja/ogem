@@ -10,6 +10,7 @@ import (
 	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/routing"
 )
 
 type customEndpointRegistration struct {
@@ -265,6 +266,7 @@ func (s *ModelProxy) RegisterEndpoint(ep provider.AiEndpoint, models ...string) 
 		s.endpointStatus = ogem.ProvidersStatus{}
 	}
 	upsertEndpointStatusModels(s.endpointStatus, providerName, regionName, cleanedModels)
+	s.exactModels = buildExactModelsIndex(s.endpointStatus)
 
 	regIdx := -1
 	for i := range s.customEndpoints {
@@ -294,10 +296,20 @@ func (s *ModelProxy) RegisterEndpoint(ep provider.AiEndpoint, models ...string) 
 	if s.pingUnhealthy != nil {
 		delete(s.pingUnhealthy, healthKey)
 	}
-	if s.accountCooldowns != nil {
-		delete(s.accountCooldowns, healthKey)
-	}
 	s.mutex.Unlock()
+
+	if ct := s.CooldownTracker(); ct != nil {
+		for _, snap := range ct.Snapshot() {
+			if snap.Provider != providerName || snap.Region != regionName {
+				continue
+			}
+			if snap.Scope == routing.CooldownScopeAccount {
+				ct.RecordAccountSuccess(context.Background(), snap.Provider, snap.Region, snap.AccountID)
+			} else {
+				ct.RecordSuccess(context.Background(), snap.Provider, snap.Region, snap.Model)
+			}
+		}
+	}
 
 	if len(replacedEndpoints) > 0 {
 		shutdownEndpoints(replacedEndpoints, s.logger)

@@ -9,6 +9,7 @@ import (
 
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/utils/orderedmap"
 )
 
 // Token estimation constants calibrated against modern BPE tokenizers
@@ -291,15 +292,13 @@ func EstimateChatTokens(req *openai.ChatCompletionRequest) int {
 			total += EstimateTextTokens(*tool.Function.Description)
 		}
 		if tool.Function.Parameters != nil {
-			if raw, err := json.Marshal(tool.Function.Parameters); err == nil {
-				total += EstimateTextTokens(string(raw))
-			}
+			total += estimateSchemaValueTokens(tool.Function.Parameters)
 		}
 		if len(tool.RawAnthropic) > 0 && tool.Function.Name == "" {
-			total += EstimateTextTokens(string(tool.RawAnthropic))
+			total += estimateRawJSONBytesTokens(tool.RawAnthropic)
 		}
 		if len(tool.Custom) > 0 {
-			total += EstimateTextTokens(string(tool.Custom))
+			total += estimateRawJSONBytesTokens(tool.Custom)
 		}
 	}
 
@@ -309,9 +308,7 @@ func EstimateChatTokens(req *openai.ChatCompletionRequest) int {
 			total += EstimateTextTokens(*fn.Description)
 		}
 		if fn.Parameters != nil {
-			if raw, err := json.Marshal(fn.Parameters); err == nil {
-				total += EstimateTextTokens(string(raw))
-			}
+			total += estimateSchemaValueTokens(fn.Parameters)
 		}
 	}
 
@@ -333,9 +330,7 @@ func EstimateChatTokens(req *openai.ChatCompletionRequest) int {
 			total += EstimateTextTokens(*req.ResponseFormat.JsonSchema.Description)
 		}
 		if req.ResponseFormat.JsonSchema.Schema != nil {
-			if raw, err := json.Marshal(req.ResponseFormat.JsonSchema.Schema); err == nil {
-				total += EstimateTextTokens(string(raw))
-			}
+			total += estimateSchemaValueTokens(req.ResponseFormat.JsonSchema.Schema)
 		}
 	}
 
@@ -344,6 +339,73 @@ func EstimateChatTokens(req *openai.ChatCompletionRequest) int {
 	}
 
 	return total
+}
+
+// estimateRawJSONBytesTokens estimates tokens directly from raw JSON byte length
+// (~3 bytes/token for punctuation-heavy JSON) without marshaling or string copying.
+func estimateRawJSONBytesTokens(raw []byte) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	tokens := (len(raw) + 2) / 3
+	if tokens < 1 {
+		return 1
+	}
+	return tokens
+}
+
+// estimateSchemaValueTokens estimates tokens for JSON schema / parameter values
+// without allocating via json.Marshal when the value is already raw JSON bytes
+// or an in-memory *orderedmap.Map / map / slice structure.
+func estimateSchemaValueTokens(v any) int {
+	switch val := v.(type) {
+	case nil:
+		return 0
+	case json.RawMessage:
+		return estimateRawJSONBytesTokens(val)
+	case []byte:
+		return estimateRawJSONBytesTokens(val)
+	case string:
+		return EstimateTextTokens(val) + 1
+	case *orderedmap.Map:
+		if val == nil {
+			return 0
+		}
+		total := 2 // opening/closing braces
+		for _, k := range val.Keys() {
+			total += EstimateTextTokens(k) + 2 // key quotes + colon/comma
+			if child, ok := val.Get(k); ok {
+				total += estimateSchemaValueTokens(child)
+			}
+		}
+		return total
+	case map[string]any:
+		total := 2
+		for k, child := range val {
+			total += EstimateTextTokens(k) + 2
+			total += estimateSchemaValueTokens(child)
+		}
+		return total
+	case []any:
+		total := 2
+		for _, elem := range val {
+			total += estimateSchemaValueTokens(elem) + 1
+		}
+		return total
+	case []string:
+		total := 2
+		for _, s := range val {
+			total += EstimateTextTokens(s) + 2
+		}
+		return total
+	case bool, int, int32, int64, uint, uint32, uint64, float32, float64:
+		return 1
+	default:
+		if raw, err := json.Marshal(val); err == nil {
+			return estimateRawJSONBytesTokens(raw)
+		}
+		return 0
+	}
 }
 
 // EstimateContextWindow compares inputTokens against the model's configured

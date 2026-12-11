@@ -13,7 +13,6 @@ import (
 
 const (
 	keyStoreSchemaVersion = 1
-	defaultStateKeyName   = "ogem:auth:virtual_keys"
 	defaultStateKeyTTL    = 365 * 24 * time.Hour
 )
 
@@ -23,7 +22,7 @@ type KeyPersistence interface {
 	Save(ctx context.Context, keys []*VirtualKey) error
 }
 
-// CacheStore is the minimal KV subset of state.Manager required by StateKeyStore.
+// CacheStore is the minimal KV subset of state.Manager required by ValkeyKeyManager.
 // Both *state.MemoryManager and *state.ValkeyManager satisfy this interface.
 type CacheStore interface {
 	SaveCache(ctx context.Context, key string, value []byte, duration time.Duration) error
@@ -182,61 +181,5 @@ func (s *FileKeyStore) Save(ctx context.Context, keys []*VirtualKey) error {
 		return fmt.Errorf("failed to atomically replace key store file: %w", err)
 	}
 	cleanupTemp = false
-	return nil
-}
-
-// StateKeyStore persists virtual keys as a snapshot via a shared CacheStore.
-// For single-replica persistence or tests it remains supported; for multi-replica
-// HA deployments, use ValkeyKeyManager so per-key revocations and usage updates
-// never overwrite each other.
-type StateKeyStore struct {
-	store      CacheStore
-	storageKey string
-	ttl        time.Duration
-}
-
-// NewStateKeyStore constructs a StateKeyStore backed by store.
-// Fails closed if store is nil.
-func NewStateKeyStore(store CacheStore, storageKey string, ttl time.Duration) (*StateKeyStore, error) {
-	if store == nil {
-		return nil, fmt.Errorf("cache store must not be nil")
-	}
-	if storageKey == "" {
-		storageKey = defaultStateKeyName
-	}
-	if ttl <= 0 {
-		ttl = defaultStateKeyTTL
-	}
-	return &StateKeyStore{
-		store:      store,
-		storageKey: storageKey,
-		ttl:        ttl,
-	}, nil
-}
-
-// Load retrieves persisted virtual keys from the backing CacheStore.
-func (s *StateKeyStore) Load(ctx context.Context) ([]*VirtualKey, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	data, err := s.store.LoadCache(ctx, s.storageKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load virtual keys from state store: %w", err)
-	}
-	return unmarshalKeySnapshot(data)
-}
-
-// Save writes virtual keys to the backing CacheStore.
-func (s *StateKeyStore) Save(ctx context.Context, keys []*VirtualKey) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	data, err := marshalKeySnapshot(keys)
-	if err != nil {
-		return err
-	}
-	if err := s.store.SaveCache(ctx, s.storageKey, data, s.ttl); err != nil {
-		return fmt.Errorf("failed to save virtual keys to state store: %w", err)
-	}
 	return nil
 }

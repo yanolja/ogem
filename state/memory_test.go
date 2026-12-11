@@ -502,4 +502,87 @@ func TestMemoryManager(t *testing.T) {
 		}
 		wg.Wait()
 	})
+
+	t.Run("DeleteCache and Enable immediate unblock", func(t *testing.T) {
+		mockClock := clock.NewMock()
+		manager, cleanup := newMemoryManagerWithClock(2048, mockClock)
+		defer cleanup()
+
+		var deleter CacheDeleter = manager
+		var enabler EndpointEnabler = manager
+		ctx := context.Background()
+
+		// SaveCache + DeleteCache removes entry and reclaims cacheUsage.
+		assert.NoError(t, manager.SaveCache(ctx, "k-del", []byte("payload"), time.Hour))
+		val, err := manager.LoadCache(ctx, "k-del")
+		assert.NoError(t, err)
+		assert.Equal(t, []byte("payload"), val)
+		assert.Greater(t, manager.cacheUsage, int64(0))
+
+		assert.NoError(t, deleter.DeleteCache(ctx, "k-del"))
+		val, err = manager.LoadCache(ctx, "k-del")
+		assert.NoError(t, err)
+		assert.Nil(t, val)
+		assert.Equal(t, int64(0), manager.cacheUsage)
+
+		// Deleting missing key is an idempotent no-op.
+		assert.NoError(t, deleter.DeleteCache(ctx, "missing"))
+
+		// Disable + Enable immediately unblocks Allow and CanAllow.
+		assert.NoError(t, manager.Disable(ctx, "openai", "us-east-1", "gpt-5.4", 10*time.Minute))
+		allowed, wait, err := manager.Allow(ctx, "openai", "us-east-1", "gpt-5.4", 100*time.Millisecond)
+		assert.NoError(t, err)
+		assert.False(t, allowed)
+		assert.True(t, wait > 0)
+
+		assert.NoError(t, enabler.Enable(ctx, "openai", "us-east-1", "gpt-5.4"))
+		canAllow, err := manager.CanAllow(ctx, "openai", "us-east-1", "gpt-5.4", 100*time.Millisecond)
+		assert.NoError(t, err)
+		assert.True(t, canAllow)
+
+		allowed, wait, err = manager.Allow(ctx, "openai", "us-east-1", "gpt-5.4", 100*time.Millisecond)
+		assert.NoError(t, err)
+		assert.True(t, allowed)
+		assert.Equal(t, time.Duration(0), wait)
+
+		// Canceled contexts fail closed.
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		assert.ErrorIs(t, deleter.DeleteCache(canceledCtx, "k"), context.Canceled)
+		assert.ErrorIs(t, enabler.Enable(canceledCtx, "p", "r", "m"), context.Canceled)
+	})
+
+	t.Run("Concurrent LoadCache RLock fast-path with SaveCache and DeleteCache", func(t *testing.T) {
+		manager, cleanup := NewMemoryManager(4096)
+		defer cleanup()
+
+		ctx := context.Background()
+		for i := 0; i < 8; i++ {
+			assert.NoError(t, manager.SaveCache(ctx, fmt.Sprintf("hot-%d", i), []byte("value"), time.Minute))
+		}
+
+		var wg sync.WaitGroup
+		for g := 0; g < 16; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 200; i++ {
+					key := fmt.Sprintf("hot-%d", (id+i)%12)
+					_, err := manager.LoadCache(ctx, key)
+					assert.NoError(t, err)
+					if i%15 == 0 {
+						ttl := time.Minute
+						if i%30 == 0 {
+							ttl = time.Nanosecond
+						}
+						assert.NoError(t, manager.SaveCache(ctx, key, []byte("updated"), ttl))
+					}
+					if i%25 == 0 {
+						assert.NoError(t, manager.DeleteCache(ctx, key))
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
 }

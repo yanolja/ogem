@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/benbjohnson/clock"
@@ -36,6 +37,8 @@ type cacheEntry struct {
 var (
 	_ Manager         = (*MemoryManager)(nil)
 	_ RateLimitPeeker = (*MemoryManager)(nil)
+	_ CacheDeleter    = (*MemoryManager)(nil)
+	_ EndpointEnabler = (*MemoryManager)(nil)
 )
 
 type MemoryManager struct {
@@ -48,8 +51,9 @@ type MemoryManager struct {
 
 	// Priority queue for cache entries, ordered by a combination of read count
 	// and last read time
-	cacheHeap *heap.MinHeap[*cacheEntry]
-	cacheMu   sync.RWMutex
+	cacheHeap      *heap.MinHeap[*cacheEntry]
+	cacheHeapDirty atomic.Bool
+	cacheMu        sync.RWMutex
 
 	// Maximum size of the total cache in bytes. If exceeding, the least
 	// frequently used and oldest cache will be removed.
@@ -84,18 +88,34 @@ func newMemoryManagerWithClock(
 	}
 
 	// Less frequently used entries, and older entries are at the top.
-	m.cacheHeap = heap.NewMinHeap(func(a *cacheEntry, b *cacheEntry) bool {
-		if a.readCount != b.readCount {
-			return a.readCount < b.readCount
-		}
-		if a.lastReadAt != b.lastReadAt {
-			return a.lastReadAt < b.lastReadAt
-		}
-		return a.key < b.key
-	})
+	m.cacheHeap = newCacheHeap()
 
 	stop := m.startCleanup(5 * time.Minute)
 	return m, stop
+}
+
+func newCacheHeap() *heap.MinHeap[*cacheEntry] {
+	return heap.NewMinHeap(func(a *cacheEntry, b *cacheEntry) bool {
+		aCount := atomic.LoadInt64(&a.readCount)
+		bCount := atomic.LoadInt64(&b.readCount)
+		if aCount != bCount {
+			return aCount < bCount
+		}
+		aRead := atomic.LoadInt64(&a.lastReadAt)
+		bRead := atomic.LoadInt64(&b.lastReadAt)
+		if aRead != bRead {
+			return aRead < bRead
+		}
+		return a.key < b.key
+	})
+}
+
+func (m *MemoryManager) rebuildCacheHeapLocked() {
+	h := newCacheHeap()
+	for _, entry := range m.cache {
+		h.Push(entry)
+	}
+	m.cacheHeap = h
 }
 
 func (m *MemoryManager) Allow(
@@ -160,6 +180,25 @@ func (m *MemoryManager) Disable(
 	return nil
 }
 
+// Enable clears any disabled/cooldown state for provider/region/model immediately.
+func (m *MemoryManager) Enable(
+	ctx context.Context, provider string, region string, model string,
+) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if m == nil {
+		return nil
+	}
+	key := getKey(provider, region, model)
+	m.stateMu.Lock()
+	delete(m.state, key)
+	m.stateMu.Unlock()
+	return nil
+}
+
 func (m *MemoryManager) SaveCache(
 	ctx context.Context, key string, value []byte, duration time.Duration,
 ) error {
@@ -196,25 +235,51 @@ func (m *MemoryManager) SaveCache(
 
 func (m *MemoryManager) LoadCache(
 	ctx context.Context, key string) ([]byte, error) {
-	m.cacheMu.Lock()
-	defer m.cacheMu.Unlock()
-
+	m.cacheMu.RLock()
 	entry, exists := m.cache[key]
 	if !exists {
+		m.cacheMu.RUnlock()
 		return nil, nil
 	}
 
 	now := m.clock.Now().UnixNano()
-	if entry.expiry <= now {
-		m.deleteCache(entry)
-		return nil, nil
+	if entry.expiry > now {
+		atomic.AddInt64(&entry.readCount, 1)
+		atomic.StoreInt64(&entry.lastReadAt, now)
+		if !m.cacheHeapDirty.Load() {
+			m.cacheHeapDirty.Store(true)
+		}
+		val := entry.value
+		m.cacheMu.RUnlock()
+		return val, nil
 	}
+	m.cacheMu.RUnlock()
 
-	entry.lastReadAt = now
-	entry.readCount++
-	m.cacheHeap.Update(entry)
+	// Entry expired: upgrade to exclusive lock and re-verify before deleting.
+	m.cacheMu.Lock()
+	if current, ok := m.cache[key]; ok && current == entry && current.expiry <= now {
+		m.deleteCache(current)
+	}
+	m.cacheMu.Unlock()
+	return nil, nil
+}
 
-	return entry.value, nil
+// DeleteCache removes a single cached entry by key if present.
+func (m *MemoryManager) DeleteCache(ctx context.Context, key string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if m == nil {
+		return nil
+	}
+	m.cacheMu.Lock()
+	if entry, exists := m.cache[key]; exists {
+		m.deleteCache(entry)
+	}
+	m.cacheMu.Unlock()
+	return nil
 }
 
 func getKey(provider string, region string, model string) string {
@@ -228,6 +293,9 @@ func (m *MemoryManager) deleteCache(entry *cacheEntry) {
 }
 
 func (m *MemoryManager) evictCache(sizeInBytes int64) error {
+	if m.cacheHeapDirty.Swap(false) {
+		m.rebuildCacheHeapLocked()
+	}
 	bytesFreed := int64(0)
 	for bytesFreed < sizeInBytes {
 		entry, ok := m.cacheHeap.Pop()

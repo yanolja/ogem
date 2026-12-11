@@ -460,7 +460,7 @@ func TestCacheManager_Clear(t *testing.T) {
 
 	// Verify cache is empty
 	assert.Equal(t, 0, len(manager.memoryCache))
-	assert.Equal(t, 0, len(manager.accessOrder))
+	assert.Equal(t, 0, manager.accessOrder.len())
 
 	// Verify stats are reset
 	stats := manager.GetStats()
@@ -1037,14 +1037,14 @@ func TestCacheManager_PerformCleanupNoDeadlockAndRepeatedStop(t *testing.T) {
 		Request:   &CacheRequest{Model: "gpt-6.2-sol"},
 		ExpiresAt: now.Add(-time.Minute),
 	}
-	mgr.accessOrder = append(mgr.accessOrder, "expired-1")
+	mgr.accessOrder.touch("expired-1")
 	for _, k := range []string{"live-1", "live-2", "live-3"} {
 		mgr.memoryCache[k] = &CacheEntry{
 			Key:       k,
 			Request:   &CacheRequest{Model: "gemini-3.8-flash"},
 			ExpiresAt: now.Add(time.Hour),
 		}
-		mgr.accessOrder = append(mgr.accessOrder, k)
+		mgr.accessOrder.touch(k)
 	}
 	mgr.mutex.Unlock()
 

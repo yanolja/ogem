@@ -1,15 +1,17 @@
 package cache
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	json "github.com/goccy/go-json"
 	"go.uber.org/zap"
 
 	"github.com/yanolja/ogem/monitoring"
@@ -27,12 +29,87 @@ func safeRatio(num, den int64) float64 {
 	return r
 }
 
-// min returns the smaller of two integers
-func min(a, b int) int {
-	if a < b {
-		return a
+// lruIndex maintains O(1) LRU ordering via a doubly linked list and element index map.
+type lruIndex struct {
+	list  *list.List
+	elems map[string]*list.Element
+}
+
+func newLRUIndex() *lruIndex {
+	return &lruIndex{
+		list:  list.New(),
+		elems: make(map[string]*list.Element),
 	}
-	return b
+}
+
+func (l *lruIndex) ensureInit() {
+	if l.list == nil {
+		l.list = list.New()
+	}
+	if l.elems == nil {
+		l.elems = make(map[string]*list.Element)
+	}
+}
+
+func (l *lruIndex) touch(key string) {
+	l.ensureInit()
+	if elem, ok := l.elems[key]; ok {
+		l.list.MoveToBack(elem)
+		return
+	}
+	l.elems[key] = l.list.PushBack(key)
+}
+
+func (l *lruIndex) remove(key string) {
+	if l == nil || len(l.elems) == 0 {
+		return
+	}
+	if elem, ok := l.elems[key]; ok {
+		l.list.Remove(elem)
+		delete(l.elems, key)
+	}
+}
+
+func (l *lruIndex) popOldest() (string, bool) {
+	if l == nil || l.list == nil {
+		return "", false
+	}
+	front := l.list.Front()
+	if front == nil {
+		return "", false
+	}
+	key, _ := front.Value.(string)
+	l.list.Remove(front)
+	delete(l.elems, key)
+	return key, true
+}
+
+func (l *lruIndex) len() int {
+	if l == nil {
+		return 0
+	}
+	return len(l.elems)
+}
+
+func (l *lruIndex) back() *list.Element {
+	if l == nil || l.list == nil {
+		return nil
+	}
+	return l.list.Back()
+}
+
+func (l *lruIndex) reset() {
+	if l == nil {
+		return
+	}
+	l.list = list.New()
+	l.elems = make(map[string]*list.Element)
+}
+
+type tenantAtomicStats struct {
+	hits    atomic.Int64
+	misses  atomic.Int64
+	entries atomic.Int64
 }
 
 // CacheStrategy defines different caching strategies
@@ -249,6 +326,10 @@ type CacheEntry struct {
 	Embedding  []float32 `json:"embedding,omitempty"`
 	Similarity float64   `json:"similarity,omitempty"`
 
+	// Token caching fields (precomputed at insert time to avoid per-lookup re-tokenization)
+	Tokens   []string            `json:"tokens,omitempty"`
+	tokenSet map[string]struct{} `json:"-"`
+
 	// Compression
 	Compressed     bool   `json:"compressed"`
 	OriginalSize   int64  `json:"original_size"`
@@ -279,14 +360,14 @@ type CacheRequest struct {
 type CacheManager struct {
 	config         *CacheConfig
 	memoryCache    map[string]*CacheEntry
-	accessOrder    []string
+	accessOrder    *lruIndex
 	semanticIndex  map[semanticBucketKey]*semanticBucket
 	streamCache    map[string]*CachedStreamEntry
-	streamOrder    []string
+	streamOrder    *lruIndex
 	embeddingCache map[string]*CachedEmbeddingEntry
-	embeddingOrder []string
+	embeddingOrder *lruIndex
 	vectorCache    map[string]*CachedVectorEntry
-	vectorOrder    []string
+	vectorOrder    *lruIndex
 	valkeyClient   ValkeyClient
 	ownsValkey     bool
 	mutex          sync.RWMutex
@@ -298,6 +379,19 @@ type CacheManager struct {
 	policyVersion  string
 	monitor        *monitoring.MonitoringManager
 	logger         *zap.SugaredLogger
+
+	// Lock-free hot-path stats counters (merged into CacheStats on GetStats)
+	perTenantLimits  atomic.Bool
+	statHits         atomic.Int64
+	statMisses       atomic.Int64
+	statExactHits    atomic.Int64
+	statSemanticHits atomic.Int64
+	statTokenHits    atomic.Int64
+	statStores       atomic.Int64
+	statEvictions    atomic.Int64
+	statLatencySumNS atomic.Int64
+	statLatencyCount atomic.Int64
+	tenantCounters   sync.Map // map[string]*tenantAtomicStats
 
 	// Background services
 	cleanupTicker *time.Ticker
@@ -446,17 +540,18 @@ func NewCacheManagerWithValkey(config *CacheConfig, valkeyClient ValkeyClient, m
 		logger:         logger,
 		valkeyClient:   valkeyClient,
 		memoryCache:    make(map[string]*CacheEntry),
-		accessOrder:    make([]string, 0),
+		accessOrder:    newLRUIndex(),
 		semanticIndex:  make(map[semanticBucketKey]*semanticBucket),
 		streamCache:    make(map[string]*CachedStreamEntry),
-		streamOrder:    make([]string, 0),
+		streamOrder:    newLRUIndex(),
 		embeddingCache: make(map[string]*CachedEmbeddingEntry),
-		embeddingOrder: make([]string, 0),
+		embeddingOrder: newLRUIndex(),
 		vectorCache:    make(map[string]*CachedVectorEntry),
-		vectorOrder:    make([]string, 0),
+		vectorOrder:    newLRUIndex(),
 		stats:          &CacheStats{TenantStats: make(map[string]*TenantCacheStats)},
 		stopChan:       make(chan struct{}),
 	}
+	manager.perTenantLimits.Store(config.PerTenantLimits)
 
 	// Initialize adaptive state if using adaptive strategy
 	if config.Strategy == StrategyAdaptive {
@@ -653,6 +748,14 @@ func (cm *CacheManager) Set(ctx context.Context, request *openai.ChatCompletionR
 		}
 	}
 
+	// Precompute normalized tokens once at insert time for token/hybrid/adaptive strategies
+	if cfg.TokenConfig != nil &&
+		(activeStrategy == StrategyToken || activeStrategy == StrategyHybrid || cm.strategy == StrategyAdaptive) {
+		tokens := cm.extractTokensLocked(cacheReq, cfg.TokenConfig)
+		entry.Tokens = tokens
+		entry.tokenSet = buildTokenSet(tokens)
+	}
+
 	// Compress if enabled
 	if cfg.CompressionEnabled {
 		if err := cm.compressEntry(entry); err != nil && cm.logger != nil {
@@ -680,17 +783,28 @@ func (cm *CacheManager) Clear() error {
 
 	// Clear all entries from memory cache and auxiliary indexes/caches
 	cm.memoryCache = make(map[string]*CacheEntry)
-	cm.accessOrder = make([]string, 0)
+	cm.accessOrder.reset()
 	cm.semanticIndex = make(map[semanticBucketKey]*semanticBucket)
 	cm.streamCache = make(map[string]*CachedStreamEntry)
-	cm.streamOrder = make([]string, 0)
+	cm.streamOrder.reset()
 	cm.embeddingCache = make(map[string]*CachedEmbeddingEntry)
-	cm.embeddingOrder = make([]string, 0)
+	cm.embeddingOrder.reset()
 	cm.vectorCache = make(map[string]*CachedVectorEntry)
-	cm.vectorOrder = make([]string, 0)
+	cm.vectorOrder.reset()
 
-	// Clear all tenant statistics
+	// Clear all statistics (both baseline and atomic counters)
 	cm.stats = &CacheStats{TenantStats: make(map[string]*TenantCacheStats)}
+	cm.statHits.Store(0)
+	cm.statMisses.Store(0)
+	cm.statExactHits.Store(0)
+	cm.statSemanticHits.Store(0)
+	cm.statTokenHits.Store(0)
+	cm.statStores.Store(0)
+	cm.statEvictions.Store(0)
+	cm.statLatencySumNS.Store(0)
+	cm.statLatencyCount.Store(0)
+	cm.tenantCounters.Clear()
+
 	hasValkey := cm.valkeyClient != nil && (cm.backend == BackendRedis || cm.backend == BackendMultiTier)
 	cm.mutex.Unlock()
 
@@ -726,24 +840,25 @@ func (cm *CacheManager) ClearTenant(tenantID string) error {
 	for key, entry := range cm.streamCache {
 		if entry.TenantID == tenantID {
 			delete(cm.streamCache, key)
-			cm.removeFromOrderLocked(&cm.streamOrder, key)
+			cm.streamOrder.remove(key)
 		}
 	}
 	for key, entry := range cm.embeddingCache {
 		if entry.TenantID == tenantID {
 			delete(cm.embeddingCache, key)
-			cm.removeFromOrderLocked(&cm.embeddingOrder, key)
+			cm.embeddingOrder.remove(key)
 		}
 	}
 	for key, entry := range cm.vectorCache {
 		if entry.TenantID == tenantID {
 			delete(cm.vectorCache, key)
-			cm.removeFromOrderLocked(&cm.vectorOrder, key)
+			cm.vectorOrder.remove(key)
 		}
 	}
 
 	// Clear tenant statistics
 	delete(cm.stats.TenantStats, tenantID)
+	cm.tenantCounters.Delete(tenantID)
 	hasValkey := cm.valkeyClient != nil && (cm.backend == BackendRedis || cm.backend == BackendMultiTier)
 	cm.mutex.Unlock()
 
@@ -768,19 +883,52 @@ func (cm *CacheManager) GetStats() *CacheStats {
 	cm.mutex.RLock()
 	defer cm.mutex.RUnlock()
 
-	// Create a copy to prevent modification
+	// Merge baseline stats with lock-free atomic counters.
 	statsCopy := *cm.stats
+	statsCopy.Hits += cm.statHits.Load()
+	statsCopy.Misses += cm.statMisses.Load()
+	statsCopy.Stores += cm.statStores.Load()
+	statsCopy.Evictions += cm.statEvictions.Load()
+	statsCopy.ExactHits += cm.statExactHits.Load()
+	statsCopy.SemanticHits += cm.statSemanticHits.Load()
+	statsCopy.TokenHits += cm.statTokenHits.Load()
+
+	if count := cm.statLatencyCount.Load(); count > 0 {
+		statsCopy.AverageLatency = time.Duration(cm.statLatencySumNS.Load() / count)
+	}
+
 	statsCopy.TenantStats = make(map[string]*TenantCacheStats)
 	for k, v := range cm.stats.TenantStats {
 		tenantStatsCopy := *v
 		statsCopy.TenantStats[k] = &tenantStatsCopy
 	}
+	cm.tenantCounters.Range(func(k, v any) bool {
+		tid, ok := k.(string)
+		if !ok {
+			return true
+		}
+		tc, ok := v.(*tenantAtomicStats)
+		if !ok || tc == nil {
+			return true
+		}
+		ts, exists := statsCopy.TenantStats[tid]
+		if !exists {
+			ts = &TenantCacheStats{}
+			statsCopy.TenantStats[tid] = ts
+		}
+		ts.Hits += tc.hits.Load()
+		ts.Misses += tc.misses.Load()
+		ts.Entries += tc.entries.Load()
+		ts.HitRate = safeRatio(ts.Hits, ts.Hits+ts.Misses)
+		return true
+	})
 
 	// Update hit rate safely (guards against 0/0 NaN)
 	statsCopy.HitRate = safeRatio(statsCopy.Hits, statsCopy.Hits+statsCopy.Misses)
 
 	// Update memory usage (without additional locking since we're already locked)
 	entryCount := len(cm.memoryCache)
+	statsCopy.TotalEntries = int64(entryCount)
 
 	averageEntrySize := 10.0                                                  // KB estimate
 	statsCopy.MemoryUsageMB = float64(entryCount) * averageEntrySize / 1024.0 // Convert to MB
@@ -1102,19 +1250,19 @@ func (cm *CacheManager) performCleanup() {
 	for key, entry := range cm.streamCache {
 		if now.After(entry.ExpiresAt) {
 			delete(cm.streamCache, key)
-			cm.removeFromOrderLocked(&cm.streamOrder, key)
+			cm.streamOrder.remove(key)
 		}
 	}
 	for key, entry := range cm.embeddingCache {
 		if now.After(entry.ExpiresAt) {
 			delete(cm.embeddingCache, key)
-			cm.removeFromOrderLocked(&cm.embeddingOrder, key)
+			cm.embeddingOrder.remove(key)
 		}
 	}
 	for key, entry := range cm.vectorCache {
 		if now.After(entry.ExpiresAt) {
 			delete(cm.vectorCache, key)
-			cm.removeFromOrderLocked(&cm.vectorOrder, key)
+			cm.vectorOrder.remove(key)
 		}
 	}
 
@@ -1127,8 +1275,7 @@ func (cm *CacheManager) performCleanup() {
 	}
 
 	expiredCount := len(expiredKeys)
-	cm.stats.Evictions += int64(expiredCount) + evictedOverflow
-	cm.stats.TotalEntries = int64(len(cm.memoryCache))
+	cm.statEvictions.Add(int64(expiredCount) + evictedOverflow)
 	cm.mutex.Unlock()
 
 	if expiredCount > 0 && cm.logger != nil {
@@ -1185,23 +1332,19 @@ func (cm *CacheManager) recordMetrics() {
 }
 
 func (cm *CacheManager) removeFromAccessOrder(key string) {
-	for i, k := range cm.accessOrder {
-		if k == key {
-			cm.accessOrder = append(cm.accessOrder[:i], cm.accessOrder[i+1:]...)
-			break
-		}
-	}
+	cm.accessOrder.remove(key)
 }
 
 func (cm *CacheManager) evictOldestEntries(count int64) {
-	// This is a simplified LRU implementation
-	for i := int64(0); i < count && len(cm.accessOrder) > 0; i++ {
-		oldestKey := cm.accessOrder[0]
-		if evicted, ok := cm.memoryCache[oldestKey]; ok {
+	for i := int64(0); i < count; i++ {
+		oldestKey, ok := cm.accessOrder.popOldest()
+		if !ok {
+			break
+		}
+		if evicted, exists := cm.memoryCache[oldestKey]; exists {
 			cm.removeSemanticEntryLocked(evicted)
 		}
 		delete(cm.memoryCache, oldestKey)
-		cm.accessOrder = cm.accessOrder[1:]
 	}
 }
 

@@ -276,6 +276,15 @@ type QuotaReserver interface {
 	ReleaseReservation(ctx context.Context, res QuotaReservation)
 }
 
+// KeyLifecycleManager is an optional interface implemented by virtual key managers
+// supporting secret rotation (with optional grace period), blocking/unblocking, and budget reset.
+type KeyLifecycleManager interface {
+	RotateKey(ctx context.Context, keyID string, gracePeriod time.Duration) (*VirtualKey, error)
+	BlockKey(ctx context.Context, keyID string, reason string) error
+	UnblockKey(ctx context.Context, keyID string) error
+	ResetBudget(ctx context.Context, keyID string) error
+}
+
 func GenerateAPIKey() (string, error) {
 	bytes := make([]byte, 32)
 	if _, err := rand.Read(bytes); err != nil {

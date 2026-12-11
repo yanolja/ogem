@@ -13,11 +13,13 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
+	"github.com/anthropics/anthropic-sdk-go/vertex"
 
 	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
@@ -44,10 +46,13 @@ var (
 	_ provider.HTTPClientConfigurable = (*Endpoint)(nil)
 )
 
-type anthropicClient interface {
+// MessageClient abstracts anthropic-sdk-go's Messages service for testing and custom transports.
+type MessageClient interface {
 	New(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) (*anthropic.Message, error)
 	NewStreaming(ctx context.Context, params anthropic.MessageNewParams, opts ...option.RequestOption) *ssestream.Stream[anthropic.MessageStreamEventUnion]
 }
+
+type anthropicClient = MessageClient
 
 type Endpoint struct {
 	client          anthropicClient
@@ -57,6 +62,11 @@ type Endpoint struct {
 	httpClient      *http.Client
 	streamHTTP      *http.Client
 	imageDownloader *image.Downloader
+
+	vertexMode   bool
+	projectID    string
+	region       string
+	providerName string
 }
 
 func NewEndpoint(apiKey string) (*Endpoint, error) {
@@ -80,6 +90,62 @@ func NewEndpoint(apiKey string) (*Endpoint, error) {
 	}, nil
 }
 
+// NewVertexEndpoint constructs a Claude endpoint backed by Google Vertex AI
+// (Anthropic-on-Vertex) using Application Default Credentials.
+func NewVertexEndpoint(projectID string, region string) (*Endpoint, error) {
+	if strings.TrimSpace(projectID) == "" {
+		return nil, fmt.Errorf("vertex project ID is required")
+	}
+	if strings.TrimSpace(region) == "" {
+		return nil, fmt.Errorf("vertex region is required")
+	}
+	httpClient := provider.NewHTTPClient()
+	streamHTTP := provider.NewStreamHTTPClient()
+	// Pass custom HTTP clients BEFORE vertex.WithGoogleAuth so Vertex wraps their
+	// transports with Google OAuth while preserving redirect/TLS/timeout hardening.
+	authOpt := vertex.WithGoogleAuth(context.Background(), region, projectID)
+	syncClient := anthropic.NewClient(
+		option.WithHTTPClient(httpClient),
+		authOpt,
+	)
+	streamClient := anthropic.NewClient(
+		option.WithHTTPClient(streamHTTP),
+		authOpt,
+	)
+	return &Endpoint{
+		client:       &syncClient.Messages,
+		streamClient: &streamClient.Messages,
+		httpClient:   httpClient,
+		streamHTTP:   streamHTTP,
+		vertexMode:   true,
+		projectID:    projectID,
+		region:       region,
+		providerName: "vertex",
+	}, nil
+}
+
+// NewVertexEndpointWithClient constructs a Vertex AI Claude endpoint backed by
+// caller-supplied MessageClient and HTTP client instances (intended for tests
+// and compatibility shims).
+func NewVertexEndpointWithClient(region string, client, streamClient MessageClient, httpClient, streamHTTP *http.Client) *Endpoint {
+	return &Endpoint{
+		client:       client,
+		streamClient: streamClient,
+		httpClient:   httpClient,
+		streamHTTP:   streamHTTP,
+		vertexMode:   true,
+		region:       region,
+		providerName: "vertex",
+	}
+}
+
+func (ep *Endpoint) displayName() string {
+	if ep != nil && ep.vertexMode {
+		return "vClaude"
+	}
+	return "Claude"
+}
+
 func (ep *Endpoint) SetImageDownloader(downloader *image.Downloader) {
 	ep.imageDownloader = downloader
 }
@@ -91,36 +157,39 @@ func (ep *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
 	if ep == nil {
 		return
 	}
-	base := strings.TrimRight(strings.TrimSpace(ep.baseURL), "/")
-	if client != nil && ep.httpClient != client {
-		if ep.httpClient != nil {
-			ep.httpClient.CloseIdleConnections()
+	buildClient := func(hc *http.Client) *anthropic.MessageService {
+		if ep.vertexMode {
+			if strings.TrimSpace(ep.projectID) == "" || strings.TrimSpace(ep.region) == "" {
+				return nil
+			}
+			authOpt := vertex.WithGoogleAuth(context.Background(), ep.region, ep.projectID)
+			c := anthropic.NewClient(option.WithHTTPClient(hc), authOpt)
+			return &c.Messages
 		}
-		ep.httpClient = client
+		base := strings.TrimRight(strings.TrimSpace(ep.baseURL), "/")
 		opts := []option.RequestOption{
 			option.WithAPIKey(ep.apiKey),
-			option.WithHTTPClient(client),
+			option.WithHTTPClient(hc),
 		}
 		if base != "" {
 			opts = append(opts, option.WithBaseURL(base))
 		}
-		syncClient := anthropic.NewClient(opts...)
-		ep.client = &syncClient.Messages
+		c := anthropic.NewClient(opts...)
+		return &c.Messages
+	}
+	if client != nil && ep.httpClient != client {
+		provider.CloseIdleConnectionsIfDedicated(ep.httpClient)
+		ep.httpClient = client
+		if rebuilt := buildClient(client); rebuilt != nil {
+			ep.client = rebuilt
+		}
 	}
 	if streamClient != nil && ep.streamHTTP != streamClient {
-		if ep.streamHTTP != nil {
-			ep.streamHTTP.CloseIdleConnections()
-		}
+		provider.CloseIdleConnectionsIfDedicated(ep.streamHTTP)
 		ep.streamHTTP = streamClient
-		opts := []option.RequestOption{
-			option.WithAPIKey(ep.apiKey),
-			option.WithHTTPClient(streamClient),
+		if rebuilt := buildClient(streamClient); rebuilt != nil {
+			ep.streamClient = rebuilt
 		}
-		if base != "" {
-			opts = append(opts, option.WithBaseURL(base))
-		}
-		sc := anthropic.NewClient(opts...)
-		ep.streamClient = &sc.Messages
 	}
 }
 
@@ -478,6 +547,9 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 
 	if len(message.ToolCalls) > 0 {
 		for _, toolCall := range message.ToolCalls {
+			if toolCall.Type != "" && toolCall.Type != "function" {
+				return nil, fmt.Errorf("unsupported tool call type: %s", toolCall.Type)
+			}
 			if toolCall.Function == nil {
 				return nil, fmt.Errorf("tool call %s missing function definition", toolCall.Id)
 			}
@@ -494,7 +566,10 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse function call arguments: %w", err)
 		}
-		toolID := toolMap[message.FunctionCall.Name]
+		toolID, exists := toolMap[message.FunctionCall.Name]
+		if !exists {
+			return nil, fmt.Errorf("function message must contain the corresponding function name")
+		}
 		blocks = append(blocks, anthropic.NewToolUseBlock(toolID, arguments, message.FunctionCall.Name))
 	}
 
@@ -577,6 +652,10 @@ func applyOutputConfig(params *anthropic.MessageNewParams, req *openai.ChatCompl
 			params.OutputConfig.Format = anthropic.JSONOutputFormatParam{
 				Schema: schemaMap,
 			}
+		case "text", "plain_text", "":
+			// Default text output; no format override needed.
+		default:
+			return fmt.Errorf("response_format is not supported with Claude")
 		}
 	}
 
@@ -595,7 +674,7 @@ func (ep *Endpoint) toClaudeParams(ctx context.Context, openaiRequest *openai.Ch
 		return nil, err
 	}
 
-	stdModel := standardizeModelName(openaiRequest.Model)
+	stdModel := ep.standardizeModelName(openaiRequest.Model)
 	params := &anthropic.MessageNewParams{
 		Model:    stdModel,
 		Messages: messages,
@@ -907,6 +986,9 @@ func orderAssistantBlocks(blocks []anthropic.ContentBlockParamUnion) []anthropic
 }
 
 func (ep *Endpoint) toClaudeMessages(ctx context.Context, messages []openai.Message) ([]anthropic.MessageParam, error) {
+	if ep != nil && ep.vertexMode && len(messages) == 0 {
+		return nil, fmt.Errorf("at least one message is required")
+	}
 	ctx = ep.withImageBudget(ctx)
 	claudeMessages := make([]anthropic.MessageParam, 0, len(messages))
 	toolMap := make(map[string]string)
@@ -927,6 +1009,9 @@ func (ep *Endpoint) toClaudeMessages(ctx context.Context, messages []openai.Mess
 		if claudeMessage != nil {
 			claudeMessages = append(claudeMessages, *claudeMessage)
 		}
+	}
+	if ep != nil && ep.vertexMode && len(claudeMessages) == 0 {
+		return nil, fmt.Errorf("at least one non-system message is required")
 	}
 
 	return coalesceClaudeMessages(claudeMessages), nil
@@ -965,6 +1050,8 @@ func (ep *Endpoint) toClaudeSystemMessage(ctx context.Context, openAiRequest *op
 		for _, block := range blocks {
 			if block.OfText != nil {
 				textBlocks = append(textBlocks, *block.OfText)
+			} else {
+				return nil, fmt.Errorf("system message must contain only text blocks with Claude models")
 			}
 		}
 	}
@@ -978,12 +1065,52 @@ func sanitizeHeaderValue(v string) string {
 	return strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(v))
 }
 
-func buildRequestOptions(req *openai.ChatCompletionRequest) []option.RequestOption {
+func isVertexUnsupportedBeta(token string) bool {
+	lower := strings.ToLower(strings.TrimSpace(token))
+	for _, blockedPrefix := range []string{
+		"files-api-",
+		"mcp-client-",
+		"message-batches-",
+		"skills-",
+		"user-profiles-",
+	} {
+		if strings.HasPrefix(lower, blockedPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// FilterVertexSafeBetas strips Anthropic-only beta headers unsupported by Vertex AI.
+func FilterVertexSafeBetas(raw string) string {
+	cleaned := sanitizeHeaderValue(raw)
+	if cleaned == "" {
+		return ""
+	}
+	parts := strings.Split(cleaned, ",")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" || isVertexUnsupportedBeta(token) {
+			continue
+		}
+		kept = append(kept, token)
+	}
+	return strings.Join(kept, ",")
+}
+
+func (ep *Endpoint) buildRequestOptions(req *openai.ChatCompletionRequest) []option.RequestOption {
 	if req == nil {
 		return nil
 	}
 	var opts []option.RequestOption
-	if beta := sanitizeHeaderValue(req.AnthropicBeta); beta != "" {
+	var beta string
+	if ep != nil && ep.vertexMode {
+		beta = FilterVertexSafeBetas(req.AnthropicBeta)
+	} else {
+		beta = sanitizeHeaderValue(req.AnthropicBeta)
+	}
+	if beta != "" {
 		opts = append(opts, option.WithHeader("anthropic-beta", beta))
 	}
 	if version := sanitizeHeaderValue(req.AnthropicVersion); version != "" {
@@ -996,7 +1123,7 @@ func buildRequestOptions(req *openai.ChatCompletionRequest) []option.RequestOpti
 		if len(bytes.TrimSpace(req.AnthropicExtra.ContextManagement)) > 0 {
 			opts = append(opts, option.WithJSONSet("context_management", req.AnthropicExtra.ContextManagement))
 		}
-		if len(bytes.TrimSpace(req.AnthropicExtra.MCPServers)) > 0 {
+		if (ep == nil || !ep.vertexMode) && len(bytes.TrimSpace(req.AnthropicExtra.MCPServers)) > 0 {
 			opts = append(opts, option.WithJSONSet("mcp_servers", req.AnthropicExtra.MCPServers))
 		}
 		for k, v := range req.AnthropicExtra.RawExtra {
@@ -1075,8 +1202,11 @@ func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *o
 	if err != nil {
 		return nil, err
 	}
+	if ep.client == nil {
+		return nil, fmt.Errorf("%s client is not initialized", ep.displayName())
+	}
 
-	opts := buildRequestOptions(openaiRequest)
+	opts := ep.buildRequestOptions(openaiRequest)
 	claudeResponse, err := ep.client.New(ctx, *claudeParams, opts...)
 	if err != nil {
 		return nil, wrapAnthropicError(err)
@@ -1112,10 +1242,14 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 		if streamAPI == nil {
 			streamAPI = ep.client
 		}
-		opts := buildRequestOptions(openaiRequest)
+		if streamAPI == nil {
+			errorCh <- fmt.Errorf("%s client is not initialized", ep.displayName())
+			return
+		}
+		opts := ep.buildRequestOptions(openaiRequest)
 		stream := streamAPI.NewStreaming(ctx, *claudeParams, opts...)
 		if stream == nil {
-			errorCh <- fmt.Errorf("failed to initialize Claude stream")
+			errorCh <- fmt.Errorf("failed to initialize %s stream", ep.displayName())
 			return
 		}
 		defer func() { _ = stream.Close() }()
@@ -1358,7 +1492,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 			return
 		}
 		if !sawMessageStop && !sawMessageDelta {
-			errorCh <- fmt.Errorf("%w: Claude stream ended without message_stop or message_delta", provider.ErrStreamTruncated)
+			errorCh <- fmt.Errorf("%w: %s stream ended without message_stop or message_delta", provider.ErrStreamTruncated, ep.displayName())
 		}
 	}()
 
@@ -1372,6 +1506,26 @@ func (ep *Endpoint) effectiveBaseURL() string {
 	return defaultAnthropicBaseURL
 }
 
+var (
+	sharedClaudeHTTPClientOnce   sync.Once
+	sharedClaudeHTTPClient       *http.Client
+	sharedClaudeStreamClientOnce sync.Once
+	sharedClaudeStreamClient     *http.Client
+)
+
+func sharedFallbackClaudeHTTPClient(streaming bool) *http.Client {
+	if streaming {
+		sharedClaudeStreamClientOnce.Do(func() {
+			sharedClaudeStreamClient = provider.NewStreamHTTPClient()
+		})
+		return sharedClaudeStreamClient
+	}
+	sharedClaudeHTTPClientOnce.Do(func() {
+		sharedClaudeHTTPClient = provider.NewHTTPClient()
+	})
+	return sharedClaudeHTTPClient
+}
+
 func (ep *Endpoint) effectiveHTTPClient(streaming bool) *http.Client {
 	if streaming {
 		if ep.streamHTTP != nil {
@@ -1380,12 +1534,12 @@ func (ep *Endpoint) effectiveHTTPClient(streaming bool) *http.Client {
 		if ep.httpClient != nil {
 			return ep.httpClient
 		}
-		return provider.NewStreamHTTPClient()
+		return sharedFallbackClaudeHTTPClient(true)
 	}
 	if ep.httpClient != nil {
 		return ep.httpClient
 	}
-	return provider.NewHTTPClient()
+	return sharedFallbackClaudeHTTPClient(false)
 }
 
 func (ep *Endpoint) setAnthropicHeaders(req *http.Request, betaHeader string) {
@@ -1399,6 +1553,9 @@ func (ep *Endpoint) setAnthropicHeaders(req *http.Request, betaHeader string) {
 }
 
 func (ep *Endpoint) doAnthropicRawRequest(ctx context.Context, method string, endpointURL string, rawBody []byte, betaHeader string) ([]byte, error) {
+	if ep.vertexMode {
+		return nil, fmt.Errorf("direct Anthropic API endpoint is not supported by %s provider", ep.displayName())
+	}
 	var bodyReader io.Reader
 	if len(rawBody) > 0 {
 		bodyReader = bytes.NewReader(rawBody)
@@ -1503,6 +1660,9 @@ func (ep *Endpoint) DeleteMessageBatch(ctx context.Context, batchID string, beta
 
 // GetMessageBatchResults implements provider.AnthropicBatchEndpoint (GET /v1/messages/batches/{id}/results).
 func (ep *Endpoint) GetMessageBatchResults(ctx context.Context, batchID string, betaHeader string) (io.ReadCloser, error) {
+	if ep.vertexMode {
+		return nil, fmt.Errorf("message batches not supported by %s provider", ep.displayName())
+	}
 	if err := provider.ValidatePathSegmentID(batchID, "batch ID"); err != nil {
 		return nil, err
 	}
@@ -1525,54 +1685,69 @@ func (ep *Endpoint) GetMessageBatchResults(ctx context.Context, batchID string, 
 }
 
 func (ep *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
-	return nil, fmt.Errorf("embeddings not supported by Claude provider")
+	return nil, fmt.Errorf("embeddings not supported by %s provider", ep.displayName())
 }
 
 func (ep *Endpoint) GenerateImage(ctx context.Context, imageRequest *openai.ImageGenerationRequest) (*openai.ImageGenerationResponse, error) {
-	return nil, fmt.Errorf("image generation not supported by Claude provider")
+	return nil, fmt.Errorf("image generation not supported by %s provider", ep.displayName())
 }
 
 func (ep *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {
-	return nil, fmt.Errorf("audio transcription not supported by Claude provider")
+	return nil, fmt.Errorf("audio transcription not supported by %s provider", ep.displayName())
 }
 
 func (ep *Endpoint) TranslateAudio(ctx context.Context, request *openai.AudioTranslationRequest) (*openai.AudioTranslationResponse, error) {
-	return nil, fmt.Errorf("audio translation not supported by Claude provider")
+	return nil, fmt.Errorf("audio translation not supported by %s provider", ep.displayName())
 }
 
 func (ep *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpeechRequest) (*openai.TextToSpeechResponse, error) {
-	return nil, fmt.Errorf("speech generation not supported by Claude provider")
+	return nil, fmt.Errorf("speech generation not supported by %s provider", ep.displayName())
 }
 
 func (ep *Endpoint) ModerateContent(ctx context.Context, request *openai.ModerationRequest) (*openai.ModerationResponse, error) {
-	return nil, fmt.Errorf("content moderation not supported by Claude provider")
+	return nil, fmt.Errorf("content moderation not supported by %s provider", ep.displayName())
 }
 
 func (ep *Endpoint) CreateFineTuningJob(ctx context.Context, request *openai.FineTuningJobRequest) (*openai.FineTuningJob, error) {
-	return nil, fmt.Errorf("fine-tuning not supported by Claude provider")
+	return nil, fmt.Errorf("fine-tuning not supported by %s provider", ep.displayName())
 }
 
 func (ep *Endpoint) GetFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, error) {
-	return nil, fmt.Errorf("fine-tuning not supported by Claude provider")
+	return nil, fmt.Errorf("fine-tuning not supported by %s provider", ep.displayName())
 }
 
 func (ep *Endpoint) ListFineTuningJobs(ctx context.Context, after *string, limit *int32) (*openai.FineTuningJobList, error) {
-	return nil, fmt.Errorf("fine-tuning not supported by Claude provider")
+	return nil, fmt.Errorf("fine-tuning not supported by %s provider", ep.displayName())
 }
 
 func (ep *Endpoint) CancelFineTuningJob(ctx context.Context, jobID string) (*openai.FineTuningJob, error) {
-	return nil, fmt.Errorf("fine-tuning not supported by Claude provider")
+	return nil, fmt.Errorf("fine-tuning not supported by %s provider", ep.displayName())
 }
 
 func (ep *Endpoint) Provider() string {
+	if ep != nil && ep.providerName != "" {
+		return ep.providerName
+	}
+	if ep != nil && ep.vertexMode {
+		return "vertex"
+	}
 	return "claude"
 }
 
 func (ep *Endpoint) Region() string {
+	if ep != nil && ep.region != "" {
+		return ep.region
+	}
+	if ep != nil && ep.vertexMode {
+		return ""
+	}
 	return REGION
 }
 
 func (ep *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
+	if ep.client == nil {
+		return 0, fmt.Errorf("%s client is not initialized", ep.displayName())
+	}
 	start := time.Now()
 	_, err := ep.client.New(ctx, anthropic.MessageNewParams{
 		Model:     pingModel,
@@ -1588,12 +1763,8 @@ func (ep *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 }
 
 func (ep *Endpoint) Shutdown() error {
-	if ep.httpClient != nil {
-		ep.httpClient.CloseIdleConnections()
-	}
-	if ep.streamHTTP != nil {
-		ep.streamHTTP.CloseIdleConnections()
-	}
+	provider.CloseIdleConnectionsIfDedicated(ep.httpClient)
+	provider.CloseIdleConnectionsIfDedicated(ep.streamHTTP)
 	return nil
 }
 
@@ -1947,7 +2118,24 @@ func toOpenAiFinishReason(claudeStopReason anthropic.StopReason) string {
 	}
 }
 
+func (ep *Endpoint) standardizeModelName(model string) string {
+	if ep != nil && ep.vertexMode {
+		return StandardizeVertexModelName(model)
+	}
+	return standardizeModelName(model)
+}
+
 func standardizeModelName(model string) string {
+	return standardizeModelNameWithSep(model, "-")
+}
+
+// StandardizeVertexModelName normalizes Claude model aliases to Vertex AI's
+// model@YYYYMMDD format.
+func StandardizeVertexModelName(model string) string {
+	return standardizeModelNameWithSep(model, "@")
+}
+
+func standardizeModelNameWithSep(model string, dateSep string) string {
 	trimmed := strings.TrimSpace(model)
 	if trimmed == "" {
 		return model
@@ -1957,12 +2145,12 @@ func standardizeModelName(model string) string {
 	base, date := splitDateSuffix(lower)
 	if canonical, ok := canonicalClaudeModel(base); ok {
 		if date != "" {
-			return canonical + "-" + date
+			return canonical + dateSep + date
 		}
 		return canonical
 	}
 	if date != "" && strings.HasPrefix(base, "claude-") {
-		return base + "-" + date
+		return base + dateSep + date
 	}
 	return trimmed
 }

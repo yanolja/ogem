@@ -6,8 +6,8 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -82,6 +82,9 @@ type RealtimeConfig struct {
 	// When non-empty, any request bearing an Origin header must strictly
 	// exact-match one of the configured values (fail-closed).
 	AllowedOrigins []string
+	// AllowPrivateNetworks permits dialing loopback/private/link-local upstream
+	// WebSocket endpoints. Defaults to false (SSRF-safe socket dial control).
+	AllowPrivateNetworks bool
 	// UsageHook, when non-nil, is invoked asynchronously and safely (without
 	// blocking frame relay or logging payload content) whenever an upstream
 	// text frame carries a "response.done" event with token usage metadata.
@@ -117,11 +120,12 @@ type RealtimeProxy struct {
 // any zero-valued configuration fields.
 func NewRealtimeProxy(resolver RealtimeTargetResolver, cfg RealtimeConfig) *RealtimeProxy {
 	normalized := RealtimeConfig{
-		MaxMessageBytes:  cfg.MaxMessageBytes,
-		HandshakeTimeout: cfg.HandshakeTimeout,
-		PingInterval:     cfg.PingInterval,
-		WriteTimeout:     cfg.WriteTimeout,
-		UsageHook:        cfg.UsageHook,
+		MaxMessageBytes:      cfg.MaxMessageBytes,
+		HandshakeTimeout:     cfg.HandshakeTimeout,
+		PingInterval:         cfg.PingInterval,
+		WriteTimeout:         cfg.WriteTimeout,
+		AllowPrivateNetworks: cfg.AllowPrivateNetworks,
+		UsageHook:            cfg.UsageHook,
 	}
 	if normalized.MaxMessageBytes <= 0 {
 		normalized.MaxMessageBytes = defaultRealtimeMaxMessageBytes
@@ -136,20 +140,10 @@ func NewRealtimeProxy(resolver RealtimeTargetResolver, cfg RealtimeConfig) *Real
 		normalized.WriteTimeout = defaultRealtimeWriteTimeout
 	}
 
-	var origins map[string]struct{}
-	if len(cfg.AllowedOrigins) > 0 {
-		origins = make(map[string]struct{}, len(cfg.AllowedOrigins))
-		for _, raw := range cfg.AllowedOrigins {
-			if trimmed := strings.TrimSpace(raw); trimmed != "" {
-				origins[trimmed] = struct{}{}
-			}
-		}
-	}
-
 	return &RealtimeProxy{
 		resolver:       resolver,
 		cfg:            normalized,
-		allowedOrigins: origins,
+		allowedOrigins: normalizeAllowedOrigins(cfg.AllowedOrigins),
 	}
 }
 
@@ -208,9 +202,13 @@ func (p *RealtimeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	upstreamURL, err := buildRealtimeUpstreamURL(upstream.URL, model, callID, intent)
+	upstreamURL, err := buildRealtimeUpstreamURL(upstream.URL, model, callID, intent, p.cfg.AllowPrivateNetworks)
 	if err != nil {
 		p.errors.Add(1)
+		if errors.Is(err, ErrResponsesWSBlockedURL) {
+			WriteOpenAIError(w, http.StatusBadGateway, "server_error", "upstream_blocked", "Upstream WebSocket endpoint blocked by network policy")
+			return
+		}
 		WriteOpenAIError(w, http.StatusBadGateway, "server_error", "invalid_upstream_url", "Invalid realtime upstream endpoint")
 		return
 	}
@@ -223,13 +221,24 @@ func (p *RealtimeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	netDialer := &net.Dialer{
+		Timeout:   p.cfg.HandshakeTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	if !p.cfg.AllowPrivateNetworks {
+		netDialer.Control = safeWSDialControl
+	}
+
 	dialHeaders := buildUpstreamDialHeaders(upstream.Headers)
 	dialer := websocket.Dialer{
-		Proxy:            http.ProxyFromEnvironment,
+		NetDialContext:   netDialer.DialContext,
 		HandshakeTimeout: p.cfg.HandshakeTimeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 		},
+	}
+	if p.cfg.AllowPrivateNetworks {
+		dialer.Proxy = http.ProxyFromEnvironment
 	}
 	if wantsRealtimeSubprotocol {
 		dialer.Subprotocols = []string{"realtime"}
@@ -241,6 +250,10 @@ func (p *RealtimeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		p.errors.Add(1)
+		if errors.Is(err, ErrResponsesWSBlockedURL) {
+			WriteOpenAIError(w, http.StatusBadGateway, "server_error", "upstream_blocked", "Upstream WebSocket endpoint blocked by network policy")
+			return
+		}
 		WriteOpenAIError(w, http.StatusBadGateway, "server_error", "upstream_unavailable", "Failed to connect to realtime upstream")
 		return
 	}
@@ -265,58 +278,14 @@ func (p *RealtimeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *RealtimeProxy) isOriginAllowed(r *http.Request) bool {
-	origins := r.Header.Values("Origin")
-	if len(origins) == 0 {
-		// Non-browser CLI/SDK clients typically omit the Origin header.
-		return true
-	}
-	if len(origins) > 1 {
-		return false
-	}
-	origin := origins[0]
-	if origin == "" || strings.EqualFold(origin, "null") {
-		return false
-	}
-
-	if len(p.allowedOrigins) > 0 {
-		_, ok := p.allowedOrigins[origin]
-		return ok
-	}
-
-	// Default policy when AllowedOrigins is empty: strict same-origin check.
-	if r.Host == "" {
-		return false
-	}
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return false
-	}
-	if u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return false
-	}
-	return strings.EqualFold(u.Host, r.Host)
+	return isOriginAllowed(r, p.allowedOrigins)
 }
 
-func buildRealtimeUpstreamURL(rawURL, model, callID, intent string) (string, error) {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return "", errors.New("empty upstream URL")
-	}
-	u, err := url.Parse(trimmed)
+func buildRealtimeUpstreamURL(rawURL, model, callID, intent string, allowPrivate bool) (string, error) {
+	u, err := validateWSUpstreamURL(rawURL, allowPrivate)
 	if err != nil {
 		return "", err
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "ws" && scheme != "wss" {
-		return "", errors.New("upstream URL scheme must be ws or wss")
-	}
-	if u.Host == "" {
-		return "", errors.New("upstream URL host is required")
-	}
-	u.Scheme = scheme
 
 	q := u.Query()
 	// Always enforce the authorized requested model when provided,

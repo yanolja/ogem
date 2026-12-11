@@ -9,7 +9,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -19,7 +18,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/yanolja/ogem/guardrails"
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 const (
@@ -263,7 +262,7 @@ func NewCallbackDispatcher(cfg CallbackConfig, logger *zap.SugaredLogger, opts .
 		}, nil
 	}
 
-	parsedURL, err := guardrails.ValidateWebhookURL(cfg.URL, cfg.AllowPrivateNetworks)
+	parsedURL, err := safenet.ValidateHTTPURL(cfg.URL, cfg.AllowPrivateNetworks)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
@@ -343,7 +342,7 @@ func NewCallbackDispatcher(cfg CallbackConfig, logger *zap.SugaredLogger, opts .
 	if dOpts.httpClient != nil {
 		httpClient = dOpts.httpClient
 	} else {
-		ownedTransport = guardrails.SafeTransport(cfg.AllowPrivateNetworks)
+		ownedTransport = safenet.SafeTransport(cfg.AllowPrivateNetworks)
 		ownedTransport.ResponseHeaderTimeout = timeout
 		if cfg.AllowPrivateNetworks {
 			ownedTransport.Proxy = http.ProxyFromEnvironment
@@ -351,23 +350,13 @@ func NewCallbackDispatcher(cfg CallbackConfig, logger *zap.SugaredLogger, opts .
 			ownedTransport.Proxy = nil
 		}
 
-		allowPrivate := cfg.AllowPrivateNetworks
-		httpClient = &http.Client{
-			Timeout:   timeout,
-			Transport: ownedTransport,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) > DefaultMaxRedirects {
-					return fmt.Errorf("%w: too many redirects", guardrails.ErrBlockedURL)
-				}
-				if _, err := guardrails.ValidateWebhookURL(req.URL.String(), allowPrivate); err != nil {
-					return err
-				}
-				if len(via) == 0 || !sameOrigin(via[0].URL, req.URL) {
-					return fmt.Errorf("%w: cross-origin redirect is not permitted", guardrails.ErrBlockedURL)
-				}
-				return nil
-			},
-		}
+		httpClient = safenet.SafeHTTPClient(
+			timeout,
+			cfg.AllowPrivateNetworks,
+			safenet.WithMaxRedirects(DefaultMaxRedirects),
+			safenet.WithRejectCrossOriginRedirects(true),
+			safenet.WithTransport(ownedTransport),
+		)
 	}
 
 	workerCtx, workerCancel := context.WithCancel(context.Background())
@@ -900,37 +889,4 @@ func defaultSleep(ctx context.Context, d time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
-}
-
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http":
-		return "80"
-	case "https":
-		return "443"
-	default:
-		return ""
-	}
-}
-
-func sameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	schemeA := strings.ToLower(a.Scheme)
-	schemeB := strings.ToLower(b.Scheme)
-	if schemeA == "" || schemeA != schemeB {
-		return false
-	}
-	hostA := strings.ToLower(a.Hostname())
-	hostB := strings.ToLower(b.Hostname())
-	if hostA == "" || hostA != hostB {
-		return false
-	}
-	portA := effectivePort(a)
-	portB := effectivePort(b)
-	return portA != "" && portA == portB
 }

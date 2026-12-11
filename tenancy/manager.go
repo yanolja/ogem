@@ -14,22 +14,28 @@ import (
 	"github.com/yanolja/ogem/security"
 )
 
+const defaultUsageFlushInterval = 2 * time.Second
+
 // TenantManager provides multi-tenancy management capabilities
 type TenantManager struct {
-	config          *TenantConfig
-	tenants         map[string]*Tenant
-	usageTracking   map[string]*UsageMetrics
-	persistence     TenantPersistence
-	securityManager *security.SecurityManager
-	monitor         *monitoring.MonitoringManager
-	logger          *zap.SugaredLogger
-	mutex           sync.RWMutex
+	config        *TenantConfig
+	tenants       map[string]*Tenant
+	usageTracking map[string]*UsageMetrics
+	dirtyTenants  map[string]struct{}
+	persistence   TenantPersistence
+	monitor       *monitoring.MonitoringManager
+	logger        *zap.SugaredLogger
+	mutex         sync.RWMutex
+	persistMu     sync.Mutex
 
 	// Background services
 	usageResetTicker *time.Ticker
 	cleanupTicker    *time.Ticker
+	usageFlushTicker *time.Ticker
+	flushInterval    time.Duration
 	stopChan         chan struct{}
 	stopOnce         sync.Once
+	bgWg             sync.WaitGroup
 }
 
 // TenantConfig configures the tenant manager
@@ -77,13 +83,13 @@ type TenantConfig struct {
 }
 
 // NewTenantManager creates a new tenant manager
-func NewTenantManager(config *TenantConfig, securityManager *security.SecurityManager, monitor *monitoring.MonitoringManager, logger *zap.SugaredLogger) (*TenantManager, error) {
-	return NewTenantManagerWithPersistence(config, nil, securityManager, monitor, logger)
+func NewTenantManager(config *TenantConfig, _ *security.SecurityManager, monitor *monitoring.MonitoringManager, logger *zap.SugaredLogger) (*TenantManager, error) {
+	return NewTenantManagerWithPersistence(config, nil, nil, monitor, logger)
 }
 
 // NewTenantManagerWithPersistence creates a new tenant manager backed by an explicit TenantPersistence
 // implementation (for example, NewSQLTenantPersistence sharing the gateway's *store.Store).
-func NewTenantManagerWithPersistence(config *TenantConfig, persistence TenantPersistence, securityManager *security.SecurityManager, monitor *monitoring.MonitoringManager, logger *zap.SugaredLogger) (*TenantManager, error) {
+func NewTenantManagerWithPersistence(config *TenantConfig, persistence TenantPersistence, _ *security.SecurityManager, monitor *monitoring.MonitoringManager, logger *zap.SugaredLogger) (*TenantManager, error) {
 	if config == nil {
 		config = DefaultTenantConfig()
 	} else {
@@ -97,14 +103,15 @@ func NewTenantManagerWithPersistence(config *TenantConfig, persistence TenantPer
 	}
 
 	manager := &TenantManager{
-		config:          config,
-		tenants:         make(map[string]*Tenant),
-		usageTracking:   make(map[string]*UsageMetrics),
-		persistence:     persistence,
-		securityManager: securityManager,
-		monitor:         monitor,
-		logger:          logger,
-		stopChan:        make(chan struct{}),
+		config:        config,
+		tenants:       make(map[string]*Tenant),
+		usageTracking: make(map[string]*UsageMetrics),
+		dirtyTenants:  make(map[string]struct{}),
+		persistence:   persistence,
+		monitor:       monitor,
+		logger:        logger,
+		flushInterval: defaultUsageFlushInterval,
+		stopChan:      make(chan struct{}),
 	}
 
 	// Initialize storage backend and reload persisted tenants
@@ -148,16 +155,20 @@ func (tm *TenantManager) CreateTenant(ctx context.Context, tenant *Tenant) error
 		return fmt.Errorf("multi-tenancy is disabled")
 	}
 
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
+
 	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
 
 	// Validate tenant
 	if err := tm.validateTenant(tenant); err != nil {
+		tm.mutex.Unlock()
 		return fmt.Errorf("tenant validation failed: %w", err)
 	}
 
 	// Check if tenant already exists
 	if _, exists := tm.tenants[tenant.ID]; exists {
+		tm.mutex.Unlock()
 		return fmt.Errorf("tenant %s already exists", tenant.ID)
 	}
 
@@ -182,31 +193,40 @@ func (tm *TenantManager) CreateTenant(ctx context.Context, tenant *Tenant) error
 	tm.tenants[stored.ID] = stored
 
 	// Initialize usage tracking
+	var snapUsage *UsageMetrics
 	if tm.config.TrackUsage {
-		tm.usageTracking[stored.ID] = &UsageMetrics{
+		usage := &UsageMetrics{
 			LastUpdated: now,
 		}
+		tm.usageTracking[stored.ID] = usage
+		snapUsage = cloneUsage(usage)
 	}
+	delete(tm.dirtyTenants, stored.ID)
+	snapTenant := cloneTenant(stored)
+	tm.mutex.Unlock()
 
-	// Persist to storage
-	if err := tm.persistTenant(stored); err != nil {
+	// Persist to storage outside tm.mutex (serialized by tm.persistMu).
+	if err := tm.persistSnapshot(snapTenant, snapUsage); err != nil {
+		tm.mutex.Lock()
 		delete(tm.tenants, stored.ID)
 		delete(tm.usageTracking, stored.ID)
+		delete(tm.dirtyTenants, stored.ID)
+		tm.mutex.Unlock()
 		return fmt.Errorf("failed to persist tenant: %w", err)
 	}
 
 	// Log tenant creation
 	if tm.logger != nil {
 		tm.logger.Infow("Tenant created",
-			"tenant_id", stored.ID,
-			"tenant_name", stored.Name,
-			"tenant_type", stored.Type,
-			"status", stored.Status)
+			"tenant_id", snapTenant.ID,
+			"tenant_name", snapTenant.Name,
+			"tenant_type", snapTenant.Type,
+			"status", snapTenant.Status)
 	}
 
 	// Record metrics
 	if tm.monitor != nil {
-		tm.recordTenantMetric("tenant_created", stored)
+		tm.recordTenantMetric("tenant_created", snapTenant)
 	}
 
 	return nil
@@ -231,17 +251,21 @@ func (tm *TenantManager) UpdateTenant(ctx context.Context, tenant *Tenant) error
 		return fmt.Errorf("multi-tenancy is disabled")
 	}
 
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
+
 	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
 
 	// Check if tenant exists
 	existing, exists := tm.tenants[tenant.ID]
 	if !exists {
+		tm.mutex.Unlock()
 		return fmt.Errorf("tenant %s not found", tenant.ID)
 	}
 
 	// Validate updated tenant
 	if err := tm.validateTenant(tenant); err != nil {
+		tm.mutex.Unlock()
 		return fmt.Errorf("tenant validation failed: %w", err)
 	}
 
@@ -252,21 +276,27 @@ func (tm *TenantManager) UpdateTenant(ctx context.Context, tenant *Tenant) error
 	// Store an isolated deep copy
 	stored := cloneTenant(tenant)
 	tm.tenants[stored.ID] = stored
+	delete(tm.dirtyTenants, stored.ID)
+	snapTenant := cloneTenant(stored)
+	snapUsage := cloneUsage(tm.usageTracking[stored.ID])
+	tm.mutex.Unlock()
 
-	// Persist to storage
-	if err := tm.persistTenant(stored); err != nil {
+	// Persist to storage outside tm.mutex.
+	if err := tm.persistSnapshot(snapTenant, snapUsage); err != nil {
+		tm.mutex.Lock()
 		tm.tenants[stored.ID] = existing
+		tm.mutex.Unlock()
 		return fmt.Errorf("failed to persist tenant: %w", err)
 	}
 
 	if tm.logger != nil {
 		tm.logger.Infow("Tenant updated",
-			"tenant_id", stored.ID,
-			"tenant_name", stored.Name)
+			"tenant_id", snapTenant.ID,
+			"tenant_name", snapTenant.Name)
 	}
 
 	if tm.monitor != nil {
-		tm.recordTenantMetric("tenant_updated", stored)
+		tm.recordTenantMetric("tenant_updated", snapTenant)
 	}
 
 	return nil
@@ -279,11 +309,14 @@ func (tm *TenantManager) PatchTenantMetadata(ctx context.Context, tenantID strin
 		return nil, fmt.Errorf("multi-tenancy is disabled")
 	}
 
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
+
 	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
 
 	tenant, exists := tm.tenants[tenantID]
 	if !exists {
+		tm.mutex.Unlock()
 		return nil, fmt.Errorf("tenant %s not found", tenantID)
 	}
 
@@ -295,9 +328,15 @@ func (tm *TenantManager) PatchTenantMetadata(ctx context.Context, tenantID strin
 		tenant.Metadata[k] = v
 	}
 	tenant.UpdatedAt = time.Now()
+	delete(tm.dirtyTenants, tenantID)
+	snapTenant := cloneTenant(tenant)
+	snapUsage := cloneUsage(tm.usageTracking[tenantID])
+	tm.mutex.Unlock()
 
-	if err := tm.persistTenant(tenant); err != nil {
+	if err := tm.persistSnapshot(snapTenant, snapUsage); err != nil {
+		tm.mutex.Lock()
 		tm.tenants[tenantID] = previous
+		tm.mutex.Unlock()
 		return nil, fmt.Errorf("failed to persist tenant metadata patch: %w", err)
 	}
 
@@ -305,10 +344,10 @@ func (tm *TenantManager) PatchTenantMetadata(ctx context.Context, tenantID strin
 		tm.logger.Infow("Tenant metadata patched", "tenant_id", tenantID)
 	}
 	if tm.monitor != nil {
-		tm.recordTenantMetric("tenant_updated", tenant)
+		tm.recordTenantMetric("tenant_updated", snapTenant)
 	}
 
-	return cloneTenant(tenant), nil
+	return cloneTenant(snapTenant), nil
 }
 
 // DeleteTenantMetadataKey atomically deletes key from a tenant's metadata map under lock
@@ -318,11 +357,14 @@ func (tm *TenantManager) DeleteTenantMetadataKey(ctx context.Context, tenantID, 
 		return nil, fmt.Errorf("multi-tenancy is disabled")
 	}
 
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
+
 	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
 
 	tenant, exists := tm.tenants[tenantID]
 	if !exists {
+		tm.mutex.Unlock()
 		return nil, fmt.Errorf("tenant %s not found", tenantID)
 	}
 
@@ -331,9 +373,15 @@ func (tm *TenantManager) DeleteTenantMetadataKey(ctx context.Context, tenantID, 
 		delete(tenant.Metadata, key)
 	}
 	tenant.UpdatedAt = time.Now()
+	delete(tm.dirtyTenants, tenantID)
+	snapTenant := cloneTenant(tenant)
+	snapUsage := cloneUsage(tm.usageTracking[tenantID])
+	tm.mutex.Unlock()
 
-	if err := tm.persistTenant(tenant); err != nil {
+	if err := tm.persistSnapshot(snapTenant, snapUsage); err != nil {
+		tm.mutex.Lock()
 		tm.tenants[tenantID] = previous
+		tm.mutex.Unlock()
 		return nil, fmt.Errorf("failed to persist tenant metadata key deletion: %w", err)
 	}
 
@@ -341,10 +389,10 @@ func (tm *TenantManager) DeleteTenantMetadataKey(ctx context.Context, tenantID, 
 		tm.logger.Infow("Tenant metadata key deleted", "tenant_id", tenantID, "key", key)
 	}
 	if tm.monitor != nil {
-		tm.recordTenantMetric("tenant_updated", tenant)
+		tm.recordTenantMetric("tenant_updated", snapTenant)
 	}
 
-	return cloneTenant(tenant), nil
+	return cloneTenant(snapTenant), nil
 }
 
 // DeleteTenant soft deletes a tenant
@@ -353,11 +401,14 @@ func (tm *TenantManager) DeleteTenant(ctx context.Context, tenantID string) erro
 		return fmt.Errorf("multi-tenancy is disabled")
 	}
 
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
+
 	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
 
 	tenant, exists := tm.tenants[tenantID]
 	if !exists {
+		tm.mutex.Unlock()
 		return fmt.Errorf("tenant %s not found", tenantID)
 	}
 
@@ -367,21 +418,27 @@ func (tm *TenantManager) DeleteTenant(ctx context.Context, tenantID string) erro
 	tenant.Status = TenantStatusDeleted
 	tenant.DeletedAt = &now
 	tenant.UpdatedAt = now
+	delete(tm.dirtyTenants, tenantID)
+	snapTenant := cloneTenant(tenant)
+	snapUsage := cloneUsage(tm.usageTracking[tenantID])
+	tm.mutex.Unlock()
 
-	// Persist to storage
-	if err := tm.persistTenant(tenant); err != nil {
+	// Persist to storage outside tm.mutex.
+	if err := tm.persistSnapshot(snapTenant, snapUsage); err != nil {
+		tm.mutex.Lock()
 		tm.tenants[tenantID] = previous
+		tm.mutex.Unlock()
 		return fmt.Errorf("failed to persist tenant deletion: %w", err)
 	}
 
 	if tm.logger != nil {
 		tm.logger.Infow("Tenant deleted",
 			"tenant_id", tenantID,
-			"tenant_name", tenant.Name)
+			"tenant_name", snapTenant.Name)
 	}
 
 	if tm.monitor != nil {
-		tm.recordTenantMetric("tenant_deleted", tenant)
+		tm.recordTenantMetric("tenant_deleted", snapTenant)
 	}
 
 	return nil
@@ -554,8 +611,7 @@ func (tm *TenantManager) RecordInferenceUsage(ctx context.Context, tenantID, mod
 	now := time.Now()
 
 	tm.mutex.Lock()
-	tenant, exists := tm.tenants[tenantID]
-	if !exists {
+	if _, exists := tm.tenants[tenantID]; !exists {
 		tm.mutex.Unlock()
 		return fmt.Errorf("tenant %s not found", tenantID)
 	}
@@ -574,9 +630,7 @@ func (tm *TenantManager) RecordInferenceUsage(ctx context.Context, tenantID, mod
 	metrics.CostThisDay += cost
 	metrics.CostThisMonth += cost
 	metrics.LastUpdated = now
-	if err := tm.persistTenant(tenant); err != nil && tm.logger != nil {
-		tm.logger.Warnw("Failed to persist tenant inference usage", "tenant_id", tenantID, "error", err)
-	}
+	tm.markDirtyLocked(tenantID)
 	monitor := tm.monitor
 	tm.mutex.Unlock()
 
@@ -599,8 +653,6 @@ func (tm *TenantManager) RecordUsage(ctx context.Context, tenantID string, usage
 	}
 
 	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
-
 	metrics, exists := tm.usageTracking[tenantID]
 	if !exists {
 		metrics = &UsageMetrics{LastUpdated: time.Now()}
@@ -625,14 +677,14 @@ func (tm *TenantManager) RecordUsage(ctx context.Context, tenantID string, usage
 
 	metrics.LastUpdated = time.Now()
 
-	if tenant, ok := tm.tenants[tenantID]; ok {
-		if err := tm.persistTenant(tenant); err != nil && tm.logger != nil {
-			tm.logger.Warnw("Failed to persist tenant usage", "tenant_id", tenantID, "error", err)
-		}
+	if _, ok := tm.tenants[tenantID]; ok {
+		tm.markDirtyLocked(tenantID)
 	}
+	monitor := tm.monitor
+	tm.mutex.Unlock()
 
 	// Record metrics for monitoring
-	if tm.monitor != nil {
+	if monitor != nil {
 		tm.recordUsageMetric(tenantID, usage)
 	}
 
@@ -1012,28 +1064,112 @@ func (tm *TenantManager) initializeStorage() error {
 	return nil
 }
 
-func (tm *TenantManager) persistTenant(tenant *Tenant) error {
+func (tm *TenantManager) persistSnapshot(tenant *Tenant, usage *UsageMetrics) error {
 	if tm.persistence == nil || tenant == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return tm.persistence.SaveTenant(ctx, tenant, tm.usageTracking[tenant.ID])
+	return tm.persistence.SaveTenant(ctx, tenant, usage)
+}
+
+func (tm *TenantManager) markDirtyLocked(tenantID string) {
+	if tm.persistence == nil || tenantID == "" {
+		return
+	}
+	if tm.dirtyTenants == nil {
+		tm.dirtyTenants = make(map[string]struct{})
+	}
+	tm.dirtyTenants[tenantID] = struct{}{}
+}
+
+func (tm *TenantManager) flushDirtyTenants() {
+	if tm == nil || tm.persistence == nil {
+		return
+	}
+
+	// Fast check without acquiring persistMu when nothing is dirty.
+	tm.mutex.RLock()
+	empty := len(tm.dirtyTenants) == 0
+	tm.mutex.RUnlock()
+	if empty {
+		return
+	}
+
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
+
+	type dirtySnapshot struct {
+		tenant *Tenant
+		usage  *UsageMetrics
+	}
+
+	tm.mutex.Lock()
+	if len(tm.dirtyTenants) == 0 {
+		tm.mutex.Unlock()
+		return
+	}
+	dirty := tm.dirtyTenants
+	tm.dirtyTenants = make(map[string]struct{})
+	batch := make([]dirtySnapshot, 0, len(dirty))
+	for id := range dirty {
+		if tenant, ok := tm.tenants[id]; ok && tenant != nil {
+			batch = append(batch, dirtySnapshot{
+				tenant: cloneTenant(tenant),
+				usage:  cloneUsage(tm.usageTracking[id]),
+			})
+		}
+	}
+	tm.mutex.Unlock()
+
+	var failedIDs []string
+	for _, item := range batch {
+		if err := tm.persistSnapshot(item.tenant, item.usage); err != nil {
+			failedIDs = append(failedIDs, item.tenant.ID)
+			if tm.logger != nil {
+				tm.logger.Warnw("Failed to asynchronously persist tenant usage", "tenant_id", item.tenant.ID, "error", err)
+			}
+		}
+	}
+
+	if len(failedIDs) > 0 {
+		tm.mutex.Lock()
+		for _, id := range failedIDs {
+			if _, ok := tm.tenants[id]; ok {
+				tm.markDirtyLocked(id)
+			}
+		}
+		tm.mutex.Unlock()
+	}
 }
 
 func (tm *TenantManager) startBackgroundServices() {
 	// Usage reset service
 	if tm.config.TrackUsage {
 		tm.usageResetTicker = time.NewTicker(tm.config.UsageResetInterval)
+		tm.bgWg.Add(1)
 		go tm.runUsageResetService()
 	}
 
 	// Cleanup service
 	tm.cleanupTicker = time.NewTicker(tm.config.CleanupInterval)
+	tm.bgWg.Add(1)
 	go tm.runCleanupService()
+
+	// Async dirty-tenant usage persistence flush service
+	if tm.persistence != nil {
+		interval := tm.flushInterval
+		if interval <= 0 {
+			interval = defaultUsageFlushInterval
+		}
+		tm.usageFlushTicker = time.NewTicker(interval)
+		tm.bgWg.Add(1)
+		go tm.runUsageFlushService()
+	}
 }
 
 func (tm *TenantManager) runUsageResetService() {
+	defer tm.bgWg.Done()
 	for {
 		select {
 		case <-tm.usageResetTicker.C:
@@ -1045,6 +1181,7 @@ func (tm *TenantManager) runUsageResetService() {
 }
 
 func (tm *TenantManager) runCleanupService() {
+	defer tm.bgWg.Done()
 	for {
 		select {
 		case <-tm.cleanupTicker.C:
@@ -1055,9 +1192,20 @@ func (tm *TenantManager) runCleanupService() {
 	}
 }
 
+func (tm *TenantManager) runUsageFlushService() {
+	defer tm.bgWg.Done()
+	for {
+		select {
+		case <-tm.usageFlushTicker.C:
+			tm.flushDirtyTenants()
+		case <-tm.stopChan:
+			return
+		}
+	}
+}
+
 func (tm *TenantManager) resetUsageCounters() {
 	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
 
 	now := time.Now()
 	for tenantID, usage := range tm.usageTracking {
@@ -1083,17 +1231,17 @@ func (tm *TenantManager) resetUsageCounters() {
 		}
 
 		usage.LastUpdated = now
-		if tenant, ok := tm.tenants[tenantID]; ok {
-			if err := tm.persistTenant(tenant); err != nil && tm.logger != nil {
-				tm.logger.Warnw("Failed to persist tenant usage reset", "tenant_id", tenantID, "error", err)
-			}
+		if _, ok := tm.tenants[tenantID]; ok {
+			tm.markDirtyLocked(tenantID)
 		}
 	}
+	tm.mutex.Unlock()
+
+	tm.flushDirtyTenants()
 }
 
 func (tm *TenantManager) cleanupExpiredData() {
 	tm.mutex.Lock()
-	defer tm.mutex.Unlock()
 
 	now := time.Now()
 	retentionPeriod := time.Duration(tm.config.UsageRetentionDays) * 24 * time.Hour
@@ -1106,19 +1254,28 @@ func (tm *TenantManager) cleanupExpiredData() {
 	}
 
 	// Clean up deleted tenants after retention period
+	var purgeIDs []string
 	for tenantID, tenant := range tm.tenants {
 		if tenant.Status == TenantStatusDeleted && tenant.DeletedAt != nil {
 			if now.Sub(*tenant.DeletedAt) > retentionPeriod {
 				delete(tm.tenants, tenantID)
 				delete(tm.usageTracking, tenantID)
-				if tm.persistence != nil {
-					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-					if err := tm.persistence.DeleteTenant(ctx, tenantID); err != nil && tm.logger != nil {
-						tm.logger.Warnw("Failed to purge deleted tenant from persistence", "tenant_id", tenantID, "error", err)
-					}
-					cancel()
-				}
+				delete(tm.dirtyTenants, tenantID)
+				purgeIDs = append(purgeIDs, tenantID)
 			}
+		}
+	}
+	tm.mutex.Unlock()
+
+	if len(purgeIDs) > 0 && tm.persistence != nil {
+		tm.persistMu.Lock()
+		defer tm.persistMu.Unlock()
+		for _, tenantID := range purgeIDs {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := tm.persistence.DeleteTenant(ctx, tenantID); err != nil && tm.logger != nil {
+				tm.logger.Warnw("Failed to purge deleted tenant from persistence", "tenant_id", tenantID, "error", err)
+			}
+			cancel()
 		}
 	}
 }
@@ -1160,7 +1317,8 @@ func (tm *TenantManager) recordUsageMetric(tenantID string, usage *UsageRecord) 
 	}
 }
 
-// Stop gracefully stops the tenant manager. Safe to call multiple times.
+// Stop gracefully stops the tenant manager, flushing any dirty tenant usage synchronously
+// before closing the persistence backend. Safe to call multiple times.
 func (tm *TenantManager) Stop() {
 	if tm == nil {
 		return
@@ -1176,6 +1334,14 @@ func (tm *TenantManager) Stop() {
 		if tm.cleanupTicker != nil {
 			tm.cleanupTicker.Stop()
 		}
+		if tm.usageFlushTicker != nil {
+			tm.usageFlushTicker.Stop()
+		}
+
+		// Wait for background goroutines to exit before final synchronous flush and Close.
+		tm.bgWg.Wait()
+		tm.flushDirtyTenants()
+
 		if tm.persistence != nil {
 			if err := tm.persistence.Close(); err != nil && tm.logger != nil {
 				tm.logger.Warnw("Failed to close tenant persistence", "error", err)
@@ -1186,6 +1352,12 @@ func (tm *TenantManager) Stop() {
 			tm.logger.Info("Tenant manager stopped")
 		}
 	})
+}
+
+// Close flushes dirty tenant usage and stops the tenant manager.
+func (tm *TenantManager) Close() error {
+	tm.Stop()
+	return nil
 }
 
 // GetTenantStats returns overall tenant statistics

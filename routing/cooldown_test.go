@@ -3,6 +3,7 @@ package routing
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,7 +89,8 @@ func TestModelCooldownTracker_AccountCooldownAndCrossPodSync(t *testing.T) {
 
 	// Account-level failure on acct-1 disables ALL models on acct-1 across pods.
 	podA.RecordAccountFailure(ctx, "claude", "default", "acct-1", 30*time.Second, "401 unauthorized")
-	availSonnet, remAcct := podB.IsAvailable(ctx, "claude", "default", "claude-sonnet-4-6", "acct-1")
+	// SyncFromShared bypasses Pod B's negative-miss throttle immediately.
+	availSonnet, remAcct := podB.SyncFromShared(ctx, "claude", "default", "claude-sonnet-4-6", "acct-1")
 	assert.False(t, availSonnet)
 	assert.Greater(t, remAcct, time.Duration(0))
 
@@ -101,6 +103,138 @@ func TestModelCooldownTracker_AccountCooldownAndCrossPodSync(t *testing.T) {
 	podB.RecordAccountSuccess(ctx, "claude", "default", "acct-1")
 	availSonnetAfter, _ := podB.IsAvailable(ctx, "claude", "default", "claude-sonnet-4-6", "acct-1")
 	assert.True(t, availSonnetAfter)
+}
+
+type countingStateManager struct {
+	state.Manager
+	loads   atomic.Int64
+	saves   atomic.Int64
+	deletes atomic.Int64
+	mu      sync.Mutex
+	store   map[string][]byte
+}
+
+func newCountingStateManager() *countingStateManager {
+	return &countingStateManager{store: make(map[string][]byte)}
+}
+
+func (c *countingStateManager) Allow(context.Context, string, string, string, time.Duration) (bool, time.Duration, error) {
+	return true, 0, nil
+}
+
+func (c *countingStateManager) Disable(context.Context, string, string, string, time.Duration) error {
+	return nil
+}
+
+func (c *countingStateManager) SaveCache(_ context.Context, key string, value []byte, _ time.Duration) error {
+	c.saves.Add(1)
+	c.mu.Lock()
+	cp := append([]byte(nil), value...)
+	c.store[key] = cp
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *countingStateManager) LoadCache(_ context.Context, key string) ([]byte, error) {
+	c.loads.Add(1)
+	c.mu.Lock()
+	val := c.store[key]
+	c.mu.Unlock()
+	if len(val) == 0 {
+		return nil, nil
+	}
+	return append([]byte(nil), val...), nil
+}
+
+type countingDeleterStateManager struct {
+	*countingStateManager
+}
+
+func (c *countingDeleterStateManager) DeleteCache(_ context.Context, key string) error {
+	c.deletes.Add(1)
+	c.mu.Lock()
+	delete(c.store, key)
+	c.mu.Unlock()
+	return nil
+}
+
+func TestModelCooldownTracker_NegativeCacheThrottleAndSuccessFastPath(t *testing.T) {
+	baseSM := newCountingStateManager()
+	sm := &countingDeleterStateManager{countingStateManager: baseSM}
+
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	podA := NewModelCooldownTracker(CooldownConfig{
+		BaseDuration:  30 * time.Second,
+		SharedMissTTL: 2 * time.Second,
+	}, sm)
+	podA.now = clock
+
+	podB := NewModelCooldownTracker(CooldownConfig{
+		BaseDuration:  30 * time.Second,
+		SharedMissTTL: 2 * time.Second,
+	}, sm)
+	podB.now = clock
+
+	ctx := context.Background()
+
+	// 1. 100 repeated healthy checks on Pod B must hit LoadCache ONLY ONCE per key
+	//    (1 account + 1 model = 2 total) within SharedMissTTL!
+	for i := 0; i < 100; i++ {
+		avail, rem := podB.IsAvailable(ctx, "openai", "us-east-1", "gpt-5.4", "acct-1")
+		assert.True(t, avail)
+		assert.Zero(t, rem)
+	}
+	assert.Equal(t, int64(2), sm.loads.Load(), "healthy checks within SharedMissTTL must be throttled")
+
+	// 2. 100 RecordSuccess + RecordAccountSuccess on healthy endpoints must make ZERO shared writes/deletes!
+	for i := 0; i < 100; i++ {
+		podB.RecordSuccess(ctx, "openai", "us-east-1", "gpt-5.4")
+		podB.RecordAccountSuccess(ctx, "openai", "us-east-1", "acct-1")
+	}
+	assert.Equal(t, int64(0), sm.saves.Load(), "healthy RecordSuccess must not write shared tombstones")
+	assert.Equal(t, int64(0), sm.deletes.Load(), "healthy RecordSuccess must not call DeleteCache")
+
+	// 3. Pod A records a cooldown -> Pod B observes it once SharedMissTTL elapses.
+	podA.RecordModelFailure(ctx, "openai", "us-east-1", "gpt-5.4", 30*time.Second, "429")
+	assert.Equal(t, int64(1), sm.saves.Load())
+
+	// Still within 2s miss TTL: negative cache suppresses LoadCache.
+	advance(1 * time.Second)
+	availStillCached, _ := podB.IsAvailable(ctx, "openai", "us-east-1", "gpt-5.4", "acct-1")
+	assert.True(t, availStillCached)
+	assert.Equal(t, int64(2), sm.loads.Load())
+
+	// After 2s miss TTL elapses: Pod B checks shared state and sees the cooldown!
+	advance(2 * time.Second)
+	availAfterTTL, remAfterTTL := podB.IsAvailable(ctx, "openai", "us-east-1", "gpt-5.4", "acct-1")
+	assert.False(t, availAfterTTL)
+	assert.Greater(t, remAfterTTL, time.Duration(0))
+
+	// 4. RecordSuccess when a local cooldown DOES exist calls DeleteCache (not SaveCache tombstone).
+	savesBefore := sm.saves.Load()
+	podB.RecordSuccess(ctx, "openai", "us-east-1", "gpt-5.4")
+	assert.Equal(t, savesBefore, sm.saves.Load(), "DeleteCache-capable state manager must not write SaveCache tombstones")
+	assert.Equal(t, int64(1), sm.deletes.Load(), "RecordSuccess on active cooldown must call DeleteCache")
+
+	// 5. Fallback to tombstone SaveCache when state.Manager does NOT implement DeleteCache.
+	podFallback := NewModelCooldownTracker(CooldownConfig{BaseDuration: 30 * time.Second}, baseSM)
+	podFallback.now = clock
+	podFallback.RecordModelFailure(ctx, "claude", "us-west-2", "claude-opus-4-6", 20*time.Second, "429")
+	savesAfterFail := baseSM.saves.Load()
+	podFallback.RecordSuccess(ctx, "claude", "us-west-2", "claude-opus-4-6")
+	assert.Equal(t, savesAfterFail+1, baseSM.saves.Load(), "non-deleter state manager falls back to tombstone SaveCache")
 }
 
 func TestModelCooldownTracker_ConcurrentRace(t *testing.T) {

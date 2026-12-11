@@ -7,9 +7,10 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"strings"
 	"syscall"
 	"time"
+
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 const (
@@ -115,118 +116,33 @@ var (
 	ErrUnsupportedMediaType = errors.New("unsupported image media type")
 )
 
-var blockedPrefixes = mustParsePrefixes(
-	"0.0.0.0/8",       // RFC 1122 "this network"
-	"100.64.0.0/10",   // RFC 6598 shared/CGNAT (also cloud/cluster internal ranges)
-	"169.254.0.0/16",  // Link-local & cloud IMDS (169.254.169.254)
-	"192.0.0.0/24",    // IETF protocol assignments
-	"192.0.2.0/24",    // TEST-NET-1
-	"198.18.0.0/15",   // Benchmarking
-	"198.51.100.0/24", // TEST-NET-2
-	"203.0.113.0/24",  // TEST-NET-3
-	"240.0.0.0/4",     // Reserved / broadcast
-	"64:ff9b::/96",    // NAT64 well-known prefix
-	"64:ff9b:1::/48",  // NAT64 local-use prefix
-	"100::/64",        // Discard-only IPv6
-	"2001:db8::/32",   // Documentation IPv6
-)
-
-func mustParsePrefixes(cidrs ...string) []netip.Prefix {
-	out := make([]netip.Prefix, 0, len(cidrs))
-	for _, c := range cidrs {
-		out = append(out, netip.MustParsePrefix(c))
-	}
-	return out
-}
-
 // isBlockedAddr returns true iff addr is non-public or unsafe to dial (2-state pure predicate).
 func isBlockedAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
-		return true
-	}
-	for _, prefix := range blockedPrefixes {
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-func isBlockedHostname(host string) bool {
-	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return true
-	}
-	if h == "metadata.google.internal" || h == "metadata.goog" || strings.HasSuffix(h, ".internal") {
-		return true
-	}
-	return false
+	return safenet.IsBlockedAddr(addr)
 }
 
 // validateURL enforces scheme, userinfo, and fast host/IP checks before dialing or following a redirect.
 func validateURL(rawURL string, policy Policy) (*url.URL, error) {
-	parsed, err := url.Parse(rawURL)
+	allowedSchemes := []string{"https"}
+	if policy.Scheme == SchemeHTTPAndHTTPS {
+		allowedSchemes = []string{"http", "https"}
+	}
+	parsed, err := safenet.ValidateURL(rawURL, safenet.URLOptions{
+		AllowedSchemes: allowedSchemes,
+		AllowPrivate:   policy.Network == NetworkAllowPrivate,
+		AllowUserInfo:  false,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid URL", ErrBlockedURL)
+		return nil, fmt.Errorf("%w: %w", ErrBlockedURL, err)
 	}
-
-	scheme := strings.ToLower(parsed.Scheme)
-	switch policy.Scheme {
-	case SchemeHTTPAndHTTPS:
-		if scheme != "https" && scheme != "http" {
-			return nil, fmt.Errorf("%w: unsupported scheme %q", ErrBlockedURL, parsed.Scheme)
-		}
-	default: // SchemeHTTPSOnly
-		if scheme != "https" {
-			return nil, fmt.Errorf("%w: only https URLs are permitted", ErrBlockedURL)
-		}
-	}
-
-	if parsed.User != nil {
-		return nil, fmt.Errorf("%w: embedded credentials are not permitted", ErrBlockedURL)
-	}
-
-	host := parsed.Hostname()
-	if host == "" {
-		return nil, fmt.Errorf("%w: missing host", ErrBlockedURL)
-	}
-
-	if policy.Network == NetworkPublicOnly {
-		if ip, err := netip.ParseAddr(host); err == nil {
-			if isBlockedAddr(ip) {
-				return nil, fmt.Errorf("%w: target address is not permitted", ErrBlockedURL)
-			}
-		} else if isBlockedHostname(host) {
-			return nil, fmt.Errorf("%w: target host is not permitted", ErrBlockedURL)
-		}
-	}
-
 	return parsed, nil
 }
 
 // safeDialControl validates the resolved socket address immediately before connect(2),
 // preventing DNS rebinding and redirect-to-private-IP SSRF.
-func safeDialControl(_ string, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return fmt.Errorf("%w: invalid dial address", ErrBlockedURL)
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return fmt.Errorf("%w: invalid dial IP", ErrBlockedURL)
-	}
-	if isBlockedAddr(addr) {
-		return fmt.Errorf("%w: dial to non-public IP denied", ErrBlockedURL)
+func safeDialControl(network, address string, c syscall.RawConn) error {
+	if err := safenet.DialControl(false)(network, address, c); err != nil {
+		return fmt.Errorf("%w: %w", ErrBlockedURL, err)
 	}
 	return nil
 }
@@ -234,22 +150,25 @@ func safeDialControl(_ string, address string, _ syscall.RawConn) error {
 func newHTTPClient(policy Policy) *http.Client {
 	p := policy.normalized()
 	timeout := p.effectiveTimeout()
-	dialer := &net.Dialer{
-		Timeout:   min(10*time.Second, timeout),
-		KeepAlive: 30 * time.Second,
-	}
-	if p.Network == NetworkPublicOnly {
-		dialer.Control = safeDialControl
-	}
+	allowPrivate := p.Network == NetworkAllowPrivate
 
-	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		Proxy:                 nil, // Do not let ambient proxies bypass dial-time IP checks
-		ForceAttemptHTTP2:     true,
-		TLSHandshakeTimeout:   min(10*time.Second, timeout),
-		ResponseHeaderTimeout: min(15*time.Second, timeout),
-		MaxIdleConns:          32,
-		IdleConnTimeout:       60 * time.Second,
+	transport := safenet.SafeTransport(allowPrivate)
+	transport.TLSHandshakeTimeout = min(10*time.Second, timeout)
+	transport.ResponseHeaderTimeout = min(15*time.Second, timeout)
+	transport.MaxIdleConns = 32
+	if !allowPrivate {
+		dialer := &net.Dialer{
+			Timeout:   min(10*time.Second, timeout),
+			KeepAlive: 30 * time.Second,
+			Control:   safeDialControl,
+		}
+		transport.DialContext = dialer.DialContext
+	} else {
+		dialer := &net.Dialer{
+			Timeout:   min(10*time.Second, timeout),
+			KeepAlive: 30 * time.Second,
+		}
+		transport.DialContext = dialer.DialContext
 	}
 
 	maxRedirects := p.MaxRedirects

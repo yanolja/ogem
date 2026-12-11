@@ -2,9 +2,10 @@ package cache
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 )
@@ -214,18 +215,19 @@ func (cm *CacheManager) storeStreamMemory(entry *CachedStreamEntry) {
 	if cm.streamCache == nil {
 		cm.streamCache = make(map[string]*CachedStreamEntry)
 	}
-	if _, exists := cm.streamCache[entry.Key]; exists {
-		cm.removeFromOrderLocked(&cm.streamOrder, entry.Key)
-	} else {
+	if cm.streamOrder == nil {
+		cm.streamOrder = newLRUIndex()
+	}
+	if _, exists := cm.streamCache[entry.Key]; !exists {
 		maxEntries := cm.l1MaxEntriesLocked()
-		if maxEntries > 0 && int64(len(cm.streamCache)) >= maxEntries && len(cm.streamOrder) > 0 {
-			oldest := cm.streamOrder[0]
-			cm.streamOrder = cm.streamOrder[1:]
-			delete(cm.streamCache, oldest)
+		if maxEntries > 0 && int64(len(cm.streamCache)) >= maxEntries {
+			if oldest, ok := cm.streamOrder.popOldest(); ok {
+				delete(cm.streamCache, oldest)
+			}
 		}
 	}
 	cm.streamCache[entry.Key] = entry
-	cm.streamOrder = append(cm.streamOrder, entry.Key)
+	cm.streamOrder.touch(entry.Key)
 }
 
 func (cm *CacheManager) loadStreamMemory(tenantID, key string) ([]*openai.ChatCompletionStreamResponse, bool, error) {
@@ -234,13 +236,15 @@ func (cm *CacheManager) loadStreamMemory(tenantID, key string) ([]*openai.ChatCo
 	if !exists || entry == nil || entry.TenantID != tenantID || time.Now().After(entry.ExpiresAt) {
 		if exists && entry != nil && time.Now().After(entry.ExpiresAt) {
 			delete(cm.streamCache, key)
-			cm.removeFromOrderLocked(&cm.streamOrder, key)
+			cm.streamOrder.remove(key)
 		}
 		cm.mutex.Unlock()
 		return nil, false, nil
 	}
-	cm.removeFromOrderLocked(&cm.streamOrder, key)
-	cm.streamOrder = append(cm.streamOrder, key)
+	if cm.streamOrder == nil {
+		cm.streamOrder = newLRUIndex()
+	}
+	cm.streamOrder.touch(key)
 	chunks := entry.Chunks
 	cm.mutex.Unlock()
 
@@ -280,14 +284,4 @@ func (cm *CacheManager) loadStreamRedis(ctx context.Context, tenantID, key strin
 		return nil, false, nil
 	}
 	return &entry, true, nil
-}
-
-func (cm *CacheManager) removeFromOrderLocked(order *[]string, key string) {
-	s := *order
-	for i, k := range s {
-		if k == key {
-			*order = append(s[:i], s[i+1:]...)
-			return
-		}
-	}
 }

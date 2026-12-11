@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Brain,
@@ -44,8 +44,8 @@ import {
   ApiError,
   type ApiClientContext,
   applyModelVariant,
-  streamChatCompletion,
 } from '../lib/api';
+import { streamChatCompletion } from '../lib/chatStream';
 import {
   type ComparePresetKind,
   createSessionId,
@@ -61,7 +61,10 @@ import {
 import { MarkdownContent } from '../components/MarkdownContent';
 import { ModelPicker } from '../components/ModelPicker';
 import { ProviderIcon } from '../components/ProviderIcon';
-import { ViewCodeModal } from '../components/ViewCodeModal';
+
+const ViewCodeModal = lazy(() =>
+  import('../components/ViewCodeModal').then((m) => ({ default: m.ViewCodeModal })),
+);
 
 interface ChatViewProps {
   models: NormalizedModel[];
@@ -1559,18 +1562,22 @@ export function ChatView({
           </div>
         </div>
 
-        <ViewCodeModal
-          open={showViewCode}
-          onClose={() => setShowViewCode(false)}
-          baseUrl={baseUrl}
-          modelId={primaryPane?.modelId || models[0]?.id || 'anthropic/claude-sonnet-4'}
-          messages={toOpenAIMessages(params.systemPrompt, primaryPane?.messages || [])}
-          params={{
-            ...params,
-            variant: primaryPane?.variant || params.variant,
-          }}
-          t={t}
-        />
+        {showViewCode && (
+          <Suspense fallback={null}>
+            <ViewCodeModal
+              open={showViewCode}
+              onClose={() => setShowViewCode(false)}
+              baseUrl={baseUrl}
+              modelId={primaryPane?.modelId || models[0]?.id || 'anthropic/claude-sonnet-4'}
+              messages={toOpenAIMessages(params.systemPrompt, primaryPane?.messages || [])}
+              params={{
+                ...params,
+                variant: primaryPane?.variant || params.variant,
+              }}
+              t={t}
+            />
+          </Suspense>
+        )}
       </div>
     </div>
   );

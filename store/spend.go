@@ -5,9 +5,17 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
+
+const insertSpendLogSQL = `INSERT INTO spend_logs (
+	id, request_id, timestamp, org_id, team_id, user_id, key_id, key_name,
+	provider, region, model, requested_model, endpoint, status_code,
+	latency_ms, ttft_ms, prompt_tokens, completion_tokens, total_tokens,
+	cached_tokens, cost_usd, cache_hit, stream, error_msg, metadata
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 // InsertSpendLog persists a single inference spend log record.
 func (s *Store) InsertSpendLog(ctx context.Context, log *SpendLog) error {
@@ -38,12 +46,7 @@ func (s *Store) InsertSpendLog(ctx context.Context, log *SpendLog) error {
 	unlock := s.lockWrite()
 	defer unlock()
 
-	query := s.rebind(`INSERT INTO spend_logs (
-		id, request_id, timestamp, org_id, team_id, user_id, key_id, key_name,
-		provider, region, model, requested_model, endpoint, status_code,
-		latency_ms, ttft_ms, prompt_tokens, completion_tokens, total_tokens,
-		cached_tokens, cost_usd, cache_hit, stream, error_msg, metadata
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	query := s.rebind(insertSpendLogSQL)
 
 	_, err = s.db.ExecContext(ctx, query,
 		log.ID,
@@ -77,6 +80,171 @@ func (s *Store) InsertSpendLog(ctx context.Context, log *SpendLog) error {
 			return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
 		}
 		return fmt.Errorf("store: insert spend log: %w", err)
+	}
+	return nil
+}
+
+type spendDeltaEntry struct {
+	id    string
+	delta float64
+}
+
+func sortedPositiveDeltas(m map[string]float64) []spendDeltaEntry {
+	if len(m) == 0 {
+		return nil
+	}
+	entries := make([]spendDeltaEntry, 0, len(m))
+	for id, raw := range m {
+		if id == "" {
+			continue
+		}
+		d := sanitizeCost(raw)
+		if d > 0 {
+			entries = append(entries, spendDeltaEntry{id: id, delta: d})
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].id < entries[j].id
+	})
+	return entries
+}
+
+// ApplySpendBatch inserts all spend logs and applies aggregated organization, team, and user
+// spend deltas in a single SQL transaction (1 WAL commit on SQLite) with prepared statements.
+func (s *Store) ApplySpendBatch(
+	ctx context.Context,
+	logs []*SpendLog,
+	orgDeltas, teamDeltas, userDeltas map[string]float64,
+) error {
+	ctx = normalizeContext(ctx)
+
+	type preparedSpendLog struct {
+		log      *SpendLog
+		metaJSON string
+	}
+	prepared := make([]preparedSpendLog, 0, len(logs))
+	now := time.Now().UTC()
+	for _, entry := range logs {
+		if entry == nil {
+			continue
+		}
+		if entry.ID == "" {
+			id, err := generateID("spnd")
+			if err != nil {
+				return err
+			}
+			entry.ID = id
+		}
+		if entry.Timestamp.IsZero() {
+			entry.Timestamp = now
+		} else {
+			entry.Timestamp = entry.Timestamp.UTC()
+		}
+		entry.CostUSD = sanitizeCost(entry.CostUSD)
+
+		metaJSON, err := marshalStringMap(entry.Metadata)
+		if err != nil {
+			return fmt.Errorf("store: marshal spend log metadata: %w", err)
+		}
+		prepared = append(prepared, preparedSpendLog{log: entry, metaJSON: metaJSON})
+	}
+
+	orgs := sortedPositiveDeltas(orgDeltas)
+	teams := sortedPositiveDeltas(teamDeltas)
+	users := sortedPositiveDeltas(userDeltas)
+
+	if len(prepared) == 0 && len(orgs) == 0 && len(teams) == 0 && len(users) == 0 {
+		return nil
+	}
+
+	unlock := s.lockWrite()
+	defer unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin spend batch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if len(prepared) > 0 {
+		stmt, err := tx.PrepareContext(ctx, s.rebind(insertSpendLogSQL))
+		if err != nil {
+			return fmt.Errorf("store: prepare spend log batch insert: %w", err)
+		}
+		for _, item := range prepared {
+			l := item.log
+			if _, execErr := stmt.ExecContext(ctx,
+				l.ID,
+				l.RequestID,
+				s.formatTime(l.Timestamp),
+				l.OrgID,
+				l.TeamID,
+				l.UserID,
+				l.KeyID,
+				l.KeyName,
+				l.Provider,
+				l.Region,
+				l.Model,
+				l.RequestedModel,
+				l.Endpoint,
+				l.StatusCode,
+				l.LatencyMs,
+				l.TTFTMs,
+				l.PromptTokens,
+				l.CompletionTokens,
+				l.TotalTokens,
+				l.CachedTokens,
+				l.CostUSD,
+				l.CacheHit,
+				l.Stream,
+				l.ErrorMsg,
+				item.metaJSON,
+			); execErr != nil {
+				_ = stmt.Close()
+				if isUniqueConstraintErr(execErr) {
+					return fmt.Errorf("%w: %w", ErrAlreadyExists, execErr)
+				}
+				return fmt.Errorf("store: insert spend log batch entry: %w", execErr)
+			}
+		}
+		if closeErr := stmt.Close(); closeErr != nil {
+			return fmt.Errorf("store: close spend log batch stmt: %w", closeErr)
+		}
+	}
+
+	nowParam := s.formatTime(time.Now().UTC())
+	applyDeltas := func(name, updateSQL string, entries []spendDeltaEntry) error {
+		if len(entries) == 0 {
+			return nil
+		}
+		stmt, err := tx.PrepareContext(ctx, s.rebind(updateSQL))
+		if err != nil {
+			return fmt.Errorf("store: prepare %s spend batch update: %w", name, err)
+		}
+		for _, e := range entries {
+			if _, execErr := stmt.ExecContext(ctx, e.delta, nowParam, e.id); execErr != nil {
+				_ = stmt.Close()
+				return fmt.Errorf("store: update %s spend %q: %w", name, e.id, execErr)
+			}
+		}
+		if closeErr := stmt.Close(); closeErr != nil {
+			return fmt.Errorf("store: close %s spend batch stmt: %w", name, closeErr)
+		}
+		return nil
+	}
+
+	if err := applyDeltas("organizations", "UPDATE organizations SET spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?", orgs); err != nil {
+		return err
+	}
+	if err := applyDeltas("teams", "UPDATE teams SET spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?", teams); err != nil {
+		return err
+	}
+	if err := applyDeltas("users", "UPDATE users SET spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?", users); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit spend batch tx: %w", err)
 	}
 	return nil
 }
@@ -152,7 +320,7 @@ func (s *Store) QuerySpendLogs(ctx context.Context, filter SpendFilter) ([]*Spen
 	countBuilder.WriteString("SELECT COUNT(*) FROM spend_logs")
 	countBuilder.WriteString(whereSQL)
 	var total int64
-	if err := s.db.QueryRowContext(ctx, s.rebind(countBuilder.String()), args...).Scan(&total); err != nil {
+	if err := s.reader().QueryRowContext(ctx, s.rebind(countBuilder.String()), args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("store: count spend logs: %w", err)
 	}
 
@@ -168,7 +336,7 @@ func (s *Store) QuerySpendLogs(ctx context.Context, filter SpendFilter) ([]*Spen
 	listArgs := append([]any(nil), args...)
 	listArgs = appendPagination(&b, listArgs, filter.Limit, filter.Offset)
 
-	rows, err := s.db.QueryContext(ctx, s.rebind(b.String()), listArgs...)
+	rows, err := s.reader().QueryContext(ctx, s.rebind(b.String()), listArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: query spend logs: %w", err)
 	}
@@ -255,7 +423,7 @@ func (s *Store) AggregateSpend(ctx context.Context, filter SpendAggregateFilter)
 	summaryBuilder.WriteString("COALESCE(SUM(cost_usd), 0), COALESCE(AVG(latency_ms), 0) FROM spend_logs")
 	summaryBuilder.WriteString(whereSQL)
 
-	if err := s.db.QueryRowContext(ctx, s.rebind(summaryBuilder.String()), args...).Scan(
+	if err := s.reader().QueryRowContext(ctx, s.rebind(summaryBuilder.String()), args...).Scan(
 		&result.TotalRequests,
 		&result.ErrorCount,
 		&result.CacheHits,
@@ -320,7 +488,7 @@ func (s *Store) AggregateSpend(ctx context.Context, filter SpendAggregateFilter)
 		grpArgs = append(grpArgs, filter.Limit)
 	}
 
-	rows, err := s.db.QueryContext(ctx, s.rebind(grpBuilder.String()), grpArgs...)
+	rows, err := s.reader().QueryContext(ctx, s.rebind(grpBuilder.String()), grpArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("store: aggregate spend buckets: %w", err)
 	}

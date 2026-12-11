@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -193,6 +193,26 @@ type EndpointMetrics struct {
 	mutex             sync.RWMutex
 }
 
+func (m *EndpointMetrics) loadActiveConnections() int64 {
+	return atomic.LoadInt64(&m.ActiveConnections)
+}
+
+func (m *EndpointMetrics) incActiveConnections() {
+	atomic.AddInt64(&m.ActiveConnections, 1)
+}
+
+func (m *EndpointMetrics) decActiveConnections() {
+	for {
+		cur := atomic.LoadInt64(&m.ActiveConnections)
+		if cur <= 0 {
+			return
+		}
+		if atomic.CompareAndSwapInt64(&m.ActiveConnections, cur, cur-1) {
+			return
+		}
+	}
+}
+
 // recordLatencySample inserts a latency sample into the fixed-size ring buffer.
 // Caller must hold m.mutex.Lock().
 func (m *EndpointMetrics) recordLatencySample(d time.Duration) {
@@ -301,6 +321,7 @@ type Router struct {
 	residencyRegistry *ResidencyRegistry
 	affinityRouter    *SessionAffinityRouter
 	cooldownTracker   *ModelCooldownTracker
+	circuitBreakers   atomic.Pointer[CircuitBreakerRegistry]
 	sharedUsageHook   SharedUsageHook
 	knownEndpoints    map[string]struct{}
 	lastMergedRemote  map[string]remoteMergeStamp
@@ -553,18 +574,25 @@ func (r *Router) UpdateConfig(patch ConfigPatch) (RoutingConfig, error) {
 }
 
 // ResetCircuitBreaker resets circuit breaker counters for provider/region.
-// Returns true iff the endpoint existed in metrics (2-state output).
+// When a CircuitBreakerRegistry is attached via SetCircuitBreakers, both the
+// registry and legacy EndpointMetrics are reset. Returns true iff the endpoint
+// existed in either the registry or metrics (2-state output).
 func (r *Router) ResetCircuitBreaker(provider, region string) bool {
 	if r == nil {
 		return false
 	}
-	endpointKey := fmt.Sprintf("%s/%s", provider, region)
+	regReset := false
+	if reg := r.circuitBreakers.Load(); reg != nil {
+		regReset = reg.resetExisting(provider, region)
+	}
+
+	endpointKey := formatEndpointKey(provider, region)
 
 	r.mutex.RLock()
 	metrics, exists := r.endpointMetrics[endpointKey]
 	r.mutex.RUnlock()
 	if !exists {
-		return false
+		return regReset
 	}
 
 	metrics.mutex.Lock()
@@ -664,6 +692,25 @@ func (r *Router) CooldownTracker() *ModelCooldownTracker {
 	return t
 }
 
+// SetCircuitBreakers attaches a hardened 3-state CircuitBreakerRegistry to the
+// router. When set, RouteRequest consults this registry for endpoint availability
+// and RecordRequestResult skips legacy string CircuitState mutations so the two
+// never diverge (e.g. on 400/429 responses). Safe to call concurrently.
+func (r *Router) SetCircuitBreakers(reg *CircuitBreakerRegistry) {
+	if r == nil {
+		return
+	}
+	r.circuitBreakers.Store(reg)
+}
+
+// CircuitBreakers returns the router's attached CircuitBreakerRegistry, if any.
+func (r *Router) CircuitBreakers() *CircuitBreakerRegistry {
+	if r == nil {
+		return nil
+	}
+	return r.circuitBreakers.Load()
+}
+
 // SetSharedUsageHook attaches an optional cross-pod (e.g. Valkey) RPM/TPM usage
 // reader hook used by StrategyUsageBased.
 func (r *Router) SetSharedUsageHook(hook SharedUsageHook) {
@@ -741,13 +788,25 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 	}
 
 	// Filter out endpoints currently in model-scoped cooldown when a tracker is attached.
+	// Lazily allocates a filtered slice only if at least one endpoint is cooled down.
 	if tracker := r.CooldownTracker(); tracker != nil && request != nil && strings.TrimSpace(request.Model) != "" {
-		nonCooled := make([]*EndpointStatus, 0, len(availableEndpoints))
-		for _, ep := range availableEndpoints {
+		var nonCooled []*EndpointStatus
+		for i, ep := range availableEndpoints {
 			if ep == nil || ep.Endpoint == nil {
+				if nonCooled == nil {
+					nonCooled = make([]*EndpointStatus, 0, len(availableEndpoints))
+					nonCooled = append(nonCooled, availableEndpoints[:i]...)
+				}
 				continue
 			}
-			if cooled, _ := tracker.IsModelCooledDown(ctx, ep.Endpoint.Provider(), ep.Endpoint.Region(), request.Model); !cooled {
+			if cooled, _ := tracker.IsModelCooledDown(ctx, ep.Endpoint.Provider(), ep.Endpoint.Region(), request.Model); cooled {
+				if nonCooled == nil {
+					nonCooled = make([]*EndpointStatus, 0, len(availableEndpoints))
+					nonCooled = append(nonCooled, availableEndpoints[:i]...)
+				}
+				continue
+			}
+			if nonCooled != nil {
 				nonCooled = append(nonCooled, ep)
 			}
 		}
@@ -872,6 +931,28 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 	return selectedEndpoint, nil
 }
 
+// getOrCreateEndpointMetrics fetches an existing *EndpointMetrics under RLock
+// and upgrades to Lock only on first-time insertion of a new endpoint key.
+func (r *Router) getOrCreateEndpointMetrics(endpointKey string) *EndpointMetrics {
+	r.mutex.RLock()
+	metrics, exists := r.endpointMetrics[endpointKey]
+	r.mutex.RUnlock()
+	if exists {
+		return metrics
+	}
+
+	r.mutex.Lock()
+	metrics, exists = r.endpointMetrics[endpointKey]
+	if !exists {
+		metrics = &EndpointMetrics{
+			CircuitState: CircuitClosed,
+		}
+		r.endpointMetrics[endpointKey] = metrics
+	}
+	r.mutex.Unlock()
+	return metrics
+}
+
 // ReleaseConnection decrements the active connection count for provider/region,
 // clamping cleanly at zero so the count can never become negative. Call this when
 // a routed endpoint is canceled or abandoned before RecordRequestResult runs.
@@ -879,7 +960,7 @@ func (r *Router) ReleaseConnection(provider, region string) {
 	if r == nil {
 		return
 	}
-	endpointKey := fmt.Sprintf("%s/%s", provider, region)
+	endpointKey := formatEndpointKey(provider, region)
 
 	r.mutex.RLock()
 	metrics, exists := r.endpointMetrics[endpointKey]
@@ -888,11 +969,7 @@ func (r *Router) ReleaseConnection(provider, region string) {
 		return
 	}
 
-	metrics.mutex.Lock()
-	if metrics.ActiveConnections > 0 {
-		metrics.ActiveConnections--
-	}
-	metrics.mutex.Unlock()
+	metrics.decActiveConnections()
 }
 
 // AdaptiveHedgeDelay returns the rolling p95 latency for provider/region when at
@@ -902,7 +979,7 @@ func (r *Router) AdaptiveHedgeDelay(provider, region string, fallback time.Durat
 	if r == nil {
 		return fallback
 	}
-	endpointKey := fmt.Sprintf("%s/%s", provider, region)
+	endpointKey := formatEndpointKey(provider, region)
 
 	r.mutex.RLock()
 	metrics, exists := r.endpointMetrics[endpointKey]
@@ -940,36 +1017,30 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		return
 	}
 
-	r.mutex.Lock()
-	defer r.mutex.Unlock()
-
 	endpointKey := r.getEndpointKey(endpoint)
-	metrics, exists := r.endpointMetrics[endpointKey]
-	if !exists {
-		metrics = &EndpointMetrics{
-			CircuitState: CircuitClosed,
-		}
-		r.endpointMetrics[endpointKey] = metrics
-	}
+	cfg := r.loadConfig()
+	metrics := r.getOrCreateEndpointMetrics(endpointKey)
+	hasExternalBreaker := r.circuitBreakers.Load() != nil
+
+	metrics.decActiveConnections()
 
 	metrics.mutex.Lock()
 	defer metrics.mutex.Unlock()
 
+	now := time.Now()
+
 	// Update basic metrics
 	metrics.TotalRequests++
-	if metrics.ActiveConnections > 0 {
-		metrics.ActiveConnections--
-	}
 
 	if success {
 		metrics.SuccessfulRequests++
 		metrics.ConsecutiveSuccesses++
 		metrics.ConsecutiveFailures = 0
 
-		// Update circuit breaker state
-		if r.config.CircuitBreaker != nil &&
+		// Update legacy circuit breaker state only when no external CircuitBreakerRegistry is wired.
+		if !hasExternalBreaker && cfg.CircuitBreaker != nil &&
 			metrics.CircuitState == CircuitHalfOpen &&
-			metrics.ConsecutiveSuccesses >= r.config.CircuitBreaker.SuccessThreshold {
+			metrics.ConsecutiveSuccesses >= cfg.CircuitBreaker.SuccessThreshold {
 			metrics.CircuitState = CircuitClosed
 			r.logger.Infow("Circuit breaker closed", "endpoint", endpointKey)
 		}
@@ -977,12 +1048,12 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		metrics.FailedRequests++
 		metrics.ConsecutiveFailures++
 		metrics.ConsecutiveSuccesses = 0
-		metrics.LastFailureTime = time.Now()
+		metrics.LastFailureTime = now
 
-		// Update circuit breaker state
-		if r.config.CircuitBreaker != nil &&
+		// Update legacy circuit breaker state only when no external CircuitBreakerRegistry is wired.
+		if !hasExternalBreaker && cfg.CircuitBreaker != nil &&
 			metrics.CircuitState == CircuitClosed &&
-			metrics.ConsecutiveFailures >= r.config.CircuitBreaker.FailureThreshold {
+			metrics.ConsecutiveFailures >= cfg.CircuitBreaker.FailureThreshold {
 			metrics.CircuitState = CircuitOpen
 			r.logger.Warnw("Circuit breaker opened", "endpoint", endpointKey, "failures", metrics.ConsecutiveFailures)
 		}
@@ -1003,7 +1074,6 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 	}
 
 	// Update recent metrics (5-minute window) and throughput before overwriting lastUpdated
-	now := time.Now()
 	prevUpdated := metrics.lastUpdated
 	if prevUpdated.IsZero() || now.Sub(prevUpdated) > 5*time.Minute {
 		metrics.RecentLatency = latency
@@ -1063,23 +1133,7 @@ func (r *Router) RecordTokenUsage(provider, region string, tokens int) {
 	if r == nil || tokens <= 0 {
 		return
 	}
-	endpointKey := fmt.Sprintf("%s/%s", provider, region)
-
-	r.mutex.RLock()
-	metrics, exists := r.endpointMetrics[endpointKey]
-	r.mutex.RUnlock()
-
-	if !exists {
-		r.mutex.Lock()
-		metrics, exists = r.endpointMetrics[endpointKey]
-		if !exists {
-			metrics = &EndpointMetrics{
-				CircuitState: CircuitClosed,
-			}
-			r.endpointMetrics[endpointKey] = metrics
-		}
-		r.mutex.Unlock()
-	}
+	metrics := r.getOrCreateEndpointMetrics(formatEndpointKey(provider, region))
 
 	now := time.Now()
 	metrics.mutex.Lock()
@@ -1150,23 +1204,7 @@ func (r *Router) RecordOutputTokens(provider, region string, outputTokens int, d
 		return
 	}
 
-	endpointKey := fmt.Sprintf("%s/%s", provider, region)
-
-	r.mutex.RLock()
-	metrics, exists := r.endpointMetrics[endpointKey]
-	r.mutex.RUnlock()
-
-	if !exists {
-		r.mutex.Lock()
-		metrics, exists = r.endpointMetrics[endpointKey]
-		if !exists {
-			metrics = &EndpointMetrics{
-				CircuitState: CircuitClosed,
-			}
-			r.endpointMetrics[endpointKey] = metrics
-		}
-		r.mutex.Unlock()
-	}
+	metrics := r.getOrCreateEndpointMetrics(formatEndpointKey(provider, region))
 
 	metrics.mutex.Lock()
 	if metrics.tpsSamples == 0 {
@@ -1190,16 +1228,15 @@ func (r *Router) routeByLatency(endpoints []*EndpointStatus) (*EndpointStatus, e
 	useObservedEWMA := (cfg.SharedMetrics != nil && cfg.SharedMetrics.Enabled) ||
 		(cfg.Warmup != nil && cfg.Warmup.Enabled)
 
-	type endpointLatency struct {
-		endpoint *EndpointStatus
-		latency  time.Duration
-	}
-
-	scored := make([]endpointLatency, len(endpoints))
+	var (
+		bestEp      *EndpointStatus
+		bestLatency time.Duration
+		hasBest     bool
+	)
 
 	if useObservedEWMA {
 		r.mutex.RLock()
-		for i, ep := range endpoints {
+		for _, ep := range endpoints {
 			lat := ep.Latency
 			if key := endpointStatusKey(ep); key != "" {
 				if metrics, exists := r.endpointMetrics[key]; exists {
@@ -1215,66 +1252,55 @@ func (r *Router) routeByLatency(endpoints []*EndpointStatus) (*EndpointStatus, e
 			if lat <= 0 {
 				lat = math.MaxInt64
 			}
-			scored[i] = endpointLatency{endpoint: ep, latency: lat}
+			if !hasBest || lat < bestLatency {
+				bestEp = ep
+				bestLatency = lat
+				hasBest = true
+			}
 		}
 		r.mutex.RUnlock()
 	} else {
-		for i, ep := range endpoints {
-			scored[i] = endpointLatency{endpoint: ep, latency: ep.Latency}
+		for _, ep := range endpoints {
+			if !hasBest || ep.Latency < bestLatency {
+				bestEp = ep
+				bestLatency = ep.Latency
+				hasBest = true
+			}
 		}
 	}
 
-	sort.SliceStable(scored, func(i, j int) bool {
-		return scored[i].latency < scored[j].latency
-	})
-
-	return scored[0].endpoint, nil
+	return bestEp, nil
 }
 
-// routeByCost routes to endpoint with lowest cost
+// routeByCost routes to endpoint with lowest cost using single-pass O(N) selection.
+// Request token usage is estimated once outside the endpoint loop.
 func (r *Router) routeByCost(endpoints []*EndpointStatus, request *openai.ChatCompletionRequest) (*EndpointStatus, error) {
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
 
-	type endpointCost struct {
-		endpoint *EndpointStatus
-		cost     float64
+	usage := estimateRequestUsage(request)
+	model := ""
+	if request != nil {
+		model = request.Model
 	}
 
-	var endpointCosts []endpointCost
+	var (
+		bestEp   *EndpointStatus
+		bestCost float64
+		hasBest  bool
+	)
 
 	for _, endpoint := range endpoints {
-		// Estimate cost for this endpoint
-		estimatedCost, err := r.estimateRequestCost(endpoint, request)
-		if err != nil {
-			r.logger.Warnw("Failed to estimate cost for endpoint", "endpoint", r.getEndpointKey(endpoint), "error", err)
-			// Use average cost from metrics if estimation fails
-			endpointKey := r.getEndpointKey(endpoint)
-			r.mutex.RLock()
-			metrics, exists := r.endpointMetrics[endpointKey]
-			r.mutex.RUnlock()
-			if exists {
-				metrics.mutex.RLock()
-				estimatedCost = metrics.AverageCost
-				metrics.mutex.RUnlock()
-			} else {
-				estimatedCost = 0.001 // Default fallback cost
-			}
+		estimatedCost := estimateCostWithUsage(endpoint, model, usage)
+		if !hasBest || estimatedCost < bestCost {
+			bestEp = endpoint
+			bestCost = estimatedCost
+			hasBest = true
 		}
-
-		endpointCosts = append(endpointCosts, endpointCost{
-			endpoint: endpoint,
-			cost:     estimatedCost,
-		})
 	}
 
-	// Sort by cost (ascending)
-	sort.Slice(endpointCosts, func(i, j int) bool {
-		return endpointCosts[i].cost < endpointCosts[j].cost
-	})
-
-	return endpointCosts[0].endpoint, nil
+	return bestEp, nil
 }
 
 // routeRoundRobin distributes requests evenly
@@ -1347,9 +1373,7 @@ func (r *Router) routeLeastConnections(endpoints []*EndpointStatus) (*EndpointSt
 		metrics, exists := r.endpointMetrics[endpointKey]
 		var connections int64
 		if exists {
-			metrics.mutex.RLock()
-			connections = metrics.ActiveConnections
-			metrics.mutex.RUnlock()
+			connections = metrics.loadActiveConnections()
 		}
 
 		if connections < minConnections {
@@ -1399,33 +1423,35 @@ func (r *Router) routeRandomWeighted(endpoints []*EndpointStatus) (*EndpointStat
 	return endpoints[len(endpoints)-1], nil
 }
 
-// routePerformanceBased routes based on combined performance metrics
+// routePerformanceBased routes based on combined performance metrics using single-pass O(N) selection.
 func (r *Router) routePerformanceBased(endpoints []*EndpointStatus, request *openai.ChatCompletionRequest, cfg *RoutingConfig) (*EndpointStatus, error) {
 	if len(endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints available")
 	}
 
-	type endpointScore struct {
-		endpoint *EndpointStatus
-		score    float64
+	var usage openai.Usage
+	model := ""
+	if cfg.CostWeight > 0 && request != nil {
+		usage = estimateRequestUsage(request)
+		model = request.Model
 	}
 
-	var endpointScores []endpointScore
+	var (
+		bestEp    *EndpointStatus
+		bestScore float64
+		hasBest   bool
+	)
 
 	for _, endpoint := range endpoints {
-		score := r.calculatePerformanceScore(endpoint, request, cfg)
-		endpointScores = append(endpointScores, endpointScore{
-			endpoint: endpoint,
-			score:    score,
-		})
+		score := r.calculatePerformanceScoreWithUsage(endpoint, model, usage, cfg)
+		if !hasBest || score > bestScore {
+			bestEp = endpoint
+			bestScore = score
+			hasBest = true
+		}
 	}
 
-	// Sort by score (higher is better)
-	sort.Slice(endpointScores, func(i, j int) bool {
-		return endpointScores[i].score > endpointScores[j].score
-	})
-
-	return endpointScores[0].endpoint, nil
+	return bestEp, nil
 }
 
 // routeFillFirst sticks strictly to the highest-priority (lowest Priority value,
@@ -1436,55 +1462,57 @@ func (r *Router) routeFillFirst(ctx context.Context, endpoints []*EndpointStatus
 		return nil, fmt.Errorf("no endpoints available")
 	}
 
-	type indexedEndpoint struct {
-		ep        *EndpointStatus
-		index     int
-		priority  int
-		cooled    bool
-		remaining time.Duration
-	}
-
 	model := ""
 	if request != nil {
 		model = strings.TrimSpace(request.Model)
 	}
 	tracker := r.CooldownTracker()
 
-	ranked := make([]indexedEndpoint, 0, len(endpoints))
-	for i, ep := range endpoints {
+	var (
+		bestEp        *EndpointStatus
+		bestPriority  int
+		bestCooled    bool
+		bestRemaining time.Duration
+		hasBest       bool
+	)
+
+	for _, ep := range endpoints {
 		if ep == nil {
 			continue
 		}
-		item := indexedEndpoint{
-			ep:       ep,
-			index:    i,
-			priority: ep.Priority,
-		}
+		var (
+			cooled    bool
+			remaining time.Duration
+		)
 		if tracker != nil && ep.Endpoint != nil && model != "" {
-			item.cooled, item.remaining = tracker.IsModelCooledDown(ctx, ep.Endpoint.Provider(), ep.Endpoint.Region(), model)
+			cooled, remaining = tracker.IsModelCooledDown(ctx, ep.Endpoint.Provider(), ep.Endpoint.Region(), model)
 		}
-		ranked = append(ranked, item)
+
+		better := !hasBest
+		if !better {
+			// Healthy, non-cooled-down endpoints strictly precede cooled-down ones.
+			if cooled != bestCooled {
+				better = !cooled
+			} else if cooled && remaining != bestRemaining {
+				// If both are cooled down, prefer shortest remaining cooldown.
+				better = remaining < bestRemaining
+			} else if ep.Priority != bestPriority {
+				better = ep.Priority < bestPriority
+			}
+		}
+		if better {
+			bestEp = ep
+			bestPriority = ep.Priority
+			bestCooled = cooled
+			bestRemaining = remaining
+			hasBest = true
+		}
 	}
-	if len(ranked) == 0 {
+
+	if !hasBest {
 		return nil, fmt.Errorf("no endpoints available")
 	}
-
-	sort.SliceStable(ranked, func(i, j int) bool {
-		// Healthy, non-cooled-down endpoints strictly precede cooled-down ones.
-		if ranked[i].cooled != ranked[j].cooled {
-			return !ranked[i].cooled
-		}
-		// If both are cooled down, prefer shortest remaining cooldown.
-		if ranked[i].cooled && ranked[i].remaining != ranked[j].remaining {
-			return ranked[i].remaining < ranked[j].remaining
-		}
-		if ranked[i].priority != ranked[j].priority {
-			return ranked[i].priority < ranked[j].priority
-		}
-		return ranked[i].index < ranked[j].index
-	})
-
-	return ranked[0].ep, nil
+	return bestEp, nil
 }
 
 // routeUsageBased selects the endpoint with the lowest current RPM/TPM utilization
@@ -1502,22 +1530,20 @@ func (r *Router) routeUsageBased(ctx context.Context, endpoints []*EndpointStatu
 	hook := r.getSharedUsageHook()
 	now := time.Now()
 
-	type usageCandidate struct {
-		ep       *EndpointStatus
-		ratio    float64
-		priority int
-		index    int
-	}
+	var (
+		bestEp       *EndpointStatus
+		bestRatio    float64
+		bestPriority int
+		hasBest      bool
+	)
 
-	candidates := make([]usageCandidate, 0, len(endpoints))
-
-	for i, ep := range endpoints {
+	for _, ep := range endpoints {
 		if ep == nil || ep.Endpoint == nil {
 			continue
 		}
 		prov := ep.Endpoint.Provider()
 		reg := ep.Endpoint.Region()
-		endpointKey := fmt.Sprintf("%s/%s", prov, reg)
+		endpointKey := formatEndpointKey(prov, reg)
 
 		var (
 			localRPM   float64
@@ -1528,9 +1554,9 @@ func (r *Router) routeUsageBased(ctx context.Context, endpoints []*EndpointStatu
 		metrics, exists := r.endpointMetrics[endpointKey]
 		r.mutex.RUnlock()
 		if exists {
+			activeConn = metrics.loadActiveConnections()
 			metrics.mutex.RLock()
 			localRPM, localTPM = metrics.currentUsageRatesLocked(now)
-			activeConn = metrics.ActiveConnections
 			metrics.mutex.RUnlock()
 		}
 
@@ -1579,34 +1605,29 @@ func (r *Router) routeUsageBased(ctx context.Context, endpoints []*EndpointStatu
 			utilization = float64(activeConn) + curRPM/60.0 + curTPM/100000.0
 		}
 
-		candidates = append(candidates, usageCandidate{
-			ep:       ep,
-			ratio:    utilization,
-			priority: ep.Priority,
-			index:    i,
-		})
+		diff := utilization - bestRatio
+		if !hasBest || diff < -1e-9 || (math.Abs(diff) <= 1e-9 && ep.Priority < bestPriority) {
+			bestEp = ep
+			bestRatio = utilization
+			bestPriority = ep.Priority
+			hasBest = true
+		}
 	}
-	if len(candidates) == 0 {
+
+	if !hasBest {
 		return nil, fmt.Errorf("no endpoints available")
 	}
-
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if math.Abs(candidates[i].ratio-candidates[j].ratio) > 1e-9 {
-			return candidates[i].ratio < candidates[j].ratio
-		}
-		if candidates[i].priority != candidates[j].priority {
-			return candidates[i].priority < candidates[j].priority
-		}
-		return candidates[i].index < candidates[j].index
-	})
-
-	return candidates[0].ep, nil
+	return bestEp, nil
 }
 
 // Helper methods
 
+func formatEndpointKey(provider, region string) string {
+	return provider + "/" + region
+}
+
 func (r *Router) getEndpointKey(endpoint *EndpointStatus) string {
-	return fmt.Sprintf("%s/%s", endpoint.Endpoint.Provider(), endpoint.Endpoint.Region())
+	return endpointStatusKey(endpoint)
 }
 
 func (r *Router) getEndpointWeight(endpoint *EndpointStatus, cfg *RoutingConfig) float64 {
@@ -1622,6 +1643,36 @@ func (r *Router) filterAvailableEndpoints(endpoints []*EndpointStatus) []*Endpoi
 }
 
 func (r *Router) filterAvailableEndpointsWithConfig(endpoints []*EndpointStatus, cfg *RoutingConfig) []*EndpointStatus {
+	if reg := r.circuitBreakers.Load(); reg != nil {
+		if !reg.enabled.Load() {
+			return endpoints
+		}
+		var available []*EndpointStatus
+		for i, endpoint := range endpoints {
+			if endpoint == nil || endpoint.Endpoint == nil {
+				if available == nil {
+					available = make([]*EndpointStatus, 0, len(endpoints))
+					available = append(available, endpoints[:i]...)
+				}
+				continue
+			}
+			if !reg.CanAllow(endpoint.Endpoint.Provider(), endpoint.Endpoint.Region()) {
+				if available == nil {
+					available = make([]*EndpointStatus, 0, len(endpoints))
+					available = append(available, endpoints[:i]...)
+				}
+				continue
+			}
+			if available != nil {
+				available = append(available, endpoint)
+			}
+		}
+		if available == nil {
+			return endpoints
+		}
+		return available
+	}
+
 	var available []*EndpointStatus
 
 	r.mutex.RLock()
@@ -1629,58 +1680,61 @@ func (r *Router) filterAvailableEndpointsWithConfig(endpoints []*EndpointStatus,
 
 	now := time.Now()
 
-	for _, endpoint := range endpoints {
+	for i, endpoint := range endpoints {
 		endpointKey := r.getEndpointKey(endpoint)
 		metrics, exists := r.endpointMetrics[endpointKey]
 
-		if !exists {
-			// No metrics yet, consider available
-			available = append(available, endpoint)
-			continue
+		isAvail := true
+		if exists {
+			metrics.mutex.RLock()
+			circuitState := metrics.CircuitState
+			lastFailure := metrics.LastFailureTime
+			metrics.mutex.RUnlock()
+
+			switch circuitState {
+			case CircuitClosed, CircuitHalfOpen:
+				isAvail = true
+			case CircuitOpen:
+				// Check if timeout has passed
+				if cfg.CircuitBreaker != nil && now.Sub(lastFailure) > cfg.CircuitBreaker.Timeout {
+					// Transition to half-open
+					metrics.mutex.Lock()
+					metrics.CircuitState = CircuitHalfOpen
+					metrics.mutex.Unlock()
+					isAvail = true
+					r.logger.Infow("Circuit breaker transitioned to half-open", "endpoint", endpointKey)
+				} else {
+					isAvail = false
+				}
+			default:
+				isAvail = false
+			}
 		}
 
-		metrics.mutex.RLock()
-		circuitState := metrics.CircuitState
-		lastFailure := metrics.LastFailureTime
-		metrics.mutex.RUnlock()
-
-		switch circuitState {
-		case CircuitClosed:
-			available = append(available, endpoint)
-		case CircuitOpen:
-			// Check if timeout has passed
-			if cfg.CircuitBreaker != nil && now.Sub(lastFailure) > cfg.CircuitBreaker.Timeout {
-				// Transition to half-open
-				metrics.mutex.Lock()
-				metrics.CircuitState = CircuitHalfOpen
-				metrics.mutex.Unlock()
-				available = append(available, endpoint)
-				r.logger.Infow("Circuit breaker transitioned to half-open", "endpoint", endpointKey)
+		if !isAvail {
+			if available == nil {
+				available = make([]*EndpointStatus, 0, len(endpoints))
+				available = append(available, endpoints[:i]...)
 			}
-		case CircuitHalfOpen:
+			continue
+		}
+		if available != nil {
 			available = append(available, endpoint)
 		}
 	}
 
+	if available == nil {
+		return endpoints
+	}
 	return available
 }
 
 func (r *Router) incrementActiveConnections(endpoint *EndpointStatus) {
-	r.mutex.Lock()
-	defer r.mutex.Unlock()
-
-	endpointKey := r.getEndpointKey(endpoint)
-	metrics, exists := r.endpointMetrics[endpointKey]
-	if !exists {
-		metrics = &EndpointMetrics{
-			CircuitState: CircuitClosed,
-		}
-		r.endpointMetrics[endpointKey] = metrics
+	if r == nil || endpoint == nil || endpoint.Endpoint == nil {
+		return
 	}
-
-	metrics.mutex.Lock()
-	metrics.ActiveConnections++
-	metrics.mutex.Unlock()
+	metrics := r.getOrCreateEndpointMetrics(r.getEndpointKey(endpoint))
+	metrics.incActiveConnections()
 }
 
 func (r *Router) calculateDynamicWeight(endpoint *EndpointStatus) float64 {
@@ -1715,7 +1769,7 @@ func (r *Router) calculateDynamicWeight(endpoint *EndpointStatus) float64 {
 	return math.Max(weight, 0.01) // Minimum weight
 }
 
-func (r *Router) calculatePerformanceScore(endpoint *EndpointStatus, request *openai.ChatCompletionRequest, cfg *RoutingConfig) float64 {
+func (r *Router) calculatePerformanceScoreWithUsage(endpoint *EndpointStatus, model string, usage openai.Usage, cfg *RoutingConfig) float64 {
 	endpointKey := r.getEndpointKey(endpoint)
 
 	r.mutex.RLock()
@@ -1726,15 +1780,19 @@ func (r *Router) calculatePerformanceScore(endpoint *EndpointStatus, request *op
 		return 0.5 // Neutral score for new endpoints
 	}
 
+	activeConns := metrics.loadActiveConnections()
+
 	metrics.mutex.RLock()
-	defer metrics.mutex.RUnlock()
+	recentLatency := metrics.RecentLatency
+	recentSuccessRate := metrics.RecentSuccessRate
+	metrics.mutex.RUnlock()
 
 	// Calculate normalized scores for each factor
 	var costScore, latencyScore, successRateScore, loadScore float64
 
 	// Cost score (lower cost = higher score)
 	if cfg.CostWeight > 0 {
-		estimatedCost, _ := r.estimateRequestCost(endpoint, request)
+		estimatedCost := estimateCostWithUsage(endpoint, model, usage)
 		if estimatedCost > 0 {
 			maxCost := 1.0 // Assume $1 as max cost for normalization
 			costScore = math.Max(0, (maxCost-estimatedCost)/maxCost)
@@ -1745,20 +1803,20 @@ func (r *Router) calculatePerformanceScore(endpoint *EndpointStatus, request *op
 
 	// Latency score (lower latency = higher score)
 	if cfg.LatencyWeight > 0 {
-		latencyMs := float64(metrics.RecentLatency.Milliseconds())
+		latencyMs := float64(recentLatency.Milliseconds())
 		maxLatency := 5000.0 // Assume 5s as max latency for normalization
 		latencyScore = math.Max(0, (maxLatency-latencyMs)/maxLatency)
 	}
 
 	// Success rate score
 	if cfg.SuccessRateWeight > 0 {
-		successRateScore = metrics.RecentSuccessRate
+		successRateScore = recentSuccessRate
 	}
 
 	// Load score (lower load = higher score)
 	if cfg.LoadWeight > 0 {
 		maxConnections := 100.0 // Assume 100 as max connections for normalization
-		loadScore = math.Max(0, (maxConnections-float64(metrics.ActiveConnections))/maxConnections)
+		loadScore = math.Max(0, (maxConnections-float64(activeConns))/maxConnections)
 	}
 
 	// Weighted combination
@@ -1770,8 +1828,14 @@ func (r *Router) calculatePerformanceScore(endpoint *EndpointStatus, request *op
 	return totalScore
 }
 
-func (r *Router) estimateRequestCost(endpoint *EndpointStatus, request *openai.ChatCompletionRequest) (float64, error) {
-	// Estimate input tokens
+func estimateRequestUsage(request *openai.ChatCompletionRequest) openai.Usage {
+	if request == nil {
+		return openai.Usage{
+			CompletionTokens: 100,
+			TotalTokens:      100,
+		}
+	}
+	// Estimate input tokens once per request
 	inputTokens := 0
 	for _, message := range request.Messages {
 		if message.Content != nil {
@@ -1798,13 +1862,31 @@ func (r *Router) estimateRequestCost(endpoint *EndpointStatus, request *openai.C
 		outputTokens = int(*request.MaxCompletionTokens)
 	}
 
-	usage := openai.Usage{
-		PromptTokens:     int32(inputTokens),
-		CompletionTokens: int32(outputTokens),
-		TotalTokens:      int32(inputTokens + outputTokens),
-	}
+	clampedInput := min(max(inputTokens, 0), math.MaxInt32)
+	clampedOutput := min(max(outputTokens, 0), math.MaxInt32)
+	clampedTotal := min(clampedInput+clampedOutput, math.MaxInt32)
 
-	return cost.CalculateChatCost(request.Model, usage), nil
+	return openai.Usage{
+		PromptTokens:     int32(clampedInput),  // #nosec G115 -- clamped to [0, math.MaxInt32]
+		CompletionTokens: int32(clampedOutput), // #nosec G115 -- clamped to [0, math.MaxInt32]
+		TotalTokens:      int32(clampedTotal),  // #nosec G115 -- clamped to [0, math.MaxInt32]
+	}
+}
+
+func estimateCostWithUsage(endpoint *EndpointStatus, model string, usage openai.Usage) float64 {
+	providerName := ""
+	if endpoint != nil && endpoint.Endpoint != nil {
+		providerName = endpoint.Endpoint.Provider()
+	}
+	return cost.CalculateChatCostForProvider(providerName, model, usage)
+}
+
+func (r *Router) estimateRequestCost(endpoint *EndpointStatus, request *openai.ChatCompletionRequest) (float64, error) {
+	model := ""
+	if request != nil {
+		model = request.Model
+	}
+	return estimateCostWithUsage(endpoint, model, estimateRequestUsage(request)), nil
 }
 
 func (r *Router) getActiveStrategy() RoutingStrategy {
@@ -1876,10 +1958,11 @@ func (r *Router) evaluateBestStrategy(cfg *RoutingConfig) RoutingStrategy {
 
 	r.mutex.RLock()
 	for _, metrics := range r.endpointMetrics {
+		activeConns := metrics.loadActiveConnections()
 		metrics.mutex.RLock()
 		avgLatency += metrics.RecentLatency
 		avgCost += metrics.RecentCost
-		avgLoad += float64(metrics.ActiveConnections)
+		avgLoad += float64(activeConns)
 		endpointCount++
 		metrics.mutex.RUnlock()
 	}
@@ -1919,7 +2002,7 @@ func (r *Router) recordRoutingMetrics(strategy RoutingStrategy, endpoint *Endpoi
 		"strategy":        string(strategy),
 		"provider":        endpoint.Endpoint.Provider(),
 		"region":          endpoint.Endpoint.Region(),
-		"total_endpoints": fmt.Sprintf("%d", totalEndpoints),
+		"total_endpoints": strconv.Itoa(totalEndpoints),
 	}
 
 	metric := &monitoring.Metric{
@@ -1945,15 +2028,14 @@ func (r *Router) GetEndpointMetrics(endpoint *EndpointStatus) *EndpointMetrics {
 
 	endpointKey := r.getEndpointKey(endpoint)
 	if metrics, exists := r.endpointMetrics[endpointKey]; exists {
+		activeConns := metrics.loadActiveConnections()
 		// Return a copy to avoid race conditions
 		metrics.mutex.RLock()
-		defer metrics.mutex.RUnlock()
-
-		return &EndpointMetrics{
+		cp := &EndpointMetrics{
 			TotalRequests:        metrics.TotalRequests,
 			SuccessfulRequests:   metrics.SuccessfulRequests,
 			FailedRequests:       metrics.FailedRequests,
-			ActiveConnections:    metrics.ActiveConnections,
+			ActiveConnections:    activeConns,
 			AverageLatency:       metrics.AverageLatency,
 			AverageCost:          metrics.AverageCost,
 			ThroughputRPM:        metrics.ThroughputRPM,
@@ -1974,6 +2056,16 @@ func (r *Router) GetEndpointMetrics(endpoint *EndpointStatus) *EndpointMetrics {
 			sharedP95:            metrics.sharedP95,
 			sharedSamples:        metrics.sharedSamples,
 		}
+		metrics.mutex.RUnlock()
+
+		if reg := r.circuitBreakers.Load(); reg != nil {
+			if snap, ok := reg.snapshotEndpoint(endpoint.Endpoint.Provider(), endpoint.Endpoint.Region()); ok {
+				cp.CircuitState = snap.State.CircuitState()
+				cp.ConsecutiveFailures = snap.ConsecutiveFailures
+				cp.ConsecutiveSuccesses = snap.ConsecutiveSuccesses
+			}
+		}
+		return cp
 	}
 
 	return nil

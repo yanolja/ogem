@@ -12,6 +12,7 @@ import (
 
 	"github.com/goccy/go-json"
 
+	"github.com/yanolja/ogem"
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/diagnostics"
@@ -20,6 +21,7 @@ import (
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/routing"
+	"github.com/yanolja/ogem/state"
 	"github.com/yanolja/ogem/store"
 )
 
@@ -1731,18 +1733,126 @@ func (s *ModelProxy) HandleAdminRoutingCooldownsClear(w http.ResponseWriter, r *
 		}
 	}
 
+	hasFilter := req.Provider != "" || req.Region != "" || req.Model != ""
 	tracker := s.CooldownTracker()
+	var prevSnaps []routing.CooldownSnapshot
 	if tracker != nil {
-		if req.Provider != "" || req.Region != "" || req.Model != "" {
-			tracker.Clear(req.Provider, req.Region, req.Model)
-			if req.Provider != "" && req.Region != "" {
-				s.clearAccountCooldown(req.Provider, req.Region)
+		prevSnaps = tracker.Snapshot()
+		if hasFilter {
+			for _, snap := range prevSnaps {
+				if req.Provider != "" && snap.Provider != req.Provider {
+					continue
+				}
+				if req.Region != "" && snap.Region != req.Region {
+					continue
+				}
+				if req.Model != "" && snap.Model != req.Model {
+					continue
+				}
+				if snap.Scope == routing.CooldownScopeAccount {
+					tracker.RecordAccountSuccess(r.Context(), snap.Provider, snap.Region, snap.AccountID)
+				} else {
+					tracker.RecordSuccess(r.Context(), snap.Provider, snap.Region, snap.Model)
+				}
+			}
+			if req.Provider != "" && req.Region != "" && req.Model != "" {
+				tracker.Clear(req.Provider, req.Region, req.Model)
 			}
 		} else {
+			for _, snap := range prevSnaps {
+				if snap.Scope == routing.CooldownScopeAccount {
+					tracker.RecordAccountSuccess(r.Context(), snap.Provider, snap.Region, snap.AccountID)
+				} else {
+					tracker.RecordSuccess(r.Context(), snap.Provider, snap.Region, snap.Model)
+				}
+			}
 			tracker.ClearAll()
-			s.mutex.Lock()
-			s.accountCooldowns = make(map[string]time.Time)
-			s.mutex.Unlock()
+		}
+	}
+
+	if enabler, ok := s.stateManager.(state.EndpointEnabler); ok && enabler != nil {
+		type enableTarget struct {
+			provider string
+			region   string
+			model    string
+		}
+		seen := make(map[enableTarget]struct{})
+		enableOnce := func(prov, reg, model string) {
+			if prov == "" || reg == "" || model == "" {
+				return
+			}
+			tgt := enableTarget{provider: prov, region: reg, model: model}
+			if _, exists := seen[tgt]; exists {
+				return
+			}
+			seen[tgt] = struct{}{}
+			if err := enabler.Enable(r.Context(), prov, reg, model); err != nil && s.logger != nil {
+				s.logger.Debugw("Failed to re-enable endpoint in state manager", "provider", prov, "region", reg, "model", model, "error", err)
+			}
+		}
+
+		for _, snap := range prevSnaps {
+			if req.Provider != "" && snap.Provider != req.Provider {
+				continue
+			}
+			if req.Region != "" && snap.Region != req.Region {
+				continue
+			}
+			if req.Model != "" && snap.Model != req.Model {
+				continue
+			}
+			if snap.Model != "" {
+				enableOnce(snap.Provider, snap.Region, snap.Model)
+			}
+		}
+
+		if req.Provider != "" && req.Region != "" && req.Model != "" {
+			enableOnce(req.Provider, req.Region, req.Model)
+		}
+
+		// Also re-enable matching active endpoint/model pairs (including rate_key aliases
+		// and multi-account region#acct-N siblings) so stateManager.Disable never stays stuck.
+		s.mutex.RLock()
+		activeEndpoints := make([]provider.AiEndpoint, len(s.endpoints))
+		copy(activeEndpoints, s.endpoints)
+		var configuredTargets []enableTarget
+		s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, baseReg string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
+			if req.Provider != "" && providerName != req.Provider {
+				return false
+			}
+			for _, ep := range activeEndpoints {
+				if ep == nil || ep.Provider() != providerName {
+					continue
+				}
+				epReg := ep.Region()
+				if epReg != baseReg && !strings.HasPrefix(epReg, baseReg+"#acct-") {
+					continue
+				}
+				if req.Region != "" && epReg != req.Region && baseReg != req.Region {
+					continue
+				}
+				for _, m := range models {
+					if m == nil {
+						continue
+					}
+					rk := effectiveRateKey(m, m.Name)
+					if req.Model != "" && m.Name != req.Model && rk != req.Model {
+						continue
+					}
+					if m.Name != "" {
+						configuredTargets = append(configuredTargets, enableTarget{provider: providerName, region: epReg, model: m.Name})
+					}
+					if rk != "" && rk != m.Name {
+						configuredTargets = append(configuredTargets, enableTarget{provider: providerName, region: epReg, model: rk})
+					}
+				}
+			}
+			return false
+		})
+		s.mutex.RUnlock()
+
+		for _, tgt := range configuredTargets {
+			enableOnce(tgt.provider, tgt.region, tgt.model)
 		}
 	}
 

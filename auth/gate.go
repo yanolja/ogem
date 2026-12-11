@@ -142,6 +142,15 @@ func (id Identity) VirtualKey() (*VirtualKey, bool) {
 	return cloneVirtualKey(id.virtualKey), true
 }
 
+// VirtualKeyReadOnly returns the immutable internal virtual key pointer without deep cloning.
+// Callers must treat the returned *VirtualKey and all nested slices, maps, and pointers as read-only.
+func (id Identity) VirtualKeyReadOnly() (*VirtualKey, bool) {
+	if id.role != RoleVirtualKey || id.virtualKey == nil {
+		return nil, false
+	}
+	return id.virtualKey, true
+}
+
 // KeyID returns the virtual key ID for RoleVirtualKey identities, or empty otherwise.
 func (id Identity) KeyID() string {
 	if id.role != RoleVirtualKey || id.virtualKey == nil {

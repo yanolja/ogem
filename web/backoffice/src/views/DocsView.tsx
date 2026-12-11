@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
 import type { ChatParameters, Locale, NormalizedModel } from '../types';
-import { type CodeSnippetLang, generateCodeSnippet } from '../lib/format';
+import { type CodeSnippetLang, generateCodeSnippet } from '../lib/snippets';
 import { DEFAULT_OGEM_BASE_URL, GATEWAY } from '../lib/host';
 import { HighlightedCode } from '../components/CodeBlock';
 

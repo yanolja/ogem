@@ -5,8 +5,10 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -891,7 +893,7 @@ func TestCacheManager_UpdateEntryAccess(t *testing.T) {
 
 	// Store entry in cache
 	manager.memoryCache[entry.Key] = entry
-	manager.accessOrder = append(manager.accessOrder, entry.Key)
+	manager.accessOrder.touch(entry.Key)
 
 	originalTime := entry.LastAccess
 	originalCount := entry.AccessCount
@@ -904,7 +906,8 @@ func TestCacheManager_UpdateEntryAccess(t *testing.T) {
 	assert.True(t, entry.LastAccess.After(originalTime))
 
 	// Verify entry moved to end of access order (most recently used)
-	assert.Equal(t, entry.Key, manager.accessOrder[len(manager.accessOrder)-1])
+	require.NotNil(t, manager.accessOrder.back())
+	assert.Equal(t, entry.Key, manager.accessOrder.back().Value)
 }
 
 func TestCacheManager_StoreEntry(t *testing.T) {
@@ -1112,11 +1115,12 @@ func TestCacheManager_UpdateLookupStats(t *testing.T) {
 
 	manager.updateLookupStats(result, tenantID)
 
-	assert.Equal(t, int64(1), manager.stats.Hits)
-	assert.Equal(t, int64(0), manager.stats.Misses)
-	assert.Equal(t, int64(1), manager.stats.ExactHits)
-	assert.Contains(t, manager.stats.TenantStats, tenantID)
-	assert.Equal(t, int64(1), manager.stats.TenantStats[tenantID].Hits)
+	stats := manager.GetStats()
+	assert.Equal(t, int64(1), stats.Hits)
+	assert.Equal(t, int64(0), stats.Misses)
+	assert.Equal(t, int64(1), stats.ExactHits)
+	assert.Contains(t, stats.TenantStats, tenantID)
+	assert.Equal(t, int64(1), stats.TenantStats[tenantID].Hits)
 
 	// Test miss
 	result = &CacheLookupResult{
@@ -1126,10 +1130,11 @@ func TestCacheManager_UpdateLookupStats(t *testing.T) {
 
 	manager.updateLookupStats(result, tenantID)
 
-	assert.Equal(t, int64(1), manager.stats.Hits)
-	assert.Equal(t, int64(1), manager.stats.Misses)
-	assert.Equal(t, int64(1), manager.stats.TenantStats[tenantID].Misses)
-	assert.Equal(t, 0.5, manager.stats.TenantStats[tenantID].HitRate)
+	stats = manager.GetStats()
+	assert.Equal(t, int64(1), stats.Hits)
+	assert.Equal(t, int64(1), stats.Misses)
+	assert.Equal(t, int64(1), stats.TenantStats[tenantID].Misses)
+	assert.Equal(t, 0.5, stats.TenantStats[tenantID].HitRate)
 
 	// Test semantic hit
 	result = &CacheLookupResult{
@@ -1139,8 +1144,9 @@ func TestCacheManager_UpdateLookupStats(t *testing.T) {
 
 	manager.updateLookupStats(result, tenantID)
 
-	assert.Equal(t, int64(2), manager.stats.Hits)
-	assert.Equal(t, int64(1), manager.stats.SemanticHits)
+	stats = manager.GetStats()
+	assert.Equal(t, int64(2), stats.Hits)
+	assert.Equal(t, int64(1), stats.SemanticHits)
 }
 
 func TestCacheManager_UpdateAdaptiveLearning(t *testing.T) {
@@ -1234,6 +1240,132 @@ func TestCacheManager_EstimateQueryLength(t *testing.T) {
 	cacheReq.Messages = []openai.Message{}
 	length = manager.estimateQueryLength(cacheReq)
 	assert.Equal(t, 0, length)
+}
+
+func TestCacheManager_EditDistanceWithinEquivalenceAndLongStrings(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	manager := createTestCacheManager(t, logger)
+	defer manager.Stop()
+
+	longA := strings.Repeat("abcdefghij", 8) // 80 bytes (> 64-byte stack buffer)
+	longB := longA[:40] + "XYZ" + longA[43:] // distance 3
+	longC := longA + "1234567"               // distance 7
+
+	pairs := [][2]string{
+		{"", ""},
+		{"hello", ""},
+		{"", "world"},
+		{"hello", "hello"},
+		{"hello", "helo"},
+		{"kitten", "sitting"},
+		{"flaw", "lawn"},
+		{longA, longA},
+		{longA, longB},
+		{longA, longC},
+	}
+
+	for _, p := range pairs {
+		exact := manager.editDistance(p[0], p[1])
+		for maxDist := -1; maxDist <= exact+2; maxDist++ {
+			want := maxDist >= 0 && exact <= maxDist
+			got := editDistanceWithin(p[0], p[1], maxDist)
+			assert.Equal(t, want, got, "pair=(%q,%q) exact=%d maxDist=%d", p[0], p[1], exact, maxDist)
+		}
+	}
+}
+
+func TestCacheManager_PrecomputedTokensAndConcurrentPooledGzipAndLRU(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	cfg := &CacheConfig{
+		Enabled:            true,
+		Strategy:           StrategyToken,
+		Backend:            BackendMemory,
+		DefaultTTL:         time.Hour,
+		MaxEntries:         3,
+		CompressionEnabled: true,
+		CompressionLevel:   gzip.DefaultCompression,
+		PerTenantLimits:    true,
+		TokenConfig: &TokenConfig{
+			TokenSimilarityThreshold: 0.75,
+			MaxTokenDistance:         2,
+			EnableFuzzyMatching:      true,
+			NormalizeTokens:          true,
+			IgnoreCase:               true,
+			RemovePunctuation:        true,
+		},
+	}
+
+	mgr, err := NewCacheManager(cfg, nil, logger)
+	require.NoError(t, err)
+	defer mgr.Stop()
+
+	ctx := context.Background()
+	makeReq := func(text string) *openai.ChatCompletionRequest {
+		return &openai.ChatCompletionRequest{
+			Model: "gpt-5.4",
+			Messages: []openai.Message{
+				{Role: "user", Content: &openai.MessageContent{String: stringPtr(text)}},
+			},
+		}
+	}
+	makeResp := func(id string) *openai.ChatCompletionResponse {
+		return &openai.ChatCompletionResponse{
+			Id: id,
+			Choices: []openai.Choice{
+				{Message: openai.Message{Role: "assistant", Content: &openai.MessageContent{String: stringPtr(strings.Repeat("payload-"+id+" ", 40))}}},
+			},
+		}
+	}
+
+	// Store 3 entries -> verify Tokens precomputed on insert.
+	require.NoError(t, mgr.Store(ctx, makeReq("alpha beta gamma delta"), makeResp("r1"), "t1"))
+	require.NoError(t, mgr.Store(ctx, makeReq("one two three four"), makeResp("r2"), "t1"))
+	require.NoError(t, mgr.Store(ctx, makeReq("red green blue yellow"), makeResp("r3"), "t1"))
+
+	mgr.mutex.RLock()
+	for _, entry := range mgr.memoryCache {
+		assert.NotEmpty(t, entry.Tokens, "Tokens must be precomputed at insert time")
+		assert.NotEmpty(t, entry.tokenSet, "tokenSet must be precomputed at insert time")
+		assert.True(t, entry.Compressed)
+	}
+	mgr.mutex.RUnlock()
+
+	// Access entry 1 ("alpha beta gamma delta") so it becomes MRU; entry 2 becomes LRU.
+	res, err := mgr.Lookup(ctx, makeReq("alpha beta gamma delta!"), "t1")
+	require.NoError(t, err)
+	require.True(t, res.Found)
+	assert.Equal(t, "r1", res.Entry.Response.Id)
+
+	// Storing a 4th entry must evict entry 2 ("one two three four"), keeping entry 1 & 3 & 4!
+	require.NoError(t, mgr.Store(ctx, makeReq("cat dog bird fish"), makeResp("r4"), "t1"))
+	resEvicted, err := mgr.Lookup(ctx, makeReq("one two three four"), "t1")
+	require.NoError(t, err)
+	assert.False(t, resEvicted.Found, "least-recently-used entry 2 must have been evicted in O(1)")
+
+	resKept, err := mgr.Lookup(ctx, makeReq("alpha beta gamma delta"), "t1")
+	require.NoError(t, err)
+	assert.True(t, resKept.Found, "recently accessed entry 1 must survive eviction")
+
+	// Concurrent pooled gzip compression/decompression + lock-free atomic stats race check.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				req := makeReq(fmt.Sprintf("concurrent prompt %d %d alpha beta", id, i%3))
+				_ = mgr.Store(ctx, req, makeResp(fmt.Sprintf("c-%d-%d", id, i)), fmt.Sprintf("tenant-%d", id%2))
+				_, _ = mgr.Lookup(ctx, req, fmt.Sprintf("tenant-%d", id%2))
+				_, _ = mgr.Lookup(ctx, makeReq("completely unrelated miss query xyz"), fmt.Sprintf("tenant-%d", id%2))
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	stats := mgr.GetStats()
+	assert.Greater(t, stats.Hits, int64(0))
+	assert.Greater(t, stats.Misses, int64(0))
+	assert.Greater(t, stats.Stores, int64(0))
 }
 
 // Helper functions are defined in cache_test.go

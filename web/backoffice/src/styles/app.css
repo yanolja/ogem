@@ -3721,6 +3721,40 @@
   padding: var(--space-lg);
 }
 
+.view-suspense {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2xs);
+  min-height: 220px;
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-md);
+  background-color: var(--color-paper);
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.view-suspense__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  animation: view-suspense-pulse 1.1s var(--ease-out) infinite;
+}
+
+@keyframes view-suspense-pulse {
+  0%,
+  100% {
+    opacity: 0.3;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
 /* ============================================================================
    View 6 — Enterprise RBAC Admin Control Plane
    ============================================================================ */

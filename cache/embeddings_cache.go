@@ -4,9 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 )
@@ -342,18 +343,19 @@ func (cm *CacheManager) storeEmbeddingMemory(entry *CachedEmbeddingEntry) {
 	if cm.embeddingCache == nil {
 		cm.embeddingCache = make(map[string]*CachedEmbeddingEntry)
 	}
-	if _, exists := cm.embeddingCache[entry.Key]; exists {
-		cm.removeFromOrderLocked(&cm.embeddingOrder, entry.Key)
-	} else {
+	if cm.embeddingOrder == nil {
+		cm.embeddingOrder = newLRUIndex()
+	}
+	if _, exists := cm.embeddingCache[entry.Key]; !exists {
 		maxEntries := cm.l1MaxEntriesLocked()
-		if maxEntries > 0 && int64(len(cm.embeddingCache)) >= maxEntries && len(cm.embeddingOrder) > 0 {
-			oldest := cm.embeddingOrder[0]
-			cm.embeddingOrder = cm.embeddingOrder[1:]
-			delete(cm.embeddingCache, oldest)
+		if maxEntries > 0 && int64(len(cm.embeddingCache)) >= maxEntries {
+			if oldest, ok := cm.embeddingOrder.popOldest(); ok {
+				delete(cm.embeddingCache, oldest)
+			}
 		}
 	}
 	cm.embeddingCache[entry.Key] = entry
-	cm.embeddingOrder = append(cm.embeddingOrder, entry.Key)
+	cm.embeddingOrder.touch(entry.Key)
 }
 
 func (cm *CacheManager) loadEmbeddingMemory(tenantID, key string) (*openai.EmbeddingResponse, bool) {
@@ -364,12 +366,14 @@ func (cm *CacheManager) loadEmbeddingMemory(tenantID, key string) (*openai.Embed
 	if !exists || entry == nil || entry.TenantID != tenantID || time.Now().After(entry.ExpiresAt) {
 		if exists && entry != nil && time.Now().After(entry.ExpiresAt) {
 			delete(cm.embeddingCache, key)
-			cm.removeFromOrderLocked(&cm.embeddingOrder, key)
+			cm.embeddingOrder.remove(key)
 		}
 		return nil, false
 	}
-	cm.removeFromOrderLocked(&cm.embeddingOrder, key)
-	cm.embeddingOrder = append(cm.embeddingOrder, key)
+	if cm.embeddingOrder == nil {
+		cm.embeddingOrder = newLRUIndex()
+	}
+	cm.embeddingOrder.touch(key)
 	return cloneEmbeddingResponse(entry.Response), true
 }
 
@@ -411,18 +415,19 @@ func (cm *CacheManager) storeVectorMemory(entry *CachedVectorEntry) {
 	if cm.vectorCache == nil {
 		cm.vectorCache = make(map[string]*CachedVectorEntry)
 	}
-	if _, exists := cm.vectorCache[entry.Key]; exists {
-		cm.removeFromOrderLocked(&cm.vectorOrder, entry.Key)
-	} else {
+	if cm.vectorOrder == nil {
+		cm.vectorOrder = newLRUIndex()
+	}
+	if _, exists := cm.vectorCache[entry.Key]; !exists {
 		maxEntries := cm.l1MaxEntriesLocked()
-		if maxEntries > 0 && int64(len(cm.vectorCache)) >= maxEntries && len(cm.vectorOrder) > 0 {
-			oldest := cm.vectorOrder[0]
-			cm.vectorOrder = cm.vectorOrder[1:]
-			delete(cm.vectorCache, oldest)
+		if maxEntries > 0 && int64(len(cm.vectorCache)) >= maxEntries {
+			if oldest, ok := cm.vectorOrder.popOldest(); ok {
+				delete(cm.vectorCache, oldest)
+			}
 		}
 	}
 	cm.vectorCache[entry.Key] = entry
-	cm.vectorOrder = append(cm.vectorOrder, entry.Key)
+	cm.vectorOrder.touch(entry.Key)
 }
 
 func (cm *CacheManager) loadVectorMemory(tenantID, key string) ([]float32, bool) {
@@ -433,12 +438,14 @@ func (cm *CacheManager) loadVectorMemory(tenantID, key string) ([]float32, bool)
 	if !exists || entry == nil || entry.TenantID != tenantID || time.Now().After(entry.ExpiresAt) {
 		if exists && entry != nil && time.Now().After(entry.ExpiresAt) {
 			delete(cm.vectorCache, key)
-			cm.removeFromOrderLocked(&cm.vectorOrder, key)
+			cm.vectorOrder.remove(key)
 		}
 		return nil, false
 	}
-	cm.removeFromOrderLocked(&cm.vectorOrder, key)
-	cm.vectorOrder = append(cm.vectorOrder, key)
+	if cm.vectorOrder == nil {
+		cm.vectorOrder = newLRUIndex()
+	}
+	cm.vectorOrder.touch(key)
 	return cloneFloat32Slice(entry.Vector), true
 }
 

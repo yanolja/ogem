@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	json "github.com/goccy/go-json"
 	"golang.org/x/net/proxy"
 
 	"github.com/yanolja/ogem/openai"
@@ -128,6 +128,71 @@ func RejectCrossOriginRedirects(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+var (
+	sharedDefaultTransportOnce sync.Once
+	sharedDefaultTransport     atomic.Pointer[http.Transport]
+)
+
+// SharedDefaultTransport returns the process-wide lazy-initialized direct
+// *http.Transport shared by all direct (non-proxied) provider HTTP clients so
+// connections and HTTP/2 streams are pooled instead of creating isolated
+// connection pools per provider or credential.
+func SharedDefaultTransport() *http.Transport {
+	if tr := sharedDefaultTransport.Load(); tr != nil {
+		return tr
+	}
+	sharedDefaultTransportOnce.Do(func() {
+		sharedDefaultTransport.Store(&http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   15 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          512,
+			MaxIdleConnsPerHost:   128,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			ResponseHeaderTimeout: 120 * time.Second,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
+		})
+	})
+	return sharedDefaultTransport.Load()
+}
+
+func isSharedDefaultTransport(rt http.RoundTripper) bool {
+	if rt == nil {
+		return false
+	}
+	shared := sharedDefaultTransport.Load()
+	if shared == nil {
+		return false
+	}
+	for {
+		if rt == shared {
+			return true
+		}
+		if hrt, ok := rt.(*headerInjectingRoundTripper); ok && hrt != nil {
+			rt = hrt.base
+			continue
+		}
+		return false
+	}
+}
+
+// CloseIdleConnectionsIfDedicated closes idle connections on client only when
+// its underlying transport is a dedicated (non-shared) transport, preventing
+// individual endpoint or pool cleanups from tearing down SharedDefaultTransport.
+func CloseIdleConnectionsIfDedicated(client *http.Client) {
+	if client == nil || isSharedDefaultTransport(client.Transport) {
+		return
+	}
+	client.CloseIdleConnections()
+}
+
 // NewTransport creates a tuned HTTP transport suitable for high-concurrency LLM provider calls.
 func NewTransport(responseHeaderTimeout time.Duration) *http.Transport {
 	return &http.Transport{
@@ -149,12 +214,12 @@ func NewTransport(responseHeaderTimeout time.Duration) *http.Transport {
 	}
 }
 
-// NewHTTPClient returns a tuned *http.Client without a flat total timeout and with
-// fail-closed cross-origin redirect protection.
+// NewHTTPClient returns a tuned *http.Client backed by SharedDefaultTransport(),
+// without a flat total timeout and with fail-closed cross-origin redirect protection.
 // Callers should enforce request deadlines via context.Context.
 func NewHTTPClient() *http.Client {
 	return &http.Client{
-		Transport:     NewTransport(60 * time.Second),
+		Transport:     SharedDefaultTransport(),
 		CheckRedirect: RejectCrossOriginRedirects,
 	}
 }
@@ -356,8 +421,12 @@ func (rt *headerInjectingRoundTripper) RoundTrip(req *http.Request) (*http.Respo
 }
 
 // CloseIdleConnections delegates idle connection cleanup to the wrapped RoundTripper
-// when supported so http.Client.CloseIdleConnections remains effective.
+// when supported, skipping the process-wide SharedDefaultTransport so closing one
+// direct client never tears down shared pooled connections.
 func (rt *headerInjectingRoundTripper) CloseIdleConnections() {
+	if isSharedDefaultTransport(rt.base) {
+		return
+	}
 	type closeIdler interface {
 		CloseIdleConnections()
 	}
@@ -366,57 +435,72 @@ func (rt *headerInjectingRoundTripper) CloseIdleConnections() {
 	}
 }
 
-// NewHTTPClientWithOptions returns a tuned *http.Client using an isolated transport
-// configured for proxyURL (http://, https://, socks5://, socks5h://), optional custom
-// outbound headers injected safely without clobbering existing request headers, strict
-// fail-closed cross-origin redirect protection, and no flat total request timeout.
+// NewHTTPClientWithOptions returns a tuned *http.Client configured for proxyURL
+// (http://, https://, socks5://, socks5h://), optional custom outbound headers
+// injected safely without clobbering existing request headers, strict fail-closed
+// cross-origin redirect protection, and no flat total request timeout.
+// When proxyURL is empty, SharedDefaultTransport() is reused; when proxyURL is
+// non-empty, an isolated *http.Transport is allocated for per-account isolation.
 func NewHTTPClientWithOptions(proxyURL string, extraHeaders map[string]string) (*http.Client, error) {
-	tr, err := NewTransportWithProxy(60*time.Second, proxyURL)
-	if err != nil {
-		return nil, err
+	var base http.RoundTripper
+	if strings.TrimSpace(proxyURL) == "" {
+		base = SharedDefaultTransport()
+	} else {
+		tr, err := NewTransportWithProxy(60*time.Second, proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		base = tr
 	}
 	return &http.Client{
-		Transport:     NewHeaderInjectingRoundTripper(tr, extraHeaders),
+		Transport:     NewHeaderInjectingRoundTripper(base, extraHeaders),
 		CheckRedirect: RejectCrossOriginRedirects,
 	}, nil
 }
 
 // NewStreamHTTPClientWithOptions returns a tuned *http.Client for long-lived streaming
-// responses using an isolated transport configured for proxyURL, optional custom
-// outbound headers, a generous response header timeout, fail-closed cross-origin
-// redirect protection, and no flat total request timeout.
+// responses configured for proxyURL, optional custom outbound headers, a generous
+// response header timeout, fail-closed cross-origin redirect protection, and no flat
+// total request timeout.
+// When proxyURL is empty, SharedDefaultTransport() is reused; when proxyURL is
+// non-empty, an isolated *http.Transport is allocated for per-account isolation.
 func NewStreamHTTPClientWithOptions(proxyURL string, extraHeaders map[string]string) (*http.Client, error) {
-	tr, err := NewTransportWithProxy(120*time.Second, proxyURL)
-	if err != nil {
-		return nil, err
+	var base http.RoundTripper
+	if strings.TrimSpace(proxyURL) == "" {
+		base = SharedDefaultTransport()
+	} else {
+		tr, err := NewTransportWithProxy(120*time.Second, proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		base = tr
 	}
 	return &http.Client{
-		Transport:     NewHeaderInjectingRoundTripper(tr, extraHeaders),
+		Transport:     NewHeaderInjectingRoundTripper(base, extraHeaders),
 		CheckRedirect: RejectCrossOriginRedirects,
 	}, nil
 }
 
-// NewHTTPClientWithProxy returns a tuned *http.Client using an isolated transport
-// configured for proxyURL (http://, https://, socks5://, socks5h://) with strict
-// fail-closed cross-origin redirect protection and no flat total request timeout.
+// NewHTTPClientWithProxy returns a tuned *http.Client configured for proxyURL
+// (http://, https://, socks5://, socks5h://) with strict fail-closed cross-origin
+// redirect protection and no flat total request timeout.
 func NewHTTPClientWithProxy(proxyURL string) (*http.Client, error) {
 	return NewHTTPClientWithOptions(proxyURL, nil)
 }
 
 // NewStreamHTTPClientWithProxy returns a tuned *http.Client for long-lived streaming
-// responses using an isolated transport configured for proxyURL, with a generous
-// response header timeout, fail-closed cross-origin redirect protection, and no
-// flat total request timeout.
+// responses configured for proxyURL, with a generous response header timeout,
+// fail-closed cross-origin redirect protection, and no flat total request timeout.
 func NewStreamHTTPClientWithProxy(proxyURL string) (*http.Client, error) {
 	return NewStreamHTTPClientWithOptions(proxyURL, nil)
 }
 
-// NewStreamHTTPClient returns a tuned *http.Client for long-lived streaming responses
-// with a generous response header timeout, fail-closed cross-origin redirect protection,
-// and no flat total request timeout.
+// NewStreamHTTPClient returns a tuned *http.Client backed by SharedDefaultTransport()
+// for long-lived streaming responses with a generous response header timeout,
+// fail-closed cross-origin redirect protection, and no flat total request timeout.
 func NewStreamHTTPClient() *http.Client {
 	return &http.Client{
-		Transport:     NewTransport(120 * time.Second),
+		Transport:     SharedDefaultTransport(),
 		CheckRedirect: RejectCrossOriginRedirects,
 	}
 }
@@ -714,6 +798,21 @@ func sanitizeSnippet(s string) string {
 	return s
 }
 
+var (
+	sseScannerBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, InitialSSEScannerBytes)
+			return &buf
+		},
+	}
+
+	sseDataPrefixSpace = []byte("data: ")
+	sseDataPrefix      = []byte("data:")
+	sseDoneMarker      = []byte("[DONE]")
+	sseNullLiteral     = []byte("null")
+	sseErrorKeyNeedle  = []byte(`"error"`)
+)
+
 // NewSSEScanner returns a *bufio.Scanner configured with a 4 MiB maximum token size
 // so large JSON or tool-call SSE events do not fail with bufio.ErrTooLong.
 func NewSSEScanner(r io.Reader) *bufio.Scanner {
@@ -722,31 +821,103 @@ func NewSSEScanner(r io.Reader) *bufio.Scanner {
 	return scanner
 }
 
+// NewPooledSSEScanner returns a *bufio.Scanner backed by a pooled 64 KiB initial
+// buffer (with a 4 MiB maximum token size) and an idempotent release function
+// that clears and returns the buffer to the pool once scanning finishes.
+func NewPooledSSEScanner(r io.Reader) (*bufio.Scanner, func()) {
+	bufPtr, ok := sseScannerBufPool.Get().(*[]byte)
+	if !ok || bufPtr == nil || cap(*bufPtr) < InitialSSEScannerBytes {
+		buf := make([]byte, InitialSSEScannerBytes)
+		bufPtr = &buf
+	}
+	buf := (*bufPtr)[:InitialSSEScannerBytes]
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(buf, MaxSSEScannerBytes)
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			if cap(*bufPtr) == InitialSSEScannerBytes {
+				clear((*bufPtr)[:cap(*bufPtr)])
+				sseScannerBufPool.Put(bufPtr)
+			}
+		})
+	}
+	return scanner, release
+}
+
+const idleTimerDisarmedDelay = 24 * 365 * time.Hour
+
 type idleTimeoutReadCloser struct {
 	ctx       context.Context
 	rc        io.ReadCloser
 	timeout   time.Duration
 	closeOnce sync.Once
+	closeErr  error
 	timedOut  atomic.Bool
+
+	mu       sync.Mutex
+	inRead   bool
+	closed   bool
+	deadline time.Time
+	timer    *time.Timer
+	stopCtx  func() bool
 }
 
 func newIdleTimeoutReadCloser(ctx context.Context, rc io.ReadCloser, timeout time.Duration) *idleTimeoutReadCloser {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return &idleTimeoutReadCloser{
+	r := &idleTimeoutReadCloser{
 		ctx:     ctx,
 		rc:      rc,
 		timeout: timeout,
 	}
+	// Pre-allocate a single disarmed timer and register context cancellation ONCE
+	// at construction so each Read() performs zero heap allocations.
+	r.timer = time.AfterFunc(idleTimerDisarmedDelay, r.onIdleTimeout)
+	r.timer.Stop()
+	if ctx.Done() != nil && ctx.Err() == nil {
+		r.stopCtx = context.AfterFunc(ctx, r.onContextDone)
+	}
+	return r
+}
+
+func (r *idleTimeoutReadCloser) onIdleTimeout() {
+	r.mu.Lock()
+	if r.closed || !r.inRead || time.Now().Before(r.deadline) || r.ctx.Err() != nil {
+		r.mu.Unlock()
+		return
+	}
+	r.timedOut.Store(true)
+	r.mu.Unlock()
+	_ = r.closeUnderlying()
+}
+
+func (r *idleTimeoutReadCloser) onContextDone() {
+	_ = r.closeUnderlying()
+}
+
+func (r *idleTimeoutReadCloser) closeUnderlying() error {
+	r.closeOnce.Do(func() {
+		r.closeErr = r.rc.Close()
+	})
+	return r.closeErr
 }
 
 func (r *idleTimeoutReadCloser) Close() error {
-	var err error
-	r.closeOnce.Do(func() {
-		err = r.rc.Close()
-	})
-	return err
+	r.mu.Lock()
+	r.closed = true
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	stopCtx := r.stopCtx
+	r.stopCtx = nil
+	r.mu.Unlock()
+
+	if stopCtx != nil {
+		stopCtx()
+	}
+	return r.closeUnderlying()
 }
 
 func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
@@ -758,53 +929,25 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 		return 0, err
 	}
 
-	var (
-		mu       sync.Mutex
-		finished bool
-		fired    = make(chan struct{})
-	)
-	timer := time.AfterFunc(r.timeout, func() {
-		defer close(fired)
-		mu.Lock()
-		if finished {
-			mu.Unlock()
-			return
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		if r.timedOut.Load() {
+			return 0, ErrStreamIdleTimeout
 		}
-		r.timedOut.Store(true)
-		mu.Unlock()
-		_ = r.Close()
-	})
-
-	var (
-		ctxFired chan struct{}
-		stopCtx  func() bool
-	)
-	if r.ctx.Done() != nil {
-		ctxFired = make(chan struct{})
-		stopCtx = context.AfterFunc(r.ctx, func() {
-			defer close(ctxFired)
-			mu.Lock()
-			if finished {
-				mu.Unlock()
-				return
-			}
-			mu.Unlock()
-			_ = r.Close()
-		})
+		return 0, io.ErrClosedPipe
 	}
+	r.inRead = true
+	r.deadline = time.Now().Add(r.timeout)
+	r.timer.Reset(r.timeout)
+	r.mu.Unlock()
 
 	n, err := r.rc.Read(p)
 
-	mu.Lock()
-	finished = true
-	mu.Unlock()
-
-	if !timer.Stop() {
-		<-fired
-	}
-	if stopCtx != nil && !stopCtx() {
-		<-ctxFired
-	}
+	r.mu.Lock()
+	r.inRead = false
+	r.timer.Stop()
+	r.mu.Unlock()
 
 	if r.timedOut.Load() && (err != nil || n == 0) {
 		return n, ErrStreamIdleTimeout
@@ -849,7 +992,8 @@ func StreamOpenAICompatibleSSEWithIdleTimeout(
 	idleReader := newIdleTimeoutReadCloser(ctx, body, idleTimeout)
 	defer func() { _ = idleReader.Close() }()
 
-	scanner := NewSSEScanner(idleReader)
+	scanner, releaseScanner := NewPooledSSEScanner(idleReader)
+	defer releaseScanner()
 	var (
 		sawDone     bool
 		sawFinish   bool
@@ -861,45 +1005,46 @@ func StreamOpenAICompatibleSSEWithIdleTimeout(
 			return
 		}
 
-		line := strings.TrimRight(scanner.Text(), "\r")
-		if line == "" || strings.HasPrefix(line, ":") {
+		line := bytes.TrimRight(scanner.Bytes(), "\r")
+		if len(line) == 0 || line[0] == ':' {
 			continue
 		}
 
-		var data string
+		var data []byte
 		switch {
-		case strings.HasPrefix(line, "data: "):
-			data = strings.TrimPrefix(line, "data: ")
-		case strings.HasPrefix(line, "data:"):
-			data = strings.TrimPrefix(line, "data:")
+		case bytes.HasPrefix(line, sseDataPrefixSpace):
+			data = line[len(sseDataPrefixSpace):]
+		case bytes.HasPrefix(line, sseDataPrefix):
+			data = line[len(sseDataPrefix):]
 		default:
 			// Ignore SSE control fields (event:, id:, retry:).
 			continue
 		}
 
-		data = strings.TrimSpace(data)
-		if data == "" {
+		raw := bytes.TrimSpace(data)
+		if len(raw) == 0 {
 			continue
 		}
-		if data == "[DONE]" {
+		if bytes.Equal(raw, sseDoneMarker) {
 			sawDone = true
 			break
 		}
 
-		raw := []byte(data)
-
 		// 1. Error-first probe: emit and abort immediately on any non-null top-level "error" field,
 		// even if id/choices/usage are also present (e.g., OpenRouter mid-stream errors).
-		var errProbe struct {
-			Error json.RawMessage `json:"error"`
-		}
-		if err := json.Unmarshal(raw, &errProbe); err != nil {
-			sendStreamErr(errCh, fmt.Errorf("upstream stream decode error: %w", err))
-			return
-		}
-		if trimmedErr := bytes.TrimSpace(errProbe.Error); len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, []byte("null")) {
-			sendStreamErr(errCh, buildSSEInlineError(raw, trimmedErr))
-			return
+		// Gated behind bytes.Contains so normal chunks decode in a single JSON pass.
+		if bytes.Contains(raw, sseErrorKeyNeedle) {
+			var errProbe struct {
+				Error json.RawMessage `json:"error"`
+			}
+			if err := json.Unmarshal(raw, &errProbe); err != nil {
+				sendStreamErr(errCh, fmt.Errorf("upstream stream decode error: %w", err))
+				return
+			}
+			if trimmedErr := bytes.TrimSpace(errProbe.Error); len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, sseNullLiteral) {
+				sendStreamErr(errCh, buildSSEInlineError(raw, trimmedErr))
+				return
+			}
 		}
 
 		// 2. Strict JSON decode: fail closed on corrupt or schema-mismatched frames.

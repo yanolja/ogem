@@ -19,7 +19,7 @@ import (
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 
-	"github.com/yanolja/ogem/guardrails"
+	"github.com/yanolja/ogem/utils/safenet"
 )
 
 func floatPtr(v float64) *float64 { return &v }
@@ -273,7 +273,7 @@ func TestNewCallbackDispatcher_ConfigSSRFAndSecretRedaction(t *testing.T) {
 			AllowPrivateNetworks: false,
 		}, zap.NewNop().Sugar())
 		require.Error(t, err, "expected SSRF rejection for %q", blockedURL)
-		assert.ErrorIs(t, err, guardrails.ErrBlockedURL)
+		assert.ErrorIs(t, err, safenet.ErrBlockedURL)
 	}
 
 	// 4. Proxy policy: nil when !AllowPrivateNetworks, ProxyFromEnvironment when AllowPrivateNetworks.
@@ -659,7 +659,7 @@ func TestCallbackDispatcher_AsyncQueueDrainAndBackpressure(t *testing.T) {
 
 		err = disp.ReportSync(context.Background(), UsageEvent{Cost: 0.01})
 		require.Error(t, err)
-		assert.ErrorIs(t, err, guardrails.ErrBlockedURL)
+		assert.ErrorIs(t, err, safenet.ErrBlockedURL)
 	})
 }
 
