@@ -28,10 +28,11 @@ const (
 	// DefaultVaultTransitMount is the default HashiCorp Vault Transit secrets engine mount path.
 	DefaultVaultTransitMount = "transit"
 
-	kmsEnvelopePrefix   = "kms:v1:"
-	kmsEnvelopeAAD      = "ogem-kms-envelope:v1"
-	defaultKMSTimeout   = 5 * time.Second
-	maxKMSResponseBytes = 1 << 20 // 1 MiB
+	kmsEnvelopePrefix         = "kms:v1:"
+	kmsEnvelopeAAD            = "ogem-kms-envelope:v1"
+	defaultKMSTimeout         = 5 * time.Second
+	defaultKMSEnvelopeTimeout = 10 * time.Second
+	maxKMSResponseBytes       = 1 << 20 // 1 MiB
 )
 
 // KMSProvider wraps and unwraps Data Encryption Keys (DEKs) using an external or local Key Management Service.
@@ -719,6 +720,71 @@ func DecryptWithKMS(ctx context.Context, kms KMSProvider, envelope string) ([]by
 		return nil, fmt.Errorf("security: decrypt KMS envelope payload failed: %w", err)
 	}
 	return plaintext, nil
+}
+
+// KMSEnvelopeCipher implements store.FieldCipher using KMS-backed AES-256-GCM
+// envelope encryption ("kms:v1:..."), with optional fallback decryption for
+// legacy local AES-256-GCM ("enc:v1:...") and plaintext rows.
+type KMSEnvelopeCipher struct {
+	kms      KMSProvider
+	fallback *FieldEncryptor
+	timeout  time.Duration
+}
+
+// NewKMSEnvelopeCipher creates a KMSEnvelopeCipher backed by kms and an optional
+// fallback FieldEncryptor for decrypting existing "enc:v1:..." values.
+func NewKMSEnvelopeCipher(kms KMSProvider, fallback *FieldEncryptor) *KMSEnvelopeCipher {
+	return &KMSEnvelopeCipher{
+		kms:      kms,
+		fallback: fallback,
+		timeout:  defaultKMSEnvelopeTimeout,
+	}
+}
+
+// Encrypt encrypts plaintext into a "kms:v1:..." KMS envelope ciphertext string.
+// Empty strings are returned unchanged.
+func (c *KMSEnvelopeCipher) Encrypt(plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	if c == nil || c.kms == nil {
+		return "", errors.New("security: KMS envelope cipher is not initialized")
+	}
+	timeout := c.timeout
+	if timeout <= 0 {
+		timeout = defaultKMSEnvelopeTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return EncryptWithKMS(ctx, c.kms, []byte(plaintext))
+}
+
+// Decrypt decrypts "kms:v1:..." envelopes via KMS, falls back to the optional local
+// FieldEncryptor for "enc:v1:..." values, and passes legacy plaintext values through unchanged.
+func (c *KMSEnvelopeCipher) Decrypt(ciphertext string) (string, error) {
+	if strings.HasPrefix(ciphertext, kmsEnvelopePrefix) {
+		if c == nil || c.kms == nil {
+			return "", errors.New("security: KMS envelope cipher is not initialized")
+		}
+		timeout := c.timeout
+		if timeout <= 0 {
+			timeout = defaultKMSEnvelopeTimeout
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		plain, err := DecryptWithKMS(ctx, c.kms, ciphertext)
+		if err != nil {
+			return "", err
+		}
+		return string(plain), nil
+	}
+	if strings.HasPrefix(ciphertext, encryptedFieldPrefix) {
+		if c != nil && c.fallback != nil {
+			return c.fallback.Decrypt(ciphertext)
+		}
+		return "", errors.New("security: encrypted field uses enc:v1 format but no fallback field encryptor is configured")
+	}
+	return ciphertext, nil
 }
 
 func newKMSHTTPClient(timeout time.Duration, allowPrivate bool) (*http.Client, *http.Transport) {

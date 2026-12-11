@@ -667,3 +667,130 @@ func TestStore_AtRestFieldEncryptionAndLegacyPlaintextCompatibility(t *testing.T
 	require.NoError(t, err)
 	assert.Equal(t, `{"k":"v"}`, pgPlain)
 }
+
+type testKMSFieldCipher struct {
+	aead cipher.AEAD
+}
+
+func newTestKMSFieldCipher(t *testing.T) *testKMSFieldCipher {
+	t.Helper()
+	key := make([]byte, 32)
+	_, err := io.ReadFull(rand.Reader, key)
+	require.NoError(t, err)
+	block, err := aes.NewCipher(key)
+	require.NoError(t, err)
+	aead, err := cipher.NewGCM(block)
+	require.NoError(t, err)
+	return &testKMSFieldCipher{aead: aead}
+}
+
+func (c *testKMSFieldCipher) Encrypt(plaintext string) (string, error) {
+	nonce := make([]byte, c.aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	sealed := c.aead.Seal(nonce, nonce, []byte(plaintext), nil)
+	return kmsEncryptedFieldPrefix + "wrapped-dek:" + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+func (c *testKMSFieldCipher) Decrypt(ciphertext string) (string, error) {
+	if !strings.HasPrefix(ciphertext, kmsEncryptedFieldPrefix) {
+		return "", errors.New("bad kms prefix")
+	}
+	rest := strings.TrimPrefix(ciphertext, kmsEncryptedFieldPrefix)
+	_, payloadB64, ok := strings.Cut(rest, ":")
+	if !ok {
+		return "", errors.New("malformed kms ciphertext")
+	}
+	raw, err := base64.StdEncoding.DecodeString(payloadB64)
+	if err != nil {
+		return "", err
+	}
+	ns := c.aead.NonceSize()
+	plain, err := c.aead.Open(nil, raw[:ns], raw[ns:], nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+func TestStore_KMSFieldEncryptionAndFailClosedWithoutCipher(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	kmsCipher := newTestKMSFieldCipher(t)
+	st.SetFieldCipher(kmsCipher)
+
+	org := &Organization{
+		ID:   "org_kms",
+		Name: "KMS Org",
+		Slug: "kms-org",
+		// #nosec G101 -- synthetic test metadata fixture
+		Metadata: map[string]string{"secret_ref": "kms-org-secret"},
+	}
+	require.NoError(t, st.CreateOrganization(ctx, org))
+
+	vk := &VirtualKeyRecord{
+		ID:          "key_kms",
+		KeyHash:     "hash_kms_v1",
+		KeyPrefix:   "ogem-kms1",
+		KeyEncOrRaw: "ogem-kms-protected-raw-key",
+		Name:        "KMS Virtual Key",
+		OrgID:       org.ID,
+		IsActive:    true,
+		// #nosec G101 -- synthetic test metadata fixture
+		Metadata: map[string]string{"owner_secret": "kms-key-secret"},
+	}
+	require.NoError(t, st.InsertVirtualKey(ctx, vk))
+	require.NoError(t, st.UpsertTenant(ctx, "tenant_kms", []byte(`{"id":"tenant_kms","secret":"kms-tenant-secret"}`)))
+
+	// Raw SQLite columns must start with "kms:v1:" and never contain plaintext.
+	for _, check := range []struct {
+		query     string
+		id        string
+		forbidden string
+	}{
+		{"SELECT metadata FROM organizations WHERE id = ?", org.ID, "kms-org-secret"},
+		{"SELECT key_enc_or_raw FROM virtual_keys WHERE id = ?", vk.ID, "ogem-kms-protected-raw-key"},
+		{"SELECT metadata FROM virtual_keys WHERE id = ?", vk.ID, "kms-key-secret"},
+		{"SELECT payload FROM tenants WHERE id = ?", "tenant_kms", "kms-tenant-secret"},
+	} {
+		var raw string
+		require.NoError(t, st.DB().QueryRowContext(ctx, check.query, check.id).Scan(&raw))
+		assert.True(t, strings.HasPrefix(raw, "kms:v1:"), "raw column must start with kms:v1:, got %q", raw)
+		assert.NotContains(t, raw, check.forbidden)
+	}
+
+	// Transparent decryption on read.
+	gotOrg, err := st.GetOrganization(ctx, org.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "kms-org-secret", gotOrg.Metadata["secret_ref"])
+
+	gotKey, err := st.GetVirtualKeyByID(ctx, vk.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "ogem-kms-protected-raw-key", gotKey.KeyEncOrRaw)
+	assert.Equal(t, "kms-key-secret", gotKey.Metadata["owner_secret"])
+
+	gotTenant, err := st.GetTenant(ctx, "tenant_kms")
+	require.NoError(t, err)
+	assert.Contains(t, string(gotTenant), "kms-tenant-secret")
+
+	// Removing FieldCipher must fail closed on "kms:v1:" rows (never return raw ciphertext).
+	st.SetFieldCipher(nil)
+	_, err = st.GetOrganization(ctx, org.ID)
+	require.Error(t, err)
+	_, err = st.GetVirtualKeyByID(ctx, vk.ID)
+	require.Error(t, err)
+	_, err = st.GetTenant(ctx, "tenant_kms")
+	require.Error(t, err)
+
+	// Verify Postgres JSONB wrapping & unwrapping with "kms:v1:" prefix.
+	pgHelper := &Store{dialect: DialectPostgres, cipher: kmsCipher}
+	pgStored, err := pgHelper.encryptJSONField(`{"kms":true}`)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(pgStored, `"kms:v1:`))
+	assert.True(t, strings.HasSuffix(pgStored, `"`))
+	pgPlain, err := pgHelper.decryptJSONField(pgStored)
+	require.NoError(t, err)
+	assert.Equal(t, `{"kms":true}`, pgPlain)
+}

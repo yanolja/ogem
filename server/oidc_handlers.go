@@ -1,13 +1,37 @@
 package server
 
 import (
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
 
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/protocol"
+	"github.com/yanolja/ogem/security"
 )
+
+type oidcSessionStoreAdapter struct {
+	sm *security.SessionManager
+}
+
+var _ auth.OIDCSessionStore = oidcSessionStoreAdapter{}
+
+func (a oidcSessionStoreAdapter) ValidateOIDCSession(sessionID, ipAddress, userAgent string) error {
+	if a.sm == nil {
+		return errors.New("session manager is not initialized")
+	}
+	_, err := a.sm.ValidateSessionWithClient(sessionID, ipAddress, userAgent)
+	return err
+}
+
+func (a oidcSessionStoreAdapter) RevokeOIDCSession(sessionID string) error {
+	if a.sm == nil {
+		return errors.New("session manager is not initialized")
+	}
+	a.sm.RevokeSession(sessionID)
+	return nil
+}
 
 type authConfigResponse struct {
 	OIDCEnabled  bool   `json:"oidc_enabled"`
@@ -192,7 +216,23 @@ func (s *ModelProxy) HandleAuthCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	sessionCookie, err := oidcAuth.MintSessionCookieForRequest(user, r)
+	var sessionCookie *http.Cookie
+	if sm := s.SessionManager(); sm != nil {
+		sess, sessErr := sm.CreateSession(user.Subject, user.OrgID, user.Role, clientIPFromRequest(r), r.UserAgent(), nil)
+		if sessErr != nil {
+			if s.logger != nil {
+				s.logger.Errorw("Failed to create server-side OIDC session", "error", sessErr)
+			}
+			http.Redirect(w, r, safeOIDCErrorRedirectURL("callback_failed"), http.StatusFound)
+			return
+		}
+		sessionCookie, err = oidcAuth.MintSessionCookieWithID(user, sess.ID, oidcAuth.IsSecureRequest(r))
+		if err != nil {
+			sm.RevokeSession(sess.ID)
+		}
+	} else {
+		sessionCookie, err = oidcAuth.MintSessionCookieForRequest(user, r)
+	}
 	if err != nil {
 		if s.logger != nil {
 			s.logger.Errorw("Failed to mint OIDC session cookie", "error", err)
@@ -348,6 +388,13 @@ func (s *ModelProxy) HandleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if oidcAuth != nil {
+		if sm := s.SessionManager(); sm != nil {
+			if c, err := r.Cookie(auth.OIDCSessionCookieName); err == nil && c != nil && strings.TrimSpace(c.Value) != "" {
+				if sess, vErr := oidcAuth.VerifySessionCookie(c.Value); vErr == nil && sess != nil && strings.TrimSpace(sess.SID) != "" {
+					sm.RevokeSession(sess.SID)
+				}
+			}
+		}
 		http.SetCookie(w, oidcAuth.ClearSessionCookie(r))
 		http.SetCookie(w, oidcAuth.ClearStateCookie(r))
 	} else {

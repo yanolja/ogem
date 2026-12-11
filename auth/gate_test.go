@@ -525,50 +525,11 @@ func TestGetAuthContextFromRequest(t *testing.T) {
 		fromCtx, err := GetAuthContextFromContext(req.Context())
 		require.NoError(t, err)
 		assert.Equal(t, expected, fromCtx)
+
+		var nilCtx context.Context
+		_, err = GetAuthContextFromContext(nilCtx)
+		require.Error(t, err)
 	})
-}
-
-func TestOAuth2Manager_StateCookieFlags(t *testing.T) {
-	mgr, err := NewOAuth2Manager(map[string]*OAuth2Config{
-		"github": {
-			Provider:     "github",
-			ClientID:     "test-client",
-			ClientSecret: "test-secret",
-			RedirectURL:  "https://example.com/callback",
-		},
-	}, nil, zap.NewNop().Sugar())
-	require.NoError(t, err)
-
-	// Login sets oauth_state with Secure, HttpOnly, SameSite=Lax
-	loginReq := httptest.NewRequest(http.MethodGet, "/auth/oauth2/login?provider=github", nil)
-	loginRec := httptest.NewRecorder()
-	mgr.HandleOAuth2Login(loginRec, loginReq)
-	assert.Equal(t, http.StatusTemporaryRedirect, loginRec.Code)
-
-	cookies := loginRec.Result().Cookies()
-	require.Len(t, cookies, 1)
-	stateCookie := cookies[0]
-	assert.Equal(t, "oauth_state", stateCookie.Name)
-	assert.True(t, stateCookie.Secure)
-	assert.True(t, stateCookie.HttpOnly)
-	assert.Equal(t, http.SameSiteLaxMode, stateCookie.SameSite)
-	assert.NotEmpty(t, stateCookie.Value)
-
-	// Callback clears oauth_state with Secure, HttpOnly, SameSite=Lax, MaxAge=-1
-	cbReq := httptest.NewRequest(http.MethodGet, "/auth/oauth2/callback?provider=github&state="+stateCookie.Value+"&error=access_denied", nil)
-	cbReq.AddCookie(stateCookie)
-	cbRec := httptest.NewRecorder()
-	mgr.HandleOAuth2Callback(cbRec, cbReq)
-	assert.Equal(t, http.StatusBadRequest, cbRec.Code)
-
-	cbCookies := cbRec.Result().Cookies()
-	require.Len(t, cbCookies, 1)
-	clearCookie := cbCookies[0]
-	assert.Equal(t, "oauth_state", clearCookie.Name)
-	assert.True(t, clearCookie.Secure)
-	assert.True(t, clearCookie.HttpOnly)
-	assert.Equal(t, http.SameSiteLaxMode, clearCookie.SameSite)
-	assert.Equal(t, -1, clearCookie.MaxAge)
 }
 
 func TestJWTManager_MiddlewareTypedContextKey(t *testing.T) {

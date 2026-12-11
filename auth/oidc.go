@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -117,8 +118,16 @@ type OIDCUser struct {
 	Role     string   `json:"role,omitempty"`
 }
 
+// OIDCSessionStore provides optional server-side session validation and revocation
+// for OIDC browser session cookies.
+type OIDCSessionStore interface {
+	ValidateOIDCSession(sessionID, ipAddress, userAgent string) error
+	RevokeOIDCSession(sessionID string) error
+}
+
 // OIDCSession is the HMAC-SHA256–signed JSON payload persisted inside the ogem_session cookie.
 type OIDCSession struct {
+	SID    string   `json:"sid,omitempty"`
 	Sub    string   `json:"sub"`
 	Email  string   `json:"email,omitempty"`
 	Name   string   `json:"name,omitempty"`
@@ -203,6 +212,9 @@ type OIDCAuthenticator struct {
 	discRefreshMu   sync.Mutex
 	cachedDiscovery *oidcDiscoveryDocument
 	discFetchedAt   time.Time
+
+	sessionStoreMu sync.RWMutex
+	sessionStore   OIDCSessionStore
 }
 
 // NewOIDCAuthenticator validates cfg and creates a ready-to-use OIDCAuthenticator.
@@ -342,6 +354,27 @@ func (a *OIDCAuthenticator) ProviderName() string {
 		return defaultOIDCProviderName
 	}
 	return a.providerName
+}
+
+// SetSessionStore configures an optional server-side session store for validating
+// and revoking OIDC session cookies. Passing nil reverts to stateless HMAC cookie validation.
+func (a *OIDCAuthenticator) SetSessionStore(store OIDCSessionStore) {
+	if a == nil {
+		return
+	}
+	a.sessionStoreMu.Lock()
+	a.sessionStore = store
+	a.sessionStoreMu.Unlock()
+}
+
+func (a *OIDCAuthenticator) getSessionStore() OIDCSessionStore {
+	if a == nil {
+		return nil
+	}
+	a.sessionStoreMu.RLock()
+	s := a.sessionStore
+	a.sessionStoreMu.RUnlock()
+	return s
 }
 
 // IsSecureRequest reports whether cookies should carry the Secure attribute for r.
@@ -586,6 +619,12 @@ func (a *OIDCAuthenticator) MintSessionCookie(user *OIDCUser) (*http.Cookie, err
 // MintSessionCookieForRequest creates an HMAC-SHA256–signed HttpOnly session cookie for user,
 // setting Secure=true when RedirectURL is HTTPS or r arrived over TLS/X-Forwarded-Proto: https.
 func (a *OIDCAuthenticator) MintSessionCookieForRequest(user *OIDCUser, r *http.Request) (*http.Cookie, error) {
+	return a.MintSessionCookieWithID(user, "", a.IsSecureRequest(r))
+}
+
+// MintSessionCookieWithID creates an HMAC-SHA256–signed HttpOnly session cookie for user
+// embedding an optional server-side session ID (sid) and explicit Secure cookie attribute.
+func (a *OIDCAuthenticator) MintSessionCookieWithID(user *OIDCUser, sid string, secure bool) (*http.Cookie, error) {
 	if a == nil {
 		return nil, errors.New("oidc authenticator is not configured")
 	}
@@ -607,6 +646,7 @@ func (a *OIDCAuthenticator) MintSessionCookieForRequest(user *OIDCUser, r *http.
 		role = string(policy.MapOIDCGroupsToRole(groups, user.OrgRoles, user.Email, a.groupRoleMapping, a.adminEmails))
 	}
 	session := OIDCSession{
+		SID:    strings.TrimSpace(sid),
 		Sub:    strings.TrimSpace(user.Subject),
 		Email:  strings.TrimSpace(user.Email),
 		Name:   strings.TrimSpace(user.Name),
@@ -628,7 +668,7 @@ func (a *OIDCAuthenticator) MintSessionCookieForRequest(user *OIDCUser, r *http.
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   a.IsSecureRequest(r),
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(a.sessionTTL.Seconds()),
 		Expires:  exp,
@@ -645,6 +685,7 @@ func (a *OIDCAuthenticator) VerifySessionCookie(cookieValue string) (*OIDCSessio
 	if err := verifySignedPayload(a.sessionHMACKey, cookieValue, &session); err != nil {
 		return nil, err
 	}
+	session.SID = strings.TrimSpace(session.SID)
 	session.Sub = strings.TrimSpace(session.Sub)
 	session.Email = strings.TrimSpace(session.Email)
 	session.Name = strings.TrimSpace(session.Name)
@@ -811,6 +852,15 @@ func (a *OIDCAuthenticator) AuthenticateCookieRequest(r *http.Request) (Identity
 		return AnonymousIdentity(), DecisionUnauthorized
 	}
 
+	if store := a.getSessionStore(); store != nil {
+		if strings.TrimSpace(session.SID) == "" {
+			return AnonymousIdentity(), DecisionUnauthorized
+		}
+		if err := store.ValidateOIDCSession(session.SID, extractClientIPForOIDC(r), r.UserAgent()); err != nil {
+			return AnonymousIdentity(), DecisionUnauthorized
+		}
+	}
+
 	if !isSafeHTTPMethod(r.Method) && !a.VerifySameOrigin(r) {
 		return AnonymousIdentity(), DecisionForbidden
 	}
@@ -834,6 +884,9 @@ func (a *OIDCAuthenticator) AuthenticateCookieRequest(r *http.Request) (Identity
 		"auth_method": "oidc",
 		"oidc_sub":    session.Sub,
 		"session_iat": strconv.FormatInt(session.Iat, 10),
+	}
+	if session.SID != "" {
+		metadata["session_id"] = session.SID
 	}
 	if session.Email != "" {
 		metadata["user_email"] = session.Email
@@ -1347,6 +1400,24 @@ func isSafeHTTPMethod(method string) bool {
 	default:
 		return false
 	}
+}
+
+func extractClientIPForOIDC(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(r.RemoteAddr)
+	if raw == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		return host
+	}
+	trimmed := strings.TrimPrefix(strings.TrimSuffix(raw, "]"), "[")
+	if net.ParseIP(trimmed) != nil {
+		return trimmed
+	}
+	return raw
 }
 
 func sanitizeOIDCKeySegment(raw string) string {

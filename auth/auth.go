@@ -9,6 +9,16 @@ import (
 	"time"
 )
 
+// AuthMethod represents different authentication methods.
+type AuthMethod string
+
+const (
+	AuthMethodMaster  AuthMethod = "master"
+	AuthMethodVirtual AuthMethod = "virtual"
+	AuthMethodJWT     AuthMethod = "jwt"
+	AuthMethodOAuth2  AuthMethod = "oauth2"
+)
+
 type VirtualKey struct {
 	ID             string            `json:"id"`
 	Key            string            `json:"key"`
@@ -124,6 +134,18 @@ type authContextKey struct{}
 // WithAuthContext attaches a verified AuthContext to ctx using an unexported typed key.
 func WithAuthContext(ctx context.Context, authCtx *AuthContext) context.Context {
 	return context.WithValue(ctx, authContextKey{}, authCtx)
+}
+
+// GetAuthContextFromContext extracts a verified AuthContext from ctx.
+func GetAuthContextFromContext(ctx context.Context) (*AuthContext, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("no auth context found")
+	}
+	authCtx, ok := ctx.Value(authContextKey{}).(*AuthContext)
+	if !ok || authCtx == nil {
+		return nil, fmt.Errorf("no auth context found")
+	}
+	return authCtx, nil
 }
 
 // GetAuthContextFromRequest extracts verified auth context from HTTP request.

@@ -842,11 +842,20 @@ func (s *ModelProxy) HandleAdminUsers(w http.ResponseWriter, r *http.Request) {
 
 func (s *ModelProxy) HandleAdminUserByID(w http.ResponseWriter, r *http.Request) {
 	setControlPlaneSecurityHeaders(w)
-	userID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/admin/api/users/"), "/")
-	if userID == "" || strings.Contains(userID, "/") {
+	rawPath := strings.Trim(strings.TrimPrefix(r.URL.Path, "/admin/api/users/"), "/")
+	if rawPath == "" {
 		protocol.WriteOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_user_id", "Invalid user ID")
 		return
 	}
+	if userID, subResource, hasSub := strings.Cut(rawPath, "/"); hasSub {
+		if userID == "" || subResource != "sessions" {
+			protocol.WriteOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_user_id", "Invalid user ID")
+			return
+		}
+		s.handleAdminUserSessions(w, r, userID)
+		return
+	}
+	userID := rawPath
 
 	switch r.Method {
 	case http.MethodGet:
@@ -984,6 +993,38 @@ func (s *ModelProxy) HandleAdminUserByID(w http.ResponseWriter, r *http.Request)
 	default:
 		protocol.WriteOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 	}
+}
+
+func (s *ModelProxy) handleAdminUserSessions(w http.ResponseWriter, r *http.Request, userID string) {
+	if r.Method != http.MethodDelete {
+		protocol.WriteOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if !auth.Enforce(s.RequirePermission(auth.PermUsersWrite), w, r) {
+		return
+	}
+	sm := s.SessionManager()
+	if sm == nil {
+		protocol.WriteOpenAIError(w, http.StatusServiceUnavailable, "server_error", "session_manager_disabled", "Session manager is disabled (set security.session_management.enabled: true)")
+		return
+	}
+
+	revokedCount := sm.RevokeUserSessions(userID)
+	if sqlSt := s.SQLStore(); sqlSt != nil {
+		if user, err := sqlSt.GetUser(r.Context(), userID); err == nil && user != nil && user.SSOSub != "" && user.SSOSub != userID {
+			revokedCount += sm.RevokeUserSessions(user.SSOSub)
+		}
+	}
+
+	s.emitControlPlaneAudit(r, "revoke_sessions", "user", userID, "success", map[string]any{
+		"revoked_count": revokedCount,
+	})
+	_ = writeJSON(w, map[string]any{
+		"revoked":                 true,
+		"revoked_count":           revokedCount,
+		"user_id":                 userID,
+		"session_manager_enabled": true,
+	})
 }
 
 // --- Durable Spend Logs & Aggregations (/admin/api/spend/logs, /admin/api/spend/aggregate) ---

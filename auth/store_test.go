@@ -3,8 +3,6 @@ package auth
 import (
 	"context"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 
 	"github.com/yanolja/ogem/state"
 )
@@ -254,52 +251,4 @@ func TestNewPersistentMemoryManager_NilStoreFailsClosed(t *testing.T) {
 
 	_, err = NewFileKeyStore("")
 	assert.Error(t, err)
-}
-
-func TestUnifiedAuthManager_ConstantTimeMasterKey(t *testing.T) {
-	cfg := &EnhancedAuthConfig{
-		MasterAPIKey: "top-secret-master-key",
-	}
-	mgr, err := NewUnifiedAuthManager(cfg, nil, zap.NewNop().Sugar())
-	require.NoError(t, err)
-
-	reqOK := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	reqOK.Header.Set("Authorization", "Bearer top-secret-master-key")
-	authCtx, err := mgr.AuthenticateRequest(reqOK)
-	require.NoError(t, err)
-	assert.Equal(t, "master", authCtx.UserID)
-
-	reqBad := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	reqBad.Header.Set("Authorization", "Bearer wrong-master-key")
-	_, err = mgr.AuthenticateRequest(reqBad)
-	assert.Error(t, err)
-}
-
-func TestOAuth2Manager_EmptyStateRejected(t *testing.T) {
-	mgr, err := NewOAuth2Manager(map[string]*OAuth2Config{
-		"github": {
-			Provider:     "github",
-			ClientID:     "client-id",
-			ClientSecret: "client-secret",
-			RedirectURL:  "https://example.com/cb",
-		},
-	}, nil, zap.NewNop().Sugar())
-	require.NoError(t, err)
-
-	token, err := mgr.GenerateStateToken()
-	require.NoError(t, err)
-	assert.NotEmpty(t, token)
-
-	// Empty state in both query and cookie must be rejected.
-	req := httptest.NewRequest(http.MethodGet, "/auth/oauth2/callback?provider=github&state=", nil)
-	req.AddCookie(&http.Cookie{
-		Name:     "oauth_state",
-		Value:    "",
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteLaxMode,
-	})
-	rec := httptest.NewRecorder()
-	mgr.HandleOAuth2Callback(rec, req)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }

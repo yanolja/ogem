@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -1030,4 +1031,577 @@ func TestProviderCredentials_AllNativeProvidersAndValidation(t *testing.T) {
 	}, nil, zap.NewNop().Sugar())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "credential_strategy")
+}
+
+func TestKMSEnvelopeCipher_SQLStoreAtRestEndToEnd(t *testing.T) {
+	t.Run("local envelope KMS SQLite round-trip and Reload", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		dbPath := filepath.Join(tmpDir, "kms_local.db")
+		cfgPath := filepath.Join(tmpDir, "kms_local.yaml")
+
+		kekRaw := make([]byte, 32)
+		_, err := rand.Read(kekRaw)
+		require.NoError(t, err)
+		kekHex := hex.EncodeToString(kekRaw)
+
+		// Ensure no static local encryption key is inherited from env (pure KMS-only mode).
+		t.Setenv(security.DefaultEncryptionKeyEnvVar, "")
+
+		// #nosec G101 -- synthetic test-only keys
+		const (
+			masterKey = "sk-ogem-master-kms-local"
+			apiKey    = "sk-ogem-api-kms-local"
+		)
+		t.Setenv("MASTER_API_KEY", masterKey)
+		t.Setenv("OPEN_GEMINI_API_KEY", apiKey)
+
+		writeLocalKMSConfig := func(retryInterval string) {
+			yamlBody := fmt.Sprintf(`
+port: 8080
+retry_interval: %q
+enable_virtual_keys: true
+enable_tenancy_api: true
+file_storage_dir: %q
+database:
+  driver: sqlite
+  dsn: %q
+security:
+  enabled: true
+  encryption:
+    enabled: true
+    algorithm: AES-256-GCM
+    kms:
+      provider: local
+      key_id: "kek-sql-local-v1"
+      credentials:
+        key: %q
+`, retryInterval, filepath.Join(tmpDir, "files"), dbPath, kekHex)
+			require.NoError(t, os.WriteFile(cfgPath, []byte(yamlBody), 0o600))
+		}
+		writeLocalKMSConfig("1m")
+
+		cfg, err := config.LoadConfig(cfgPath, zap.NewNop().Sugar())
+		require.NoError(t, err)
+
+		sm, cleanup := state.NewMemoryManager(16 << 20)
+		proxy, err := NewProxyServer(sm, cleanup, cfg, nil, zap.NewNop().Sugar())
+		require.NoError(t, err)
+		defer proxy.Shutdown()
+		proxy.SetConfigPath(cfgPath)
+
+		require.NotNil(t, proxy.SQLStore())
+		require.NotNil(t, proxy.KMSProvider())
+		assert.Nil(t, proxy.FieldEncryptor(), "KMS-only mode must not require a static FieldEncryptor")
+
+		m := http.NewServeMux()
+		proxy.RegisterControlPlaneRoutes(m)
+		m.HandleFunc("/auth/me", proxy.HandleAuthMe)
+
+		// Create org & virtual key via HTTP API.
+		recOrg := doJSONRequest(t, m, http.MethodPost, "/admin/api/orgs", masterKey, map[string]any{
+			"name": "KMS Local Org",
+			// #nosec G101 -- synthetic test metadata value
+			"metadata": map[string]string{"billing_secret": "kms-local-org-secret"},
+		}, nil)
+		require.Equal(t, http.StatusCreated, recOrg.Code, recOrg.Body.String())
+		var orgResp store.Organization
+		require.NoError(t, json.Unmarshal(recOrg.Body.Bytes(), &orgResp))
+
+		recKey := doJSONRequest(t, m, http.MethodPost, "/admin/api/keys", masterKey, map[string]any{
+			"name":   "kms-local-key",
+			"org_id": orgResp.ID,
+			// #nosec G101 -- synthetic test metadata value
+			"metadata": map[string]string{"owner_token": "kms-local-key-secret"},
+		}, nil)
+		require.Equal(t, http.StatusOK, recKey.Code, recKey.Body.String())
+		var keyResp auth.KeyResponse
+		require.NoError(t, json.Unmarshal(recKey.Body.Bytes(), &keyResp))
+
+		// Inspect raw SQLite rows: must start with "kms:v1:" and contain zero plaintext.
+		rawDB, err := sql.Open("sqlite", dbPath)
+		require.NoError(t, err)
+		defer func() { _ = rawDB.Close() }()
+
+		var rawOrgMeta, rawKeyEnc, rawKeyMeta string
+		require.NoError(t, rawDB.QueryRow(`SELECT metadata FROM organizations WHERE id = ?`, orgResp.ID).Scan(&rawOrgMeta))
+		assert.True(t, strings.HasPrefix(rawOrgMeta, "kms:v1:"), "org metadata must start with kms:v1:, got %q", rawOrgMeta)
+		assert.NotContains(t, rawOrgMeta, "kms-local-org-secret")
+
+		require.NoError(t, rawDB.QueryRow(`SELECT key_enc_or_raw, metadata FROM virtual_keys WHERE id = ?`, keyResp.ID).Scan(&rawKeyEnc, &rawKeyMeta))
+		assert.True(t, strings.HasPrefix(rawKeyEnc, "kms:v1:"), "virtual key secret must start with kms:v1:, got %q", rawKeyEnc)
+		assert.NotContains(t, rawKeyEnc, keyResp.Key)
+		assert.True(t, strings.HasPrefix(rawKeyMeta, "kms:v1:"), "virtual key metadata must start with kms:v1:, got %q", rawKeyMeta)
+		assert.NotContains(t, rawKeyMeta, "kms-local-key-secret")
+
+		// API reads & virtual key authentication decrypt transparently.
+		recGetOrg := doJSONRequest(t, m, http.MethodGet, "/admin/api/orgs/"+orgResp.ID, masterKey, nil, nil)
+		require.Equal(t, http.StatusOK, recGetOrg.Code, recGetOrg.Body.String())
+		var fetchedOrg store.Organization
+		require.NoError(t, json.Unmarshal(recGetOrg.Body.Bytes(), &fetchedOrg))
+		assert.Equal(t, "kms-local-org-secret", fetchedOrg.Metadata["billing_secret"])
+
+		recMe := doJSONRequest(t, m, http.MethodGet, "/auth/me", keyResp.Key, nil, nil)
+		require.Equal(t, http.StatusOK, recMe.Code, recMe.Body.String())
+		assert.Contains(t, recMe.Body.String(), `"authenticated":true`)
+
+		// Hot-reload preserves KMS envelope encryption for both reads and new writes.
+		writeLocalKMSConfig("2m")
+		require.NoError(t, proxy.Reload(context.Background()))
+		require.NotNil(t, proxy.KMSProvider())
+
+		recGetOrgAfter := doJSONRequest(t, m, http.MethodGet, "/admin/api/orgs/"+orgResp.ID, masterKey, nil, nil)
+		require.Equal(t, http.StatusOK, recGetOrgAfter.Code, recGetOrgAfter.Body.String())
+		var fetchedOrgAfter store.Organization
+		require.NoError(t, json.Unmarshal(recGetOrgAfter.Body.Bytes(), &fetchedOrgAfter))
+		assert.Equal(t, "kms-local-org-secret", fetchedOrgAfter.Metadata["billing_secret"])
+
+		recMeAfter := doJSONRequest(t, m, http.MethodGet, "/auth/me", keyResp.Key, nil, nil)
+		require.Equal(t, http.StatusOK, recMeAfter.Code, recMeAfter.Body.String())
+
+		recOrg2 := doJSONRequest(t, m, http.MethodPost, "/admin/api/orgs", masterKey, map[string]any{
+			"name": "KMS Post-Reload Org",
+			// #nosec G101 -- synthetic test metadata value
+			"metadata": map[string]string{"billing_secret": "kms-post-reload-secret"},
+		}, nil)
+		require.Equal(t, http.StatusCreated, recOrg2.Code, recOrg2.Body.String())
+		var org2 store.Organization
+		require.NoError(t, json.Unmarshal(recOrg2.Body.Bytes(), &org2))
+
+		var rawOrg2Meta string
+		require.NoError(t, rawDB.QueryRow(`SELECT metadata FROM organizations WHERE id = ?`, org2.ID).Scan(&rawOrg2Meta))
+		assert.True(t, strings.HasPrefix(rawOrg2Meta, "kms:v1:"))
+		assert.NotContains(t, rawOrg2Meta, "kms-post-reload-secret")
+	})
+
+	t.Run("mock Vault Transit KMS SQLite round-trip and Reload", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		dbPath := filepath.Join(tmpDir, "kms_vault.db")
+		cfgPath := filepath.Join(tmpDir, "kms_vault.yaml")
+
+		vaultKEKRaw := make([]byte, 32)
+		_, err := rand.Read(vaultKEKRaw)
+		require.NoError(t, err)
+		localSimKEK, err := security.NewLocalEnvelopeKMS(&security.KMSConfig{
+			Provider:    "local",
+			KeyID:       "vault-transit-sim",
+			Credentials: map[string]string{"key": base64.StdEncoding.EncodeToString(vaultKEKRaw)},
+		})
+		require.NoError(t, err)
+		defer func() { _ = localSimKEK.Close() }()
+
+		// #nosec G101 -- synthetic test Vault token
+		const vaultToken = "hvs.ogem-sql-e2e-token"
+		var (
+			vaultEncryptHits atomic.Int32
+			vaultDecryptHits atomic.Int32
+		)
+		vaultSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Vault-Token") != vaultToken {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			switch r.URL.Path {
+			case "/v1/custom-transit/encrypt/ogem-sql-kek":
+				vaultEncryptHits.Add(1)
+				var req struct {
+					Plaintext string `json:"plaintext"`
+				}
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				pt, decErr := base64.StdEncoding.DecodeString(req.Plaintext)
+				require.NoError(t, decErr)
+				wrapped, encErr := localSimKEK.EncryptDEK(r.Context(), pt)
+				require.NoError(t, encErr)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]string{
+						"ciphertext": "vault:v1:" + base64.StdEncoding.EncodeToString(wrapped),
+					},
+				})
+			case "/v1/custom-transit/decrypt/ogem-sql-kek":
+				vaultDecryptHits.Add(1)
+				var req struct {
+					Ciphertext string `json:"ciphertext"`
+				}
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				require.True(t, strings.HasPrefix(req.Ciphertext, "vault:v1:"))
+				wrapped, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(req.Ciphertext, "vault:v1:"))
+				require.NoError(t, decErr)
+				pt, decErr := localSimKEK.DecryptDEK(r.Context(), wrapped)
+				require.NoError(t, decErr)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]string{
+						"plaintext": base64.StdEncoding.EncodeToString(pt),
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer vaultSrv.Close()
+
+		t.Setenv(security.DefaultEncryptionKeyEnvVar, "")
+		// #nosec G101 -- synthetic test-only keys
+		const (
+			masterKey = "sk-ogem-master-kms-vault"
+			apiKey    = "sk-ogem-api-kms-vault"
+		)
+		t.Setenv("MASTER_API_KEY", masterKey)
+		t.Setenv("OPEN_GEMINI_API_KEY", apiKey)
+
+		writeVaultConfig := func(retryInterval string) {
+			yamlBody := fmt.Sprintf(`
+port: 8080
+retry_interval: %q
+enable_virtual_keys: true
+file_storage_dir: %q
+database:
+  driver: sqlite
+  dsn: %q
+security:
+  enabled: true
+  encryption:
+    enabled: true
+    algorithm: AES-256-GCM
+    kms:
+      provider: vault
+      endpoint: %q
+      mount: "custom-transit"
+      key_id: "ogem-sql-kek"
+      allow_private_networks: true
+      credentials:
+        token: %q
+`, retryInterval, filepath.Join(tmpDir, "files"), dbPath, vaultSrv.URL, vaultToken)
+			require.NoError(t, os.WriteFile(cfgPath, []byte(yamlBody), 0o600))
+		}
+		writeVaultConfig("1m")
+
+		cfg, err := config.LoadConfig(cfgPath, zap.NewNop().Sugar())
+		require.NoError(t, err)
+
+		sm, cleanup := state.NewMemoryManager(16 << 20)
+		proxy, err := NewProxyServer(sm, cleanup, cfg, nil, zap.NewNop().Sugar())
+		require.NoError(t, err)
+		defer proxy.Shutdown()
+		proxy.SetConfigPath(cfgPath)
+
+		m := http.NewServeMux()
+		proxy.RegisterControlPlaneRoutes(m)
+		m.HandleFunc("/auth/me", proxy.HandleAuthMe)
+
+		recOrg := doJSONRequest(t, m, http.MethodPost, "/admin/api/orgs", masterKey, map[string]any{
+			"name": "Vault KMS Org",
+			// #nosec G101 -- synthetic test metadata value
+			"metadata": map[string]string{"vault_secret": "vault-transit-org-secret"},
+		}, nil)
+		require.Equal(t, http.StatusCreated, recOrg.Code, recOrg.Body.String())
+		var orgResp store.Organization
+		require.NoError(t, json.Unmarshal(recOrg.Body.Bytes(), &orgResp))
+		assert.GreaterOrEqual(t, vaultEncryptHits.Load(), int32(1))
+
+		rawDB, err := sql.Open("sqlite", dbPath)
+		require.NoError(t, err)
+		defer func() { _ = rawDB.Close() }()
+
+		var rawOrgMeta string
+		require.NoError(t, rawDB.QueryRow(`SELECT metadata FROM organizations WHERE id = ?`, orgResp.ID).Scan(&rawOrgMeta))
+		assert.True(t, strings.HasPrefix(rawOrgMeta, "kms:v1:"), "Vault KMS org metadata must start with kms:v1:, got %q", rawOrgMeta)
+		assert.NotContains(t, rawOrgMeta, "vault-transit-org-secret")
+
+		recGet := doJSONRequest(t, m, http.MethodGet, "/admin/api/orgs/"+orgResp.ID, masterKey, nil, nil)
+		require.Equal(t, http.StatusOK, recGet.Code, recGet.Body.String())
+		var fetched store.Organization
+		require.NoError(t, json.Unmarshal(recGet.Body.Bytes(), &fetched))
+		assert.Equal(t, "vault-transit-org-secret", fetched.Metadata["vault_secret"])
+		assert.GreaterOrEqual(t, vaultDecryptHits.Load(), int32(1))
+
+		// Reload with Vault Transit KMS and confirm existing & new encrypted rows decrypt cleanly.
+		writeVaultConfig("2m")
+		require.NoError(t, proxy.Reload(context.Background()))
+
+		recGetAfter := doJSONRequest(t, m, http.MethodGet, "/admin/api/orgs/"+orgResp.ID, masterKey, nil, nil)
+		require.Equal(t, http.StatusOK, recGetAfter.Code, recGetAfter.Body.String())
+		var fetchedAfter store.Organization
+		require.NoError(t, json.Unmarshal(recGetAfter.Body.Bytes(), &fetchedAfter))
+		assert.Equal(t, "vault-transit-org-secret", fetchedAfter.Metadata["vault_secret"])
+
+		recKey := doJSONRequest(t, m, http.MethodPost, "/admin/api/keys", masterKey, map[string]any{
+			"name":     "vault-post-reload-key",
+			"org_id":   orgResp.ID,
+			"metadata": map[string]string{"tag": "post-reload-vault"},
+		}, nil)
+		require.Equal(t, http.StatusOK, recKey.Code, recKey.Body.String())
+		var keyResp auth.KeyResponse
+		require.NoError(t, json.Unmarshal(recKey.Body.Bytes(), &keyResp))
+
+		var rawKeyEnc string
+		require.NoError(t, rawDB.QueryRow(`SELECT key_enc_or_raw FROM virtual_keys WHERE id = ?`, keyResp.ID).Scan(&rawKeyEnc))
+		assert.True(t, strings.HasPrefix(rawKeyEnc, "kms:v1:"))
+		assert.NotContains(t, rawKeyEnc, keyResp.Key)
+
+		recMe := doJSONRequest(t, m, http.MethodGet, "/auth/me", keyResp.Key, nil, nil)
+		require.Equal(t, http.StatusOK, recMe.Code, recMe.Body.String())
+		assert.Contains(t, recMe.Body.String(), `"authenticated":true`)
+	})
+}
+
+func TestOIDCServerSideSessionManager_LoginLogoutAndAdminRevoke(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	var (
+		mu        sync.Mutex
+		nextNonce string
+	)
+	const targetSub = "sub-oidc-session-42"
+
+	var idpSrv *httptest.Server
+	idpMux := http.NewServeMux()
+	idpMux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 idpSrv.URL,
+			"authorization_endpoint": idpSrv.URL + "/authorize",
+			"token_endpoint":         idpSrv.URL + "/token",
+			"jwks_uri":               idpSrv.URL + "/jwks.json",
+		})
+	})
+	idpMux.HandleFunc("/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []any{publicKeyToJWK("kid-session-e2e", &priv.PublicKey)},
+		})
+	})
+	idpMux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		mu.Lock()
+		nonce := nextNonce
+		mu.Unlock()
+
+		now := time.Now().UTC()
+		idTok := signOIDCTestJWT(t, priv, "kid-session-e2e", map[string]any{
+			"iss":            idpSrv.URL,
+			"sub":            targetSub,
+			"aud":            "ogem-session-client",
+			"nonce":          nonce,
+			"exp":            now.Add(15 * time.Minute).Unix(),
+			"iat":            now.Unix(),
+			"email":          "alice@acme.test",
+			"email_verified": true,
+			"name":           "Alice Session",
+			"org_roles":      []map[string]any{{"id": "org-acme", "role": "viewer"}},
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "tok",
+			"token_type":   "Bearer",
+			"id_token":     idTok,
+		})
+	})
+	idpSrv = httptest.NewServer(idpMux)
+	defer idpSrv.Close()
+
+	// #nosec G101 -- synthetic test-only keys
+	const masterKey = "sk-ogem-master-session-e2e"
+	sm, cleanup := state.NewMemoryManager(16 << 20)
+	cfg := &config.Config{
+		MasterApiKey:   masterKey,
+		FileStorageDir: t.TempDir(),
+		Database: &store.Config{
+			Driver: "sqlite",
+			DSN:    ":memory:",
+		},
+		// #nosec G101 -- synthetic test OIDC config
+		OIDC: &config.OIDCConfig{
+			Enabled:       true,
+			Issuer:        idpSrv.URL,
+			ClientID:      "ogem-session-client",
+			ClientSecret:  "oidc-client-secret-test",
+			RedirectURL:   "https://gw.acme.test/auth/callback",
+			AllowedOrgs:   []string{"org-acme"},
+			SessionSecret: "oidc-server-side-session-secret-32b!",
+			SessionTTL:    "2h",
+			ProviderName:  "Acme SSO",
+		},
+		Security: &security.SecurityConfig{
+			Enabled: true,
+			SessionManagement: &security.SessionConfig{
+				Enabled:               true,
+				Timeout:               time.Hour,
+				InactivityTimeout:     15 * time.Minute,
+				MaxConcurrentSessions: 5,
+				StorageType:           "memory",
+				TokenConfig: &security.SessionTokenConfig{
+					Length:            32,
+					ValidateIP:        true,
+					ValidateUserAgent: true,
+				},
+			},
+		},
+	}
+
+	proxy, err := NewProxyServer(sm, cleanup, cfg, nil, zap.NewNop().Sugar())
+	require.NoError(t, err)
+	defer proxy.Shutdown()
+
+	require.NotNil(t, proxy.SessionManager())
+
+	m := http.NewServeMux()
+	m.HandleFunc("/auth/login", proxy.HandleAuthLogin)
+	m.HandleFunc("/auth/callback", proxy.HandleAuthCallback)
+	m.HandleFunc("/auth/me", proxy.HandleAuthMe)
+	m.HandleFunc("/auth/logout", proxy.HandleAuthLogout)
+	proxy.RegisterControlPlaneRoutes(m)
+
+	const (
+		clientAddr = "198.51.100.42:51234"
+		clientUA   = "OgemSessionTest/1.0"
+	)
+
+	performOIDCLogin := func(code string) *http.Cookie {
+		t.Helper()
+		recLogin := httptest.NewRecorder()
+		reqLogin := httptest.NewRequest(http.MethodGet, "https://gw.acme.test/auth/login", nil)
+		reqLogin.RemoteAddr = clientAddr
+		reqLogin.Header.Set("User-Agent", clientUA)
+		m.ServeHTTP(recLogin, reqLogin)
+		require.Equal(t, http.StatusFound, recLogin.Code)
+
+		loc, parseErr := url.Parse(recLogin.Header().Get("Location"))
+		require.NoError(t, parseErr)
+		stateParam := loc.Query().Get("state")
+		nonceParam := loc.Query().Get("nonce")
+		require.NotEmpty(t, stateParam)
+		require.NotEmpty(t, nonceParam)
+
+		var stateCookie *http.Cookie
+		for _, c := range recLogin.Result().Cookies() {
+			if c.Name == auth.OIDCStateCookieName {
+				stateCookie = c
+			}
+		}
+		require.NotNil(t, stateCookie)
+
+		mu.Lock()
+		nextNonce = nonceParam
+		mu.Unlock()
+
+		recCB := httptest.NewRecorder()
+		reqCB := httptest.NewRequest(http.MethodGet, "https://gw.acme.test/auth/callback?code="+code+"&state="+url.QueryEscape(stateParam), nil)
+		reqCB.RemoteAddr = clientAddr
+		reqCB.Header.Set("User-Agent", clientUA)
+		reqCB.AddCookie(stateCookie)
+		m.ServeHTTP(recCB, reqCB)
+		require.Equal(t, http.StatusFound, recCB.Code)
+		assert.Equal(t, "/", recCB.Header().Get("Location"))
+
+		var sessCookie *http.Cookie
+		for _, c := range recCB.Result().Cookies() {
+			if c.Name == auth.OIDCSessionCookieName {
+				sessCookie = c
+			}
+		}
+		require.NotNil(t, sessCookie)
+		return sessCookie
+	}
+
+	callAuthMe := func(c *http.Cookie, remoteAddr, ua string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://gw.acme.test/auth/me", nil)
+		req.RemoteAddr = remoteAddr
+		req.Header.Set("User-Agent", ua)
+		req.AddCookie(c)
+		m.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Login #1 -> cookie accesses /auth/me -> copy cookie -> logout -> replaying copied cookie returns 401!
+	cookie1 := performOIDCLogin("auth-code-1")
+	copiedCookie := *cookie1
+	assert.Equal(t, 1, proxy.SessionManager().ActiveSessionCount(targetSub))
+
+	recMe1 := callAuthMe(&copiedCookie, clientAddr, clientUA)
+	require.Equal(t, http.StatusOK, recMe1.Code, recMe1.Body.String())
+	assert.Contains(t, recMe1.Body.String(), `"authenticated":true`)
+	assert.Contains(t, recMe1.Body.String(), `"auth_method":"oidc"`)
+
+	// Client binding mismatch (different IP or User-Agent) fails closed with 401.
+	assert.Equal(t, http.StatusUnauthorized, callAuthMe(&copiedCookie, "203.0.113.99:40000", clientUA).Code)
+	assert.Equal(t, http.StatusUnauthorized, callAuthMe(&copiedCookie, clientAddr, "EvilBrowser/9.9").Code)
+
+	// Logout revokes the server-side session immediately.
+	recLogout := httptest.NewRecorder()
+	reqLogout := httptest.NewRequest(http.MethodPost, "https://gw.acme.test/auth/logout", nil)
+	reqLogout.RemoteAddr = clientAddr
+	reqLogout.Header.Set("User-Agent", clientUA)
+	reqLogout.Header.Set("Origin", "https://gw.acme.test")
+	reqLogout.AddCookie(cookie1)
+	m.ServeHTTP(recLogout, reqLogout)
+	require.Equal(t, http.StatusOK, recLogout.Code, recLogout.Body.String())
+	assert.Equal(t, 0, proxy.SessionManager().ActiveSessionCount(targetSub))
+
+	// Replaying the copied valid-HMAC cookie MUST fail with 401 Unauthorized after logout.
+	recReplayAfterLogout := callAuthMe(&copiedCookie, clientAddr, clientUA)
+	assert.Equal(t, http.StatusUnauthorized, recReplayAfterLogout.Code, recReplayAfterLogout.Body.String())
+	assert.Contains(t, recReplayAfterLogout.Body.String(), `"authenticated":false`)
+
+	// 2. Login #2 -> revoked via DELETE /admin/api/users/{sub}/sessions -> active cookie immediately returns 401!
+	cookie2 := performOIDCLogin("auth-code-2")
+	assert.Equal(t, 1, proxy.SessionManager().ActiveSessionCount(targetSub))
+	require.Equal(t, http.StatusOK, callAuthMe(cookie2, clientAddr, clientUA).Code)
+
+	// RBAC check: viewer OIDC cookie cannot force-logout users (403); wrong method returns 405.
+	recViewerDeny := httptest.NewRecorder()
+	reqViewerDeny := httptest.NewRequest(http.MethodDelete, "https://gw.acme.test/admin/api/users/"+targetSub+"/sessions", nil)
+	reqViewerDeny.RemoteAddr = clientAddr
+	reqViewerDeny.Header.Set("User-Agent", clientUA)
+	reqViewerDeny.Header.Set("Origin", "https://gw.acme.test")
+	reqViewerDeny.AddCookie(cookie2)
+	m.ServeHTTP(recViewerDeny, reqViewerDeny)
+	assert.Equal(t, http.StatusForbidden, recViewerDeny.Code)
+
+	recBadMethod := doJSONRequest(t, m, http.MethodGet, "/admin/api/users/"+targetSub+"/sessions", masterKey, nil, nil)
+	assert.Equal(t, http.StatusMethodNotAllowed, recBadMethod.Code)
+
+	// Master admin force-revokes all sessions for targetSub.
+	recForceRevoke := doJSONRequest(t, m, http.MethodDelete, "/admin/api/users/"+targetSub+"/sessions", masterKey, nil, nil)
+	require.Equal(t, http.StatusOK, recForceRevoke.Code, recForceRevoke.Body.String())
+	var revokeResp map[string]any
+	require.NoError(t, json.Unmarshal(recForceRevoke.Body.Bytes(), &revokeResp))
+	assert.Equal(t, true, revokeResp["revoked"])
+	assert.Equal(t, targetSub, revokeResp["user_id"])
+	assert.Equal(t, true, revokeResp["session_manager_enabled"])
+	assert.Equal(t, float64(1), revokeResp["revoked_count"])
+	assert.Equal(t, 0, proxy.SessionManager().ActiveSessionCount(targetSub))
+
+	// Active cookie2 is immediately rejected with 401 Unauthorized.
+	recAfterAdminRevoke := callAuthMe(cookie2, clientAddr, clientUA)
+	assert.Equal(t, http.StatusUnauthorized, recAfterAdminRevoke.Code, recAfterAdminRevoke.Body.String())
+
+	// Sync audit event "revoke_sessions" is persisted immediately in SQL audit_logs.
+	auditLogs, total, err := proxy.SQLStore().QueryAuditLogs(context.Background(), store.AuditFilter{
+		Action: "revoke_sessions",
+		Limit:  10,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Len(t, auditLogs, 1)
+	assert.Equal(t, "user", auditLogs[0].ResourceType)
+	assert.Equal(t, targetSub, auditLogs[0].ResourceID)
+	assert.Equal(t, "success", auditLogs[0].Result)
+
+	// 3. When SessionManager is disabled, DELETE /admin/api/users/{id}/sessions returns 503 session_manager_disabled.
+	sm2, cleanup2 := state.NewMemoryManager(4 << 20)
+	proxyNoSM, err := NewProxyServer(sm2, cleanup2, &config.Config{
+		MasterApiKey:   masterKey,
+		FileStorageDir: t.TempDir(),
+	}, nil, zap.NewNop().Sugar())
+	require.NoError(t, err)
+	defer proxyNoSM.Shutdown()
+
+	mNoSM := http.NewServeMux()
+	proxyNoSM.RegisterControlPlaneRoutes(mNoSM)
+	recDisabled := doJSONRequest(t, mNoSM, http.MethodDelete, "/admin/api/users/"+targetSub+"/sessions", masterKey, nil, nil)
+	require.Equal(t, http.StatusServiceUnavailable, recDisabled.Code, recDisabled.Body.String())
+	assert.Contains(t, recDisabled.Body.String(), "session_manager_disabled")
 }

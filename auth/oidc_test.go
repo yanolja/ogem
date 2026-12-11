@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -748,4 +749,97 @@ func TestOIDCAuthenticator_RBACGroupsRolesAndLegacyCookieCompatibility(t *testin
 	legacyAdminSess, err := authClient.VerifySessionCookie(legacyAdminToken)
 	require.NoError(t, err)
 	assert.Equal(t, string(RBACPlatformAdmin), legacyAdminSess.Role)
+}
+
+type mockOIDCSessionStore struct {
+	mu       sync.Mutex
+	active   map[string]bool
+	lastSID  string
+	lastIP   string
+	lastUA   string
+	validate func(sid, ip, ua string) error
+}
+
+func (m *mockOIDCSessionStore) ValidateOIDCSession(sessionID, ipAddress, userAgent string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastSID = sessionID
+	m.lastIP = ipAddress
+	m.lastUA = userAgent
+	if m.validate != nil {
+		return m.validate(sessionID, ipAddress, userAgent)
+	}
+	if !m.active[sessionID] {
+		return errors.New("session not active")
+	}
+	return nil
+}
+
+func (m *mockOIDCSessionStore) RevokeOIDCSession(sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.active, sessionID)
+	return nil
+}
+
+func TestOIDCAuthenticator_ServerSideSessionStoreValidation(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	// #nosec G101 -- synthetic test session secret
+	a, err := NewOIDCAuthenticator(OIDCConfig{
+		Issuer:        "https://idp.example.com",
+		ClientID:      "ogem-web",
+		RedirectURL:   "https://gw.example.com/auth/callback",
+		SessionSecret: "session-store-test-secret-0123456789",
+		SessionTTL:    2 * time.Hour,
+		Now:           func() time.Time { return now },
+	})
+	require.NoError(t, err)
+
+	store := &mockOIDCSessionStore{
+		active: map[string]bool{"sid-active-1": true},
+	}
+	a.SetSessionStore(store)
+
+	user := &OIDCUser{
+		Subject: "sub-session-user",
+		Email:   "user@example.com",
+		Name:    "Session User",
+		OrgID:   "org-1",
+		Role:    string(RBACOrgAdmin),
+	}
+
+	// Cookie without SID must be rejected when a server-side session store is configured.
+	statelessCookie, err := a.MintSessionCookie(user)
+	require.NoError(t, err)
+	reqStateless := httptest.NewRequest(http.MethodGet, "https://gw.example.com/auth/me", nil)
+	reqStateless.AddCookie(statelessCookie)
+	_, dec := a.AuthenticateCookieRequest(reqStateless)
+	assert.Equal(t, DecisionUnauthorized, dec)
+
+	// Cookie with active SID succeeds, forwards client IP and User-Agent, and sets metadata["session_id"].
+	statefulCookie, err := a.MintSessionCookieWithID(user, "sid-active-1", true)
+	require.NoError(t, err)
+	assert.True(t, statefulCookie.Secure)
+
+	reqValid := httptest.NewRequest(http.MethodGet, "https://gw.example.com/auth/me", nil)
+	reqValid.RemoteAddr = "198.51.100.25:54321"
+	reqValid.Header.Set("User-Agent", "OgemBrowser/1.0")
+	reqValid.AddCookie(statefulCookie)
+
+	id, dec := a.AuthenticateCookieRequest(reqValid)
+	require.Equal(t, DecisionAllow, dec)
+	vk, ok := id.VirtualKey()
+	require.True(t, ok)
+	assert.Equal(t, "sid-active-1", vk.Metadata["session_id"])
+
+	store.mu.Lock()
+	assert.Equal(t, "sid-active-1", store.lastSID)
+	assert.Equal(t, "198.51.100.25", store.lastIP)
+	assert.Equal(t, "OgemBrowser/1.0", store.lastUA)
+	store.mu.Unlock()
+
+	// Revoking session immediately invalidates the previously valid cookie.
+	require.NoError(t, store.RevokeOIDCSession("sid-active-1"))
+	_, dec = a.AuthenticateCookieRequest(reqValid)
+	assert.Equal(t, DecisionUnauthorized, dec)
 }

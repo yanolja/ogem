@@ -23,13 +23,14 @@ import (
 type Dialect string
 
 const (
-	DialectSQLite        Dialect = "sqlite"
-	DialectPostgres      Dialect = "postgres"
-	encryptedFieldPrefix         = "enc:v1:"
+	DialectSQLite           Dialect = "sqlite"
+	DialectPostgres         Dialect = "postgres"
+	encryptedFieldPrefix            = "enc:v1:"
+	kmsEncryptedFieldPrefix         = "kms:v1:"
 )
 
 // FieldCipher encrypts and decrypts sensitive fields persisted at rest.
-// *security.FieldEncryptor implements this interface directly.
+// *security.FieldEncryptor and *security.KMSEnvelopeCipher implement this interface directly.
 type FieldCipher interface {
 	Encrypt(plaintext string) (string, error)
 	Decrypt(ciphertext string) (string, error)
@@ -305,6 +306,14 @@ func (s *Store) fieldCipher() FieldCipher {
 	return c
 }
 
+func isEncryptedValue(val string) bool {
+	return strings.HasPrefix(val, encryptedFieldPrefix) || strings.HasPrefix(val, kmsEncryptedFieldPrefix)
+}
+
+func isQuotedEncryptedValue(val string) bool {
+	return strings.HasPrefix(val, `"`+encryptedFieldPrefix) || strings.HasPrefix(val, `"`+kmsEncryptedFieldPrefix)
+}
+
 func (s *Store) encryptField(plaintext string) (string, error) {
 	if plaintext == "" {
 		return "", nil
@@ -313,7 +322,7 @@ func (s *Store) encryptField(plaintext string) (string, error) {
 	if c == nil {
 		return plaintext, nil
 	}
-	if strings.HasPrefix(plaintext, encryptedFieldPrefix) {
+	if isEncryptedValue(plaintext) {
 		return plaintext, nil
 	}
 	return c.Encrypt(plaintext)
@@ -323,7 +332,7 @@ func (s *Store) decryptField(stored string) (string, error) {
 	if stored == "" {
 		return "", nil
 	}
-	if !strings.HasPrefix(stored, encryptedFieldPrefix) {
+	if !isEncryptedValue(stored) {
 		// Gracefully return legacy plaintext rows written before encryption was enabled.
 		return stored, nil
 	}
@@ -339,7 +348,7 @@ func (s *Store) encryptJSONField(plaintext string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if s.dialect == DialectPostgres && strings.HasPrefix(enc, encryptedFieldPrefix) {
+	if s.dialect == DialectPostgres && isEncryptedValue(enc) {
 		// Postgres JSONB columns require valid JSON syntax; store ciphertext as a JSON string literal.
 		wrapped, marshalErr := json.Marshal(enc)
 		if marshalErr != nil {
@@ -352,7 +361,7 @@ func (s *Store) encryptJSONField(plaintext string) (string, error) {
 
 func (s *Store) decryptJSONField(stored string) (string, error) {
 	trimmed := strings.TrimSpace(stored)
-	if strings.HasPrefix(trimmed, `"`+encryptedFieldPrefix) {
+	if isQuotedEncryptedValue(trimmed) {
 		var unwrapped string
 		if err := json.Unmarshal([]byte(trimmed), &unwrapped); err == nil {
 			stored = unwrapped

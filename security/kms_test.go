@@ -284,3 +284,87 @@ func TestHTTPKMS_BridgeProvidersAndSecurityManagerWiring(t *testing.T) {
 	_, err = NewKMSProvider(&KMSConfig{Provider: "unknown-kms"})
 	require.Error(t, err)
 }
+
+func TestKMSEnvelopeCipher_RoundTripFallbackAndPlaintext(t *testing.T) {
+	_, kmsB64, _ := randomTestAES256Key(t)
+	_, localB64, _ := randomTestAES256Key(t)
+
+	kms, err := NewLocalEnvelopeKMS(&KMSConfig{
+		Provider:    "local",
+		KeyID:       "kek-cipher-test",
+		Credentials: map[string]string{"key": kmsB64},
+	})
+	require.NoError(t, err)
+	defer func() { _ = kms.Close() }()
+
+	fallbackEnc, err := NewFieldEncryptor(&EncryptionConfig{
+		Enabled:   true,
+		Algorithm: "AES-256-GCM",
+		Key:       localB64,
+	})
+	require.NoError(t, err)
+
+	cipherWithFallback := NewKMSEnvelopeCipher(kms, fallbackEnc)
+
+	// Empty plaintext returns empty without calling KMS.
+	emptyEnc, err := cipherWithFallback.Encrypt("")
+	require.NoError(t, err)
+	assert.Empty(t, emptyEnc)
+	emptyDec, err := cipherWithFallback.Decrypt("")
+	require.NoError(t, err)
+	assert.Empty(t, emptyDec)
+
+	// Round-trip KMS envelope encryption ("kms:v1:...").
+	// #nosec G101 -- synthetic test fixture
+	const secret = "sk-ogem-kms-envelope-secret-2026"
+	ct1, err := cipherWithFallback.Encrypt(secret)
+	require.NoError(t, err)
+	ct2, err := cipherWithFallback.Encrypt(secret)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(ct1, "kms:v1:"))
+	assert.NotEqual(t, ct1, ct2)
+	assert.NotContains(t, ct1, secret)
+
+	pt1, err := cipherWithFallback.Decrypt(ct1)
+	require.NoError(t, err)
+	assert.Equal(t, secret, pt1)
+
+	pt2, err := cipherWithFallback.Decrypt(ct2)
+	require.NoError(t, err)
+	assert.Equal(t, secret, pt2)
+
+	// Legacy "enc:v1:" ciphertext decrypts transparently via fallback FieldEncryptor.
+	legacyEnc, err := fallbackEnc.Encrypt("legacy-local-aes-secret")
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(legacyEnc, "enc:v1:"))
+
+	legacyDec, err := cipherWithFallback.Decrypt(legacyEnc)
+	require.NoError(t, err)
+	assert.Equal(t, "legacy-local-aes-secret", legacyDec)
+
+	// Legacy plaintext row passes through unchanged.
+	plainPass, err := cipherWithFallback.Decrypt(`{"legacy":"plaintext"}`)
+	require.NoError(t, err)
+	assert.Equal(t, `{"legacy":"plaintext"}`, plainPass)
+
+	// Without fallback FieldEncryptor, "enc:v1:" fails closed with an explicit error.
+	cipherNoFallback := NewKMSEnvelopeCipher(kms, nil)
+	_, err = cipherNoFallback.Decrypt(legacyEnc)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "fallback")
+
+	// Still decrypts "kms:v1:" and passes plaintext through when fallback is nil.
+	ptNoFB, err := cipherNoFallback.Decrypt(ct1)
+	require.NoError(t, err)
+	assert.Equal(t, secret, ptNoFB)
+	plainNoFB, err := cipherNoFallback.Decrypt("legacy-raw")
+	require.NoError(t, err)
+	assert.Equal(t, "legacy-raw", plainNoFB)
+
+	// Nil receiver / nil KMS fails closed on non-empty encrypt and kms:v1 decrypt.
+	var nilCipher *KMSEnvelopeCipher
+	_, err = nilCipher.Encrypt("secret")
+	require.Error(t, err)
+	_, err = nilCipher.Decrypt(ct1)
+	require.Error(t, err)
+}

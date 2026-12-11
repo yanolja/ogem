@@ -534,7 +534,7 @@ func extractSessionTimestamp(r *http.Request) (ts time.Time, found bool, isInter
 		isInteractive = true
 	}
 
-	// 1. Inspect verified AuthContext claims (populated by UnifiedAuthManager or translated Gate Identity).
+	// 1. Inspect verified AuthContext claims (populated by JWTManager or translated Gate Identity).
 	if authCtx := auth.GetAuthContextFromRequest(r); authCtx != nil && authCtx.Claims != nil {
 		if method, ok := authCtx.Claims["method"].(string); ok {
 			if isInteractiveAuthMethod(method) {

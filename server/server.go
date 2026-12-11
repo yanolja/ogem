@@ -1902,6 +1902,20 @@ func buildSecurityManager(cfg *config.Config, sqlStore *store.Store, logger *zap
 	return secMgr, nil
 }
 
+func resolveSQLFieldCipher(secMgr *security.SecurityManager, enc *security.FieldEncryptor) store.FieldCipher {
+	fallback := enc
+	if fallback == nil && secMgr != nil {
+		fallback = secMgr.Encryptor()
+	}
+	if secMgr != nil && secMgr.KMSProvider() != nil {
+		return security.NewKMSEnvelopeCipher(secMgr.KMSProvider(), fallback)
+	}
+	if fallback != nil {
+		return fallback
+	}
+	return nil
+}
+
 func buildPayloadEngine(cfg *config.Config) (*payload.Engine, error) {
 	if cfg == nil || cfg.PayloadRules == nil {
 		return nil, nil
@@ -2173,13 +2187,19 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		cleanupParitySubsystems()
 	}()
 
-	// Initialize optional AES-256-GCM at-rest field encryption BEFORE opening SQLKeyManager or loading tenants.
+	// Initialize optional security manager (KMS, session manager, audit, etc.) and AES-256-GCM
+	// at-rest field encryption BEFORE opening SQLKeyManager or loading tenants so SQL reads/writes
+	// use the active KMS envelope or local field cipher from the very first query.
 	encryptor, err = buildFieldEncryptor(cfg)
 	if err != nil {
 		return nil, err
 	}
-	if encryptor != nil && sqlStore != nil {
-		sqlStore.SetFieldCipher(encryptor)
+	securityManager, err = buildSecurityManager(cfg, sqlStore, logger)
+	if err != nil {
+		return nil, err
+	}
+	if sqlStore != nil {
+		sqlStore.SetFieldCipher(resolveSQLFieldCipher(securityManager, encryptor))
 	}
 
 	imageDownloader, err := buildImageDownloader(stateManager, cfg)
@@ -2277,11 +2297,6 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		return nil, err
 	}
 
-	securityManager, err = buildSecurityManager(cfg, sqlStore, logger)
-	if err != nil {
-		return nil, err
-	}
-
 	// Initialize declarative payload transformation engine, error wire spool, and remote pricing syncer.
 	payloadEngine, err = buildPayloadEngine(cfg)
 	if err != nil {
@@ -2324,6 +2339,9 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	oidcAuth, err := buildOIDCAuthenticator(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize OIDC authenticator: %w", err)
+	}
+	if oidcAuth != nil && securityManager != nil && securityManager.SessionManager() != nil {
+		oidcAuth.SetSessionStore(oidcSessionStoreAdapter{sm: securityManager.SessionManager()})
 	}
 
 	// Initialize optional JWT bearer token manager (HS256 / RS256)
@@ -2719,6 +2737,9 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to reload OIDC authenticator: %w", err)
 	}
+	if newOIDCAuth != nil && newSecurityManager != nil && newSecurityManager.SessionManager() != nil {
+		newOIDCAuth.SetSessionStore(oidcSessionStoreAdapter{sm: newSecurityManager.SessionManager()})
+	}
 
 	newJWTManager := buildJWTManager(newCfg, s.logger)
 	newAuthGate := buildAuthGateWithOptions(newCfg, currentAuthManager, newOIDCAuth, newJWTManager)
@@ -2822,7 +2843,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.securityManager = newSecurityManager
 	s.encryptor = newEncryptor
 	if activeSQLStore != nil {
-		activeSQLStore.SetFieldCipher(newEncryptor)
+		activeSQLStore.SetFieldCipher(resolveSQLFieldCipher(newSecurityManager, newEncryptor))
 	}
 	s.payloadEngine = newPayloadEngine
 	s.requestSpool = newRequestSpool
