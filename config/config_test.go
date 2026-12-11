@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1657,5 +1658,192 @@ responses_ws_upstream_url: "wss://api.openai.com/v1/responses"
 		assert.Equal(t, "1s", cfg.WatchDebounce)
 		assert.True(t, cfg.EnableResponsesWS)
 		assert.Equal(t, "wss://upstream.example.com/v1/responses", cfg.ResponsesWSUpstreamURL)
+	})
+}
+
+func TestConfig_JWT_Security_CredentialStrategy_AndDeepRedaction(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+
+	t.Run("parses JWT, Security, CredentialStrategy and deeply redacts without mutating original", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "security_jwt.yaml")
+		// #nosec G101 -- synthetic test-only YAML configuration fixture
+		yamlBody := `
+port: 8080
+credential_strategy: weighted
+jwt:
+  algorithm: HS256
+  secret_key: "super-jwt-hmac-secret"
+  private_key: "-----BEGIN RSA PRIVATE KEY-----\nSECRET\n-----END RSA PRIVATE KEY-----"
+  public_key: "-----BEGIN PUBLIC KEY-----\nPUB\n-----END PUBLIC KEY-----"
+  issuer: "ogem-test"
+  audience: "ogem-api"
+  token_expiration: 2h
+security:
+  enabled: true
+  encryption:
+    enabled: true
+    algorithm: AES-256-GCM
+    key: "sec-enc-master-key"
+    kms:
+      provider: local
+      key_id: "kek-1"
+      credentials:
+        key: "kms-master-secret"
+        token: "vault-root-token"
+  content_filtering:
+    enabled: true
+    moderation_api:
+      enabled: true
+      endpoint: "https://mod.example.com/v1/moderations"
+      api_key: "sec-mod-api-secret"
+  audit_logging:
+    enabled: true
+    destinations:
+      - name: es-sec
+        type: elasticsearch
+        endpoint: "https://es.internal:9200"
+        headers:
+          Authorization: "ApiKey sec-es-header-secret"
+        options:
+          index: "ogem-sec-audit"
+          username: "audit-writer"
+          api_key: "es-opt-api-key"
+          password: "es-opt-password"
+          token: "es-opt-token"
+          secret: "es-opt-secret"
+  session_management:
+    enabled: true
+    max_concurrent_sessions: 3
+audit_log:
+  enabled: true
+  destinations:
+    - name: es-top
+      type: elasticsearch
+      endpoint: "https://es-top.internal:9200"
+      headers:
+        X-API-Key: "top-es-header-secret"
+      options:
+        index: "ogem-top-audit"
+        api_key: "top-opt-api-key"
+        password: "top-opt-password"
+        token: "top-opt-token"
+        secret: "top-opt-secret"
+encryption:
+  enabled: true
+  key: "top-enc-key"
+  kms:
+    provider: vault
+    endpoint: "https://vault.internal:8200"
+    key_id: "transit-key"
+    credentials:
+      token: "top-vault-token"
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+		assert.Equal(t, "weighted", cfg.CredentialStrategy)
+
+		require.NotNil(t, cfg.JWT)
+		assert.Equal(t, "HS256", cfg.JWT.Algorithm)
+		assert.Equal(t, "super-jwt-hmac-secret", cfg.JWT.SecretKey)
+		assert.Contains(t, cfg.JWT.PrivateKey, "SECRET")
+		assert.Equal(t, "ogem-test", cfg.JWT.Issuer)
+		assert.Equal(t, "ogem-api", cfg.JWT.Audience)
+		cfg.JWT.SigningKey = []byte("raw-signing-bytes")
+
+		require.NotNil(t, cfg.Security)
+		assert.True(t, cfg.Security.Enabled)
+		require.NotNil(t, cfg.Security.Encryption)
+		require.NotNil(t, cfg.Security.Encryption.KMS)
+		require.NotNil(t, cfg.Security.SessionManagement)
+		assert.Equal(t, 3, cfg.Security.SessionManagement.MaxConcurrentSessions)
+
+		// Verify Config marshals to JSON cleanly without leaking JWT/Security secrets.
+		rawJSON, err := json.Marshal(cfg)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawJSON), "super-jwt-hmac-secret")
+		assert.NotContains(t, string(rawJSON), "sec-enc-master-key")
+		assert.NotContains(t, string(rawJSON), "kms-master-secret")
+		assert.NotContains(t, string(rawJSON), "sec-mod-api-secret")
+
+		redacted := cfg.Redacted()
+
+		// JWT redaction + original unmutated.
+		require.NotNil(t, redacted.JWT)
+		assert.Equal(t, "[REDACTED]", redacted.JWT.SecretKey)
+		assert.Equal(t, "[REDACTED]", redacted.JWT.PrivateKey)
+		assert.Equal(t, "[REDACTED]", redacted.JWT.SigningKey)
+		assert.Equal(t, cfg.JWT.PublicKey, redacted.JWT.PublicKey)
+		assert.Equal(t, "super-jwt-hmac-secret", cfg.JWT.SecretKey)
+		assert.Contains(t, cfg.JWT.PrivateKey, "SECRET")
+
+		// Security redaction + original unmutated.
+		require.NotNil(t, redacted.Security)
+		require.NotNil(t, redacted.Security.Encryption)
+		assert.Equal(t, "[REDACTED]", redacted.Security.Encryption.Key)
+		assert.Equal(t, "sec-enc-master-key", cfg.Security.Encryption.Key)
+		require.NotNil(t, redacted.Security.Encryption.KMS)
+		assert.Equal(t, "[REDACTED]", redacted.Security.Encryption.KMS.Credentials["key"])
+		assert.Equal(t, "[REDACTED]", redacted.Security.Encryption.KMS.Credentials["token"])
+		assert.Equal(t, "kms-master-secret", cfg.Security.Encryption.KMS.Credentials["key"])
+
+		require.NotNil(t, redacted.Security.ContentFiltering)
+		require.NotNil(t, redacted.Security.ContentFiltering.ModerationAPI)
+		assert.Equal(t, "[REDACTED]", redacted.Security.ContentFiltering.ModerationAPI.APIKey)
+		assert.Equal(t, "sec-mod-api-secret", cfg.Security.ContentFiltering.ModerationAPI.APIKey)
+
+		require.NotNil(t, redacted.Security.AuditLogging)
+		require.Len(t, redacted.Security.AuditLogging.Destinations, 1)
+		secDest := redacted.Security.AuditLogging.Destinations[0]
+		assert.Equal(t, "[REDACTED]", secDest.Headers["Authorization"])
+		assert.Equal(t, "ogem-sec-audit", secDest.Options["index"])
+		assert.Equal(t, "audit-writer", secDest.Options["username"])
+		assert.Equal(t, "[REDACTED]", secDest.Options["api_key"])
+		assert.Equal(t, "[REDACTED]", secDest.Options["password"])
+		assert.Equal(t, "[REDACTED]", secDest.Options["token"])
+		assert.Equal(t, "[REDACTED]", secDest.Options["secret"])
+		assert.Equal(t, "es-opt-api-key", cfg.Security.AuditLogging.Destinations[0].Options["api_key"])
+
+		// Top-level AuditLog.Destinations[*].Options and Encryption.KMS.Credentials redaction.
+		require.NotNil(t, redacted.AuditLog)
+		require.Len(t, redacted.AuditLog.Destinations, 1)
+		topDest := redacted.AuditLog.Destinations[0]
+		assert.Equal(t, "[REDACTED]", topDest.Headers["X-API-Key"])
+		assert.Equal(t, "ogem-top-audit", topDest.Options["index"])
+		assert.Equal(t, "[REDACTED]", topDest.Options["api_key"])
+		assert.Equal(t, "[REDACTED]", topDest.Options["password"])
+		assert.Equal(t, "[REDACTED]", topDest.Options["token"])
+		assert.Equal(t, "[REDACTED]", topDest.Options["secret"])
+		assert.Equal(t, "top-opt-password", cfg.AuditLog.Destinations[0].Options["password"])
+
+		require.NotNil(t, redacted.Encryption)
+		assert.Equal(t, "[REDACTED]", redacted.Encryption.Key)
+		require.NotNil(t, redacted.Encryption.KMS)
+		assert.Equal(t, "[REDACTED]", redacted.Encryption.KMS.Credentials["token"])
+		assert.Equal(t, "top-vault-token", cfg.Encryption.KMS.Credentials["token"])
+	})
+
+	t.Run("defaults and validates credential_strategy", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		defaultFile := filepath.Join(tmpDir, "default.yaml")
+		require.NoError(t, os.WriteFile(defaultFile, []byte("port: 8080\n"), 0o600))
+		cfg, err := LoadConfig(defaultFile, logger)
+		require.NoError(t, err)
+		assert.Equal(t, "fill_first", cfg.CredentialStrategy)
+
+		rrFile := filepath.Join(tmpDir, "rr.yaml")
+		require.NoError(t, os.WriteFile(rrFile, []byte("credential_strategy: round_robin\n"), 0o600))
+		cfgRR, err := LoadConfig(rrFile, logger)
+		require.NoError(t, err)
+		assert.Equal(t, "round_robin", cfgRR.CredentialStrategy)
+
+		badFile := filepath.Join(tmpDir, "bad.yaml")
+		require.NoError(t, os.WriteFile(badFile, []byte("credential_strategy: random_invalid\n"), 0o600))
+		_, err = LoadConfig(badFile, logger)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "credential_strategy")
 	})
 }

@@ -243,11 +243,11 @@ func NewCredentialPool(configs []CredentialConfig, strategy CredentialSelectionS
 			err          error
 		)
 		if cfg.IsEnabled() || strings.TrimSpace(cfg.ProxyURL) != "" {
-			httpClient, err = NewHTTPClientWithProxy(cfg.ProxyURL)
+			httpClient, err = NewHTTPClientWithOptions(cfg.ProxyURL, cfg.Headers)
 			if err != nil {
 				return nil, fmt.Errorf("credential %q: %w", cfg.ID, err)
 			}
-			streamClient, err = NewStreamHTTPClientWithProxy(cfg.ProxyURL)
+			streamClient, err = NewStreamHTTPClientWithOptions(cfg.ProxyURL, cfg.Headers)
 			if err != nil {
 				return nil, fmt.Errorf("credential %q: %w", cfg.ID, err)
 			}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/yanolja/ogem"
 	"github.com/yanolja/ogem/alerting"
+	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/billing"
 	"github.com/yanolja/ogem/cache"
 	"github.com/yanolja/ogem/cost"
@@ -35,13 +36,14 @@ import (
 )
 
 const (
-	defaultHedgeDelay       = "150ms"
-	defaultMaxHedgeRate     = 0.10
-	defaultImageTimeout     = "30s"
-	defaultImageCacheTTL    = "1h"
-	defaultOTelServiceName  = "ogem"
-	defaultOIDCSessionTTL   = "8h"
-	defaultOIDCProviderName = "SSO"
+	defaultHedgeDelay         = "150ms"
+	defaultMaxHedgeRate       = 0.10
+	defaultImageTimeout       = "30s"
+	defaultImageCacheTTL      = "1h"
+	defaultOTelServiceName    = "ogem"
+	defaultOIDCSessionTTL     = "8h"
+	defaultOIDCProviderName   = "SSO"
+	defaultCredentialStrategy = "fill_first"
 )
 
 // OIDCConfig configures generic OIDC Authorization Code + PKCE S256 browser SSO
@@ -497,8 +499,17 @@ type Config struct {
 	// Per-provider multi-account credentials with outbound proxy isolation and routing metadata.
 	ProviderCredentials map[string][]provider.CredentialConfig `yaml:"provider_credentials,omitempty" json:"provider_credentials,omitempty"`
 
+	// Selection strategy for multi-account ProviderCredentials pools: "fill_first" (default), "weighted", or "round_robin".
+	CredentialStrategy string `yaml:"credential_strategy,omitempty" json:"credential_strategy,omitempty"`
+
 	// Opt-in multi-account consumer subscription OAuth pool (strictly disabled by default).
 	OAuthPool *oauthpool.Config `yaml:"oauth_pool,omitempty" json:"oauth_pool,omitempty"`
+
+	// Optional JWT bearer token authentication configuration (HS256 / RS256).
+	JWT *auth.JWTConfig `yaml:"jwt,omitempty" json:"jwt,omitempty"`
+
+	// Optional comprehensive enterprise security manager configuration (KMS, encryption, sessions, audit, content filtering).
+	Security *security.SecurityConfig `yaml:"security,omitempty" json:"security,omitempty"`
 
 	// Enterprise audit logging, content filtering, and AES-256-GCM field encryption.
 	AuditLog      *security.AuditConfig            `yaml:"audit_log,omitempty" json:"audit_log,omitempty"`
@@ -772,37 +783,94 @@ func (c *Config) Redacted() Config {
 		cp.OAuthPool = &opCopy
 	}
 
-	if c.AuditLog != nil {
-		alCopy := *c.AuditLog
-		if c.AuditLog.Destinations != nil {
-			dests := make([]security.AuditDestination, len(c.AuditLog.Destinations))
-			for i, d := range c.AuditLog.Destinations {
-				dCopy := d
-				dCopy.Headers = redactStringMap(d.Headers, redact)
-				dests[i] = dCopy
-			}
-			alCopy.Destinations = dests
+	if c.JWT != nil {
+		jwtCopy := *c.JWT
+		jwtCopy.SecretKey = redact(jwtCopy.SecretKey)
+		jwtCopy.PrivateKey = redact(jwtCopy.PrivateKey)
+		if jwtCopy.SigningKey != nil {
+			jwtCopy.SigningKey = "[REDACTED]"
 		}
-		cp.AuditLog = &alCopy
+		cp.JWT = &jwtCopy
 	}
 
-	if c.ContentFilter != nil {
-		cfCopy := *c.ContentFilter
-		if c.ContentFilter.ModerationAPI != nil {
-			modCopy := *c.ContentFilter.ModerationAPI
-			modCopy.APIKey = redact(modCopy.APIKey)
-			cfCopy.ModerationAPI = &modCopy
-		}
-		cp.ContentFilter = &cfCopy
+	if c.Security != nil {
+		secCopy := *c.Security
+		secCopy.AuditLogging = redactAuditConfig(c.Security.AuditLogging, redact)
+		secCopy.ContentFiltering = redactContentFilterConfig(c.Security.ContentFiltering, redact)
+		secCopy.Encryption = redactEncryptionConfig(c.Security.Encryption, redact)
+		cp.Security = &secCopy
 	}
 
-	if c.Encryption != nil {
-		encCopy := *c.Encryption
-		encCopy.Key = redact(encCopy.Key)
-		cp.Encryption = &encCopy
-	}
+	cp.AuditLog = redactAuditConfig(c.AuditLog, redact)
+	cp.ContentFilter = redactContentFilterConfig(c.ContentFilter, redact)
+	cp.Encryption = redactEncryptionConfig(c.Encryption, redact)
 
 	return cp
+}
+
+func redactAuditConfig(src *security.AuditConfig, redact func(string) string) *security.AuditConfig {
+	if src == nil {
+		return nil
+	}
+	alCopy := *src
+	if src.Destinations != nil {
+		dests := make([]security.AuditDestination, len(src.Destinations))
+		for i, d := range src.Destinations {
+			dCopy := d
+			dCopy.Headers = redactStringMap(d.Headers, redact)
+			dCopy.Options = redactAuditOptions(d.Options, redact)
+			dests[i] = dCopy
+		}
+		alCopy.Destinations = dests
+	}
+	return &alCopy
+}
+
+func redactContentFilterConfig(src *security.ContentFilteringConfig, redact func(string) string) *security.ContentFilteringConfig {
+	if src == nil {
+		return nil
+	}
+	cfCopy := *src
+	if src.ModerationAPI != nil {
+		modCopy := *src.ModerationAPI
+		modCopy.APIKey = redact(modCopy.APIKey)
+		cfCopy.ModerationAPI = &modCopy
+	}
+	return &cfCopy
+}
+
+func redactEncryptionConfig(src *security.EncryptionConfig, redact func(string) string) *security.EncryptionConfig {
+	if src == nil {
+		return nil
+	}
+	encCopy := *src
+	encCopy.Key = redact(encCopy.Key)
+	if src.KMS != nil {
+		kmsCopy := *src.KMS
+		kmsCopy.Credentials = redactStringMap(src.KMS.Credentials, redact)
+		encCopy.KMS = &kmsCopy
+	}
+	return &encCopy
+}
+
+func redactAuditOptions(src map[string]string, redact func(string) string) map[string]string {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		lower := strings.ToLower(strings.TrimSpace(k))
+		if strings.Contains(lower, "api_key") ||
+			strings.Contains(lower, "apikey") ||
+			strings.Contains(lower, "password") ||
+			strings.Contains(lower, "token") ||
+			strings.Contains(lower, "secret") {
+			out[k] = redact(v)
+		} else {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 var dsnKVPasswordRe = regexp.MustCompile(`(?i)\b(password|pass|pwd)\s*=\s*(?:'[^']*'|"[^"]*"|\S+)`)
@@ -875,6 +943,7 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 		ImageTimeout:             defaultImageTimeout,
 		ImageCacheTTL:            defaultImageCacheTTL,
 		OTelServiceName:          defaultOTelServiceName,
+		CredentialStrategy:       defaultCredentialStrategy,
 		Port:                     8080,
 		Providers:                ogem.ProvidersStatus{},
 		FileStorageDir:           "./data/files",
@@ -1053,6 +1122,12 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	applyIntegrationEnvOverrides(&config)
 	applyOIDCEnvOverrides(&config)
 	applyEnterpriseEnvOverrides(&config)
+
+	normalizedStrat, err := normalizeCredentialStrategyName(config.CredentialStrategy)
+	if err != nil {
+		return nil, err
+	}
+	config.CredentialStrategy = normalizedStrat
 
 	if originsEnv := env.OptionalStringVariable("CORS_ALLOWED_ORIGINS", ""); originsEnv != "" {
 		config.AllowedOrigins = splitTrimmedCSV(originsEnv)
@@ -1276,6 +1351,9 @@ func applyEnterpriseEnvOverrides(cfg *Config) {
 	if wsURL := firstNonEmptyEnv("", "RESPONSES_WS_UPSTREAM_URL", "OGEM_RESPONSES_WS_UPSTREAM_URL"); wsURL != "" {
 		cfg.ResponsesWSUpstreamURL = wsURL
 	}
+	if strategy := firstNonEmptyEnv("", "OGEM_CREDENTIAL_STRATEGY"); strategy != "" {
+		cfg.CredentialStrategy = strategy
+	}
 
 	// Resolve OAuthPool secret material strictly from env vars when configured.
 	if cfg.OAuthPool != nil {
@@ -1309,6 +1387,19 @@ func applyEnterpriseEnvOverrides(cfg *Config) {
 			normalized[name] = creds
 		}
 		cfg.ProviderCredentials = normalized
+	}
+}
+
+func normalizeCredentialStrategyName(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "fill_first", "fill-first":
+		return string(provider.CredentialStrategyFillFirst), nil
+	case "weighted":
+		return string(provider.CredentialStrategyWeighted), nil
+	case "round_robin", "round-robin":
+		return string(provider.CredentialStrategyRoundRobin), nil
+	default:
+		return "", fmt.Errorf("invalid credential_strategy %q (expected fill_first, weighted, or round_robin)", raw)
 	}
 }
 

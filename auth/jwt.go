@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,37 +46,59 @@ func defaultLeastPrivilegeRoles() ([]string, []string) {
 	return []string{"user"}, []string{"chat:create", "embedding:create"}
 }
 
-// JWT Configuration
+// JWTConfig configures JWT token signing and verification (HS256 or RS256).
 type JWTConfig struct {
-	// JWT signing key (RS256 or HS256)
-	SigningKey interface{}
+	// JWT signing key (RS256 *rsa.PrivateKey or HS256 []byte).
+	SigningKey interface{} `yaml:"-" json:"-"`
 
-	// JWT verification key (for RS256, this is the public key)
-	VerificationKey interface{}
+	// JWT verification key (for RS256, this is *rsa.PublicKey).
+	VerificationKey interface{} `yaml:"-" json:"-"`
+
+	// Optional YAML/config string key material:
+	// SecretKey sets the HS256 HMAC secret (never serialized to JSON).
+	SecretKey string `yaml:"secret_key,omitempty" json:"-"`
+
+	// PrivateKey sets a PEM-encoded RSA private key or path to a PEM file (never serialized to JSON).
+	PrivateKey string `yaml:"private_key,omitempty" json:"-"`
+
+	// PublicKey sets a PEM-encoded RSA public key or path to a PEM file.
+	PublicKey string `yaml:"public_key,omitempty" json:"public_key,omitempty"`
 
 	// JWT algorithm (RS256, HS256, etc.)
-	Algorithm string
+	Algorithm string `yaml:"algorithm,omitempty" json:"algorithm,omitempty"`
 
 	// Token expiration duration
-	TokenExpiration time.Duration
+	TokenExpiration time.Duration `yaml:"token_expiration,omitempty" json:"token_expiration,omitempty"`
 
 	// Refresh token expiration
-	RefreshExpiration time.Duration
+	RefreshExpiration time.Duration `yaml:"refresh_expiration,omitempty" json:"refresh_expiration,omitempty"`
 
 	// JWT issuer
-	Issuer string
+	Issuer string `yaml:"issuer,omitempty" json:"issuer,omitempty"`
 
 	// JWT audience
-	Audience string
+	Audience string `yaml:"audience,omitempty" json:"audience,omitempty"`
 
 	// CredentialVerifier verifies username/password logins in HandleLogin.
 	// When nil, HandleLogin fails closed (501 Not Implemented).
-	CredentialVerifier func(ctx context.Context, username, password string) (*AuthenticatedUser, error)
+	CredentialVerifier func(ctx context.Context, username, password string) (*AuthenticatedUser, error) `yaml:"-" json:"-"`
 
 	// RoleResolver optionally resolves current roles and permissions for a
 	// subject during token refresh and federated login. When nil, safe
 	// least-privilege defaults are used.
-	RoleResolver UserRoleResolver
+	RoleResolver UserRoleResolver `yaml:"-" json:"-"`
+}
+
+// IsConfigured reports whether c carries signing or verification key material.
+func (c *JWTConfig) IsConfigured() bool {
+	if c == nil {
+		return false
+	}
+	return c.SigningKey != nil ||
+		c.VerificationKey != nil ||
+		strings.TrimSpace(c.SecretKey) != "" ||
+		strings.TrimSpace(c.PrivateKey) != "" ||
+		strings.TrimSpace(c.PublicKey) != ""
 }
 
 // AuthenticatedUser is the verified user identity returned by CredentialVerifier.
@@ -91,8 +114,11 @@ type AuthenticatedUser struct {
 
 // JWTManager handles JWT token operations
 type JWTManager struct {
-	config *JWTConfig
-	logger *zap.SugaredLogger
+	config                  *JWTConfig
+	logger                  *zap.SugaredLogger
+	resolvedAlgorithm       string
+	resolvedSigningKey      interface{}
+	resolvedVerificationKey interface{}
 }
 
 // JWTClaims represents the structure of JWT claims
@@ -107,12 +133,126 @@ type JWTClaims struct {
 	jwt.RegisteredClaims
 }
 
-// NewJWTManager creates a new JWT manager
+// NewJWTManager creates a new JWT manager.
+// String key material (SecretKey, PrivateKey, PublicKey) is resolved internally
+// without mutating config when SigningKey/VerificationKey are not already provided.
 func NewJWTManager(config *JWTConfig, logger *zap.SugaredLogger) *JWTManager {
-	return &JWTManager{
+	mgr := &JWTManager{
 		config: config,
 		logger: logger,
 	}
+	if config == nil {
+		return mgr
+	}
+
+	alg := strings.TrimSpace(config.Algorithm)
+	if alg == "" {
+		switch {
+		case config.SigningKey != nil:
+			if _, ok := config.SigningKey.(*rsa.PrivateKey); ok {
+				alg = "RS256"
+			} else {
+				alg = "HS256"
+			}
+		case config.VerificationKey != nil:
+			if _, ok := config.VerificationKey.(*rsa.PublicKey); ok {
+				alg = "RS256"
+			} else {
+				alg = "HS256"
+			}
+		case strings.TrimSpace(config.PrivateKey) != "" || strings.TrimSpace(config.PublicKey) != "":
+			alg = "RS256"
+		case strings.TrimSpace(config.SecretKey) != "":
+			alg = "HS256"
+		}
+	}
+	switch {
+	case strings.EqualFold(alg, "HS256"):
+		mgr.resolvedAlgorithm = "HS256"
+		if config.SigningKey == nil && strings.TrimSpace(config.SecretKey) != "" {
+			mgr.resolvedSigningKey = []byte(config.SecretKey)
+		}
+	case strings.EqualFold(alg, "RS256"):
+		mgr.resolvedAlgorithm = "RS256"
+		if config.SigningKey == nil && strings.TrimSpace(config.PrivateKey) != "" {
+			privKey, err := loadRSAPrivateKeyMaterial(config.PrivateKey)
+			if err != nil {
+				if logger != nil {
+					logger.Warnw("Failed to load JWT RSA private key material", "error", err)
+				}
+			} else {
+				mgr.resolvedSigningKey = privKey
+				if config.VerificationKey == nil && strings.TrimSpace(config.PublicKey) == "" {
+					mgr.resolvedVerificationKey = &privKey.PublicKey
+				}
+			}
+		}
+		if config.VerificationKey == nil && strings.TrimSpace(config.PublicKey) != "" {
+			pubKey, err := loadRSAPublicKeyMaterial(config.PublicKey)
+			if err != nil {
+				if logger != nil {
+					logger.Warnw("Failed to load JWT RSA public key material", "error", err)
+				}
+			} else {
+				mgr.resolvedVerificationKey = pubKey
+			}
+		}
+	default:
+		mgr.resolvedAlgorithm = alg
+	}
+
+	return mgr
+}
+
+func (j *JWTManager) effectiveAlgorithm() string {
+	if j == nil || j.config == nil {
+		return ""
+	}
+	if alg := strings.TrimSpace(j.config.Algorithm); alg != "" {
+		switch {
+		case strings.EqualFold(alg, "HS256"):
+			return "HS256"
+		case strings.EqualFold(alg, "RS256"):
+			return "RS256"
+		default:
+			return alg
+		}
+	}
+	return j.resolvedAlgorithm
+}
+
+func (j *JWTManager) effectiveSigningKey() interface{} {
+	if j == nil || j.config == nil {
+		return nil
+	}
+	if j.config.SigningKey != nil {
+		return j.config.SigningKey
+	}
+	return j.resolvedSigningKey
+}
+
+func (j *JWTManager) effectiveVerificationKey() interface{} {
+	if j == nil || j.config == nil {
+		return nil
+	}
+	if j.config.VerificationKey != nil {
+		return j.config.VerificationKey
+	}
+	return j.resolvedVerificationKey
+}
+
+func (j *JWTManager) effectiveTokenExpiration() time.Duration {
+	if j != nil && j.config != nil && j.config.TokenExpiration != 0 {
+		return j.config.TokenExpiration
+	}
+	return time.Hour
+}
+
+func (j *JWTManager) effectiveRefreshExpiration() time.Duration {
+	if j != nil && j.config != nil && j.config.RefreshExpiration != 0 {
+		return j.config.RefreshExpiration
+	}
+	return 7 * 24 * time.Hour
 }
 
 // GenerateToken creates a new JWT token for the user
@@ -135,7 +275,7 @@ func (j *JWTManager) GenerateToken(userID, email, username string, roles, permis
 			Issuer:    j.config.Issuer,
 			Subject:   userID,
 			Audience:  []string{j.config.Audience},
-			ExpiresAt: jwt.NewNumericDate(now.Add(j.config.TokenExpiration)),
+			ExpiresAt: jwt.NewNumericDate(now.Add(j.effectiveTokenExpiration())),
 			NotBefore: jwt.NewNumericDate(now),
 			IssuedAt:  jwt.NewNumericDate(now),
 		},
@@ -148,7 +288,7 @@ func (j *JWTManager) GenerateToken(userID, email, username string, roles, permis
 			Issuer:    j.config.Issuer,
 			Subject:   userID,
 			Audience:  []string{j.config.Audience},
-			ExpiresAt: jwt.NewNumericDate(now.Add(j.config.RefreshExpiration)),
+			ExpiresAt: jwt.NewNumericDate(now.Add(j.effectiveRefreshExpiration())),
 			NotBefore: jwt.NewNumericDate(now),
 			IssuedAt:  jwt.NewNumericDate(now),
 		},
@@ -156,7 +296,8 @@ func (j *JWTManager) GenerateToken(userID, email, username string, roles, permis
 
 	// Create tokens
 	var accessMethod, refreshMethod jwt.SigningMethod
-	switch j.config.Algorithm {
+	alg := j.effectiveAlgorithm()
+	switch alg {
 	case "RS256":
 		accessMethod = jwt.SigningMethodRS256
 		refreshMethod = jwt.SigningMethodRS256
@@ -164,18 +305,19 @@ func (j *JWTManager) GenerateToken(userID, email, username string, roles, permis
 		accessMethod = jwt.SigningMethodHS256
 		refreshMethod = jwt.SigningMethodHS256
 	default:
-		return "", "", fmt.Errorf("unsupported JWT algorithm: %s", j.config.Algorithm)
+		return "", "", fmt.Errorf("unsupported JWT algorithm: %s", alg)
 	}
 
 	accessToken := jwt.NewWithClaims(accessMethod, accessClaims)
 	refreshToken := jwt.NewWithClaims(refreshMethod, refreshClaims)
 
-	accessTokenString, err := accessToken.SignedString(j.config.SigningKey)
+	signingKey := j.effectiveSigningKey()
+	accessTokenString, err := accessToken.SignedString(signingKey)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to sign access token: %w", err)
 	}
 
-	refreshTokenString, err := refreshToken.SignedString(j.config.SigningKey)
+	refreshTokenString, err := refreshToken.SignedString(signingKey)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to sign refresh token: %w", err)
 	}
@@ -188,21 +330,22 @@ func (j *JWTManager) ValidateToken(tokenString string) (*JWTClaims, error) {
 	if j == nil || j.config == nil {
 		return nil, fmt.Errorf("JWT manager not configured")
 	}
+	alg := j.effectiveAlgorithm()
 	token, err := jwt.ParseWithClaims(tokenString, &JWTClaims{}, func(token *jwt.Token) (interface{}, error) {
 		// Validate algorithm
-		switch j.config.Algorithm {
+		switch alg {
 		case "RS256":
 			if _, ok := token.Method.(*jwt.SigningMethodRSA); !ok {
 				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 			}
-			return j.config.VerificationKey, nil
+			return j.effectiveVerificationKey(), nil
 		case "HS256":
 			if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 			}
-			return j.config.SigningKey, nil
+			return j.effectiveSigningKey(), nil
 		default:
-			return nil, fmt.Errorf("unsupported JWT algorithm: %s", j.config.Algorithm)
+			return nil, fmt.Errorf("unsupported JWT algorithm: %s", alg)
 		}
 	})
 
@@ -313,6 +456,147 @@ func GetClaimsFromContext(ctx context.Context) (*JWTClaims, error) {
 		return nil, fmt.Errorf("no JWT claims found in context")
 	}
 	return claims, nil
+}
+
+// AuthenticateRequest extracts an Authorization: Bearer <token> header from r,
+// verifies the JWT via ValidateToken, and returns a verified Gate Identity and Decision.
+// Identity metadata carries user_id, email, org_id, team_id, roles, rbac_role, and session_iat
+// so Gate, PrincipalFromIdentity, and tenant session-timeout enforcement work natively.
+func (j *JWTManager) AuthenticateRequest(r *http.Request) (Identity, Decision) {
+	if j == nil || j.config == nil || r == nil {
+		return AnonymousIdentity(), DecisionUnauthorized
+	}
+	token, state := parseBearerToken(r)
+	if state != bearerPresent {
+		return AnonymousIdentity(), DecisionUnauthorized
+	}
+	vk, ok := j.authenticateBearerToken(token)
+	if !ok || vk == nil {
+		return AnonymousIdentity(), DecisionUnauthorized
+	}
+	return VirtualKeyIdentity(vk), DecisionAllow
+}
+
+// ExternalAuthenticator adapts JWTManager to auth.ExternalAuthenticator (GateConfig.External)
+// so auth.Gate can verify JWT bearer tokens natively alongside API keys, virtual keys, and OIDC sessions.
+func (j *JWTManager) ExternalAuthenticator() ExternalAuthenticator {
+	return func(_ *http.Request, token string) (*VirtualKey, bool) {
+		return j.authenticateBearerToken(token)
+	}
+}
+
+func (j *JWTManager) authenticateBearerToken(token string) (*VirtualKey, bool) {
+	if j == nil || j.config == nil || strings.TrimSpace(token) == "" {
+		return nil, false
+	}
+	claims, err := j.ValidateToken(token)
+	if err != nil || claims == nil {
+		return nil, false
+	}
+	return virtualKeyFromJWTClaims(claims)
+}
+
+func virtualKeyFromJWTClaims(claims *JWTClaims) (*VirtualKey, bool) {
+	if claims == nil {
+		return nil, false
+	}
+	subject := strings.TrimSpace(claims.UserID)
+	if subject == "" {
+		subject = strings.TrimSpace(claims.Subject)
+	}
+	if subject == "" {
+		return nil, false
+	}
+
+	name := strings.TrimSpace(claims.Username)
+	if name == "" {
+		name = strings.TrimSpace(claims.Email)
+	}
+	if name == "" {
+		name = subject
+	}
+
+	orgID := strings.TrimSpace(claims.Organization)
+	teamID := strings.TrimSpace(claims.TeamID)
+	email := strings.TrimSpace(claims.Email)
+	rbacRole := resolveJWTRBACRole(claims.Roles)
+
+	metadata := map[string]string{
+		MetaAuthMethod: string(AuthMethodJWT),
+		"user_id":      subject,
+		"rbac_role":    string(rbacRole),
+	}
+	if email != "" {
+		metadata["email"] = email
+		metadata["user_email"] = email
+	}
+	if username := strings.TrimSpace(claims.Username); username != "" {
+		metadata["username"] = username
+	}
+	if orgID != "" {
+		metadata["org_id"] = orgID
+	}
+	if teamID != "" {
+		metadata["team_id"] = teamID
+	}
+	if len(claims.Roles) > 0 {
+		cleanedRoles := make([]string, 0, len(claims.Roles))
+		for _, r := range claims.Roles {
+			if trimmed := strings.TrimSpace(r); trimmed != "" {
+				cleanedRoles = append(cleanedRoles, trimmed)
+			}
+		}
+		if len(cleanedRoles) > 0 {
+			metadata["roles"] = strings.Join(cleanedRoles, ",")
+		}
+	}
+
+	vk := &VirtualKey{
+		ID:       "jwt:" + subject,
+		Name:     name,
+		OrgID:    orgID,
+		TeamID:   teamID,
+		UserID:   subject,
+		IsActive: true,
+		Metadata: metadata,
+	}
+	if claims.IssuedAt != nil && !claims.IssuedAt.IsZero() {
+		iat := claims.IssuedAt.UTC()
+		vk.CreatedAt = iat
+		metadata["session_iat"] = strconv.FormatInt(iat.Unix(), 10)
+	}
+	if claims.ExpiresAt != nil && !claims.ExpiresAt.IsZero() {
+		exp := claims.ExpiresAt.UTC()
+		vk.ExpiresAt = &exp
+	}
+
+	return vk, true
+}
+
+func resolveJWTRBACRole(roles []string) RBACRole {
+	best := RBACRole("")
+	consider := func(candidate RBACRole) {
+		if rbacRoleRank(candidate) > rbacRoleRank(best) {
+			best = candidate
+		}
+	}
+	for _, raw := range roles {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if parsed, ok := ParseRBACRole(trimmed); ok {
+			consider(parsed)
+			continue
+		}
+		if strings.EqualFold(trimmed, "admin") {
+			consider(RBACPlatformAdmin)
+		}
+	}
+	if best == "" {
+		return RBACViewer
+	}
+	return best
 }
 
 // TokenResponse represents the response structure for token endpoints
@@ -593,6 +877,60 @@ func readBoundedPEMFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("key file exceeds maximum allowed size (%d bytes)", maxPEMKeyFileBytes)
 	}
 	return data, nil
+}
+
+func loadRSAPrivateKeyMaterial(raw string) (*rsa.PrivateKey, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("private key material is empty")
+	}
+	var pemBytes []byte
+	if strings.Contains(trimmed, "-----BEGIN") {
+		pemBytes = []byte(trimmed)
+	} else {
+		var err error
+		pemBytes, err = readBoundedPEMFile(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read private key file: %w", err)
+		}
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return nil, fmt.Errorf("failed to decode private key PEM block")
+	}
+	privKey, err := parseRSAPrivateKey(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := privKey.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid RSA private key: %w", err)
+	}
+	if privKey.N.BitLen() < minRSAKeyBits {
+		return nil, fmt.Errorf("RSA key size %d bits is below minimum %d bits", privKey.N.BitLen(), minRSAKeyBits)
+	}
+	return privKey, nil
+}
+
+func loadRSAPublicKeyMaterial(raw string) (*rsa.PublicKey, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("public key material is empty")
+	}
+	var pemBytes []byte
+	if strings.Contains(trimmed, "-----BEGIN") {
+		pemBytes = []byte(trimmed)
+	} else {
+		var err error
+		pemBytes, err = readBoundedPEMFile(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read public key file: %w", err)
+		}
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return nil, fmt.Errorf("failed to decode public key PEM block")
+	}
+	return parseRSAPublicKey(block.Bytes)
 }
 
 func parseRSAPrivateKey(der []byte) (*rsa.PrivateKey, error) {

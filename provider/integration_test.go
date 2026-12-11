@@ -3,7 +3,10 @@ package provider_test
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,7 +17,15 @@ import (
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/provider/azure"
 	"github.com/yanolja/ogem/provider/claude"
+	"github.com/yanolja/ogem/provider/cohere"
+	"github.com/yanolja/ogem/provider/compat"
+	"github.com/yanolja/ogem/provider/groq"
+	"github.com/yanolja/ogem/provider/huggingface"
+	"github.com/yanolja/ogem/provider/mistral"
 	openai_provider "github.com/yanolja/ogem/provider/openai"
+	"github.com/yanolja/ogem/provider/openrouter"
+	"github.com/yanolja/ogem/provider/studio"
+	"github.com/yanolja/ogem/provider/xai"
 )
 
 // TestProviderIntegration tests basic provider functionality
@@ -650,4 +661,97 @@ func TestProviderConfiguration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAllProvidersImplementHTTPClientConfigurable(t *testing.T) {
+	var sawHeader atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawHeader.Store(r.Header.Get("X-Ogem-Cred-Test"))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"ok","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"data":[{"id":"m"}]}`))
+	}))
+	defer srv.Close()
+
+	// Verify nil receivers are safe on all 11 provider types.
+	assert.NotPanics(t, func() {
+		(*openai_provider.Endpoint)(nil).SetHTTPClients(nil, nil)
+		(*claude.Endpoint)(nil).SetHTTPClients(nil, nil)
+		(*openrouter.Endpoint)(nil).SetHTTPClients(nil, nil)
+		(*groq.Endpoint)(nil).SetHTTPClients(nil, nil)
+		(*mistral.Endpoint)(nil).SetHTTPClients(nil, nil)
+		(*xai.Endpoint)(nil).SetHTTPClients(nil, nil)
+		(*cohere.Endpoint)(nil).SetHTTPClients(nil, nil)
+		(*studio.Endpoint)(nil).SetHTTPClients(nil, nil)
+		(*azure.Endpoint)(nil).SetHTTPClients(nil, nil)
+		(*huggingface.Endpoint)(nil).SetHTTPClients(nil, nil)
+		(*compat.Endpoint)(nil).SetHTTPClients(nil, nil)
+	})
+
+	builders := []struct {
+		name  string
+		build func() (provider.AiEndpoint, error)
+	}{
+		{"openai", func() (provider.AiEndpoint, error) {
+			return openai_provider.NewEndpoint("openai", "us", srv.URL, "sk-test")
+		}},
+		{"claude", func() (provider.AiEndpoint, error) { return claude.NewEndpoint("sk-ant-test") }},
+		{"openrouter", func() (provider.AiEndpoint, error) { return openrouter.NewEndpoint("or", srv.URL, "sk-or-test") }},
+		{"groq", func() (provider.AiEndpoint, error) { return groq.NewEndpoint("groq", srv.URL, "gsk-test") }},
+		{"mistral", func() (provider.AiEndpoint, error) { return mistral.NewEndpoint("mistral", srv.URL, "ms-test") }},
+		{"xai", func() (provider.AiEndpoint, error) { return xai.NewEndpoint("xai", srv.URL, "xai-test") }},
+		{"cohere", func() (provider.AiEndpoint, error) { return cohere.NewEndpoint("cohere", srv.URL, "co-test") }},
+		{"studio", func() (provider.AiEndpoint, error) { return studio.NewEndpoint("gem-test") }},
+		{"azure", func() (provider.AiEndpoint, error) {
+			return azure.NewEndpoint("azure", srv.URL, "az-test", "2024-10-21")
+		}},
+		{"huggingface", func() (provider.AiEndpoint, error) { return huggingface.NewEndpoint("hf", srv.URL, "hf-test") }},
+		{"compat", func() (provider.AiEndpoint, error) {
+			return compat.NewPresetEndpoint("deepseek", "us", srv.URL, []string{"ds-test"})
+		}},
+	}
+
+	for _, tc := range builders {
+		t.Run(tc.name, func(t *testing.T) {
+			ep, err := tc.build()
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, ep.Shutdown()) }()
+
+			cfg, ok := ep.(provider.HTTPClientConfigurable)
+			require.True(t, ok, "%s must implement provider.HTTPClientConfigurable", tc.name)
+
+			c, err := provider.NewHTTPClientWithOptions("", map[string]string{"X-Ogem-Cred-Test": tc.name})
+			require.NoError(t, err)
+			sc, err := provider.NewStreamHTTPClientWithOptions("", map[string]string{"X-Ogem-Cred-Test": tc.name})
+			require.NoError(t, err)
+
+			// Nil-safe partial replacement and full replacement.
+			cfg.SetHTTPClients(nil, nil)
+			cfg.SetHTTPClients(c, nil)
+			cfg.SetHTTPClients(nil, sc)
+			cfg.SetHTTPClients(c, sc)
+		})
+	}
+
+	// Wire test: openai Endpoint wrapped in CredentialPoolEndpoint sends custom headers via SetHTTPClients.
+	poolEP, err := provider.NewCredentialPoolEndpoint("openai", "us", []provider.CredentialConfig{
+		{
+			ID:      "oai-1",
+			APIKey:  "sk-wire-11112222",
+			Headers: map[string]string{"X-Ogem-Cred-Test": "via-pool"},
+		},
+	}, provider.CredentialStrategyFillFirst, func(cred provider.CredentialConfig, _, _ *http.Client) (provider.AiEndpoint, error) {
+		return openai_provider.NewEndpoint("openai", "us", srv.URL, cred.APIKey)
+	})
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, poolEP.Shutdown()) }()
+
+	_, err = poolEP.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+		Model: "gpt-5.4",
+		Messages: []openai.Message{
+			{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "via-pool", sawHeader.Load())
 }

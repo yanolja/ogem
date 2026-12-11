@@ -292,18 +292,115 @@ func NewTransportWithProxy(responseHeaderTimeout time.Duration, proxyURL string)
 	}
 }
 
-// NewHTTPClientWithProxy returns a tuned *http.Client using an isolated transport
-// configured for proxyURL (http://, https://, socks5://, socks5h://) with strict
-// fail-closed cross-origin redirect protection and no flat total request timeout.
-func NewHTTPClientWithProxy(proxyURL string) (*http.Client, error) {
+// HTTPClientConfigurable is an optional interface implemented by provider endpoints
+// that support replacing their standard and streaming HTTP clients (for example,
+// to attach per-credential outbound proxies and custom headers).
+type HTTPClientConfigurable interface {
+	SetHTTPClients(client, streamClient *http.Client)
+}
+
+type headerInjectingRoundTripper struct {
+	base    http.RoundTripper
+	headers map[string]string
+}
+
+// NewHeaderInjectingRoundTripper wraps base so every outbound request receives a
+// sanitized set of extra headers without mutating the caller's *http.Request or
+// clobbering existing non-empty request-specific headers.
+// If base is nil, http.DefaultTransport is used. If headers contains no valid
+// entries, base is returned unchanged. The returned RoundTripper is safe for
+// concurrent use and delegates CloseIdleConnections to base when supported.
+func NewHeaderInjectingRoundTripper(base http.RoundTripper, headers map[string]string) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if len(headers) == 0 {
+		return base
+	}
+	sanitized := make(map[string]string, len(headers))
+	for k, v := range headers {
+		trimmedKey := strings.TrimSpace(k)
+		if trimmedKey == "" || strings.ContainsAny(trimmedKey, "\r\n: \t") {
+			continue
+		}
+		canonicalKey := http.CanonicalHeaderKey(trimmedKey)
+		cleanVal := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(v))
+		if cleanVal == "" {
+			continue
+		}
+		sanitized[canonicalKey] = cleanVal
+	}
+	if len(sanitized) == 0 {
+		return base
+	}
+	return &headerInjectingRoundTripper{
+		base:    base,
+		headers: sanitized,
+	}
+}
+
+func (rt *headerInjectingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil {
+		return nil, fmt.Errorf("nil HTTP request")
+	}
+	clone := req.Clone(req.Context())
+	if clone.Header == nil {
+		clone.Header = make(http.Header, len(rt.headers))
+	}
+	for k, v := range rt.headers {
+		if clone.Header.Get(k) == "" {
+			clone.Header.Set(k, v)
+		}
+	}
+	return rt.base.RoundTrip(clone)
+}
+
+// CloseIdleConnections delegates idle connection cleanup to the wrapped RoundTripper
+// when supported so http.Client.CloseIdleConnections remains effective.
+func (rt *headerInjectingRoundTripper) CloseIdleConnections() {
+	type closeIdler interface {
+		CloseIdleConnections()
+	}
+	if ci, ok := rt.base.(closeIdler); ok {
+		ci.CloseIdleConnections()
+	}
+}
+
+// NewHTTPClientWithOptions returns a tuned *http.Client using an isolated transport
+// configured for proxyURL (http://, https://, socks5://, socks5h://), optional custom
+// outbound headers injected safely without clobbering existing request headers, strict
+// fail-closed cross-origin redirect protection, and no flat total request timeout.
+func NewHTTPClientWithOptions(proxyURL string, extraHeaders map[string]string) (*http.Client, error) {
 	tr, err := NewTransportWithProxy(60*time.Second, proxyURL)
 	if err != nil {
 		return nil, err
 	}
 	return &http.Client{
-		Transport:     tr,
+		Transport:     NewHeaderInjectingRoundTripper(tr, extraHeaders),
 		CheckRedirect: RejectCrossOriginRedirects,
 	}, nil
+}
+
+// NewStreamHTTPClientWithOptions returns a tuned *http.Client for long-lived streaming
+// responses using an isolated transport configured for proxyURL, optional custom
+// outbound headers, a generous response header timeout, fail-closed cross-origin
+// redirect protection, and no flat total request timeout.
+func NewStreamHTTPClientWithOptions(proxyURL string, extraHeaders map[string]string) (*http.Client, error) {
+	tr, err := NewTransportWithProxy(120*time.Second, proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Client{
+		Transport:     NewHeaderInjectingRoundTripper(tr, extraHeaders),
+		CheckRedirect: RejectCrossOriginRedirects,
+	}, nil
+}
+
+// NewHTTPClientWithProxy returns a tuned *http.Client using an isolated transport
+// configured for proxyURL (http://, https://, socks5://, socks5h://) with strict
+// fail-closed cross-origin redirect protection and no flat total request timeout.
+func NewHTTPClientWithProxy(proxyURL string) (*http.Client, error) {
+	return NewHTTPClientWithOptions(proxyURL, nil)
 }
 
 // NewStreamHTTPClientWithProxy returns a tuned *http.Client for long-lived streaming
@@ -311,14 +408,7 @@ func NewHTTPClientWithProxy(proxyURL string) (*http.Client, error) {
 // response header timeout, fail-closed cross-origin redirect protection, and no
 // flat total request timeout.
 func NewStreamHTTPClientWithProxy(proxyURL string) (*http.Client, error) {
-	tr, err := NewTransportWithProxy(120*time.Second, proxyURL)
-	if err != nil {
-		return nil, err
-	}
-	return &http.Client{
-		Transport:     tr,
-		CheckRedirect: RejectCrossOriginRedirects,
-	}, nil
+	return NewStreamHTTPClientWithOptions(proxyURL, nil)
 }
 
 // NewStreamHTTPClient returns a tuned *http.Client for long-lived streaming responses

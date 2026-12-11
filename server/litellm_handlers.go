@@ -421,6 +421,10 @@ func (s *ModelProxy) snapshotActiveProviders() map[string]activeProviderState {
 			if n := len(compatEP.KeyPoolSnapshot()); n > 0 {
 				acctDelta = n
 			}
+		} else if poolEP, ok := unwrapEndpoint(ep).(*provider.CredentialPoolEndpoint); ok {
+			if n := len(poolEP.Snapshot()); n > 0 {
+				acctDelta = n
+			}
 		}
 		if prev, exists := active[name]; exists {
 			prev.zdr = prev.zdr && epZDR

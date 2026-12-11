@@ -27,6 +27,7 @@ var (
 	_ provider.AiEndpoint             = (*Endpoint)(nil)
 	_ provider.RerankEndpoint         = (*Endpoint)(nil)
 	_ provider.TextCompletionEndpoint = (*Endpoint)(nil)
+	_ provider.HTTPClientConfigurable = (*Endpoint)(nil)
 )
 
 // Config configures a unified OpenAI-compatible multi-key Endpoint.
@@ -192,6 +193,76 @@ func NewPresetEndpoint(presetName, region, baseURLOverride string, apiKeys []str
 	})
 }
 
+// NewEndpointWithCredentials constructs a provider.CredentialPoolEndpoint wrapping
+// one isolated compat Endpoint per enabled credential in creds, honoring per-credential
+// BaseURL overrides (falling back to preset.DefaultBaseURL), ProxyURL, custom Headers,
+// priority/weight routing, model prefix stripping, excluded_models filters, and cooldown
+// failover.
+func NewEndpointWithCredentials(
+	preset Preset,
+	region string,
+	creds []provider.CredentialConfig,
+	strategy provider.CredentialSelectionStrategy,
+) (*provider.CredentialPoolEndpoint, error) {
+	providerName := strings.TrimSpace(preset.Name)
+	if providerName == "" {
+		return nil, fmt.Errorf("preset name is required")
+	}
+
+	return provider.NewCredentialPoolEndpoint(
+		providerName,
+		region,
+		creds,
+		strategy,
+		func(cred provider.CredentialConfig, client, streamClient *http.Client) (provider.AiEndpoint, error) {
+			baseURL := strings.TrimSpace(cred.BaseURL)
+			zdr := preset.ZeroDataRetention
+			if baseURL == "" {
+				baseURL = preset.DefaultBaseURL
+			} else if zdr && !matchesPresetZDROrigin(preset.DefaultBaseURL, baseURL) {
+				zdr = false
+			}
+
+			var headers map[string]string
+			if len(preset.DefaultHeaders) > 0 || len(cred.Headers) > 0 {
+				headers = make(map[string]string, len(preset.DefaultHeaders)+len(cred.Headers))
+				for k, v := range preset.DefaultHeaders {
+					headers[k] = v
+				}
+				for k, v := range cred.Headers {
+					headers[k] = v
+				}
+			}
+
+			var apiKeys []string
+			if trimmedKey := strings.TrimSpace(cred.APIKey); trimmedKey != "" {
+				apiKeys = []string{trimmedKey}
+			}
+
+			return NewEndpoint(Config{
+				ProviderName:                   providerName,
+				Region:                         region,
+				BaseURL:                        baseURL,
+				APIKeys:                        apiKeys,
+				Headers:                        headers,
+				AuthHeader:                     preset.AuthHeader,
+				AuthPrefix:                     preset.AuthPrefix,
+				NoAuthPrefix:                   preset.NoAuthPrefix,
+				ChatPath:                       preset.ChatPath,
+				PingModel:                      preset.PingModel,
+				RequiresAPIKey:                 preset.RequiresAPIKey,
+				ZeroDataRetention:              zdr,
+				MaxCompletionTokensAsMaxTokens: preset.MaxCompletionTokensAsMaxTokens,
+				RerankTopKField:                preset.RerankTopKField,
+				SupportsWebSearchOptions:       preset.SupportsWebSearchOptions,
+				Capabilities:                   preset.Capabilities,
+				HTTPClient:                     client,
+				StreamHTTPClient:               streamClient,
+			})
+		},
+	)
+}
+
 func matchesPresetZDROrigin(defaultBaseURL, overrideBaseURL string) bool {
 	overrideParsed, overrideErr := url.Parse(overrideBaseURL)
 	if overrideErr != nil || overrideParsed.User != nil {
@@ -302,6 +373,28 @@ func (e *Endpoint) Capabilities() Capabilities {
 // KeyPoolSnapshot returns a sanitized status view of all credentials in this endpoint's pool.
 func (e *Endpoint) KeyPoolSnapshot() []KeyPoolEntryStatus {
 	return e.keyPool.Snapshot()
+}
+
+// SetHTTPClients replaces the endpoint's standard and/or streaming HTTP clients.
+// Nil arguments are ignored so callers can replace either or both clients safely.
+func (e *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
+	if e == nil {
+		return
+	}
+	if client != nil && e.httpClient != client {
+		if e.ownsHTTPClient && e.httpClient != nil {
+			e.httpClient.CloseIdleConnections()
+		}
+		e.httpClient = client
+		e.ownsHTTPClient = false
+	}
+	if streamClient != nil && e.streamClient != streamClient {
+		if e.ownsStreamClient && e.streamClient != nil {
+			e.streamClient.CloseIdleConnections()
+		}
+		e.streamClient = streamClient
+		e.ownsStreamClient = false
+	}
 }
 
 // Shutdown releases idle connections on HTTP clients owned by this endpoint.

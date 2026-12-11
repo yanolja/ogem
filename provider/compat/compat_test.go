@@ -2123,3 +2123,108 @@ func TestPlaceholderPresetZDRAndExtensionStripping(t *testing.T) {
 		assert.False(t, pplxHasCC)
 	})
 }
+
+func TestNewEndpointWithCredentialsAndSetHTTPClients(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		hits     []string
+		failOnce = true
+	)
+
+	srvPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		shouldFail := failOnce
+		failOnce = false
+		hits = append(hits, "primary:"+r.Header.Get("Authorization")+":"+r.Header.Get("X-Tenant"))
+		mu.Unlock()
+		if shouldFail {
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"primary rate limited"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cmpl-p","object":"chat.completion","model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"from-primary"},"finish_reason":"stop"}]}`))
+	}))
+	defer srvPrimary.Close()
+
+	srvSecondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		hits = append(hits, "secondary:"+r.Header.Get("Authorization")+":"+r.Header.Get("X-Tenant")+":"+body["model"].(string))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cmpl-s","object":"chat.completion","model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"from-secondary"},"finish_reason":"stop"}]}`))
+	}))
+	defer srvSecondary.Close()
+
+	preset, ok := LookupPreset("deepseek")
+	require.True(t, ok)
+
+	// Empty preset name rejected.
+	_, err := NewEndpointWithCredentials(Preset{}, "us", []provider.CredentialConfig{
+		{ID: "c1", APIKey: "sk-1"},
+	}, provider.CredentialStrategyFillFirst)
+	require.Error(t, err)
+
+	// #nosec G101 -- synthetic test API key fixtures
+	poolEP, err := NewEndpointWithCredentials(preset, "us-east", []provider.CredentialConfig{
+		{
+			ID:       "acct-1",
+			APIKey:   "sk-acct-1-11112222",
+			BaseURL:  srvPrimary.URL + "/v1",
+			Priority: 1,
+			Prefix:   "ds/",
+			Headers:  map[string]string{"X-Tenant": "t1"},
+		},
+		{
+			ID:       "acct-2",
+			APIKey:   "sk-acct-2-33334444",
+			BaseURL:  srvSecondary.URL + "/v1",
+			Priority: 2,
+			Prefix:   "ds/",
+			Headers:  map[string]string{"X-Tenant": "t2"},
+		},
+	}, provider.CredentialStrategyFillFirst)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, poolEP.Shutdown()) }()
+
+	assert.Equal(t, "deepseek", poolEP.Provider())
+	assert.Equal(t, "us-east", poolEP.Region())
+
+	prompt := "hello"
+	req := &openai.ChatCompletionRequest{
+		Model:    "ds/deepseek-chat",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: &prompt}}},
+	}
+	resp, err := poolEP.GenerateChatCompletion(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, "cmpl-s", resp.Id)
+	assert.Equal(t, "from-secondary", *resp.Choices[0].Message.Content.String)
+	assert.Equal(t, "ds/deepseek-chat", req.Model, "caller request must not be mutated")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, hits, 2)
+	assert.Equal(t, "primary:Bearer sk-acct-1-11112222:t1", hits[0])
+	assert.Equal(t, "secondary:Bearer sk-acct-2-33334444:t2:deepseek-chat", hits[1])
+
+	// SetHTTPClients nil-safety check on compat.Endpoint.
+	var nilEP *Endpoint
+	nilEP.SetHTTPClients(provider.NewHTTPClient(), provider.NewStreamHTTPClient())
+
+	ep, err := NewPresetEndpoint("deepseek", "us", srvPrimary.URL+"/v1", []string{"sk-12345678"})
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+	origClient := ep.httpClient
+	origStream := ep.streamClient
+	ep.SetHTTPClients(nil, nil)
+	assert.Same(t, origClient, ep.httpClient)
+	assert.Same(t, origStream, ep.streamClient)
+	customClient := provider.NewHTTPClient()
+	ep.SetHTTPClients(customClient, nil)
+	assert.Same(t, customClient, ep.httpClient)
+	assert.Same(t, origStream, ep.streamClient)
+}

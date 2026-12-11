@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -41,6 +43,7 @@ type bedrockEventStream interface {
 type bedrockRuntimeClient interface {
 	InvokeModel(ctx context.Context, params *bedrockruntime.InvokeModelInput, optFns ...func(*bedrockruntime.Options)) (*bedrockruntime.InvokeModelOutput, error)
 	InvokeModelStream(ctx context.Context, params *bedrockruntime.InvokeModelWithResponseStreamInput, optFns ...func(*bedrockruntime.Options)) (bedrockEventStream, error)
+	ApplyGuardrail(ctx context.Context, params *bedrockruntime.ApplyGuardrailInput, optFns ...func(*bedrockruntime.Options)) (*bedrockruntime.ApplyGuardrailOutput, error)
 }
 
 type awsBedrockClientAdapter struct {
@@ -59,10 +62,17 @@ func (a *awsBedrockClientAdapter) InvokeModelStream(ctx context.Context, params 
 	return out.GetStream(), nil
 }
 
+func (a *awsBedrockClientAdapter) ApplyGuardrail(ctx context.Context, params *bedrockruntime.ApplyGuardrailInput, optFns ...func(*bedrockruntime.Options)) (*bedrockruntime.ApplyGuardrailOutput, error) {
+	return a.client.ApplyGuardrail(ctx, params, optFns...)
+}
+
 type Endpoint struct {
-	region     string
-	client     bedrockRuntimeClient
-	httpClient *http.Client
+	region           string
+	client           bedrockRuntimeClient
+	httpClient       *http.Client
+	guardrailMu      sync.RWMutex
+	guardrailID      string
+	guardrailVersion string
 }
 
 type bedrockStreamState struct {
@@ -91,12 +101,38 @@ func NewEndpoint(region string, accessKey string, secretKey string, sessionToken
 		cfg.Credentials = credentials.NewStaticCredentialsProvider(accessKey, secretKey, sessionToken)
 	}
 
+	guardrailID := strings.TrimSpace(os.Getenv("BEDROCK_GUARDRAIL_ID"))
+	guardrailVersion := strings.TrimSpace(os.Getenv("BEDROCK_GUARDRAIL_VERSION"))
+	if guardrailID != "" && guardrailVersion == "" {
+		guardrailVersion = "DRAFT"
+	}
+
 	client := bedrockruntime.NewFromConfig(cfg)
 	return &Endpoint{
-		region:     region,
-		client:     &awsBedrockClientAdapter{client: client},
-		httpClient: httpClient,
+		region:           region,
+		client:           &awsBedrockClientAdapter{client: client},
+		httpClient:       httpClient,
+		guardrailID:      guardrailID,
+		guardrailVersion: guardrailVersion,
 	}, nil
+}
+
+// SetGuardrail configures the default Bedrock Guardrail identifier and version
+// used by ModerateContent. When id is non-empty and version is empty, version
+// defaults to "DRAFT".
+func (p *Endpoint) SetGuardrail(id, version string) {
+	if p == nil {
+		return
+	}
+	trimmedID := strings.TrimSpace(id)
+	trimmedVer := strings.TrimSpace(version)
+	if trimmedID != "" && trimmedVer == "" {
+		trimmedVer = "DRAFT"
+	}
+	p.guardrailMu.Lock()
+	p.guardrailID = trimmedID
+	p.guardrailVersion = trimmedVer
+	p.guardrailMu.Unlock()
 }
 
 func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
@@ -521,7 +557,251 @@ func (p *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpe
 }
 
 func (p *Endpoint) ModerateContent(ctx context.Context, request *openai.ModerationRequest) (*openai.ModerationResponse, error) {
-	return nil, fmt.Errorf("content moderation not yet implemented for Bedrock provider")
+	if request == nil {
+		return nil, fmt.Errorf("moderation request is required")
+	}
+
+	guardrailID, guardrailVersion := p.resolveGuardrail(request.Model)
+	if guardrailID == "" {
+		return nil, fmt.Errorf("bedrock content moderation requires BEDROCK_GUARDRAIL_ID or guardrail:<id>:<version> model")
+	}
+
+	texts := extractModerationTexts(request)
+	if len(texts) == 0 {
+		return nil, fmt.Errorf("moderation input is required")
+	}
+	if p.client == nil {
+		return nil, fmt.Errorf("bedrock client is not initialized")
+	}
+
+	results := make([]openai.ModerationResult, 0, len(texts))
+	for _, text := range texts {
+		textCopy := text
+		output, err := p.client.ApplyGuardrail(ctx, &bedrockruntime.ApplyGuardrailInput{
+			GuardrailIdentifier: aws.String(guardrailID),
+			GuardrailVersion:    aws.String(guardrailVersion),
+			Source:              types.GuardrailContentSourceInput,
+			Content: []types.GuardrailContentBlock{
+				&types.GuardrailContentBlockMemberText{
+					Value: types.GuardrailTextBlock{
+						Text: aws.String(textCopy),
+					},
+				},
+			},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to apply bedrock guardrail: %w", err)
+		}
+		results = append(results, mapBedrockGuardrailResult(output))
+	}
+
+	return &openai.ModerationResponse{
+		ID:      fmt.Sprintf("modr-bedrock-%d", time.Now().UnixNano()),
+		Model:   fmt.Sprintf("guardrail:%s:%s", guardrailID, guardrailVersion),
+		Results: results,
+	}, nil
+}
+
+func (p *Endpoint) resolveGuardrail(model *string) (id, version string) {
+	if model != nil {
+		if parsedID, parsedVer, ok := parseGuardrailModel(*model); ok {
+			return parsedID, parsedVer
+		}
+	}
+
+	p.guardrailMu.RLock()
+	id = p.guardrailID
+	version = p.guardrailVersion
+	p.guardrailMu.RUnlock()
+
+	if id == "" {
+		id = strings.TrimSpace(os.Getenv("BEDROCK_GUARDRAIL_ID"))
+		if id != "" {
+			version = strings.TrimSpace(os.Getenv("BEDROCK_GUARDRAIL_VERSION"))
+		}
+	}
+	if id != "" && version == "" {
+		version = "DRAFT"
+	}
+	return id, version
+}
+
+func parseGuardrailModel(raw string) (id, version string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) <= len("guardrail:") || !strings.EqualFold(trimmed[:len("guardrail:")], "guardrail:") {
+		return "", "", false
+	}
+	rest := strings.TrimSpace(trimmed[len("guardrail:"):])
+	if rest == "" {
+		return "", "", false
+	}
+
+	if strings.HasPrefix(strings.ToLower(rest), "arn:") {
+		// ARN format has 5 colons (arn:partition:service:region:account:resource);
+		// an optional 6th colon separates the guardrail version suffix.
+		if strings.Count(rest, ":") >= 6 {
+			lastColon := strings.LastIndex(rest, ":")
+			id = strings.TrimSpace(rest[:lastColon])
+			version = strings.TrimSpace(rest[lastColon+1:])
+		} else {
+			id = rest
+		}
+	} else if idPart, verPart, hasColon := strings.Cut(rest, ":"); hasColon {
+		id = strings.TrimSpace(idPart)
+		version = strings.TrimSpace(verPart)
+	} else {
+		id = rest
+	}
+
+	if id == "" {
+		return "", "", false
+	}
+	if version == "" {
+		version = "DRAFT"
+	}
+	return id, version, true
+}
+
+func extractModerationTexts(req *openai.ModerationRequest) []string {
+	if req == nil {
+		return nil
+	}
+	if len(req.Input) > 0 {
+		return req.Input
+	}
+	var texts []string
+	for _, part := range req.MultiModalInput {
+		if strings.EqualFold(strings.TrimSpace(part.Type), "text") && part.Text != nil {
+			texts = append(texts, *part.Text)
+		}
+	}
+	return texts
+}
+
+func mapBedrockGuardrailResult(output *bedrockruntime.ApplyGuardrailOutput) openai.ModerationResult {
+	var res openai.ModerationResult
+	if output == nil {
+		return res
+	}
+	if output.Action == types.GuardrailActionGuardrailIntervened {
+		res.Flagged = true
+	}
+
+	for _, assessment := range output.Assessments {
+		if assessment.ContentPolicy != nil {
+			for _, filter := range assessment.ContentPolicy.Filters {
+				score := bedrockFilterConfidenceScore(filter.Confidence)
+				triggered := filter.Action == types.GuardrailContentPolicyActionBlocked ||
+					(filter.Detected != nil && *filter.Detected)
+				if triggered && score < 0.5 {
+					score = 0.85
+				}
+
+				switch filter.Type {
+				case types.GuardrailContentFilterTypeHate:
+					res.CategoryScores.Hate = maxFloat32(res.CategoryScores.Hate, score)
+					if triggered {
+						res.Categories.Hate = true
+						res.Flagged = true
+					}
+				case types.GuardrailContentFilterTypeViolence:
+					res.CategoryScores.Violence = maxFloat32(res.CategoryScores.Violence, score)
+					if triggered {
+						res.Categories.Violence = true
+						res.Flagged = true
+					}
+				case types.GuardrailContentFilterTypeSexual:
+					res.CategoryScores.Sexual = maxFloat32(res.CategoryScores.Sexual, score)
+					if triggered {
+						res.Categories.Sexual = true
+						res.Flagged = true
+					}
+				case types.GuardrailContentFilterTypeInsults:
+					res.CategoryScores.Harassment = maxFloat32(res.CategoryScores.Harassment, score)
+					if triggered {
+						res.Categories.Harassment = true
+						res.Flagged = true
+					}
+				case types.GuardrailContentFilterTypeMisconduct, types.GuardrailContentFilterTypePromptAttack:
+					res.CategoryScores.Illicit = maxFloat32(res.CategoryScores.Illicit, score)
+					if triggered {
+						res.Categories.Illicit = true
+						res.Flagged = true
+					}
+				}
+			}
+		}
+
+		if assessment.TopicPolicy != nil {
+			for _, topic := range assessment.TopicPolicy.Topics {
+				if topic.Action == types.GuardrailTopicPolicyActionBlocked || (topic.Detected != nil && *topic.Detected) {
+					res.Flagged = true
+					res.Categories.Illicit = true
+					res.CategoryScores.Illicit = maxFloat32(res.CategoryScores.Illicit, 0.9)
+				}
+			}
+		}
+
+		if assessment.WordPolicy != nil {
+			for _, cw := range assessment.WordPolicy.CustomWords {
+				if cw.Action == types.GuardrailWordPolicyActionBlocked || (cw.Detected != nil && *cw.Detected) {
+					res.Flagged = true
+					res.Categories.Harassment = true
+					res.CategoryScores.Harassment = maxFloat32(res.CategoryScores.Harassment, 0.9)
+				}
+			}
+			for _, mw := range assessment.WordPolicy.ManagedWordLists {
+				if mw.Action == types.GuardrailWordPolicyActionBlocked || (mw.Detected != nil && *mw.Detected) {
+					res.Flagged = true
+					res.Categories.Harassment = true
+					res.CategoryScores.Harassment = maxFloat32(res.CategoryScores.Harassment, 0.9)
+				}
+			}
+		}
+
+		if assessment.SensitiveInformationPolicy != nil {
+			for _, pii := range assessment.SensitiveInformationPolicy.PiiEntities {
+				if pii.Action == types.GuardrailSensitiveInformationPolicyActionBlocked ||
+					pii.Action == types.GuardrailSensitiveInformationPolicyActionAnonymized ||
+					(pii.Detected != nil && *pii.Detected) {
+					res.Flagged = true
+					res.Categories.Illicit = true
+					res.CategoryScores.Illicit = maxFloat32(res.CategoryScores.Illicit, 0.9)
+				}
+			}
+			for _, rx := range assessment.SensitiveInformationPolicy.Regexes {
+				if rx.Action == types.GuardrailSensitiveInformationPolicyActionBlocked ||
+					rx.Action == types.GuardrailSensitiveInformationPolicyActionAnonymized ||
+					(rx.Detected != nil && *rx.Detected) {
+					res.Flagged = true
+					res.Categories.Illicit = true
+					res.CategoryScores.Illicit = maxFloat32(res.CategoryScores.Illicit, 0.9)
+				}
+			}
+		}
+	}
+
+	return res
+}
+
+func bedrockFilterConfidenceScore(conf types.GuardrailContentFilterConfidence) float32 {
+	switch conf {
+	case types.GuardrailContentFilterConfidenceHigh:
+		return 0.95
+	case types.GuardrailContentFilterConfidenceMedium:
+		return 0.65
+	case types.GuardrailContentFilterConfidenceLow:
+		return 0.35
+	default:
+		return 0.0
+	}
+}
+
+func maxFloat32(a, b float32) float32 {
+	if b > a {
+		return b
+	}
+	return a
 }
 
 func (p *Endpoint) CreateFineTuningJob(ctx context.Context, request *openai.FineTuningJobRequest) (*openai.FineTuningJob, error) {

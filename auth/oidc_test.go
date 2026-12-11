@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -708,6 +709,11 @@ func TestOIDCAuthenticator_RBACGroupsRolesAndLegacyCookieCompatibility(t *testin
 	req.AddCookie(sessCookie)
 	id, dec := authClient.AuthenticateCookieRequest(req)
 	assert.Equal(t, DecisionAllow, dec)
+
+	vk, ok := id.VirtualKey()
+	require.True(t, ok)
+	assert.Equal(t, strconv.FormatInt(sess.Iat, 10), vk.Metadata["session_iat"])
+	assert.Equal(t, "oidc", vk.Metadata["auth_method"])
 
 	principal := PrincipalFromIdentity(id)
 	require.NotNil(t, principal)

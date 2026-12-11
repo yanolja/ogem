@@ -36,8 +36,9 @@ func (m *mockEventStream) Close() error {
 func (m *mockEventStream) Err() error { return m.err }
 
 type mockBedrockClient struct {
-	invokeFunc func(ctx context.Context, params *bedrockruntime.InvokeModelInput) (*bedrockruntime.InvokeModelOutput, error)
-	streamFunc func(ctx context.Context, params *bedrockruntime.InvokeModelWithResponseStreamInput) (bedrockEventStream, error)
+	invokeFunc    func(ctx context.Context, params *bedrockruntime.InvokeModelInput) (*bedrockruntime.InvokeModelOutput, error)
+	streamFunc    func(ctx context.Context, params *bedrockruntime.InvokeModelWithResponseStreamInput) (bedrockEventStream, error)
+	guardrailFunc func(ctx context.Context, params *bedrockruntime.ApplyGuardrailInput) (*bedrockruntime.ApplyGuardrailOutput, error)
 }
 
 func (m *mockBedrockClient) InvokeModel(ctx context.Context, params *bedrockruntime.InvokeModelInput, optFns ...func(*bedrockruntime.Options)) (*bedrockruntime.InvokeModelOutput, error) {
@@ -46,6 +47,13 @@ func (m *mockBedrockClient) InvokeModel(ctx context.Context, params *bedrockrunt
 
 func (m *mockBedrockClient) InvokeModelStream(ctx context.Context, params *bedrockruntime.InvokeModelWithResponseStreamInput, optFns ...func(*bedrockruntime.Options)) (bedrockEventStream, error) {
 	return m.streamFunc(ctx, params)
+}
+
+func (m *mockBedrockClient) ApplyGuardrail(ctx context.Context, params *bedrockruntime.ApplyGuardrailInput, optFns ...func(*bedrockruntime.Options)) (*bedrockruntime.ApplyGuardrailOutput, error) {
+	if m.guardrailFunc == nil {
+		return nil, errors.New("unexpected ApplyGuardrail call")
+	}
+	return m.guardrailFunc(ctx, params)
 }
 
 func TestBedrockModelMapping(t *testing.T) {
@@ -169,8 +177,10 @@ func TestBedrockNewEndpointLifecycleAndUnsupportedMethods(t *testing.T) {
 	assert.ErrorContains(t, err, "not supported")
 	_, err = epStatic.GenerateSpeech(ctx, &openai.TextToSpeechRequest{})
 	assert.ErrorContains(t, err, "not supported")
-	_, err = epStatic.ModerateContent(ctx, &openai.ModerationRequest{})
-	assert.ErrorContains(t, err, "not yet implemented")
+	t.Setenv("BEDROCK_GUARDRAIL_ID", "")
+	t.Setenv("BEDROCK_GUARDRAIL_VERSION", "")
+	_, err = epStatic.ModerateContent(ctx, &openai.ModerationRequest{Input: []string{"test"}})
+	assert.ErrorContains(t, err, "BEDROCK_GUARDRAIL_ID")
 	_, err = epStatic.CreateFineTuningJob(ctx, &openai.FineTuningJobRequest{})
 	assert.ErrorContains(t, err, "not supported")
 	_, err = epStatic.GetFineTuningJob(ctx, "job-1")
@@ -1428,5 +1438,176 @@ func TestBedrockCohereTitanV1EmbeddingsAndSD35Images(t *testing.T) {
 		assert.Equal(t, "3:2", sizeToAspectRatio(1500, 1000))
 		assert.Equal(t, "2:3", sizeToAspectRatio(1000, 1500))
 		assert.Equal(t, "standard", mapBedrockImageQuality("standard"))
+	})
+}
+
+func TestBedrockModerateContent(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("missing guardrail returns clear configuration error and validates request", func(t *testing.T) {
+		t.Setenv("BEDROCK_GUARDRAIL_ID", "")
+		t.Setenv("BEDROCK_GUARDRAIL_VERSION", "")
+		ep := &Endpoint{region: "us-east-1", client: &mockBedrockClient{}}
+
+		_, err := ep.ModerateContent(ctx, nil)
+		require.ErrorContains(t, err, "moderation request is required")
+
+		_, err = ep.ModerateContent(ctx, &openai.ModerationRequest{Input: []string{"hello"}})
+		require.Error(t, err)
+		assert.Equal(t, "bedrock content moderation requires BEDROCK_GUARDRAIL_ID or guardrail:<id>:<version> model", err.Error())
+
+		ep.SetGuardrail("gr-empty-check", "")
+		_, err = ep.ModerateContent(ctx, &openai.ModerationRequest{})
+		require.ErrorContains(t, err, "moderation input is required")
+	})
+
+	t.Run("unflagged and flagged multi-input moderation via SetGuardrail and model override", func(t *testing.T) {
+		t.Setenv("BEDROCK_GUARDRAIL_ID", "")
+		t.Setenv("BEDROCK_GUARDRAIL_VERSION", "")
+
+		var seenIDs, seenVersions, seenTexts []string
+		detected := true
+		ep := &Endpoint{
+			region: "us-east-1",
+			client: &mockBedrockClient{
+				guardrailFunc: func(_ context.Context, params *bedrockruntime.ApplyGuardrailInput) (*bedrockruntime.ApplyGuardrailOutput, error) {
+					seenIDs = append(seenIDs, aws.ToString(params.GuardrailIdentifier))
+					seenVersions = append(seenVersions, aws.ToString(params.GuardrailVersion))
+					assert.Equal(t, types.GuardrailContentSourceInput, params.Source)
+					require.Len(t, params.Content, 1)
+					tb := params.Content[0].(*types.GuardrailContentBlockMemberText)
+					txt := aws.ToString(tb.Value.Text)
+					seenTexts = append(seenTexts, txt)
+
+					switch txt {
+					case "safe greeting":
+						return &bedrockruntime.ApplyGuardrailOutput{
+							Action: types.GuardrailActionNone,
+							Assessments: []types.GuardrailAssessment{
+								{
+									ContentPolicy: &types.GuardrailContentPolicyAssessment{
+										Filters: []types.GuardrailContentFilter{
+											{
+												Type:       types.GuardrailContentFilterTypeHate,
+												Confidence: types.GuardrailContentFilterConfidenceNone,
+												Action:     types.GuardrailContentPolicyActionNone,
+											},
+										},
+									},
+								},
+							},
+						}, nil
+					case "hateful violent threat":
+						return &bedrockruntime.ApplyGuardrailOutput{
+							Action: types.GuardrailActionGuardrailIntervened,
+							Assessments: []types.GuardrailAssessment{
+								{
+									ContentPolicy: &types.GuardrailContentPolicyAssessment{
+										Filters: []types.GuardrailContentFilter{
+											{
+												Type:       types.GuardrailContentFilterTypeHate,
+												Confidence: types.GuardrailContentFilterConfidenceHigh,
+												Action:     types.GuardrailContentPolicyActionBlocked,
+												Detected:   &detected,
+											},
+											{
+												Type:       types.GuardrailContentFilterTypeViolence,
+												Confidence: types.GuardrailContentFilterConfidenceMedium,
+												Action:     types.GuardrailContentPolicyActionBlocked,
+												Detected:   &detected,
+											},
+											{
+												Type:       types.GuardrailContentFilterTypeInsults,
+												Confidence: types.GuardrailContentFilterConfidenceLow,
+												Action:     types.GuardrailContentPolicyActionNone,
+											},
+										},
+									},
+									TopicPolicy: &types.GuardrailTopicPolicyAssessment{
+										Topics: []types.GuardrailTopic{
+											{
+												Name:     aws.String("weapons"),
+												Type:     types.GuardrailTopicTypeDeny,
+												Action:   types.GuardrailTopicPolicyActionBlocked,
+												Detected: &detected,
+											},
+										},
+									},
+									WordPolicy: &types.GuardrailWordPolicyAssessment{
+										CustomWords: []types.GuardrailCustomWord{
+											{Match: aws.String("slur"), Action: types.GuardrailWordPolicyActionBlocked, Detected: &detected},
+										},
+									},
+									SensitiveInformationPolicy: &types.GuardrailSensitiveInformationPolicyAssessment{
+										PiiEntities: []types.GuardrailPiiEntityFilter{
+											{Type: types.GuardrailPiiEntityTypeUsSocialSecurityNumber, Match: aws.String("123-45-6789"), Action: types.GuardrailSensitiveInformationPolicyActionAnonymized, Detected: &detected},
+										},
+									},
+								},
+							},
+						}, nil
+					default:
+						return nil, errors.New("guardrail service error")
+					}
+				},
+			},
+		}
+
+		// Configure via SetGuardrail (empty version defaults to DRAFT).
+		ep.SetGuardrail("gr-default-123", "")
+		resp, err := ep.ModerateContent(ctx, &openai.ModerationRequest{
+			Input: []string{"safe greeting", "hateful violent threat"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "guardrail:gr-default-123:DRAFT", resp.Model)
+		assert.True(t, strings.HasPrefix(resp.ID, "modr-bedrock-"))
+		require.Len(t, resp.Results, 2)
+
+		// First input: safe & unflagged.
+		assert.False(t, resp.Results[0].Flagged)
+		assert.False(t, resp.Results[0].Categories.Hate)
+		assert.Equal(t, float32(0), resp.Results[0].CategoryScores.Hate)
+
+		// Second input: flagged with categories & scores mapped.
+		assert.True(t, resp.Results[1].Flagged)
+		assert.True(t, resp.Results[1].Categories.Hate)
+		assert.InDelta(t, 0.95, resp.Results[1].CategoryScores.Hate, 1e-4)
+		assert.True(t, resp.Results[1].Categories.Violence)
+		assert.InDelta(t, 0.65, resp.Results[1].CategoryScores.Violence, 1e-4)
+		assert.True(t, resp.Results[1].Categories.Harassment)
+		assert.True(t, resp.Results[1].Categories.Illicit)
+
+		// Model override guardrail:<id>:<version> overrides configured guardrail.
+		overrideModel := "guardrail:gr-override-99:3"
+		resp, err = ep.ModerateContent(ctx, &openai.ModerationRequest{
+			Model: &overrideModel,
+			Input: []string{"safe greeting"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "guardrail:gr-override-99:3", resp.Model)
+		assert.Equal(t, []string{"gr-default-123", "gr-default-123", "gr-override-99"}, seenIDs)
+		assert.Equal(t, []string{"DRAFT", "DRAFT", "3"}, seenVersions)
+		assert.Equal(t, []string{"safe greeting", "hateful violent threat", "safe greeting"}, seenTexts)
+
+		// ARN guardrail model parsing.
+		arnID, arnVer, ok := parseGuardrailModel("guardrail:arn:aws:bedrock:us-east-1:123456789012:guardrail/abc123:7")
+		assert.True(t, ok)
+		assert.Equal(t, "arn:aws:bedrock:us-east-1:123456789012:guardrail/abc123", arnID)
+		assert.Equal(t, "7", arnVer)
+
+		// Upstream error propagation.
+		_, err = ep.ModerateContent(ctx, &openai.ModerationRequest{Input: []string{"trigger-error"}})
+		require.ErrorContains(t, err, "failed to apply bedrock guardrail")
+	})
+
+	t.Run("BEDROCK_GUARDRAIL_ID and BEDROCK_GUARDRAIL_VERSION env defaults work in NewEndpoint", func(t *testing.T) {
+		t.Setenv("BEDROCK_GUARDRAIL_ID", "env-guardrail-1")
+		t.Setenv("BEDROCK_GUARDRAIL_VERSION", "2")
+		ep, err := NewEndpoint("us-east-1", "test-ak", "test-sk", "")
+		require.NoError(t, err)
+		defer func() { _ = ep.Shutdown() }()
+		id, ver := ep.resolveGuardrail(nil)
+		assert.Equal(t, "env-guardrail-1", id)
+		assert.Equal(t, "2", ver)
 	})
 }

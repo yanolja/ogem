@@ -314,6 +314,11 @@ func isEndpointZDR(ep provider.AiEndpoint) bool {
 			return z.ZeroDataRetention()
 		}
 	}
+	if poolEP, ok := unwrapEndpoint(ep).(*provider.CredentialPoolEndpoint); ok {
+		return poolEP.Supports(isEndpointZDR) && !poolEP.Supports(func(child provider.AiEndpoint) bool {
+			return !isEndpointZDR(child)
+		})
+	}
 	return false
 }
 

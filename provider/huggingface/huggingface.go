@@ -18,14 +18,19 @@ import (
 )
 
 const (
-	REGION            = "huggingface"
-	defaultBaseURL    = "https://router.huggingface.co/v1"
-	defaultImageModel = "black-forest-labs/FLUX.1-dev"
-	defaultAudioModel = "openai/whisper-large-v3-turbo"
-	defaultTTSModel   = "suno/bark"
+	REGION                          = "huggingface"
+	defaultBaseURL                  = "https://router.huggingface.co/v1"
+	defaultImageModel               = "black-forest-labs/FLUX.1-dev"
+	defaultAudioModel               = "openai/whisper-large-v3-turbo"
+	defaultTTSModel                 = "suno/bark"
+	defaultModerationModel          = "unitary/toxic-bert"
+	moderationFlagThreshold float32 = 0.5
 )
 
-var _ provider.AiEndpoint = (*Endpoint)(nil)
+var (
+	_ provider.AiEndpoint             = (*Endpoint)(nil)
+	_ provider.HTTPClientConfigurable = (*Endpoint)(nil)
+)
 
 type Endpoint struct {
 	apiKey       string
@@ -64,6 +69,26 @@ func NewEndpoint(region string, baseUrl string, apiKey string) (*Endpoint, error
 		client:       provider.NewHTTPClient(),
 		streamClient: provider.NewStreamHTTPClient(),
 	}, nil
+}
+
+// SetHTTPClients replaces the endpoint's standard and/or streaming HTTP clients.
+// Nil arguments are ignored so callers can replace either or both clients safely.
+func (p *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
+	if p == nil {
+		return
+	}
+	if client != nil && p.client != client {
+		if p.client != nil {
+			p.client.CloseIdleConnections()
+		}
+		p.client = client
+	}
+	if streamClient != nil && p.streamClient != streamClient {
+		if p.streamClient != nil {
+			p.streamClient.CloseIdleConnections()
+		}
+		p.streamClient = streamClient
+	}
 }
 
 func escapeModelPath(model string) (string, error) {
@@ -645,8 +670,204 @@ func (p *Endpoint) GenerateSpeech(ctx context.Context, request *openai.TextToSpe
 	}, nil
 }
 
+type hfModerationLabel struct {
+	Label string  `json:"label"`
+	Score float32 `json:"score"`
+}
+
 func (p *Endpoint) ModerateContent(ctx context.Context, request *openai.ModerationRequest) (*openai.ModerationResponse, error) {
-	return nil, fmt.Errorf("content moderation not yet implemented for HuggingFace provider")
+	if request == nil {
+		return nil, fmt.Errorf("request is required")
+	}
+
+	inputs := extractHFModerationInputs(request)
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("moderation input is required")
+	}
+
+	modelName := resolveHFModerationModel(request.Model)
+	endpointPath, err := p.hfInferenceModelURL(modelName)
+	if err != nil {
+		return nil, err
+	}
+
+	var inputField any = inputs
+	if len(inputs) == 1 {
+		inputField = inputs[0]
+	}
+	jsonData, err := json.Marshal(map[string]any{
+		"inputs": inputField,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal moderation request: %w", err)
+	}
+
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	httpRequest.Header.Set("Content-Type", "application/json")
+	httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
+
+	// #nosec G704 -- Base URL is validated at endpoint construction and model segments are escaped by escapeModelPath.
+	httpResponse, err := p.client.Do(httpRequest)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send request: %w", err)
+	}
+	defer func() {
+		provider.DrainAndClose(httpResponse.Body)
+		_ = httpResponse.Body.Close()
+	}()
+
+	if err := provider.CheckHTTPStatus(httpResponse); err != nil {
+		return nil, err
+	}
+
+	body, err := provider.ReadBoundedBody(httpResponse.Body, provider.MaxResponseBodyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	batches, err := parseHFModerationResponse(body, len(inputs))
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]openai.ModerationResult, len(batches))
+	for i, labels := range batches {
+		results[i] = mapHFModerationScores(labels)
+	}
+
+	return &openai.ModerationResponse{
+		ID:      fmt.Sprintf("modr-hf-%d", time.Now().UnixNano()),
+		Model:   modelName,
+		Results: results,
+	}, nil
+}
+
+func resolveHFModerationModel(model *string) string {
+	if model == nil {
+		return defaultModerationModel
+	}
+	trimmed := strings.TrimSpace(*model)
+	if trimmed == "" ||
+		strings.EqualFold(trimmed, "omni-moderation-latest") ||
+		strings.EqualFold(trimmed, "text-moderation-latest") ||
+		strings.EqualFold(trimmed, "text-moderation-stable") {
+		return defaultModerationModel
+	}
+	return trimmed
+}
+
+func extractHFModerationInputs(request *openai.ModerationRequest) []string {
+	if request == nil {
+		return nil
+	}
+	if len(request.Input) > 0 {
+		return request.Input
+	}
+	var out []string
+	for _, part := range request.MultiModalInput {
+		if strings.EqualFold(strings.TrimSpace(part.Type), "text") && part.Text != nil {
+			out = append(out, *part.Text)
+		}
+	}
+	return out
+}
+
+func parseHFModerationResponse(body []byte, expectedCount int) ([][]hfModerationLabel, error) {
+	var nested [][]hfModerationLabel
+	if err := json.Unmarshal(body, &nested); err == nil {
+		if len(nested) == 0 {
+			return nil, fmt.Errorf("unexpected empty moderation response from HuggingFace")
+		}
+		if len(nested) != expectedCount {
+			return nil, fmt.Errorf("unexpected moderation result count from HuggingFace: got %d, want %d", len(nested), expectedCount)
+		}
+		return nested, nil
+	}
+
+	var flat []hfModerationLabel
+	if err := json.Unmarshal(body, &flat); err != nil {
+		return nil, fmt.Errorf("failed to decode HuggingFace moderation response: %w", err)
+	}
+	if len(flat) == 0 {
+		return nil, fmt.Errorf("unexpected empty moderation response from HuggingFace")
+	}
+	if expectedCount != 1 {
+		return nil, fmt.Errorf("unexpected flat moderation response for %d inputs", expectedCount)
+	}
+	return [][]hfModerationLabel{flat}, nil
+}
+
+func mapHFModerationScores(labels []hfModerationLabel) openai.ModerationResult {
+	var (
+		res      openai.ModerationResult
+		maxScore float32
+	)
+
+	apply := func(targetScore *float32, targetFlag *bool, score float32) {
+		if score > *targetScore {
+			*targetScore = score
+		}
+		if score >= moderationFlagThreshold {
+			*targetFlag = true
+		}
+		if score > maxScore {
+			maxScore = score
+		}
+	}
+
+	for _, item := range labels {
+		score := item.Score
+		if score < 0 {
+			score = 0
+		}
+		norm := strings.ToLower(strings.TrimSpace(item.Label))
+		norm = strings.ReplaceAll(norm, " ", "_")
+
+		switch norm {
+		case "toxic", "severe_toxic", "obscene", "insult", "harassment", "profanity":
+			apply(&res.CategoryScores.Harassment, &res.Categories.Harassment, score)
+		case "harassment/threatening", "harassment_threatening":
+			apply(&res.CategoryScores.HarassmentThreatening, &res.Categories.HarassmentThreatening, score)
+			apply(&res.CategoryScores.Harassment, &res.Categories.Harassment, score)
+		case "threat", "threats":
+			apply(&res.CategoryScores.Violence, &res.Categories.Violence, score)
+			apply(&res.CategoryScores.HarassmentThreatening, &res.Categories.HarassmentThreatening, score)
+		case "identity_hate", "hate", "hate_speech", "hate-speech":
+			apply(&res.CategoryScores.Hate, &res.Categories.Hate, score)
+		case "hate/threatening", "hate_threatening":
+			apply(&res.CategoryScores.HateThreatening, &res.Categories.HateThreatening, score)
+			apply(&res.CategoryScores.Hate, &res.Categories.Hate, score)
+		case "violence":
+			apply(&res.CategoryScores.Violence, &res.Categories.Violence, score)
+		case "violence/graphic", "violence_graphic":
+			apply(&res.CategoryScores.ViolenceGraphic, &res.Categories.ViolenceGraphic, score)
+			apply(&res.CategoryScores.Violence, &res.Categories.Violence, score)
+		case "sexual", "sexual_content", "nsfw":
+			apply(&res.CategoryScores.Sexual, &res.Categories.Sexual, score)
+		case "sexual/minors", "sexual_minors":
+			apply(&res.CategoryScores.SexualMinors, &res.Categories.SexualMinors, score)
+			apply(&res.CategoryScores.Sexual, &res.Categories.Sexual, score)
+		case "self-harm", "self_harm", "selfharm":
+			apply(&res.CategoryScores.SelfHarm, &res.Categories.SelfHarm, score)
+		case "self-harm/intent", "self_harm_intent":
+			apply(&res.CategoryScores.SelfHarmIntent, &res.Categories.SelfHarmIntent, score)
+			apply(&res.CategoryScores.SelfHarm, &res.Categories.SelfHarm, score)
+		case "self-harm/instructions", "self_harm_instructions":
+			apply(&res.CategoryScores.SelfHarmInstructions, &res.Categories.SelfHarmInstructions, score)
+			apply(&res.CategoryScores.SelfHarm, &res.Categories.SelfHarm, score)
+		case "illicit":
+			apply(&res.CategoryScores.Illicit, &res.Categories.Illicit, score)
+		case "illicit/violent", "illicit_violent":
+			apply(&res.CategoryScores.IllicitViolent, &res.Categories.IllicitViolent, score)
+			apply(&res.CategoryScores.Illicit, &res.Categories.Illicit, score)
+		}
+	}
+
+	res.Flagged = maxScore >= moderationFlagThreshold
+	return res
 }
 
 func (p *Endpoint) CreateFineTuningJob(ctx context.Context, request *openai.FineTuningJobRequest) (*openai.FineTuningJob, error) {

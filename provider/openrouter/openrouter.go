@@ -25,7 +25,10 @@ const (
 	defaultAppURL  = "https://github.com/yanolja/ogem"
 )
 
-var _ provider.AiEndpoint = (*Endpoint)(nil)
+var (
+	_ provider.AiEndpoint             = (*Endpoint)(nil)
+	_ provider.HTTPClientConfigurable = (*Endpoint)(nil)
+)
 
 // AttributionHeaders carries optional OpenRouter app attribution headers
 // (HTTP-Referer, X-OpenRouter-Title, X-Title, X-OpenRouter-Categories).
@@ -85,6 +88,26 @@ func NewEndpoint(region string, baseUrl string, apiKey string) (*Endpoint, error
 		appName:      defaultAppName,
 		appUrl:       defaultAppURL,
 	}, nil
+}
+
+// SetHTTPClients replaces the endpoint's standard and/or streaming HTTP clients.
+// Nil arguments are ignored so callers can replace either or both clients safely.
+func (p *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
+	if p == nil {
+		return
+	}
+	if client != nil && p.client != client {
+		if p.client != nil {
+			p.client.CloseIdleConnections()
+		}
+		p.client = client
+	}
+	if streamClient != nil && p.streamClient != streamClient {
+		if p.streamClient != nil {
+			p.streamClient.CloseIdleConnections()
+		}
+		p.streamClient = streamClient
+	}
 }
 
 // SetAttribution configures default attribution headers for this OpenRouter endpoint.

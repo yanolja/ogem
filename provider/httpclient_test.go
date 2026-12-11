@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
@@ -1081,5 +1082,146 @@ func TestProxyClients_HTTPHTTPSAndSOCKS5(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "via-socks5-proxy", string(body))
 		assert.Equal(t, "remote-host.invalid", sawDomainAddr.Load(), "socks5h must send hostname to proxy for remote DNS")
+	})
+}
+
+type closeIdleTrackingRT struct {
+	base       http.RoundTripper
+	closedIdle atomic.Bool
+}
+
+func (c *closeIdleTrackingRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	return c.base.RoundTrip(req)
+}
+
+func (c *closeIdleTrackingRT) CloseIdleConnections() {
+	c.closedIdle.Store(true)
+}
+
+func TestHeaderInjectingRoundTripperAndOptionsClients(t *testing.T) {
+	t.Run("nil base uses DefaultTransport and empty/invalid headers return base unchanged", func(t *testing.T) {
+		assert.Equal(t, http.DefaultTransport, NewHeaderInjectingRoundTripper(nil, nil))
+
+		base := &closeIdleTrackingRT{base: http.DefaultTransport}
+		assert.Same(t, base, NewHeaderInjectingRoundTripper(base, map[string]string{
+			"":               "ignored",
+			"Bad Key":        "ignored",
+			"Bad\r\nKey":     "ignored",
+			"X-Empty-Value":  "  \r\n ",
+			"Invalid:Header": "ignored",
+		}))
+	})
+
+	t.Run("injects sanitized headers without mutating caller request or clobbering existing headers", func(t *testing.T) {
+		var sawCustom, sawExisting, sawEmptyReplaced, sawAuth atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sawCustom.Store(r.Header.Get("X-Custom-Tenant"))
+			sawExisting.Store(r.Header.Get("X-Existing"))
+			sawEmptyReplaced.Store(r.Header.Get("X-Empty-Header"))
+			sawAuth.Store(r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer srv.Close()
+
+		srcHeaders := map[string]string{
+			"x-custom-tenant": "tenant-1\r\nX-Injected: evil",
+			"X-Existing":      "from-roundtripper",
+			"X-Empty-Header":  "filled-in",
+			"Authorization":   "Bearer fallback",
+		}
+		tracker := &closeIdleTrackingRT{base: srv.Client().Transport}
+		rt := NewHeaderInjectingRoundTripper(tracker, srcHeaders)
+
+		// Mutating caller map after construction must not affect RoundTripper.
+		srcHeaders["x-custom-tenant"] = "mutated"
+		srcHeaders["X-Late"] = "should-not-appear"
+
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/test", nil)
+		require.NoError(t, err)
+		req.Header.Set("X-Existing", "caller-specific")
+		req.Header.Set("X-Empty-Header", "")
+		req.Header.Set("Authorization", "Bearer request-token")
+
+		client := &http.Client{Transport: rt}
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		DrainAndClose(resp.Body)
+		_ = resp.Body.Close()
+
+		assert.Equal(t, "tenant-1X-Injected: evil", sawCustom.Load())
+		assert.Equal(t, "caller-specific", sawExisting.Load(), "existing non-empty request header must not be clobbered")
+		assert.Equal(t, "filled-in", sawEmptyReplaced.Load(), "empty header value should be filled by injected header")
+		assert.Equal(t, "Bearer request-token", sawAuth.Load())
+
+		// Caller's original request header map must remain untouched.
+		assert.Empty(t, req.Header.Get("X-Custom-Tenant"))
+		assert.Equal(t, "caller-specific", req.Header.Get("X-Existing"))
+
+		// Nil request fails cleanly.
+		nilResp, err := rt.RoundTrip(nil)
+		if nilResp != nil && nilResp.Body != nil {
+			_ = nilResp.Body.Close()
+		}
+		require.Error(t, err)
+
+		// CloseIdleConnections delegates to wrapped transport.
+		client.CloseIdleConnections()
+		assert.True(t, tracker.closedIdle.Load())
+	})
+
+	t.Run("NewHTTPClientWithOptions and NewStreamHTTPClientWithOptions combine proxy, headers, and redirect protection", func(t *testing.T) {
+		var sawProxyHeader atomic.Value
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "/redirect") {
+				http.Redirect(w, r, "http://evil.example.com/steal", http.StatusTemporaryRedirect)
+				return
+			}
+			sawProxyHeader.Store(r.Header.Get("X-Account-Tag"))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("proxied-with-headers"))
+		}))
+		defer proxySrv.Close()
+
+		headers := map[string]string{"X-Account-Tag": "acct-alpha"}
+		client, err := NewHTTPClientWithOptions(proxySrv.URL, headers)
+		require.NoError(t, err)
+		defer client.CloseIdleConnections()
+
+		streamClient, err := NewStreamHTTPClientWithOptions(proxySrv.URL, headers)
+		require.NoError(t, err)
+		defer streamClient.CloseIdleConnections()
+
+		// Concurrent requests under -race.
+		var wg sync.WaitGroup
+		for _, c := range []*http.Client{client, streamClient} {
+			for i := 0; i < 4; i++ {
+				wg.Add(1)
+				go func(hc *http.Client) {
+					defer wg.Done()
+					resp, reqErr := hc.Get("http://upstream.example.com/v1/models")
+					require.NoError(t, reqErr)
+					DrainAndClose(resp.Body)
+					_ = resp.Body.Close()
+					assert.Equal(t, http.StatusOK, resp.StatusCode)
+				}(c)
+			}
+		}
+		wg.Wait()
+		assert.Equal(t, "acct-alpha", sawProxyHeader.Load())
+
+		// Cross-origin redirect rejected fail-closed.
+		redirResp, err := client.Get("http://upstream.example.com/redirect")
+		if redirResp != nil {
+			DrainAndClose(redirResp.Body)
+			_ = redirResp.Body.Close()
+		}
+		require.ErrorIs(t, err, ErrCrossOriginRedirect)
+
+		// Invalid proxy rejected on both standard and stream constructors.
+		_, err = NewHTTPClientWithOptions("ftp://bad:21", headers)
+		require.ErrorIs(t, err, ErrInvalidProxyURL)
+		_, err = NewStreamHTTPClientWithOptions("ftp://bad:21", headers)
+		require.ErrorIs(t, err, ErrInvalidProxyURL)
 	})
 }

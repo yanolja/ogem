@@ -180,8 +180,8 @@ type EncryptionConfig struct {
 
 // KMSConfig configures key management service
 type KMSConfig struct {
-	// KMS provider
-	Provider string `yaml:"provider"` // "aws", "gcp", "azure", "vault"
+	// KMS provider ("local", "vault", "http", "aws", "gcp", "azure")
+	Provider string `yaml:"provider"`
 
 	// KMS endpoint
 	Endpoint string `yaml:"endpoint"`
@@ -191,6 +191,18 @@ type KMSConfig struct {
 
 	// Region
 	Region string `yaml:"region,omitempty"`
+
+	// Mount path for HashiCorp Vault Transit engine (defaults to "transit")
+	Mount string `yaml:"mount,omitempty"`
+
+	// Provider credentials (e.g. "key", "token", "api_key"). Never serialized to JSON.
+	Credentials map[string]string `yaml:"credentials,omitempty" json:"-"`
+
+	// Request timeout for remote KMS calls
+	Timeout time.Duration `yaml:"timeout,omitempty"`
+
+	// AllowPrivateNetworks permits private/loopback KMS endpoints (e.g. internal Vault/KMS clusters)
+	AllowPrivateNetworks bool `yaml:"allow_private_networks,omitempty"`
 }
 
 // SessionConfig configures session management
@@ -200,6 +212,9 @@ type SessionConfig struct {
 
 	// Session timeout
 	Timeout time.Duration `yaml:"timeout"`
+
+	// Maximum absolute session lifetime
+	MaxAge time.Duration `yaml:"max_age,omitempty"`
 
 	// Session inactivity timeout
 	InactivityTimeout time.Duration `yaml:"inactivity_timeout"`
@@ -231,13 +246,15 @@ type SessionTokenConfig struct {
 
 // SecurityManager provides comprehensive security management
 type SecurityManager struct {
-	config        *SecurityConfig
-	piiMasker     *PIIMasker
-	auditLogger   *AuditLogger
-	rateLimiter   *AdvancedRateLimiter
-	contentFilter *ContentFilter
-	encryptor     *FieldEncryptor
-	logger        *zap.SugaredLogger
+	config         *SecurityConfig
+	piiMasker      *PIIMasker
+	auditLogger    *AuditLogger
+	rateLimiter    *AdvancedRateLimiter
+	contentFilter  *ContentFilter
+	encryptor      *FieldEncryptor
+	kmsProvider    KMSProvider
+	sessionManager *SessionManager
+	logger         *zap.SugaredLogger
 }
 
 // NewSecurityManager creates a new security manager
@@ -269,16 +286,39 @@ func NewSecurityManager(config *SecurityConfig, logger *zap.SugaredLogger) (*Sec
 		manager.contentFilter = contentFilter
 	}
 
-	// Initialize field encryption
+	// Initialize field encryption & optional KMS provider
 	if config.Encryption != nil && config.Encryption.Enabled {
+		if config.Encryption.KMS != nil {
+			kmsProvider, err := NewKMSProvider(config.Encryption.KMS)
+			if err != nil {
+				if manager.contentFilter != nil {
+					_ = manager.contentFilter.Close()
+				}
+				return nil, fmt.Errorf("failed to initialize KMS provider: %w", err)
+			}
+			manager.kmsProvider = kmsProvider
+		}
+
 		encryptor, err := NewFieldEncryptor(config.Encryption)
 		if err != nil {
-			if manager.contentFilter != nil {
-				_ = manager.contentFilter.Close()
+			// When a KMS provider is configured without a static local key, allow KMS-only envelope encryption.
+			if manager.kmsProvider == nil || strings.TrimSpace(config.Encryption.Key) != "" {
+				if manager.kmsProvider != nil {
+					_ = manager.kmsProvider.Close()
+				}
+				if manager.contentFilter != nil {
+					_ = manager.contentFilter.Close()
+				}
+				return nil, fmt.Errorf("failed to initialize field encryptor: %w", err)
 			}
-			return nil, fmt.Errorf("failed to initialize field encryptor: %w", err)
+		} else {
+			manager.encryptor = encryptor
 		}
-		manager.encryptor = encryptor
+	}
+
+	// Initialize session management
+	if config.SessionManagement != nil && config.SessionManagement.Enabled {
+		manager.sessionManager = NewSessionManager(config.SessionManagement)
 	}
 
 	// Initialize audit logging
@@ -315,6 +355,22 @@ func (s *SecurityManager) Encryptor() *FieldEncryptor {
 		return nil
 	}
 	return s.encryptor
+}
+
+// KMSProvider returns the configured KMSProvider, if enabled.
+func (s *SecurityManager) KMSProvider() KMSProvider {
+	if s == nil {
+		return nil
+	}
+	return s.kmsProvider
+}
+
+// SessionManager returns the configured SessionManager, if enabled.
+func (s *SecurityManager) SessionManager() *SessionManager {
+	if s == nil {
+		return nil
+	}
+	return s.sessionManager
 }
 
 // EncryptField encrypts plaintext using the configured AES-256-GCM FieldEncryptor.
@@ -658,6 +714,12 @@ func (s *SecurityManager) Close() error {
 	}
 	if s.contentFilter != nil {
 		_ = s.contentFilter.Close()
+	}
+	if s.kmsProvider != nil {
+		_ = s.kmsProvider.Close()
+	}
+	if s.sessionManager != nil {
+		_ = s.sessionManager.Close()
 	}
 	return nil
 }

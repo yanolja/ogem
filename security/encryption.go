@@ -144,3 +144,13 @@ func (e *FieldEncryptor) DecryptString(ciphertext string) (string, error) {
 	}
 	return string(plain), nil
 }
+
+// Encrypt satisfies store.FieldCipher by encrypting plaintext into an "enc:v1:..." ciphertext string.
+func (e *FieldEncryptor) Encrypt(plaintext string) (string, error) {
+	return e.EncryptString(plaintext)
+}
+
+// Decrypt satisfies store.FieldCipher by decrypting an "enc:v1:..." ciphertext string.
+func (e *FieldEncryptor) Decrypt(ciphertext string) (string, error) {
+	return e.DecryptString(ciphertext)
+}

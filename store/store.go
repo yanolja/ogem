@@ -23,9 +23,17 @@ import (
 type Dialect string
 
 const (
-	DialectSQLite   Dialect = "sqlite"
-	DialectPostgres Dialect = "postgres"
+	DialectSQLite        Dialect = "sqlite"
+	DialectPostgres      Dialect = "postgres"
+	encryptedFieldPrefix         = "enc:v1:"
 )
+
+// FieldCipher encrypts and decrypts sensitive fields persisted at rest.
+// *security.FieldEncryptor implements this interface directly.
+type FieldCipher interface {
+	Encrypt(plaintext string) (string, error)
+	Decrypt(ciphertext string) (string, error)
+}
 
 var (
 	// ErrNotFound is returned when a requested record does not exist.
@@ -44,10 +52,12 @@ type Config struct {
 
 // Store provides dialect-aware SQL persistence for OGEM control-plane and analytics records.
 type Store struct {
-	db      *sql.DB
-	dialect Dialect
-	writeMu sync.Mutex
-	auditMu sync.Mutex
+	db       *sql.DB
+	dialect  Dialect
+	writeMu  sync.Mutex
+	auditMu  sync.Mutex
+	cipherMu sync.RWMutex
+	cipher   FieldCipher
 }
 
 // Open initializes a SQLite or PostgreSQL database connection, applies pragmas/settings,
@@ -272,6 +282,83 @@ func (s *Store) DB() *sql.DB {
 		return nil
 	}
 	return s.db
+}
+
+// SetFieldCipher configures transparent at-rest field encryption for sensitive columns.
+// Passing nil disables encryption for subsequent writes.
+func (s *Store) SetFieldCipher(c FieldCipher) {
+	if s == nil {
+		return
+	}
+	s.cipherMu.Lock()
+	s.cipher = c
+	s.cipherMu.Unlock()
+}
+
+func (s *Store) fieldCipher() FieldCipher {
+	if s == nil {
+		return nil
+	}
+	s.cipherMu.RLock()
+	c := s.cipher
+	s.cipherMu.RUnlock()
+	return c
+}
+
+func (s *Store) encryptField(plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	c := s.fieldCipher()
+	if c == nil {
+		return plaintext, nil
+	}
+	if strings.HasPrefix(plaintext, encryptedFieldPrefix) {
+		return plaintext, nil
+	}
+	return c.Encrypt(plaintext)
+}
+
+func (s *Store) decryptField(stored string) (string, error) {
+	if stored == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(stored, encryptedFieldPrefix) {
+		// Gracefully return legacy plaintext rows written before encryption was enabled.
+		return stored, nil
+	}
+	c := s.fieldCipher()
+	if c == nil {
+		return "", errors.New("store: encrypted field encountered but no field cipher is configured")
+	}
+	return c.Decrypt(stored)
+}
+
+func (s *Store) encryptJSONField(plaintext string) (string, error) {
+	enc, err := s.encryptField(plaintext)
+	if err != nil {
+		return "", err
+	}
+	if s.dialect == DialectPostgres && strings.HasPrefix(enc, encryptedFieldPrefix) {
+		// Postgres JSONB columns require valid JSON syntax; store ciphertext as a JSON string literal.
+		wrapped, marshalErr := json.Marshal(enc)
+		if marshalErr != nil {
+			return "", marshalErr
+		}
+		return string(wrapped), nil
+	}
+	return enc, nil
+}
+
+func (s *Store) decryptJSONField(stored string) (string, error) {
+	trimmed := strings.TrimSpace(stored)
+	if strings.HasPrefix(trimmed, `"`+encryptedFieldPrefix) {
+		var unwrapped string
+		if err := json.Unmarshal([]byte(trimmed), &unwrapped); err == nil {
+			stored = unwrapped
+		}
+	}
+	return s.decryptField(stored)
 }
 
 // Rebind converts '?' placeholders into '$1, $2, ...' for PostgreSQL while

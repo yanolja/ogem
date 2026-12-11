@@ -571,12 +571,8 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 		require.Error(t, err)
 	})
 
-	t.Run("unsupported moderation and fine-tuning", func(t *testing.T) {
-		_, err := ep.ModerateContent(context.Background(), &openai.ModerationRequest{Input: []string{"test"}})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not yet implemented")
-
-		_, err = ep.CreateFineTuningJob(context.Background(), &openai.FineTuningJobRequest{})
+	t.Run("unsupported fine-tuning", func(t *testing.T) {
+		_, err := ep.CreateFineTuningJob(context.Background(), &openai.FineTuningJobRequest{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not supported")
 
@@ -610,3 +606,143 @@ func TestHuggingFaceEmbeddingsImagesAudioSpeechPingAndUnsupported(t *testing.T) 
 }
 
 func ptr(s string) *string { return &s }
+
+func TestHuggingFaceModerateContent(t *testing.T) {
+	var (
+		lastPath    string
+		lastAuth    string
+		lastPayload map[string]any
+		respStatus  = http.StatusOK
+		respBody    string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath = r.URL.Path
+		lastAuth = r.Header.Get("Authorization")
+		raw, _ := io.ReadAll(r.Body)
+		lastPayload = nil
+		_ = json.Unmarshal(raw, &lastPayload)
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(respStatus)
+		_, _ = w.Write([]byte(respBody))
+	}))
+	defer srv.Close()
+
+	ep, err := NewEndpoint("hf-test", srv.URL+"/v1", "hf-secret-token")
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	ctx := context.Background()
+
+	t.Run("validation errors", func(t *testing.T) {
+		_, err := ep.ModerateContent(ctx, nil)
+		require.ErrorContains(t, err, "request is required")
+
+		_, err = ep.ModerateContent(ctx, &openai.ModerationRequest{})
+		require.ErrorContains(t, err, "moderation input is required")
+
+		_, err = ep.ModerateContent(ctx, &openai.ModerationRequest{
+			Model: ptr("../escape"),
+			Input: []string{"hello"},
+		})
+		require.ErrorContains(t, err, "invalid model name")
+	})
+
+	t.Run("single string safe input with nested response and OpenAI alias mapping to unitary/toxic-bert", func(t *testing.T) {
+		respStatus = http.StatusOK
+		respBody = `[[{"label":"safe","score":0.99},{"label":"toxic","score":0.02},{"label":"insult","score":0.01},{"label":"identity_hate","score":0.005}]]`
+
+		resp, err := ep.ModerateContent(ctx, &openai.ModerationRequest{
+			Model: ptr("omni-moderation-latest"),
+			Input: []string{"Have a wonderful day!"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "/hf-inference/models/unitary/toxic-bert", lastPath)
+		assert.Equal(t, "Bearer hf-secret-token", lastAuth)
+		assert.Equal(t, "Have a wonderful day!", lastPayload["inputs"])
+		assert.Equal(t, "unitary/toxic-bert", resp.Model)
+		assert.True(t, strings.HasPrefix(resp.ID, "modr-hf-"))
+		require.Len(t, resp.Results, 1)
+		assert.False(t, resp.Results[0].Flagged)
+		assert.False(t, resp.Results[0].Categories.Harassment)
+		assert.InDelta(t, 0.02, resp.Results[0].CategoryScores.Harassment, 1e-4)
+	})
+
+	t.Run("single string flagged input with flat response array and custom HF model", func(t *testing.T) {
+		respStatus = http.StatusOK
+		respBody = `[{"label":"toxic","score":0.94},{"label":"severe_toxic","score":0.71},{"label":"obscene","score":0.66},{"label":"threat","score":0.82},{"label":"identity_hate","score":0.61},{"label":"sexual","score":0.55},{"label":"self-harm","score":0.52}]`
+
+		resp, err := ep.ModerateContent(ctx, &openai.ModerationRequest{
+			Model: ptr("org/custom-moderation"),
+			Input: []string{"very harmful text"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "/hf-inference/models/org/custom-moderation", lastPath)
+		assert.Equal(t, "org/custom-moderation", resp.Model)
+		require.Len(t, resp.Results, 1)
+
+		r := resp.Results[0]
+		assert.True(t, r.Flagged)
+		assert.True(t, r.Categories.Harassment)
+		assert.InDelta(t, 0.94, r.CategoryScores.Harassment, 1e-4)
+		assert.True(t, r.Categories.Violence)
+		assert.InDelta(t, 0.82, r.CategoryScores.Violence, 1e-4)
+		assert.True(t, r.Categories.HarassmentThreatening)
+		assert.True(t, r.Categories.Hate)
+		assert.InDelta(t, 0.61, r.CategoryScores.Hate, 1e-4)
+		assert.True(t, r.Categories.Sexual)
+		assert.InDelta(t, 0.55, r.CategoryScores.Sexual, 1e-4)
+		assert.True(t, r.Categories.SelfHarm)
+		assert.InDelta(t, 0.52, r.CategoryScores.SelfHarm, 1e-4)
+	})
+
+	t.Run("multi-string input maps each item independently", func(t *testing.T) {
+		respStatus = http.StatusOK
+		respBody = `[
+			[{"label":"toxic","score":0.01},{"label":"hate","score":0.02}],
+			[{"label":"hate","score":0.88},{"label":"violence","score":0.73}]
+		]`
+
+		resp, err := ep.ModerateContent(ctx, &openai.ModerationRequest{
+			Model: ptr("text-moderation-latest"),
+			Input: []string{"friendly hello", "hateful threat"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "/hf-inference/models/unitary/toxic-bert", lastPath)
+		assert.Equal(t, []any{"friendly hello", "hateful threat"}, lastPayload["inputs"])
+		require.Len(t, resp.Results, 2)
+		assert.False(t, resp.Results[0].Flagged)
+		assert.True(t, resp.Results[1].Flagged)
+		assert.True(t, resp.Results[1].Categories.Hate)
+		assert.True(t, resp.Results[1].Categories.Violence)
+		assert.InDelta(t, 0.88, resp.Results[1].CategoryScores.Hate, 1e-4)
+		assert.InDelta(t, 0.73, resp.Results[1].CategoryScores.Violence, 1e-4)
+	})
+
+	t.Run("upstream errors, malformed responses, and cancelled context", func(t *testing.T) {
+		respStatus = http.StatusServiceUnavailable
+		respBody = `{"error":"Model unitary/toxic-bert is currently loading"}`
+		_, err := ep.ModerateContent(ctx, &openai.ModerationRequest{Input: []string{"test"}})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "503")
+
+		respStatus = http.StatusOK
+		respBody = `{not-an-array}`
+		_, err = ep.ModerateContent(ctx, &openai.ModerationRequest{Input: []string{"test"}})
+		require.ErrorContains(t, err, "failed to decode HuggingFace moderation response")
+
+		respBody = `[]`
+		_, err = ep.ModerateContent(ctx, &openai.ModerationRequest{Input: []string{"test"}})
+		require.ErrorContains(t, err, "empty moderation response")
+
+		respBody = `[[{"label":"toxic","score":0.1}]]`
+		_, err = ep.ModerateContent(ctx, &openai.ModerationRequest{Input: []string{"a", "b"}})
+		require.ErrorContains(t, err, "unexpected moderation result count")
+
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = ep.ModerateContent(cancelCtx, &openai.ModerationRequest{Input: []string{"test"}})
+		require.Error(t, err)
+	})
+}

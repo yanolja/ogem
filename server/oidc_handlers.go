@@ -304,6 +304,13 @@ func (s *ModelProxy) HandleAuthMe(w http.ResponseWriter, r *http.Request) {
 					user.OrgID = o
 				}
 				user.ProjectID = vk.Metadata[auth.MetaExternalProject]
+			case vk.Metadata[auth.MetaAuthMethod] == string(auth.AuthMethodJWT):
+				user.AuthMethod = string(auth.AuthMethodJWT)
+				user.Sub = vk.Metadata["user_id"]
+				user.Email = vk.Metadata["email"]
+				if o := vk.Metadata["org_id"]; o != "" {
+					user.OrgID = o
+				}
 			}
 		}
 	}

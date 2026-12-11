@@ -51,6 +51,7 @@ var (
 	_ provider.ModelDeleteEndpoint          = (*Endpoint)(nil)
 	_ provider.ResponsesEndpoint            = (*Endpoint)(nil)
 	_ provider.RealtimeRESTEndpoint         = (*Endpoint)(nil)
+	_ provider.HTTPClientConfigurable       = (*Endpoint)(nil)
 )
 
 type (
@@ -153,6 +154,26 @@ func (p *Endpoint) SetProject(project string) {
 	p.headerMu.Lock()
 	p.project = sanitizeHeaderValue(project)
 	p.headerMu.Unlock()
+}
+
+// SetHTTPClients replaces the endpoint's standard and/or streaming HTTP clients.
+// Nil arguments are ignored so callers can replace either or both clients safely.
+func (p *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
+	if p == nil {
+		return
+	}
+	if client != nil && p.client != client {
+		if p.client != nil {
+			p.client.CloseIdleConnections()
+		}
+		p.client = client
+	}
+	if streamClient != nil && p.streamClient != streamClient {
+		if p.streamClient != nil {
+			p.streamClient.CloseIdleConnections()
+		}
+		p.streamClient = streamClient
+	}
 }
 
 func sanitizeHeaderValue(v string) string {

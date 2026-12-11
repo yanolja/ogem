@@ -582,3 +582,184 @@ func TestUnifiedAuthManager_JWTIntegration(t *testing.T) {
 	_, err = noJWT.RefreshJWTToken("tok", nil, nil, "", "")
 	require.Error(t, err)
 }
+
+func TestJWTManager_AuthenticateRequest_ExternalAuthenticatorAndRBAC(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	cfg := DefaultJWTConfig()
+	cfg.Algorithm = "HS256"
+	cfg.SigningKey = []byte("gate-jwt-adapter-secret-32-bytes")
+	mgr := NewJWTManager(cfg, logger)
+
+	// 1. Valid JWT authenticates via AuthenticateRequest and populates full metadata + RBAC principal.
+	accessToken, _, err := mgr.GenerateToken(
+		"user-99",
+		"orgadmin@acme.test",
+		"alice",
+		[]string{"viewer", "org_admin"},
+		[]string{"keys:write"},
+		"team-core",
+		"org-acme",
+	)
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+
+	id, decision := mgr.AuthenticateRequest(req)
+	require.Equal(t, DecisionAllow, decision)
+	assert.Equal(t, RoleVirtualKey, id.Role())
+
+	vk, ok := id.VirtualKey()
+	require.True(t, ok)
+	assert.Equal(t, "jwt:user-99", vk.ID)
+	assert.Equal(t, "user-99", vk.UserID)
+	assert.Equal(t, "org-acme", vk.OrgID)
+	assert.Equal(t, "team-core", vk.TeamID)
+	assert.Equal(t, "jwt", vk.Metadata[MetaAuthMethod])
+	assert.Equal(t, "user-99", vk.Metadata["user_id"])
+	assert.Equal(t, "orgadmin@acme.test", vk.Metadata["email"])
+	assert.Equal(t, "orgadmin@acme.test", vk.Metadata["user_email"])
+	assert.Equal(t, "org-acme", vk.Metadata["org_id"])
+	assert.Equal(t, "team-core", vk.Metadata["team_id"])
+	assert.Equal(t, "viewer,org_admin", vk.Metadata["roles"])
+	assert.Equal(t, string(RBACOrgAdmin), vk.Metadata["rbac_role"])
+	assert.NotEmpty(t, vk.Metadata["session_iat"])
+
+	// PrincipalFromIdentity extracts RBAC role, email, org, and team natively.
+	principal := PrincipalFromIdentity(id)
+	require.NotNil(t, principal)
+	assert.Equal(t, "jwt:user-99", principal.Subject)
+	assert.Equal(t, "orgadmin@acme.test", principal.Email)
+	assert.Equal(t, "alice", principal.Name)
+	assert.Equal(t, RBACOrgAdmin, principal.Role)
+	assert.Equal(t, "org-acme", principal.OrgID)
+	assert.Equal(t, "team-core", principal.TeamID)
+
+	policy := NewDefaultRBACPolicy()
+	assert.True(t, policy.HasPermission(principal.Role, PermKeysWrite))
+	assert.False(t, policy.HasPermission(principal.Role, PermConfigReload))
+
+	// 2. Wire into auth.Gate via ExternalAuthenticator() and verify end-to-end Gate + RBAC guard.
+	gate := NewGate(GateConfig{
+		External: mgr.ExternalAuthenticator(),
+	})
+	gateID, gateDec := gate.Authenticate(req)
+	require.Equal(t, DecisionAllow, gateDec)
+	gatePrincipal := PrincipalFromIdentity(gateID)
+	require.NotNil(t, gatePrincipal)
+	assert.Equal(t, RBACOrgAdmin, gatePrincipal.Role)
+
+	// 3. Unknown role falls back safely to least-privilege RBACViewer.
+	viewerTok, _, err := mgr.GenerateToken("user-basic", "basic@acme.test", "bob", []string{"custom_unmapped_role"}, nil, "", "org-acme")
+	require.NoError(t, err)
+	reqBasic := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	reqBasic.Header.Set("Authorization", "Bearer "+viewerTok)
+	basicID, basicDec := mgr.AuthenticateRequest(reqBasic)
+	require.Equal(t, DecisionAllow, basicDec)
+	basicPrincipal := PrincipalFromIdentity(basicID)
+	require.NotNil(t, basicPrincipal)
+	assert.Equal(t, RBACViewer, basicPrincipal.Role)
+
+	// 4. Expired JWT rejected with DecisionUnauthorized.
+	expiredCfg := *cfg
+	expiredCfg.TokenExpiration = -2 * time.Minute
+	expiredTok, _, err := NewJWTManager(&expiredCfg, logger).GenerateToken("u-exp", "e@acme.test", "exp", []string{"admin"}, nil, "", "")
+	require.NoError(t, err)
+	reqExpired := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	reqExpired.Header.Set("Authorization", "Bearer "+expiredTok)
+	expID, expDec := mgr.AuthenticateRequest(reqExpired)
+	assert.Equal(t, DecisionUnauthorized, expDec)
+	assert.Equal(t, RoleAnonymous, expID.Role())
+
+	_, gateExpDec := gate.Authenticate(reqExpired)
+	assert.Equal(t, DecisionUnauthorized, gateExpDec)
+
+	// 5. Wrong signature rejected with DecisionUnauthorized.
+	wrongKeyCfg := *cfg
+	wrongKeyCfg.SigningKey = []byte("completely-different-secret-key!")
+	wrongSigTok, _, err := NewJWTManager(&wrongKeyCfg, logger).GenerateToken("u-bad", "b@acme.test", "bad", []string{"admin"}, nil, "", "")
+	require.NoError(t, err)
+	reqWrongSig := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	reqWrongSig.Header.Set("Authorization", "Bearer "+wrongSigTok)
+	badID, badDec := mgr.AuthenticateRequest(reqWrongSig)
+	assert.Equal(t, DecisionUnauthorized, badDec)
+	assert.Equal(t, RoleAnonymous, badID.Role())
+
+	// 6. Missing/malformed Authorization header & nil JWTManager fail closed.
+	_, missDec := mgr.AuthenticateRequest(httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	assert.Equal(t, DecisionUnauthorized, missDec)
+
+	reqMalformed := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	reqMalformed.Header.Set("Authorization", "Basic dXNlcjpwYXNz")
+	_, malDec := mgr.AuthenticateRequest(reqMalformed)
+	assert.Equal(t, DecisionUnauthorized, malDec)
+
+	var nilMgr *JWTManager
+	_, nilDec := nilMgr.AuthenticateRequest(req)
+	assert.Equal(t, DecisionUnauthorized, nilDec)
+	_, nilExtOK := nilMgr.ExternalAuthenticator()(req, accessToken)
+	assert.False(t, nilExtOK)
+}
+
+func TestJWTConfig_StringKeysAndJSONSerialization(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+
+	// Empty config is not configured.
+	var nilCfg *JWTConfig
+	assert.False(t, nilCfg.IsConfigured())
+	assert.False(t, (&JWTConfig{}).IsConfigured())
+
+	// 1. HS256 via SecretKey string (YAML/config-friendly).
+	// #nosec G101 -- synthetic test-only HMAC signing secret
+	hsCfg := &JWTConfig{
+		SecretKey: "yaml-hs256-secret-key-32-bytes!!",
+		Issuer:    "ogem-proxy",
+		Audience:  "ogem-api",
+	}
+	assert.True(t, hsCfg.IsConfigured())
+
+	// JSON serialization MUST NOT leak secrets or fail on func/interface fields.
+	rawJSON, err := json.Marshal(hsCfg)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawJSON), "yaml-hs256-secret-key")
+
+	hsMgr := NewJWTManager(hsCfg, logger)
+	tok, _, err := hsMgr.GenerateToken("u-yaml", "yaml@example.com", "yamluser", []string{"org_admin"}, nil, "team-1", "org-1")
+	require.NoError(t, err)
+
+	claims, err := hsMgr.ValidateToken(tok)
+	require.NoError(t, err)
+	assert.Equal(t, "u-yaml", claims.UserID)
+
+	// 2. RS256 via inline PEM PrivateKey and PublicKey.
+	rsaKey := generateTestRSAKey(t, 2048)
+	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}))
+	pubDER, err := x509.MarshalPKIXPublicKey(&rsaKey.PublicKey)
+	require.NoError(t, err)
+	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))
+
+	rsCfg := &JWTConfig{
+		PrivateKey: privPEM,
+		PublicKey:  pubPEM,
+		Issuer:     "ogem-rs",
+		Audience:   "ogem-api",
+	}
+	assert.True(t, rsCfg.IsConfigured())
+	rawRSJSON, err := json.Marshal(rsCfg)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawRSJSON), "RSA PRIVATE KEY")
+
+	rsMgr := NewJWTManager(rsCfg, logger)
+	rsTok, _, err := rsMgr.GenerateToken("u-rs", "rs@example.com", "rsuser", []string{"platform_admin"}, nil, "", "org-rs")
+	require.NoError(t, err)
+
+	// Public-key-only verifier validates the RS256 token cleanly.
+	pubOnlyMgr := NewJWTManager(&JWTConfig{
+		PublicKey: pubPEM,
+		Issuer:    "ogem-rs",
+		Audience:  "ogem-api",
+	}, logger)
+	rsClaims, err := pubOnlyMgr.ValidateToken(rsTok)
+	require.NoError(t, err)
+	assert.Equal(t, "u-rs", rsClaims.UserID)
+}

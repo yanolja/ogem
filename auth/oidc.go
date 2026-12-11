@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -832,6 +833,7 @@ func (a *OIDCAuthenticator) AuthenticateCookieRequest(r *http.Request) (Identity
 	metadata := map[string]string{
 		"auth_method": "oidc",
 		"oidc_sub":    session.Sub,
+		"session_iat": strconv.FormatInt(session.Iat, 10),
 	}
 	if session.Email != "" {
 		metadata["user_email"] = session.Email

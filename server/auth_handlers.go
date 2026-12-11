@@ -25,13 +25,14 @@ func (s *ModelProxy) getAuthGate() *auth.Gate {
 	cfg := s.config
 	authMgr := s.authManager
 	oidcAuth := s.oidcAuth
+	jwtMgr := s.jwtManager
 	s.mutex.RUnlock()
 
 	if gate != nil {
 		return gate
 	}
-	if oidcAuth != nil {
-		return buildAuthGateWithOIDC(cfg, authMgr, oidcAuth)
+	if oidcAuth != nil || jwtMgr != nil {
+		return buildAuthGateWithOptions(cfg, authMgr, oidcAuth, jwtMgr)
 	}
 	return buildAuthGate(cfg, authMgr)
 }

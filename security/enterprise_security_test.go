@@ -388,4 +388,175 @@ func TestAES256GCMFieldEncryption(t *testing.T) {
 
 	_, err = enc.DecryptBytes(sealed, []byte("tenant:org-2"))
 	require.Error(t, err)
+
+	// 5. Verify FieldCipher-compatible Encrypt/Decrypt methods directly.
+	var cipherAdapter store.FieldCipher = enc
+	encVal, err := cipherAdapter.Encrypt("secret-meta")
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(encVal, "enc:v1:"))
+	decVal, err := cipherAdapter.Decrypt(encVal)
+	require.NoError(t, err)
+	assert.Equal(t, "secret-meta", decVal)
+}
+
+func TestAuditLogger_ElasticsearchDestination(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+
+	t.Run("JSON payload with @timestamp, custom index, ApiKey auth, and 429/5xx retry", func(t *testing.T) {
+		var (
+			attempts atomic.Int32
+			mu       sync.Mutex
+			gotPath  string
+			gotHdr   http.Header
+			gotBody  map[string]interface{}
+		)
+		esSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := attempts.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if n == 2 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			var doc map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&doc)
+			mu.Lock()
+			gotPath = r.URL.Path
+			gotHdr = r.Header.Clone()
+			gotBody = doc
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"result":"created"}`))
+		}))
+		defer esSrv.Close()
+
+		auditor := NewAuditLogger(&AuditConfig{Enabled: false}, logger)
+		defer func() { _ = auditor.Close() }()
+
+		ev := AuditEvent{
+			ID:        "evt-es-1",
+			Timestamp: time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC),
+			Type:      AuditEventAuthentication,
+			Severity:  AuditSeverityInfo,
+			UserID:    "alice",
+			Message:   "user login succeeded",
+		}
+		err := auditor.sendToDestination(ev, AuditDestination{
+			Name:                 "es-prod",
+			Type:                 "elasticsearch",
+			Endpoint:             esSrv.URL + "/prefix/",
+			Format:               "json",
+			Headers:              map[string]string{"X-Cluster-Tenant": "acme"},
+			Options:              map[string]string{"index": "ogem-audit-2026.12", "api_key": "es-api-key-token"},
+			AllowPrivateNetworks: true,
+			MaxRetries:           3,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int32(3), attempts.Load())
+
+		mu.Lock()
+		assert.Equal(t, "/prefix/ogem-audit-2026.12/_doc", gotPath)
+		assert.Equal(t, "ApiKey es-api-key-token", gotHdr.Get("Authorization"))
+		assert.Equal(t, "acme", gotHdr.Get("X-Cluster-Tenant"))
+		assert.Equal(t, "evt-es-1", gotHdr.Get("X-Ogem-Event-ID"))
+		assert.Equal(t, "2026-12-11T15:00:00Z", gotBody["@timestamp"])
+		assert.Equal(t, "alice", gotBody["user_id"])
+		assert.Equal(t, "user login succeeded", gotBody["message"])
+		mu.Unlock()
+	})
+
+	t.Run("OCSF payload with default index and explicit Authorization header", func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			gotPath string
+			gotHdr  http.Header
+			gotBody map[string]interface{}
+		)
+		esSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var doc map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&doc)
+			mu.Lock()
+			gotPath = r.URL.Path
+			gotHdr = r.Header.Clone()
+			gotBody = doc
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		}))
+		defer esSrv.Close()
+
+		auditor := NewAuditLogger(&AuditConfig{Enabled: false}, logger)
+		defer func() { _ = auditor.Close() }()
+
+		ev := AuditEvent{
+			ID:       "evt-es-ocsf",
+			Type:     AuditEventSecurityEvent,
+			Severity: AuditSeverityCritical,
+			UserID:   "bob",
+			Message:  "blocked suspicious payload",
+		}
+		err := auditor.sendToDestination(ev, AuditDestination{
+			Name:                 "es-ocsf",
+			Type:                 "elasticsearch",
+			Endpoint:             esSrv.URL,
+			Format:               "ocsf",
+			Headers:              map[string]string{"Authorization": "Basic dXNlcjpwYXNz"},
+			AllowPrivateNetworks: true,
+		})
+		require.NoError(t, err)
+
+		mu.Lock()
+		assert.Equal(t, "/ogem-audit/_doc", gotPath)
+		assert.Equal(t, "Basic dXNlcjpwYXNz", gotHdr.Get("Authorization"))
+		assert.Equal(t, float64(2001), gotBody["class_uid"])
+		assert.Equal(t, "Security Finding", gotBody["class_name"])
+		assert.NotEmpty(t, gotBody["@timestamp"])
+		mu.Unlock()
+	})
+
+	t.Run("4xx non-429 fails immediately without retries, bad index & SSRF rejected", func(t *testing.T) {
+		var attempts atomic.Int32
+		esSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer esSrv.Close()
+
+		auditor := NewAuditLogger(&AuditConfig{Enabled: false}, logger)
+		defer func() { _ = auditor.Close() }()
+
+		err := auditor.sendElasticsearch(AuditEvent{ID: "ev-400", Message: "bad"}, AuditDestination{
+			Name:                 "es-400",
+			Type:                 "elasticsearch",
+			Endpoint:             esSrv.URL,
+			AllowPrivateNetworks: true,
+			MaxRetries:           3,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "HTTP 400")
+		assert.Equal(t, int32(1), attempts.Load())
+
+		// Invalid index names rejected before making any network request.
+		for _, badIdx := range []string{"../evil", "UPPERCASE", "-leading-dash", "_internal", "bad/slash"} {
+			idxErr := auditor.sendElasticsearch(AuditEvent{ID: "ev-idx"}, AuditDestination{
+				Name:                 "es-bad-idx",
+				Type:                 "elasticsearch",
+				Endpoint:             esSrv.URL,
+				Options:              map[string]string{"index": badIdx},
+				AllowPrivateNetworks: true,
+			})
+			require.Error(t, idxErr, "expected error for index %q", badIdx)
+		}
+
+		// SSRF blocked when AllowPrivateNetworks is false.
+		ssrfErr := auditor.sendElasticsearch(AuditEvent{ID: "ev-ssrf"}, AuditDestination{
+			Name:                 "es-ssrf",
+			Type:                 "elasticsearch",
+			Endpoint:             "http://127.0.0.1:9200",
+			AllowPrivateNetworks: false,
+		})
+		require.Error(t, ssrfErr)
+		assert.Contains(t, ssrfErr.Error(), "SSRF")
+	})
 }

@@ -39,6 +39,14 @@ func (s *Store) InsertVirtualKey(ctx context.Context, rec *VirtualKeyRecord) err
 	if err != nil {
 		return fmt.Errorf("store: marshal virtual key metadata: %w", err)
 	}
+	storedKeyEnc, err := s.encryptField(rec.KeyEncOrRaw)
+	if err != nil {
+		return fmt.Errorf("store: encrypt virtual key secret: %w", err)
+	}
+	storedMeta, err := s.encryptJSONField(metaJSON)
+	if err != nil {
+		return fmt.Errorf("store: encrypt virtual key metadata: %w", err)
+	}
 
 	unlock := s.lockWrite()
 	defer unlock()
@@ -56,7 +64,7 @@ func (s *Store) InsertVirtualKey(ctx context.Context, rec *VirtualKeyRecord) err
 		rec.ID,
 		rec.KeyHash,
 		rec.KeyPrefix,
-		rec.KeyEncOrRaw,
+		storedKeyEnc,
 		rec.Name,
 		rec.Description,
 		nullableString(rec.OrgID),
@@ -81,7 +89,7 @@ func (s *Store) InsertVirtualKey(ctx context.Context, rec *VirtualKeyRecord) err
 		rec.BlockedReason,
 		rec.RotatedFrom,
 		s.formatOptionalTime(rec.GraceUntil),
-		metaJSON,
+		storedMeta,
 		s.formatTime(rec.CreatedAt),
 		s.formatTime(rec.UpdatedAt),
 	)
@@ -94,7 +102,7 @@ func (s *Store) InsertVirtualKey(ctx context.Context, rec *VirtualKeyRecord) err
 	return nil
 }
 
-func scanVirtualKey(row rowScanner) (*VirtualKeyRecord, error) {
+func (s *Store) scanVirtualKey(row rowScanner) (*VirtualKeyRecord, error) {
 	var (
 		rec       VirtualKeyRecord
 		orgID     sql.NullString
@@ -187,10 +195,17 @@ func scanVirtualKey(row rowScanner) (*VirtualKeyRecord, error) {
 	rec.CreatedAt = createdAt.Time()
 	rec.UpdatedAt = updatedAt.Time()
 
+	if rec.KeyEncOrRaw, err = s.decryptField(rec.KeyEncOrRaw); err != nil {
+		return nil, fmt.Errorf("store: decrypt virtual key secret: %w", err)
+	}
 	if rec.Models, err = unmarshalStringSlice(modelsRaw); err != nil {
 		return nil, fmt.Errorf("store: decode virtual key models: %w", err)
 	}
-	if rec.Metadata, err = unmarshalStringMap(metaRaw); err != nil {
+	decryptedMeta, err := s.decryptJSONField(metaRaw)
+	if err != nil {
+		return nil, fmt.Errorf("store: decrypt virtual key metadata: %w", err)
+	}
+	if rec.Metadata, err = unmarshalStringMap(decryptedMeta); err != nil {
 		return nil, fmt.Errorf("store: decode virtual key metadata: %w", err)
 	}
 	return &rec, nil
@@ -200,7 +215,7 @@ func scanVirtualKey(row rowScanner) (*VirtualKeyRecord, error) {
 func (s *Store) GetVirtualKeyByID(ctx context.Context, id string) (*VirtualKeyRecord, error) {
 	ctx = normalizeContext(ctx)
 	query := s.rebind("SELECT " + virtualKeySelectColumns + " FROM virtual_keys WHERE id = ?")
-	return scanVirtualKey(s.db.QueryRowContext(ctx, query, id))
+	return s.scanVirtualKey(s.db.QueryRowContext(ctx, query, id))
 }
 
 // GetVirtualKeyByHash fetches a virtual key matching either the primary key_hash
@@ -211,7 +226,7 @@ func (s *Store) GetVirtualKeyByHash(ctx context.Context, keyHash string, now tim
 		now = time.Now().UTC()
 	}
 	query := s.rebind("SELECT " + virtualKeySelectColumns + " FROM virtual_keys WHERE key_hash = ?")
-	rec, err := scanVirtualKey(s.db.QueryRowContext(ctx, query, keyHash))
+	rec, err := s.scanVirtualKey(s.db.QueryRowContext(ctx, query, keyHash))
 	if err == nil {
 		return rec, nil
 	}
@@ -221,7 +236,7 @@ func (s *Store) GetVirtualKeyByHash(ctx context.Context, keyHash string, now tim
 
 	// Check rotation grace window.
 	graceQuery := s.rebind("SELECT " + virtualKeySelectColumns + " FROM virtual_keys WHERE rotated_from = ? AND grace_until IS NOT NULL AND grace_until > ?")
-	return scanVirtualKey(s.db.QueryRowContext(ctx, graceQuery, keyHash, s.formatTime(now)))
+	return s.scanVirtualKey(s.db.QueryRowContext(ctx, graceQuery, keyHash, s.formatTime(now)))
 }
 
 // ListVirtualKeys returns virtual keys matching filter.
@@ -268,7 +283,7 @@ func (s *Store) ListVirtualKeys(ctx context.Context, filter VirtualKeyFilter) ([
 
 	var items []*VirtualKeyRecord
 	for rows.Next() {
-		rec, scanErr := scanVirtualKey(rows)
+		rec, scanErr := s.scanVirtualKey(rows)
 		if scanErr != nil {
 			return nil, scanErr
 		}
@@ -295,6 +310,10 @@ func (s *Store) UpdateVirtualKey(ctx context.Context, rec *VirtualKeyRecord) err
 	metaJSON, err := marshalStringMap(rec.Metadata)
 	if err != nil {
 		return fmt.Errorf("store: marshal virtual key metadata: %w", err)
+	}
+	storedMeta, err := s.encryptJSONField(metaJSON)
+	if err != nil {
+		return fmt.Errorf("store: encrypt virtual key metadata: %w", err)
 	}
 
 	unlock := s.lockWrite()
@@ -326,7 +345,7 @@ func (s *Store) UpdateVirtualKey(ctx context.Context, rec *VirtualKeyRecord) err
 		rec.IsActive,
 		rec.Blocked,
 		rec.BlockedReason,
-		metaJSON,
+		storedMeta,
 		s.formatTime(rec.UpdatedAt),
 		rec.ID,
 	)
@@ -484,12 +503,17 @@ func (s *Store) RotateVirtualKey(ctx context.Context, id, newKeyHash, newKeyPref
 		graceParam = s.formatTime(*graceUntil)
 	}
 
+	storedNewKey, err := s.encryptField(newKeyRaw)
+	if err != nil {
+		return nil, fmt.Errorf("store: encrypt rotated virtual key secret: %w", err)
+	}
+
 	updateSQL := s.rebind(`UPDATE virtual_keys SET
 		key_hash = ?, key_prefix = ?, key_enc_or_raw = ?,
 		rotated_from = ?, grace_until = ?, updated_at = ?
 		WHERE id = ?`)
 	if _, err := tx.ExecContext(ctx, updateSQL,
-		newKeyHash, newKeyPrefix, newKeyRaw,
+		newKeyHash, newKeyPrefix, storedNewKey,
 		rotatedFrom, graceParam, s.formatTime(now),
 		id,
 	); err != nil {
@@ -499,7 +523,7 @@ func (s *Store) RotateVirtualKey(ctx context.Context, id, newKeyHash, newKeyPref
 		return nil, fmt.Errorf("store: rotate virtual key: %w", err)
 	}
 
-	rec, err := scanVirtualKey(tx.QueryRowContext(ctx, s.rebind("SELECT "+virtualKeySelectColumns+" FROM virtual_keys WHERE id = ?"), id))
+	rec, err := s.scanVirtualKey(tx.QueryRowContext(ctx, s.rebind("SELECT "+virtualKeySelectColumns+" FROM virtual_keys WHERE id = ?"), id))
 	if err != nil {
 		return nil, err
 	}

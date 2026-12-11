@@ -28,8 +28,9 @@ const (
 )
 
 var (
-	_ provider.AiEndpoint     = (*Endpoint)(nil)
-	_ provider.RerankEndpoint = (*Endpoint)(nil)
+	_ provider.AiEndpoint             = (*Endpoint)(nil)
+	_ provider.RerankEndpoint         = (*Endpoint)(nil)
+	_ provider.HTTPClientConfigurable = (*Endpoint)(nil)
 )
 
 type Endpoint struct {
@@ -195,6 +196,26 @@ type cohereV2RerankResponse struct {
 			SearchUnits int32 `json:"search_units"`
 		} `json:"billed_units"`
 	} `json:"meta"`
+}
+
+// SetHTTPClients replaces the endpoint's standard and/or streaming HTTP clients.
+// Nil arguments are ignored so callers can replace either or both clients safely.
+func (p *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
+	if p == nil {
+		return
+	}
+	if client != nil && p.client != client {
+		if p.client != nil {
+			p.client.CloseIdleConnections()
+		}
+		p.client = client
+	}
+	if streamClient != nil && p.streamClient != streamClient {
+		if p.streamClient != nil {
+			p.streamClient.CloseIdleConnections()
+		}
+		p.streamClient = streamClient
+	}
 }
 
 func NewEndpoint(region string, baseUrl string, apiKey string) (*Endpoint, error) {

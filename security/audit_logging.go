@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -110,9 +111,10 @@ type AuditConfig struct {
 // AuditDestination represents an external audit destination
 type AuditDestination struct {
 	Name                 string            `yaml:"name" json:"name"`
-	Type                 string            `yaml:"type" json:"type"` // "syslog", "webhook", "file"
+	Type                 string            `yaml:"type" json:"type"` // "syslog", "webhook", "file", "elasticsearch"
 	Endpoint             string            `yaml:"endpoint" json:"endpoint"`
 	Headers              map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+	Options              map[string]string `yaml:"options,omitempty" json:"options,omitempty"`
 	Format               string            `yaml:"format" json:"format"` // "json", "ocsf", "cef", "leef"
 	AllowPrivateNetworks bool              `yaml:"allow_private_networks,omitempty" json:"allow_private_networks,omitempty"`
 	Timeout              time.Duration     `yaml:"timeout,omitempty" json:"timeout,omitempty"`
@@ -135,10 +137,11 @@ type RedactedPIIDetection struct {
 }
 
 const (
-	defaultAuditWebhookTimeout = 5 * time.Second
-	defaultAuditWebhookRetries = 2
-	defaultAuditSyslogTimeout  = 3 * time.Second
-	auditWebhookBaseBackoff    = 50 * time.Millisecond
+	defaultAuditWebhookTimeout    = 5 * time.Second
+	defaultAuditWebhookRetries    = 2
+	defaultAuditSyslogTimeout     = 3 * time.Second
+	defaultElasticsearchIndexName = "ogem-audit"
+	auditWebhookBaseBackoff       = 50 * time.Millisecond
 )
 
 // AuditLogger handles security audit logging
@@ -738,8 +741,10 @@ func (a *AuditLogger) sendToDestination(event AuditEvent, dest AuditDestination)
 		return a.writeToFile(event, dest)
 	case "syslog":
 		return a.sendSyslog(event, dest)
+	case "elasticsearch", "es", "opensearch":
+		return a.sendElasticsearch(event, dest)
 	default:
-		return fmt.Errorf("unsupported destination type: %s", dest.Type)
+		return fmt.Errorf("unknown audit destination type: %s", dest.Type)
 	}
 }
 
@@ -849,7 +854,7 @@ func buildOCSFEvent(event AuditEvent) map[string]interface{} {
 	}
 }
 
-func (a *AuditLogger) webhookClient(dest AuditDestination) *http.Client {
+func (a *AuditLogger) httpClientForDestination(dest AuditDestination) *http.Client {
 	timeout := dest.Timeout
 	if timeout <= 0 {
 		timeout = defaultAuditWebhookTimeout
@@ -875,6 +880,189 @@ func (a *AuditLogger) webhookClient(dest AuditDestination) *http.Client {
 			return nil
 		},
 	}
+}
+
+func (a *AuditLogger) webhookClient(dest AuditDestination) *http.Client {
+	return a.httpClientForDestination(dest)
+}
+
+type elasticsearchAuditDocument struct {
+	AuditEvent
+	AtTimestamp string `json:"@timestamp"`
+}
+
+func validateElasticsearchIndex(raw string) (string, error) {
+	idx := strings.TrimSpace(raw)
+	if idx == "" {
+		return defaultElasticsearchIndexName, nil
+	}
+	if len(idx) > 255 {
+		return "", fmt.Errorf("elasticsearch index name exceeds 255 characters")
+	}
+	if idx == "." || idx == ".." || strings.HasPrefix(idx, "-") || strings.HasPrefix(idx, "_") || strings.HasPrefix(idx, "+") {
+		return "", fmt.Errorf("invalid elasticsearch index name %q", raw)
+	}
+	for i := 0; i < len(idx); i++ {
+		ch := idx[i]
+		isLower := ch >= 'a' && ch <= 'z'
+		isDigit := ch >= '0' && ch <= '9'
+		if !isLower && !isDigit && ch != '.' && ch != '_' && ch != '-' {
+			return "", fmt.Errorf("invalid character %q in elasticsearch index name %q", ch, raw)
+		}
+	}
+	return idx, nil
+}
+
+func formatElasticsearchEvent(event AuditEvent, format string) ([]byte, error) {
+	ts := event.Timestamp.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+		event.Timestamp = ts
+	}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "ocsf":
+		doc := buildOCSFEvent(event)
+		doc["@timestamp"] = ts.Format(time.RFC3339Nano)
+		return json.Marshal(doc)
+	default:
+		return json.Marshal(elasticsearchAuditDocument{
+			AuditEvent:  event,
+			AtTimestamp: ts.Format(time.RFC3339Nano),
+		})
+	}
+}
+
+func hasHeaderCaseInsensitive(headers map[string]string, target string) bool {
+	for k := range headers {
+		if strings.EqualFold(strings.TrimSpace(k), target) {
+			return true
+		}
+	}
+	return false
+}
+
+// sendElasticsearch indexes an audit event into Elasticsearch/OpenSearch via POST <endpoint>/<index>/_doc
+// using SSRF validation, custom headers/API key authentication, and bounded retry/backoff on 429/5xx.
+func (a *AuditLogger) sendElasticsearch(event AuditEvent, dest AuditDestination) error {
+	parsedURL, err := guardrails.ValidateWebhookURL(dest.Endpoint, dest.AllowPrivateNetworks)
+	if err != nil {
+		return fmt.Errorf("audit elasticsearch url rejected: %w", err)
+	}
+
+	indexName, err := validateElasticsearchIndex(dest.Options["index"])
+	if err != nil {
+		return fmt.Errorf("audit elasticsearch index rejected: %w", err)
+	}
+
+	for k, v := range dest.Headers {
+		if strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+			return fmt.Errorf("audit elasticsearch header %q contains invalid control characters", k)
+		}
+	}
+	if apiKey := dest.Options["api_key"]; strings.ContainsAny(apiKey, "\r\n") {
+		return errors.New("audit elasticsearch api_key contains invalid control characters")
+	}
+	if user := dest.Options["username"]; strings.ContainsAny(user, "\r\n") {
+		return errors.New("audit elasticsearch username contains invalid control characters")
+	}
+	if pass := dest.Options["password"]; strings.ContainsAny(pass, "\r\n") {
+		return errors.New("audit elasticsearch password contains invalid control characters")
+	}
+
+	targetURL := *parsedURL
+	basePath := strings.TrimRight(targetURL.Path, "/")
+	targetURL.Path = basePath + "/" + indexName + "/_doc"
+	targetURL.RawPath = ""
+
+	payload, err := formatElasticsearchEvent(event, dest.Format)
+	if err != nil {
+		return fmt.Errorf("marshal audit elasticsearch payload: %w", err)
+	}
+
+	maxRetries := dest.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	} else if maxRetries == 0 {
+		maxRetries = defaultAuditWebhookRetries
+	}
+
+	var authHeader string
+	if !hasHeaderCaseInsensitive(dest.Headers, "Authorization") {
+		if apiKey := strings.TrimSpace(dest.Options["api_key"]); apiKey != "" {
+			lower := strings.ToLower(apiKey)
+			if strings.HasPrefix(lower, "apikey ") || strings.HasPrefix(lower, "basic ") || strings.HasPrefix(lower, "bearer ") {
+				authHeader = apiKey
+			} else {
+				authHeader = "ApiKey " + apiKey
+			}
+		} else if username := strings.TrimSpace(dest.Options["username"]); username != "" {
+			creds := username + ":" + dest.Options["password"]
+			authHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte(creds))
+		}
+	}
+
+	client := a.httpClientForDestination(dest)
+	var lastErr error
+	backoff := auditWebhookBaseBackoff
+
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-a.stopChan:
+				timer.Stop()
+				return fmt.Errorf("audit elasticsearch interrupted on shutdown: %w", lastErr)
+			case <-timer.C:
+			}
+			backoff = min(backoff*2, 2*time.Second)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), client.Timeout)
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, targetURL.String(), bytes.NewReader(payload))
+		if reqErr != nil {
+			cancel()
+			return fmt.Errorf("create audit elasticsearch request: %w", reqErr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if event.ID != "" {
+			req.Header.Set("X-Ogem-Event-ID", event.ID)
+		}
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		for k, v := range dest.Headers {
+			key := strings.TrimSpace(k)
+			if key != "" {
+				req.Header.Set(key, v)
+			}
+		}
+
+		// #nosec G704 -- URL validated with guardrails.ValidateWebhookURL and dialed through guardrails.SafeTransport
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			cancel()
+			lastErr = doErr
+			if !isRetriableWebhookErr(doErr) {
+				return fmt.Errorf("audit elasticsearch request failed: %w", doErr)
+			}
+			continue
+		}
+
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil
+		}
+		lastErr = fmt.Errorf("audit elasticsearch returned HTTP %d", resp.StatusCode)
+		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+			return lastErr
+		}
+	}
+
+	return lastErr
 }
 
 // sendWebhook delivers an audit event via HTTP POST with SSRF validation, custom headers, and bounded retry/backoff.

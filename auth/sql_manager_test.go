@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yanolja/ogem/security"
 	"github.com/yanolja/ogem/store"
 )
 
@@ -224,4 +227,88 @@ func TestSQLKeyManager_ConcurrentQuotaReservation(t *testing.T) {
 	_, res3, err := mgr.ReserveUsage(ctx, vk.Key, "gpt-5.4", 50, 0.60)
 	require.NoError(t, err)
 	mgr.ReleaseReservation(ctx, res3)
+}
+
+func TestSQLKeyManager_AtRestEncryptionWithSecurityFieldEncryptor(t *testing.T) {
+	mgr, st := openTestSQLKeyManager(t, nil)
+	ctx := context.Background()
+
+	// 1. Create a legacy plaintext key BEFORE enabling FieldCipher.
+	legacyVK, err := mgr.CreateKey(ctx, &KeyRequest{
+		Name:     "Legacy Plaintext Key",
+		Metadata: map[string]string{"tier": "legacy"},
+	})
+	require.NoError(t, err)
+
+	// 2. Enable real AES-256-GCM FieldEncryptor from security package on store.
+	keyBytes := make([]byte, 32)
+	_, err = rand.Read(keyBytes)
+	require.NoError(t, err)
+
+	fieldEnc, err := security.NewFieldEncryptor(&security.EncryptionConfig{
+		Enabled:   true,
+		Algorithm: "AES-256-GCM",
+		Key:       base64.StdEncoding.EncodeToString(keyBytes),
+	})
+	require.NoError(t, err)
+	st.SetFieldCipher(fieldEnc)
+
+	// 3. Legacy key continues validating and reading transparently.
+	validatedLegacy, err := mgr.ValidateKey(ctx, legacyVK.Key, "gpt-5.4")
+	require.NoError(t, err)
+	assert.Equal(t, legacyVK.ID, validatedLegacy.ID)
+	assert.Equal(t, legacyVK.Key, validatedLegacy.Key)
+	assert.Equal(t, "legacy", validatedLegacy.Metadata["tier"])
+
+	// 4. Create new virtual key with encryption enabled; raw SQLite columns must hold enc:v1: ciphertext.
+	encVK, err := mgr.CreateKey(ctx, &KeyRequest{
+		Name:     "Encrypted Prod Key",
+		Metadata: map[string]string{"secret_tag": "top-secret-metadata"},
+	})
+	require.NoError(t, err)
+
+	var rawKeyCol, rawMetaCol string
+	require.NoError(t, st.DB().QueryRowContext(
+		ctx,
+		"SELECT key_enc_or_raw, metadata FROM virtual_keys WHERE id = ?",
+		encVK.ID,
+	).Scan(&rawKeyCol, &rawMetaCol))
+
+	assert.True(t, strings.HasPrefix(rawKeyCol, "enc:v1:"), "key_enc_or_raw must be encrypted on disk")
+	assert.NotContains(t, rawKeyCol, encVK.Key)
+	assert.True(t, strings.HasPrefix(rawMetaCol, "enc:v1:"), "metadata must be encrypted on disk")
+	assert.NotContains(t, rawMetaCol, "top-secret-metadata")
+
+	// 5. SQLKeyManager CRUD, ValidateKey, UpdateKey, and RotateKey decrypt seamlessly.
+	got, err := mgr.GetKey(ctx, encVK.ID)
+	require.NoError(t, err)
+	assert.Equal(t, encVK.Key, got.Key)
+	assert.Equal(t, "top-secret-metadata", got.Metadata["secret_tag"])
+
+	validated, err := mgr.ValidateKey(ctx, encVK.Key, "gpt-5.4")
+	require.NoError(t, err)
+	assert.Equal(t, encVK.ID, validated.ID)
+
+	updated, err := mgr.UpdateKey(ctx, encVK.ID, map[string]interface{}{
+		"metadata": map[string]string{"secret_tag": "updated-secret-metadata"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "updated-secret-metadata", updated.Metadata["secret_tag"])
+
+	rotated, err := mgr.RotateKey(ctx, encVK.ID, 5*time.Minute)
+	require.NoError(t, err)
+	assert.NotEqual(t, encVK.Key, rotated.Key)
+
+	var rawRotatedKey string
+	require.NoError(t, st.DB().QueryRowContext(
+		ctx,
+		"SELECT key_enc_or_raw FROM virtual_keys WHERE id = ?",
+		encVK.ID,
+	).Scan(&rawRotatedKey))
+	assert.True(t, strings.HasPrefix(rawRotatedKey, "enc:v1:"))
+	assert.NotContains(t, rawRotatedKey, rotated.Key)
+
+	validatedRotated, err := mgr.ValidateKey(ctx, rotated.Key, "gpt-5.4")
+	require.NoError(t, err)
+	assert.Equal(t, rotated.Key, validatedRotated.Key)
 }

@@ -179,6 +179,9 @@ type ModelProxy struct {
 	// Optional generic OIDC browser SSO authenticator
 	oidcAuth *auth.OIDCAuthenticator
 
+	// Optional JWT bearer token manager (HS256 / RS256)
+	jwtManager *auth.JWTManager
+
 	// Image downloader for vision support
 	imageDownloader *image.Downloader
 
@@ -446,6 +449,220 @@ func isNativeAPIKeyProvider(providerName string) bool {
 	}
 }
 
+func supportsNativeCredentialPool(providerName string) bool {
+	switch providerName {
+	case "openai", "claude", "openrouter", "groq", "mistral", "xai", "cohere", "studio", "azure", "huggingface":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseCredentialStrategy(cfg *config.Config) (provider.CredentialSelectionStrategy, error) {
+	if cfg == nil {
+		return provider.CredentialStrategyFillFirst, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.CredentialStrategy)) {
+	case "", "fill_first", "fill-first":
+		return provider.CredentialStrategyFillFirst, nil
+	case "weighted":
+		return provider.CredentialStrategyWeighted, nil
+	case "round_robin", "round-robin":
+		return provider.CredentialStrategyRoundRobin, nil
+	default:
+		return "", fmt.Errorf("invalid credential_strategy %q (expected fill_first, weighted, or round_robin)", cfg.CredentialStrategy)
+	}
+}
+
+func lookupProviderCredentials(cfg *config.Config, providerName string) ([]provider.CredentialConfig, bool) {
+	if cfg == nil || len(cfg.ProviderCredentials) == 0 {
+		return nil, false
+	}
+	var raw []provider.CredentialConfig
+	if list, ok := cfg.ProviderCredentials[providerName]; ok && len(list) > 0 {
+		raw = list
+	} else {
+		for k, list := range cfg.ProviderCredentials {
+			if strings.EqualFold(strings.TrimSpace(k), providerName) && len(list) > 0 {
+				raw = list
+				break
+			}
+		}
+	}
+	if len(raw) == 0 {
+		return nil, false
+	}
+	hasEnabled := false
+	for _, c := range raw {
+		if c.IsEnabled() {
+			hasEnabled = true
+			break
+		}
+	}
+	if !hasEnabled {
+		return nil, false
+	}
+	return raw, true
+}
+
+func lookupProviderBaseURL(cfg *config.Config, providerName string) string {
+	if cfg == nil || len(cfg.ProviderBaseURLs) == 0 {
+		return ""
+	}
+	if raw, ok := cfg.ProviderBaseURLs[providerName]; ok && strings.TrimSpace(raw) != "" {
+		return strings.TrimSpace(raw)
+	}
+	for k, raw := range cfg.ProviderBaseURLs {
+		if strings.EqualFold(strings.TrimSpace(k), providerName) && strings.TrimSpace(raw) != "" {
+			return strings.TrimSpace(raw)
+		}
+	}
+	return ""
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func newNativeCredentialPoolEndpoint(
+	providerName string,
+	region string,
+	creds []provider.CredentialConfig,
+	strategy provider.CredentialSelectionStrategy,
+	cfg *config.Config,
+	imageDownloader *image.Downloader,
+) (provider.AiEndpoint, error) {
+	switch providerName {
+	case "claude", "mistral", "xai", "groq", "cohere", "openrouter", "studio", "openai":
+		if region != providerName {
+			return nil, fmt.Errorf("region is not supported for %s provider", providerName)
+		}
+	}
+
+	factory := func(cred provider.CredentialConfig, client, streamClient *http.Client) (provider.AiEndpoint, error) {
+		apiKey := strings.TrimSpace(cred.APIKey)
+		if apiKey == "" {
+			return nil, fmt.Errorf("%s API key is required", providerName)
+		}
+		var (
+			ep  provider.AiEndpoint
+			err error
+		)
+		switch providerName {
+		case "openai":
+			baseURL := firstNonEmptyString(cred.BaseURL, lookupProviderBaseURL(cfg, "openai"), "https://api.openai.com/v1")
+			oaiEP, oaiErr := openaiProvider.NewEndpoint("openai", region, baseURL, apiKey)
+			if oaiErr != nil {
+				return nil, oaiErr
+			}
+			if org := strings.TrimSpace(cfg.OpenAiOrganization); org != "" {
+				oaiEP.SetOrganization(org)
+			}
+			if proj := strings.TrimSpace(cfg.OpenAiProject); proj != "" {
+				oaiEP.SetProject(proj)
+			}
+			oaiEP.SetHTTPClients(client, streamClient)
+			ep = oaiEP
+		case "claude":
+			clEP, clErr := claude.NewEndpoint(apiKey)
+			if clErr != nil {
+				return nil, clErr
+			}
+			attachImageDownloader(clEP, imageDownloader)
+			clEP.SetHTTPClients(client, streamClient)
+			ep = clEP
+		case "openrouter":
+			baseURL := firstNonEmptyString(cred.BaseURL, lookupProviderBaseURL(cfg, "openrouter"))
+			orEP, orErr := openrouter.NewEndpoint(region, baseURL, apiKey)
+			if orErr != nil {
+				return nil, orErr
+			}
+			orEP.SetHTTPClients(client, streamClient)
+			ep = orEP
+		case "groq":
+			baseURL := firstNonEmptyString(cred.BaseURL, lookupProviderBaseURL(cfg, "groq"))
+			gqEP, gqErr := groq.NewEndpoint(region, baseURL, apiKey)
+			if gqErr != nil {
+				return nil, gqErr
+			}
+			gqEP.SetHTTPClients(client, streamClient)
+			ep = gqEP
+		case "mistral":
+			baseURL := firstNonEmptyString(cred.BaseURL, lookupProviderBaseURL(cfg, "mistral"))
+			msEP, msErr := mistral.NewEndpoint(region, baseURL, apiKey)
+			if msErr != nil {
+				return nil, msErr
+			}
+			msEP.SetHTTPClients(client, streamClient)
+			ep = msEP
+		case "xai":
+			baseURL := firstNonEmptyString(cred.BaseURL, lookupProviderBaseURL(cfg, "xai"))
+			xEP, xErr := xai.NewEndpoint(region, baseURL, apiKey)
+			if xErr != nil {
+				return nil, xErr
+			}
+			xEP.SetHTTPClients(client, streamClient)
+			ep = xEP
+		case "cohere":
+			baseURL := firstNonEmptyString(cred.BaseURL, lookupProviderBaseURL(cfg, "cohere"))
+			coEP, coErr := cohere.NewEndpoint(region, baseURL, apiKey)
+			if coErr != nil {
+				return nil, coErr
+			}
+			coEP.SetHTTPClients(client, streamClient)
+			ep = coEP
+		case "studio":
+			stEP, stErr := studio.NewEndpoint(apiKey)
+			if stErr != nil {
+				return nil, stErr
+			}
+			attachImageDownloader(stEP, imageDownloader)
+			stEP.SetHTTPClients(client, streamClient)
+			ep = stEP
+		case "azure":
+			baseURL := firstNonEmptyString(cred.BaseURL, cfg.AzureBaseUrl, lookupProviderBaseURL(cfg, "azure"))
+			if baseURL == "" {
+				return nil, fmt.Errorf("azure_base_url is required for azure provider")
+			}
+			azEP, azErr := azure.NewEndpoint(region, baseURL, apiKey, cfg.AzureApiVersion)
+			if azErr != nil {
+				return nil, azErr
+			}
+			azEP.SetHTTPClients(client, streamClient)
+			if len(cfg.AzureDeployments) > 0 {
+				deployments := make(map[string]string, len(cfg.AzureDeployments))
+				for k, v := range cfg.AzureDeployments {
+					deployments[k] = v
+				}
+				ep = &azureDeploymentEndpoint{Endpoint: azEP, deployments: deployments}
+			} else {
+				ep = azEP
+			}
+		case "huggingface":
+			baseURL := firstNonEmptyString(cred.BaseURL, cfg.HuggingFaceBaseUrl, lookupProviderBaseURL(cfg, "huggingface"))
+			hfEP, hfErr := huggingface.NewEndpoint(region, baseURL, apiKey)
+			if hfErr != nil {
+				return nil, hfErr
+			}
+			hfEP.SetHTTPClients(client, streamClient)
+			ep = hfEP
+		default:
+			err = fmt.Errorf("provider %q does not support native credential pooling", providerName)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return ep, nil
+	}
+
+	return provider.NewCredentialPoolEndpoint(providerName, region, creds, strategy, factory)
+}
+
 func nativeMultiAccountKeys(providerName string, cfg *config.Config) []string {
 	if cfg == nil || !isNativeAPIKeyProvider(providerName) {
 		return nil
@@ -578,8 +795,45 @@ func hasBedrockCredentials(cfg *config.Config) bool {
 }
 
 func newEndpoint(providerName string, region string, cfg *config.Config) (provider.AiEndpoint, error) {
+	return newEndpointWithImageDownloader(providerName, region, cfg, nil)
+}
+
+func newEndpointWithImageDownloader(
+	providerName string,
+	region string,
+	cfg *config.Config,
+	imageDownloader *image.Downloader,
+) (provider.AiEndpoint, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("config is required")
+	}
+	if creds, ok := lookupProviderCredentials(cfg, providerName); ok {
+		strategy, stratErr := parseCredentialStrategy(cfg)
+		if stratErr != nil {
+			return nil, stratErr
+		}
+		if supportsNativeCredentialPool(providerName) {
+			return newNativeCredentialPoolEndpoint(providerName, region, creds, strategy, cfg, imageDownloader)
+		}
+		if preset, isPreset := compat.LookupPreset(providerName); isPreset {
+			fallbackBaseURL := lookupCompatBaseURL(cfg, preset)
+			resolvedCreds := make([]provider.CredentialConfig, len(creds))
+			hasAnyOllamaConfig := fallbackBaseURL != ""
+			for i, c := range creds {
+				cp := c.Clone()
+				if strings.TrimSpace(cp.BaseURL) == "" && fallbackBaseURL != "" {
+					cp.BaseURL = fallbackBaseURL
+				}
+				if cp.IsEnabled() && (strings.TrimSpace(cp.BaseURL) != "" || strings.TrimSpace(cp.APIKey) != "") {
+					hasAnyOllamaConfig = true
+				}
+				resolvedCreds[i] = cp
+			}
+			if preset.Name == "ollama" && !hasAnyOllamaConfig {
+				return nil, fmt.Errorf("ollama requires OLLAMA_BASE_URL, OLLAMA_API_KEY, or provider_base_urls.ollama")
+			}
+			return compat.NewEndpointWithCredentials(preset, region, resolvedCreds, strategy)
+		}
 	}
 	switch providerName {
 	case "claude":
@@ -972,28 +1226,31 @@ func buildEndpoints(
 			return false
 		}
 		if providerData.BaseUrl == "" {
-			if multiKeys := nativeMultiAccountKeys(providerName, cfg); len(multiKeys) > 1 {
-				for idx, apiKey := range multiKeys {
-					acctRegion := fmt.Sprintf("%s#acct-%d", region, idx+1)
-					clonedCfg := cloneConfigWithNativeKey(cfg, providerName, apiKey)
-					ep, err := newEndpoint(providerName, region, clonedCfg)
-					if err != nil {
-						if logger != nil {
-							logger.Warnw("Failed to create multi-account endpoint", "provider", providerName, "region", acctRegion, "error", err)
+			_, hasCredPool := lookupProviderCredentials(cfg, providerName)
+			if !hasCredPool || !supportsNativeCredentialPool(providerName) {
+				if multiKeys := nativeMultiAccountKeys(providerName, cfg); len(multiKeys) > 1 {
+					for idx, apiKey := range multiKeys {
+						acctRegion := fmt.Sprintf("%s#acct-%d", region, idx+1)
+						clonedCfg := cloneConfigWithNativeKey(cfg, providerName, apiKey)
+						ep, err := newEndpointWithImageDownloader(providerName, region, clonedCfg, imageDownloader)
+						if err != nil {
+							if logger != nil {
+								logger.Warnw("Failed to create multi-account endpoint", "provider", providerName, "region", acctRegion, "error", err)
+							}
+							continue
 						}
-						continue
+						attachImageDownloader(ep, imageDownloader)
+						endpoints = append(endpoints, &regionAliasEndpoint{AiEndpoint: ep, region: acctRegion})
 					}
-					attachImageDownloader(ep, imageDownloader)
-					endpoints = append(endpoints, &regionAliasEndpoint{AiEndpoint: ep, region: acctRegion})
+					return false
 				}
-				return false
 			}
 		}
 
 		var endpoint provider.AiEndpoint
 		var err error
 		if providerData.BaseUrl == "" {
-			endpoint, err = newEndpoint(providerName, region, cfg)
+			endpoint, err = newEndpointWithImageDownloader(providerName, region, cfg, imageDownloader)
 		} else {
 			endpoint, err = newCustomEndpoint(
 				providerName,
@@ -1339,6 +1596,35 @@ func buildOIDCAuthenticator(cfg *config.Config) (*auth.OIDCAuthenticator, error)
 	})
 }
 
+func buildJWTManager(cfg *config.Config, logger *zap.SugaredLogger) *auth.JWTManager {
+	if cfg == nil || cfg.JWT == nil || !cfg.JWT.IsConfigured() {
+		return nil
+	}
+	return auth.NewJWTManager(cfg.JWT, logger)
+}
+
+func composeExternalAuthenticator(ext auth.ExternalAuthenticator, jwtMgr *auth.JWTManager) auth.ExternalAuthenticator {
+	var jwtExt auth.ExternalAuthenticator
+	if jwtMgr != nil {
+		jwtExt = jwtMgr.ExternalAuthenticator()
+	}
+	switch {
+	case ext != nil && jwtExt != nil:
+		return func(r *http.Request, token string) (*auth.VirtualKey, bool) {
+			if vk, ok := ext(r, token); ok && vk != nil && vk.IsActive {
+				return vk, true
+			}
+			return jwtExt(r, token)
+		}
+	case ext != nil:
+		return ext
+	case jwtExt != nil:
+		return jwtExt
+	default:
+		return nil
+	}
+}
+
 func buildAuthGate(cfg *config.Config, authManager auth.Manager) *auth.Gate {
 	var oidcAuth *auth.OIDCAuthenticator
 	if a, err := buildOIDCAuthenticator(cfg); err == nil {
@@ -1348,9 +1634,14 @@ func buildAuthGate(cfg *config.Config, authManager auth.Manager) *auth.Gate {
 }
 
 func buildAuthGateWithOIDC(cfg *config.Config, authManager auth.Manager, oidcAuth *auth.OIDCAuthenticator) *auth.Gate {
+	return buildAuthGateWithOptions(cfg, authManager, oidcAuth, buildJWTManager(cfg, nil))
+}
+
+func buildAuthGateWithOptions(cfg *config.Config, authManager auth.Manager, oidcAuth *auth.OIDCAuthenticator, jwtMgr *auth.JWTManager) *auth.Gate {
 	if cfg == nil {
 		return auth.NewGate(auth.GateConfig{
 			VirtualKeys:       authManager,
+			External:          composeExternalAuthenticator(nil, jwtMgr),
 			OIDCAuthenticator: oidcAuth,
 		})
 	}
@@ -1360,7 +1651,7 @@ func buildAuthGateWithOIDC(cfg *config.Config, authManager auth.Manager, oidcAut
 		VirtualKeys:          authManager,
 		EnableVirtualKeys:    cfg.EnableVirtualKeys,
 		AllowUnauthenticated: cfg.AllowUnauthenticated,
-		External:             extension.Current().Authenticate,
+		External:             composeExternalAuthenticator(extension.Current().Authenticate, jwtMgr),
 		OIDCAuthenticator:    oidcAuth,
 	})
 }
@@ -1568,15 +1859,47 @@ func buildContentFilter(cfg *config.Config, logger *zap.SugaredLogger) (*securit
 	return cf, nil
 }
 
+func resolveEncryptionConfig(cfg *config.Config) *security.EncryptionConfig {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.Encryption != nil {
+		return cfg.Encryption
+	}
+	if cfg.Security != nil && cfg.Security.Encryption != nil {
+		return cfg.Security.Encryption
+	}
+	return nil
+}
+
 func buildFieldEncryptor(cfg *config.Config) (*security.FieldEncryptor, error) {
-	if cfg == nil || cfg.Encryption == nil || !cfg.Encryption.Enabled {
+	encCfg := resolveEncryptionConfig(cfg)
+	if encCfg == nil || !encCfg.Enabled {
 		return nil, nil
 	}
-	enc, err := security.NewFieldEncryptor(cfg.Encryption)
+	enc, err := security.NewFieldEncryptor(encCfg)
 	if err != nil {
+		// Allow KMS-only envelope encryption when a KMS provider is configured without a static local key.
+		if encCfg.KMS != nil && strings.TrimSpace(encCfg.Key) == "" && strings.TrimSpace(encCfg.KeyEnvVar) == "" {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("failed to initialize field encryptor: %w", err)
 	}
 	return enc, nil
+}
+
+func buildSecurityManager(cfg *config.Config, sqlStore *store.Store, logger *zap.SugaredLogger) (*security.SecurityManager, error) {
+	if cfg == nil || cfg.Security == nil {
+		return nil, nil
+	}
+	secMgr, err := security.NewSecurityManager(cfg.Security, logger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize security manager: %w", err)
+	}
+	if sqlStore != nil {
+		secMgr.SetAuditStore(sqlStore)
+	}
+	return secMgr, nil
 }
 
 func buildPayloadEngine(cfg *config.Config) (*payload.Engine, error) {
@@ -1713,6 +2036,10 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		return nil, err
 	}
 
+	if _, err := parseCredentialStrategy(cfg); err != nil {
+		return nil, err
+	}
+
 	hedgePolicy, err := parseHedgePolicy(cfg.HedgeConfig)
 	if err != nil {
 		return nil, err
@@ -1772,6 +2099,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	}
 
 	var (
+		securityManager     *security.SecurityManager
 		auditLogger         *security.AuditLogger
 		contentFilter       *security.ContentFilter
 		encryptor           *security.FieldEncryptor
@@ -1804,6 +2132,9 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		}
 		if auditLogger != nil {
 			_ = auditLogger.Close()
+		}
+		if securityManager != nil {
+			_ = securityManager.Close()
 		}
 		if contentFilter != nil {
 			_ = contentFilter.Close()
@@ -1841,6 +2172,15 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		}
 		cleanupParitySubsystems()
 	}()
+
+	// Initialize optional AES-256-GCM at-rest field encryption BEFORE opening SQLKeyManager or loading tenants.
+	encryptor, err = buildFieldEncryptor(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if encryptor != nil && sqlStore != nil {
+		sqlStore.SetFieldCipher(encryptor)
+	}
 
 	imageDownloader, err := buildImageDownloader(stateManager, cfg)
 	if err != nil {
@@ -1937,7 +2277,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		return nil, err
 	}
 
-	encryptor, err = buildFieldEncryptor(cfg)
+	securityManager, err = buildSecurityManager(cfg, sqlStore, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -1986,8 +2326,11 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		return nil, fmt.Errorf("failed to initialize OIDC authenticator: %w", err)
 	}
 
+	// Initialize optional JWT bearer token manager (HS256 / RS256)
+	jwtManager := buildJWTManager(cfg, logger)
+
 	// Initialize authentication gate (fail-closed by default unless AllowUnauthenticated=true)
-	authGate := buildAuthGateWithOIDC(cfg, authManager, oidcAuth)
+	authGate := buildAuthGateWithOptions(cfg, authManager, oidcAuth, jwtManager)
 
 	// Initialize file manager for uploads, fine-tuning, and batch API support
 	fileManager, err := files.NewManager(cfg.FileStorageDir, logger)
@@ -2041,6 +2384,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		authManager:         authManager,
 		authGate:            authGate,
 		oidcAuth:            oidcAuth,
+		jwtManager:          jwtManager,
 		imageDownloader:     imageDownloader,
 		router:              router,
 		hedgeExecutor:       hedgeExecutor,
@@ -2051,6 +2395,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		responseStore:       responseStore,
 		tenantManager:       tenantManager,
 		monitor:             monitor,
+		securityManager:     securityManager,
 		piiMasker:           piiMasker,
 		rateLimiter:         rateLimiter,
 		tokenRateLimiter:    tokenRateLimiter,
@@ -2156,6 +2501,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	currentAuthManager := s.authManager
 	currentMonitor := s.monitor
 	currentDownloader := s.imageDownloader
+	currentSQLStore := s.sqlStore
 	prevPricingFile := ""
 	if s.config != nil {
 		prevPricingFile = strings.TrimSpace(s.config.PricingFile)
@@ -2173,6 +2519,10 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 
 	retryInterval, pingInterval, requestTimeout, err := parseDurations(newCfg)
 	if err != nil {
+		return err
+	}
+
+	if _, err := parseCredentialStrategy(newCfg); err != nil {
 		return err
 	}
 
@@ -2196,106 +2546,40 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		return err
 	}
 
-	newUsageCallback, err := buildUsageCallback(newCfg.UsageCallback, s.logger)
+	newEncryptor, err := buildFieldEncryptor(newCfg)
 	if err != nil {
-		return fmt.Errorf("failed to reload usage callback: %w", err)
-	}
-
-	newAlertMonitor, err := buildAlertMonitor(newCfg.Alerting, s.stateManager, s.logger)
-	if err != nil {
-		closeCallbackWithTimeout(newUsageCallback)
-		return fmt.Errorf("failed to reload alert monitor: %w", err)
-	}
-
-	newVertexBatch, err := buildVertexBatchClient(newCfg, newUsageCallback)
-	if err != nil {
-		closeAlertMonitorWithTimeout(newAlertMonitor)
-		closeCallbackWithTimeout(newUsageCallback)
-		return fmt.Errorf("failed to reload vertex batch client: %w", err)
-	}
-
-	newPassthrough, err := newPassthroughRouter(newCfg.PassthroughRoutes)
-	if err != nil {
-		closeAlertMonitorWithTimeout(newAlertMonitor)
-		closeCallbackWithTimeout(newUsageCallback)
-		return fmt.Errorf("failed to reload passthrough routes: %w", err)
-	}
-
-	cleanupNewParity := func() {
-		newPassthrough.Close()
-		closeAlertMonitorWithTimeout(newAlertMonitor)
-		closeCallbackWithTimeout(newUsageCallback)
-	}
-
-	newDownloader, err := buildImageDownloader(s.stateManager, newCfg)
-	if err != nil {
-		cleanupNewParity()
-		return err
-	}
-	if newDownloader == nil {
-		newDownloader = currentDownloader
-	}
-
-	newGuardrails, newGuardrailsCloser, err := buildGuardrailsPipeline(newCfg.Guardrails, s.logger)
-	if err != nil {
-		cleanupNewParity()
 		return err
 	}
 
-	newMCPGateway, err := buildMCPGateway(newCfg, s.logger)
-	if err != nil {
-		if newGuardrailsCloser != nil {
-			_ = newGuardrailsCloser.Close()
-		}
-		cleanupNewParity()
-		return err
-	}
+	var (
+		newUsageCallback    *billing.CallbackDispatcher
+		newAlertMonitor     *alerting.Monitor
+		newPassthrough      *passthroughRouter
+		newGuardrailsCloser io.Closer
+		newMCPGateway       *mcp.Gateway
+		newRateLimiter      *security.AdvancedRateLimiter
+		newTokenRateLimiter *security.AdvancedRateLimiter
+		newCacheManager     *cache.CacheManager
+		newContentFilter    *security.ContentFilter
+		newSecurityManager  *security.SecurityManager
+		newEndpoints        []provider.AiEndpoint
+	)
 
-	newStatus, err := deepcopy.Deep(newCfg.Providers)
-	if err != nil {
-		if newMCPGateway != nil {
-			_ = newMCPGateway.Close()
+	reloadCommitted := false
+	defer func() {
+		if reloadCommitted {
+			return
 		}
-		if newGuardrailsCloser != nil {
-			_ = newGuardrailsCloser.Close()
+		shutdownEndpoints(newEndpoints, s.logger)
+		if newSecurityManager != nil {
+			_ = newSecurityManager.Close()
 		}
-		cleanupNewParity()
-		return fmt.Errorf("failed to copy reloaded provider status: %w", err)
-	}
-	if newStatus == nil {
-		newStatus = ogem.ProvidersStatus{}
-	}
-
-	var candidatePricingCatalog *cost.PricingCatalog
-	newPricingFile := strings.TrimSpace(newCfg.PricingFile)
-	if newPricingFile != "" {
-		candidatePricingCatalog, err = cost.BuildCatalogFromFile(newPricingFile)
-		if err != nil {
-			if newMCPGateway != nil {
-				_ = newMCPGateway.Close()
-			}
-			if newGuardrailsCloser != nil {
-				_ = newGuardrailsCloser.Close()
-			}
-			cleanupNewParity()
-			return fmt.Errorf("failed to reload pricing file: %w", err)
+		if newContentFilter != nil {
+			_ = newContentFilter.Close()
 		}
-	}
-
-	newPIIMasker, newRateLimiter, newTokenRateLimiter, err := buildSecuritySubsystems(newCfg, s.logger)
-	if err != nil {
-		if newMCPGateway != nil {
-			_ = newMCPGateway.Close()
+		if newCacheManager != nil {
+			newCacheManager.Stop()
 		}
-		if newGuardrailsCloser != nil {
-			_ = newGuardrailsCloser.Close()
-		}
-		cleanupNewParity()
-		return err
-	}
-
-	newCacheManager, err := buildCacheManager(newCfg, currentMonitor, s.logger)
-	if err != nil {
 		if newRateLimiter != nil {
 			_ = newRateLimiter.Close()
 		}
@@ -2308,7 +2592,75 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		if newGuardrailsCloser != nil {
 			_ = newGuardrailsCloser.Close()
 		}
-		cleanupNewParity()
+		newPassthrough.Close()
+		closeAlertMonitorWithTimeout(newAlertMonitor)
+		closeCallbackWithTimeout(newUsageCallback)
+	}()
+
+	newUsageCallback, err = buildUsageCallback(newCfg.UsageCallback, s.logger)
+	if err != nil {
+		return fmt.Errorf("failed to reload usage callback: %w", err)
+	}
+
+	newAlertMonitor, err = buildAlertMonitor(newCfg.Alerting, s.stateManager, s.logger)
+	if err != nil {
+		return fmt.Errorf("failed to reload alert monitor: %w", err)
+	}
+
+	newVertexBatch, err := buildVertexBatchClient(newCfg, newUsageCallback)
+	if err != nil {
+		return fmt.Errorf("failed to reload vertex batch client: %w", err)
+	}
+
+	newPassthrough, err = newPassthroughRouter(newCfg.PassthroughRoutes)
+	if err != nil {
+		return fmt.Errorf("failed to reload passthrough routes: %w", err)
+	}
+
+	newDownloader, err := buildImageDownloader(s.stateManager, newCfg)
+	if err != nil {
+		return err
+	}
+	if newDownloader == nil {
+		newDownloader = currentDownloader
+	}
+
+	var newGuardrails *guardrails.Pipeline
+	newGuardrails, newGuardrailsCloser, err = buildGuardrailsPipeline(newCfg.Guardrails, s.logger)
+	if err != nil {
+		return err
+	}
+
+	newMCPGateway, err = buildMCPGateway(newCfg, s.logger)
+	if err != nil {
+		return err
+	}
+
+	newStatus, err := deepcopy.Deep(newCfg.Providers)
+	if err != nil {
+		return fmt.Errorf("failed to copy reloaded provider status: %w", err)
+	}
+	if newStatus == nil {
+		newStatus = ogem.ProvidersStatus{}
+	}
+
+	var candidatePricingCatalog *cost.PricingCatalog
+	newPricingFile := strings.TrimSpace(newCfg.PricingFile)
+	if newPricingFile != "" {
+		candidatePricingCatalog, err = cost.BuildCatalogFromFile(newPricingFile)
+		if err != nil {
+			return fmt.Errorf("failed to reload pricing file: %w", err)
+		}
+	}
+
+	var newPIIMasker *security.PIIMasker
+	newPIIMasker, newRateLimiter, newTokenRateLimiter, err = buildSecuritySubsystems(newCfg, s.logger)
+	if err != nil {
+		return err
+	}
+
+	newCacheManager, err = buildCacheManager(newCfg, currentMonitor, s.logger)
+	if err != nil {
 		return err
 	}
 	if newCacheManager != nil {
@@ -2326,175 +2678,50 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		newResponsesWSProxy = s.buildResponsesWSProxy(newCfg)
 	}
 
-	newContentFilter, err := buildContentFilter(newCfg, s.logger)
+	newContentFilter, err = buildContentFilter(newCfg, s.logger)
 	if err != nil {
-		if newCacheManager != nil {
-			newCacheManager.Stop()
-		}
-		if newRateLimiter != nil {
-			_ = newRateLimiter.Close()
-		}
-		if newTokenRateLimiter != nil {
-			_ = newTokenRateLimiter.Close()
-		}
-		if newMCPGateway != nil {
-			_ = newMCPGateway.Close()
-		}
-		if newGuardrailsCloser != nil {
-			_ = newGuardrailsCloser.Close()
-		}
-		cleanupNewParity()
+		return err
+	}
+
+	newSecurityManager, err = buildSecurityManager(newCfg, currentSQLStore, s.logger)
+	if err != nil {
 		return err
 	}
 
 	newPayloadEngine, err := buildPayloadEngine(newCfg)
 	if err != nil {
-		if newContentFilter != nil {
-			_ = newContentFilter.Close()
-		}
-		if newCacheManager != nil {
-			newCacheManager.Stop()
-		}
-		if newRateLimiter != nil {
-			_ = newRateLimiter.Close()
-		}
-		if newTokenRateLimiter != nil {
-			_ = newTokenRateLimiter.Close()
-		}
-		if newMCPGateway != nil {
-			_ = newMCPGateway.Close()
-		}
-		if newGuardrailsCloser != nil {
-			_ = newGuardrailsCloser.Close()
-		}
-		cleanupNewParity()
 		return err
 	}
 
 	newRequestSpool, err := buildRequestSpool(newCfg)
 	if err != nil {
-		if newContentFilter != nil {
-			_ = newContentFilter.Close()
-		}
-		if newCacheManager != nil {
-			newCacheManager.Stop()
-		}
-		if newRateLimiter != nil {
-			_ = newRateLimiter.Close()
-		}
-		if newTokenRateLimiter != nil {
-			_ = newTokenRateLimiter.Close()
-		}
-		if newMCPGateway != nil {
-			_ = newMCPGateway.Close()
-		}
-		if newGuardrailsCloser != nil {
-			_ = newGuardrailsCloser.Close()
-		}
-		cleanupNewParity()
 		return err
 	}
 
 	newRemotePricingSyncer, err := buildRemotePricingSyncer(newCfg)
 	if err != nil {
-		if newContentFilter != nil {
-			_ = newContentFilter.Close()
-		}
-		if newCacheManager != nil {
-			newCacheManager.Stop()
-		}
-		if newRateLimiter != nil {
-			_ = newRateLimiter.Close()
-		}
-		if newTokenRateLimiter != nil {
-			_ = newTokenRateLimiter.Close()
-		}
-		if newMCPGateway != nil {
-			_ = newMCPGateway.Close()
-		}
-		if newGuardrailsCloser != nil {
-			_ = newGuardrailsCloser.Close()
-		}
-		cleanupNewParity()
 		return err
 	}
 
 	newFallbackPolicy := buildFallbackPolicy(newCfg)
 	newErrorClassifier, err := buildErrorClassifier(newFallbackPolicy)
 	if err != nil {
-		if newContentFilter != nil {
-			_ = newContentFilter.Close()
-		}
-		if newCacheManager != nil {
-			newCacheManager.Stop()
-		}
-		if newRateLimiter != nil {
-			_ = newRateLimiter.Close()
-		}
-		if newTokenRateLimiter != nil {
-			_ = newTokenRateLimiter.Close()
-		}
-		if newMCPGateway != nil {
-			_ = newMCPGateway.Close()
-		}
-		if newGuardrailsCloser != nil {
-			_ = newGuardrailsCloser.Close()
-		}
-		cleanupNewParity()
 		return err
 	}
 
 	declaredEndpoints := countConfiguredEndpoints(newStatus)
-	newEndpoints := buildEndpoints(newStatus, newCfg, newDownloader, s.logger)
+	newEndpoints = buildEndpoints(newStatus, newCfg, newDownloader, s.logger)
 	if declaredEndpoints > 0 && len(newEndpoints) == 0 && !s.hasCustomEndpointForStatus(newStatus) && len(s.getOAuthEndpoints()) == 0 {
-		if newContentFilter != nil {
-			_ = newContentFilter.Close()
-		}
-		if newCacheManager != nil {
-			newCacheManager.Stop()
-		}
-		if newRateLimiter != nil {
-			_ = newRateLimiter.Close()
-		}
-		if newTokenRateLimiter != nil {
-			_ = newTokenRateLimiter.Close()
-		}
-		if newMCPGateway != nil {
-			_ = newMCPGateway.Close()
-		}
-		if newGuardrailsCloser != nil {
-			_ = newGuardrailsCloser.Close()
-		}
-		cleanupNewParity()
 		return fmt.Errorf("reload aborted: 0 of %d configured endpoints constructed successfully", declaredEndpoints)
 	}
 
 	newOIDCAuth, err := buildOIDCAuthenticator(newCfg)
 	if err != nil {
-		if newContentFilter != nil {
-			_ = newContentFilter.Close()
-		}
-		if newCacheManager != nil {
-			newCacheManager.Stop()
-		}
-		if newRateLimiter != nil {
-			_ = newRateLimiter.Close()
-		}
-		if newTokenRateLimiter != nil {
-			_ = newTokenRateLimiter.Close()
-		}
-		if newMCPGateway != nil {
-			_ = newMCPGateway.Close()
-		}
-		if newGuardrailsCloser != nil {
-			_ = newGuardrailsCloser.Close()
-		}
-		shutdownEndpoints(newEndpoints, s.logger)
-		cleanupNewParity()
 		return fmt.Errorf("failed to reload OIDC authenticator: %w", err)
 	}
 
-	newAuthGate := buildAuthGateWithOIDC(newCfg, currentAuthManager, newOIDCAuth)
+	newJWTManager := buildJWTManager(newCfg, s.logger)
+	newAuthGate := buildAuthGateWithOptions(newCfg, currentAuthManager, newOIDCAuth, newJWTManager)
 	newFallbacks := cloneFallbackModels(newCfg.FallbackModels)
 	newBgCtx, newBgCancel := context.WithCancel(context.Background())
 
@@ -2531,6 +2758,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	oldAlertMonitor := s.alertMonitor
 	oldPassthrough := s.passthrough
 	oldContentFilter := s.contentFilter
+	oldSecurityManager := s.securityManager
 	oldRemotePricingSyncer := s.remotePricingSyncer
 	oldBgCancel := s.bgCancel
 	activeCacheAPI := s.cacheAPI
@@ -2570,6 +2798,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.requestTimeout = requestTimeout
 	s.authGate = newAuthGate
 	s.oidcAuth = newOIDCAuth
+	s.jwtManager = newJWTManager
 	s.fallbackModels = newFallbacks
 	s.fallbackPolicy = newFallbackPolicy
 	s.errorClassifier = newErrorClassifier
@@ -2590,6 +2819,11 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.realtimeProxy = newRealtimeProxy
 	s.responsesWSProxy = newResponsesWSProxy
 	s.contentFilter = newContentFilter
+	s.securityManager = newSecurityManager
+	s.encryptor = newEncryptor
+	if activeSQLStore != nil {
+		activeSQLStore.SetFieldCipher(newEncryptor)
+	}
 	s.payloadEngine = newPayloadEngine
 	s.requestSpool = newRequestSpool
 	s.remotePricingSyncer = newRemotePricingSyncer
@@ -2605,6 +2839,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	} else {
 		s.presets.Update(newPresetDefs)
 	}
+	reloadCommitted = true
 	s.mutex.Unlock()
 
 	if newAlertMonitor != nil && newCfg.Alerting != nil && len(newCfg.Alerting.BalanceChecks) > 0 {
@@ -2642,6 +2877,9 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		oldRemotePricingSyncer.Stop()
 	}
 	shutdownEndpoints(retireEndpoints, s.logger)
+	if oldSecurityManager != nil {
+		_ = oldSecurityManager.Close()
+	}
 	if oldContentFilter != nil {
 		_ = oldContentFilter.Close()
 	}
@@ -2796,6 +3034,23 @@ func (s *ModelProxy) AccountStatuses() []admin.AccountPoolStatus {
 			}
 			st := getOrCreate(prov, baseReg)
 			st.TotalKeys += len(snap)
+			st.HealthyKeys += healthy
+			continue
+		}
+
+		if poolEP, ok := unwrapEndpoint(ep).(*provider.CredentialPoolEndpoint); ok {
+			snaps := poolEP.Snapshot()
+			if len(snaps) == 0 {
+				continue
+			}
+			healthy := 0
+			for _, entry := range snaps {
+				if entry.Enabled && !entry.AccountCooledDown {
+					healthy++
+				}
+			}
+			st := getOrCreate(prov, baseReg)
+			st.TotalKeys += len(snaps)
 			st.HealthyKeys += healthy
 			continue
 		}
@@ -3353,8 +3608,52 @@ func (s *ModelProxy) AuditLogger() *security.AuditLogger {
 		return nil
 	}
 	s.mutex.RLock()
+	al := s.auditLogger
+	secMgr := s.securityManager
+	s.mutex.RUnlock()
+	if al != nil {
+		return al
+	}
+	if secMgr != nil {
+		return secMgr.AuditLogger()
+	}
+	return nil
+}
+
+// JWTManager returns the active JWT bearer token manager, or nil when cfg.JWT is not configured.
+func (s *ModelProxy) JWTManager() *auth.JWTManager {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
 	defer s.mutex.RUnlock()
-	return s.auditLogger
+	return s.jwtManager
+}
+
+// SecurityManager returns the active security manager, or nil when cfg.Security is not configured.
+func (s *ModelProxy) SecurityManager() *security.SecurityManager {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.securityManager
+}
+
+// KMSProvider returns the active KMS provider managed by SecurityManager, or nil when not configured.
+func (s *ModelProxy) KMSProvider() security.KMSProvider {
+	if mgr := s.SecurityManager(); mgr != nil {
+		return mgr.KMSProvider()
+	}
+	return nil
+}
+
+// SessionManager returns the active session manager managed by SecurityManager, or nil when not configured.
+func (s *ModelProxy) SessionManager() *security.SessionManager {
+	if mgr := s.SecurityManager(); mgr != nil {
+		return mgr.SessionManager()
+	}
+	return nil
 }
 
 func (s *ModelProxy) getContentFilter() *security.ContentFilter {

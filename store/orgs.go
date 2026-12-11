@@ -53,6 +53,10 @@ func (s *Store) CreateOrganization(ctx context.Context, org *Organization) error
 	if err != nil {
 		return fmt.Errorf("store: marshal organization metadata: %w", err)
 	}
+	storedMeta, err := s.encryptJSONField(metaJSON)
+	if err != nil {
+		return fmt.Errorf("store: encrypt organization metadata: %w", err)
+	}
 
 	unlock := s.lockWrite()
 	defer unlock()
@@ -73,7 +77,7 @@ func (s *Store) CreateOrganization(ctx context.Context, org *Organization) error
 		org.SoftBudgetPct,
 		org.SpentUSD,
 		modelsJSON,
-		metaJSON,
+		storedMeta,
 		org.Status,
 		s.formatTime(org.CreatedAt),
 		s.formatTime(org.UpdatedAt),
@@ -93,7 +97,7 @@ func (s *Store) GetOrganization(ctx context.Context, id string) (*Organization, 
 	query := s.rebind(`SELECT id, name, slug, description, budget_usd, budget_duration, budget_reset_at,
 		soft_budget_pct, spent_usd, allowed_models, metadata, status, created_at, updated_at
 		FROM organizations WHERE id = ?`)
-	return scanOrganization(s.db.QueryRowContext(ctx, query, id))
+	return s.scanOrganization(s.db.QueryRowContext(ctx, query, id))
 }
 
 // GetOrganizationBySlug fetches an organization by unique slug.
@@ -102,14 +106,14 @@ func (s *Store) GetOrganizationBySlug(ctx context.Context, slug string) (*Organi
 	query := s.rebind(`SELECT id, name, slug, description, budget_usd, budget_duration, budget_reset_at,
 		soft_budget_pct, spent_usd, allowed_models, metadata, status, created_at, updated_at
 		FROM organizations WHERE slug = ?`)
-	return scanOrganization(s.db.QueryRowContext(ctx, query, slug))
+	return s.scanOrganization(s.db.QueryRowContext(ctx, query, slug))
 }
 
 type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanOrganization(row rowScanner) (*Organization, error) {
+func (s *Store) scanOrganization(row rowScanner) (*Organization, error) {
 	var (
 		org       Organization
 		budget    sql.NullFloat64
@@ -152,7 +156,11 @@ func scanOrganization(row rowScanner) (*Organization, error) {
 	if org.AllowedModels, err = unmarshalStringSlice(modelsRaw); err != nil {
 		return nil, fmt.Errorf("store: decode organization allowed_models: %w", err)
 	}
-	if org.Metadata, err = unmarshalStringMap(metaRaw); err != nil {
+	decryptedMeta, err := s.decryptJSONField(metaRaw)
+	if err != nil {
+		return nil, fmt.Errorf("store: decrypt organization metadata: %w", err)
+	}
+	if org.Metadata, err = unmarshalStringMap(decryptedMeta); err != nil {
 		return nil, fmt.Errorf("store: decode organization metadata: %w", err)
 	}
 	return &org, nil
@@ -207,7 +215,7 @@ func (s *Store) ListOrganizations(ctx context.Context, filter OrgFilter) ([]*Org
 
 	var items []*Organization
 	for rows.Next() {
-		org, scanErr := scanOrganization(rows)
+		org, scanErr := s.scanOrganization(rows)
 		if scanErr != nil {
 			return nil, 0, scanErr
 		}
@@ -235,6 +243,10 @@ func (s *Store) UpdateOrganization(ctx context.Context, org *Organization) error
 	if err != nil {
 		return fmt.Errorf("store: marshal organization metadata: %w", err)
 	}
+	storedMeta, err := s.encryptJSONField(metaJSON)
+	if err != nil {
+		return fmt.Errorf("store: encrypt organization metadata: %w", err)
+	}
 
 	unlock := s.lockWrite()
 	defer unlock()
@@ -254,7 +266,7 @@ func (s *Store) UpdateOrganization(ctx context.Context, org *Organization) error
 		org.SoftBudgetPct,
 		org.SpentUSD,
 		modelsJSON,
-		metaJSON,
+		storedMeta,
 		org.Status,
 		s.formatTime(org.UpdatedAt),
 		org.ID,
@@ -361,6 +373,10 @@ func (s *Store) CreateTeam(ctx context.Context, team *Team) error {
 	if err != nil {
 		return fmt.Errorf("store: marshal team metadata: %w", err)
 	}
+	storedMeta, err := s.encryptJSONField(metaJSON)
+	if err != nil {
+		return fmt.Errorf("store: encrypt team metadata: %w", err)
+	}
 
 	unlock := s.lockWrite()
 	defer unlock()
@@ -384,7 +400,7 @@ func (s *Store) CreateTeam(ctx context.Context, team *Team) error {
 		nullableInt64(team.MaxRPM),
 		nullableInt64(team.MaxTPM),
 		modelsJSON,
-		metaJSON,
+		storedMeta,
 		team.Status,
 		s.formatTime(team.CreatedAt),
 		s.formatTime(team.UpdatedAt),
@@ -404,10 +420,10 @@ func (s *Store) GetTeam(ctx context.Context, id string) (*Team, error) {
 	query := s.rebind(`SELECT id, org_id, name, description, budget_usd, budget_duration, budget_reset_at,
 		soft_budget_pct, spent_usd, max_rpm, max_tpm, allowed_models, metadata, status, created_at, updated_at
 		FROM teams WHERE id = ?`)
-	return scanTeam(s.db.QueryRowContext(ctx, query, id))
+	return s.scanTeam(s.db.QueryRowContext(ctx, query, id))
 }
 
-func scanTeam(row rowScanner) (*Team, error) {
+func (s *Store) scanTeam(row rowScanner) (*Team, error) {
 	var (
 		team      Team
 		orgID     sql.NullString
@@ -464,7 +480,11 @@ func scanTeam(row rowScanner) (*Team, error) {
 	if team.AllowedModels, err = unmarshalStringSlice(modelsRaw); err != nil {
 		return nil, fmt.Errorf("store: decode team allowed_models: %w", err)
 	}
-	if team.Metadata, err = unmarshalStringMap(metaRaw); err != nil {
+	decryptedMeta, err := s.decryptJSONField(metaRaw)
+	if err != nil {
+		return nil, fmt.Errorf("store: decrypt team metadata: %w", err)
+	}
+	if team.Metadata, err = unmarshalStringMap(decryptedMeta); err != nil {
 		return nil, fmt.Errorf("store: decode team metadata: %w", err)
 	}
 	return &team, nil
@@ -523,7 +543,7 @@ func (s *Store) ListTeams(ctx context.Context, filter TeamFilter) ([]*Team, int6
 
 	var items []*Team
 	for rows.Next() {
-		team, scanErr := scanTeam(rows)
+		team, scanErr := s.scanTeam(rows)
 		if scanErr != nil {
 			return nil, 0, scanErr
 		}
@@ -551,6 +571,10 @@ func (s *Store) UpdateTeam(ctx context.Context, team *Team) error {
 	if err != nil {
 		return fmt.Errorf("store: marshal team metadata: %w", err)
 	}
+	storedMeta, err := s.encryptJSONField(metaJSON)
+	if err != nil {
+		return fmt.Errorf("store: encrypt team metadata: %w", err)
+	}
 
 	unlock := s.lockWrite()
 	defer unlock()
@@ -572,7 +596,7 @@ func (s *Store) UpdateTeam(ctx context.Context, team *Team) error {
 		nullableInt64(team.MaxRPM),
 		nullableInt64(team.MaxTPM),
 		modelsJSON,
-		metaJSON,
+		storedMeta,
 		team.Status,
 		s.formatTime(team.UpdatedAt),
 		team.ID,
@@ -675,6 +699,10 @@ func (s *Store) CreateUser(ctx context.Context, user *User) error {
 	if err != nil {
 		return fmt.Errorf("store: marshal user metadata: %w", err)
 	}
+	storedMeta, err := s.encryptJSONField(metaJSON)
+	if err != nil {
+		return fmt.Errorf("store: encrypt user metadata: %w", err)
+	}
 
 	unlock := s.lockWrite()
 	defer unlock()
@@ -697,7 +725,7 @@ func (s *Store) CreateUser(ctx context.Context, user *User) error {
 		s.formatOptionalTime(user.BudgetResetAt),
 		user.SpentUSD,
 		user.Status,
-		metaJSON,
+		storedMeta,
 		s.formatTime(user.CreatedAt),
 		s.formatTime(user.UpdatedAt),
 	)
@@ -716,7 +744,7 @@ func (s *Store) GetUser(ctx context.Context, id string) (*User, error) {
 	query := s.rebind(`SELECT id, org_id, team_id, email, name, role, sso_sub, budget_usd, budget_duration,
 		budget_reset_at, spent_usd, status, metadata, created_at, updated_at
 		FROM users WHERE id = ?`)
-	return scanUser(s.db.QueryRowContext(ctx, query, id))
+	return s.scanUser(s.db.QueryRowContext(ctx, query, id))
 }
 
 // GetUserByEmail fetches a user by email (case-insensitive).
@@ -725,7 +753,7 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error)
 	query := s.rebind(`SELECT id, org_id, team_id, email, name, role, sso_sub, budget_usd, budget_duration,
 		budget_reset_at, spent_usd, status, metadata, created_at, updated_at
 		FROM users WHERE email = ?`)
-	return scanUser(s.db.QueryRowContext(ctx, query, strings.ToLower(strings.TrimSpace(email))))
+	return s.scanUser(s.db.QueryRowContext(ctx, query, strings.ToLower(strings.TrimSpace(email))))
 }
 
 // GetUserBySSOSub fetches a user by OIDC/SSO subject identifier.
@@ -734,10 +762,10 @@ func (s *Store) GetUserBySSOSub(ctx context.Context, ssoSub string) (*User, erro
 	query := s.rebind(`SELECT id, org_id, team_id, email, name, role, sso_sub, budget_usd, budget_duration,
 		budget_reset_at, spent_usd, status, metadata, created_at, updated_at
 		FROM users WHERE sso_sub = ?`)
-	return scanUser(s.db.QueryRowContext(ctx, query, strings.TrimSpace(ssoSub)))
+	return s.scanUser(s.db.QueryRowContext(ctx, query, strings.TrimSpace(ssoSub)))
 }
 
-func scanUser(row rowScanner) (*User, error) {
+func (s *Store) scanUser(row rowScanner) (*User, error) {
 	var (
 		user      User
 		orgID     sql.NullString
@@ -781,7 +809,11 @@ func scanUser(row rowScanner) (*User, error) {
 	user.CreatedAt = createdAt.Time()
 	user.UpdatedAt = updatedAt.Time()
 
-	if user.Metadata, err = unmarshalStringMap(metaRaw); err != nil {
+	decryptedMeta, err := s.decryptJSONField(metaRaw)
+	if err != nil {
+		return nil, fmt.Errorf("store: decrypt user metadata: %w", err)
+	}
+	if user.Metadata, err = unmarshalStringMap(decryptedMeta); err != nil {
 		return nil, fmt.Errorf("store: decode user metadata: %w", err)
 	}
 	return &user, nil
@@ -848,7 +880,7 @@ func (s *Store) ListUsers(ctx context.Context, filter UserFilter) ([]*User, int6
 
 	var items []*User
 	for rows.Next() {
-		user, scanErr := scanUser(rows)
+		user, scanErr := s.scanUser(rows)
 		if scanErr != nil {
 			return nil, 0, scanErr
 		}
@@ -872,6 +904,10 @@ func (s *Store) UpdateUser(ctx context.Context, user *User) error {
 	if err != nil {
 		return fmt.Errorf("store: marshal user metadata: %w", err)
 	}
+	storedMeta, err := s.encryptJSONField(metaJSON)
+	if err != nil {
+		return fmt.Errorf("store: encrypt user metadata: %w", err)
+	}
 
 	unlock := s.lockWrite()
 	defer unlock()
@@ -893,7 +929,7 @@ func (s *Store) UpdateUser(ctx context.Context, user *User) error {
 		s.formatOptionalTime(user.BudgetResetAt),
 		user.SpentUSD,
 		user.Status,
-		metaJSON,
+		storedMeta,
 		s.formatTime(user.UpdatedAt),
 		user.ID,
 	)

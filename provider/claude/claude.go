@@ -41,6 +41,7 @@ var (
 	_ provider.AiEndpoint             = (*Endpoint)(nil)
 	_ provider.AnthropicTokenCounter  = (*Endpoint)(nil)
 	_ provider.AnthropicBatchEndpoint = (*Endpoint)(nil)
+	_ provider.HTTPClientConfigurable = (*Endpoint)(nil)
 )
 
 type anthropicClient interface {
@@ -81,6 +82,46 @@ func NewEndpoint(apiKey string) (*Endpoint, error) {
 
 func (ep *Endpoint) SetImageDownloader(downloader *image.Downloader) {
 	ep.imageDownloader = downloader
+}
+
+// SetHTTPClients replaces the endpoint's standard and/or streaming HTTP clients
+// and rebuilds the corresponding Anthropic SDK clients to route through them.
+// Nil arguments are ignored so callers can replace either or both clients safely.
+func (ep *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
+	if ep == nil {
+		return
+	}
+	base := strings.TrimRight(strings.TrimSpace(ep.baseURL), "/")
+	if client != nil && ep.httpClient != client {
+		if ep.httpClient != nil {
+			ep.httpClient.CloseIdleConnections()
+		}
+		ep.httpClient = client
+		opts := []option.RequestOption{
+			option.WithAPIKey(ep.apiKey),
+			option.WithHTTPClient(client),
+		}
+		if base != "" {
+			opts = append(opts, option.WithBaseURL(base))
+		}
+		syncClient := anthropic.NewClient(opts...)
+		ep.client = &syncClient.Messages
+	}
+	if streamClient != nil && ep.streamHTTP != streamClient {
+		if ep.streamHTTP != nil {
+			ep.streamHTTP.CloseIdleConnections()
+		}
+		ep.streamHTTP = streamClient
+		opts := []option.RequestOption{
+			option.WithAPIKey(ep.apiKey),
+			option.WithHTTPClient(streamClient),
+		}
+		if base != "" {
+			opts = append(opts, option.WithBaseURL(base))
+		}
+		sc := anthropic.NewClient(opts...)
+		ep.streamClient = &sc.Messages
+	}
 }
 
 func (ep *Endpoint) withImageBudget(ctx context.Context) context.Context {

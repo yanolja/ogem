@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -393,6 +395,7 @@ func (tm *TenantMiddleware) handleTenantError(w http.ResponseWriter, r *http.Req
 type TenantEnforcementMiddleware struct {
 	tenantManager *TenantManager
 	logger        *zap.SugaredLogger
+	nowFn         func() time.Time
 }
 
 // NewTenantEnforcementMiddleware creates a new tenant enforcement middleware
@@ -400,6 +403,7 @@ func NewTenantEnforcementMiddleware(tenantManager *TenantManager, logger *zap.Su
 	return &TenantEnforcementMiddleware{
 		tenantManager: tenantManager,
 		logger:        logger,
+		nowFn:         time.Now,
 	}
 }
 
@@ -443,7 +447,7 @@ func (tem *TenantEnforcementMiddleware) enforceRestrictions(ctx context.Context,
 
 	// Check session timeout
 	if tenant.Security != nil && tenant.Security.SessionTimeout > 0 {
-		if err := tem.checkSessionTimeout(r, tenant.Security.SessionTimeout); err != nil {
+		if err := tem.checkSessionTimeout(r, tenant.Security); err != nil {
 			return err
 		}
 	}
@@ -484,11 +488,196 @@ func (tem *TenantEnforcementMiddleware) checkIPRestrictions(r *http.Request, sec
 	return nil
 }
 
-// checkSessionTimeout validates session timeout
-func (tem *TenantEnforcementMiddleware) checkSessionTimeout(r *http.Request, timeout time.Duration) error {
-	// This would typically check the session timestamp from JWT or session store
-	// For now, this is a placeholder implementation
+const maxSessionClockSkew = 5 * time.Minute
+
+// checkSessionTimeout enforces tenant session lifetime against verified auth claims
+// and identity session metadata.
+func (tem *TenantEnforcementMiddleware) checkSessionTimeout(r *http.Request, security *TenantSecurity) error {
+	if security == nil || security.SessionTimeout <= 0 {
+		return nil
+	}
+
+	sessionTime, found, isInteractive := extractSessionTimestamp(r)
+	if !found {
+		if security.RequireInteractiveSession {
+			return fmt.Errorf("session required: interactive session timestamp missing")
+		}
+		if isInteractive {
+			return fmt.Errorf("session invalid: interactive session missing timestamp")
+		}
+		// Stateless API key or non-session request without interactive session requirement.
+		return nil
+	}
+
+	nowFn := tem.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
+	sessionUTC := sessionTime.UTC()
+
+	if sessionUTC.After(now.Add(maxSessionClockSkew)) {
+		return fmt.Errorf("session invalid: timestamp exceeds allowed clock skew")
+	}
+	if now.Sub(sessionUTC) > security.SessionTimeout {
+		return fmt.Errorf("session expired: age exceeds tenant session_timeout")
+	}
 	return nil
+}
+
+func extractSessionTimestamp(r *http.Request) (ts time.Time, found bool, isInteractive bool) {
+	if r == nil {
+		return time.Time{}, false, false
+	}
+
+	if strings.TrimSpace(r.Header.Get("X-Session-ID")) != "" {
+		isInteractive = true
+	}
+
+	// 1. Inspect verified AuthContext claims (populated by UnifiedAuthManager or translated Gate Identity).
+	if authCtx := auth.GetAuthContextFromRequest(r); authCtx != nil && authCtx.Claims != nil {
+		if method, ok := authCtx.Claims["method"].(string); ok {
+			if isInteractiveAuthMethod(method) {
+				isInteractive = true
+			}
+		}
+		for _, key := range []string{"session_created_at", "auth_time", "iat"} {
+			if raw, exists := authCtx.Claims[key]; exists {
+				if parsed, ok := parseSessionTimestamp(raw); ok {
+					return parsed, true, true
+				}
+			}
+		}
+		if jwtClaims, ok := authCtx.Claims["jwt_claims"].(*auth.JWTClaims); ok && jwtClaims != nil {
+			isInteractive = true
+			if jwtClaims.IssuedAt != nil && !jwtClaims.IssuedAt.IsZero() {
+				return jwtClaims.IssuedAt.UTC(), true, true
+			}
+		}
+		if vk, ok := authCtx.Claims["virtual_key"].(*auth.VirtualKey); ok && vk != nil && vk.Metadata != nil {
+			if parsed, okFound, interactive := extractSessionTimestampFromMetadata(vk.Metadata); okFound {
+				return parsed, true, true
+			} else if interactive {
+				isInteractive = true
+			}
+		}
+	}
+
+	// 2. Inspect JWTMiddleware context claims directly when present.
+	if jwtClaims, err := auth.GetClaimsFromContext(r.Context()); err == nil && jwtClaims != nil {
+		isInteractive = true
+		if jwtClaims.IssuedAt != nil && !jwtClaims.IssuedAt.IsZero() {
+			return jwtClaims.IssuedAt.UTC(), true, true
+		}
+	}
+
+	// 3. Inspect verified Gate Identity virtual key / session metadata.
+	id := auth.IdentityFromContext(r.Context())
+	if vk, ok := id.VirtualKey(); ok && vk != nil && vk.Metadata != nil {
+		if parsed, okFound, interactive := extractSessionTimestampFromMetadata(vk.Metadata); okFound {
+			return parsed, true, true
+		} else if interactive {
+			isInteractive = true
+		}
+	}
+
+	return time.Time{}, false, isInteractive
+}
+
+func extractSessionTimestampFromMetadata(meta map[string]string) (ts time.Time, found bool, isInteractive bool) {
+	if len(meta) == 0 {
+		return time.Time{}, false, false
+	}
+	if method := meta[auth.MetaAuthMethod]; isInteractiveAuthMethod(method) {
+		isInteractive = true
+	}
+	for _, key := range []string{"session_iat", "session_created_at", "auth_time", "iat"} {
+		if raw, exists := meta[key]; exists && strings.TrimSpace(raw) != "" {
+			if parsed, ok := parseSessionTimestamp(raw); ok {
+				return parsed, true, true
+			}
+		}
+	}
+	return time.Time{}, false, isInteractive
+}
+
+func isInteractiveAuthMethod(method string) bool {
+	switch strings.ToLower(strings.TrimSpace(method)) {
+	case "jwt", "oidc", "oauth2", "session":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseSessionTimestamp(raw any) (time.Time, bool) {
+	switch v := raw.(type) {
+	case time.Time:
+		if v.IsZero() {
+			return time.Time{}, false
+		}
+		return v.UTC(), true
+	case *time.Time:
+		if v == nil || v.IsZero() {
+			return time.Time{}, false
+		}
+		return v.UTC(), true
+	case int64:
+		if v <= 0 {
+			return time.Time{}, false
+		}
+		return time.Unix(v, 0).UTC(), true
+	case int:
+		if v <= 0 {
+			return time.Time{}, false
+		}
+		return time.Unix(int64(v), 0).UTC(), true
+	case int32:
+		if v <= 0 {
+			return time.Time{}, false
+		}
+		return time.Unix(int64(v), 0).UTC(), true
+	case uint64:
+		if v == 0 || v > math.MaxInt64 {
+			return time.Time{}, false
+		}
+		return time.Unix(int64(v), 0).UTC(), true
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return time.Time{}, false
+		}
+		sec, frac := math.Modf(v)
+		return time.Unix(int64(sec), int64(frac*float64(time.Second))).UTC(), true
+	case json.Number:
+		if i, err := v.Int64(); err == nil && i > 0 {
+			return time.Unix(i, 0).UTC(), true
+		}
+		if f, err := v.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+			sec, frac := math.Modf(f)
+			return time.Unix(int64(sec), int64(frac*float64(time.Second))).UTC(), true
+		}
+		return time.Time{}, false
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return time.Time{}, false
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+			if t, err := time.Parse(layout, trimmed); err == nil {
+				return t.UTC(), true
+			}
+		}
+		if i, err := strconv.ParseInt(trimmed, 10, 64); err == nil && i > 0 {
+			return time.Unix(i, 0).UTC(), true
+		}
+		if f, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+			sec, frac := math.Modf(f)
+			return time.Unix(int64(sec), int64(frac*float64(time.Second))).UTC(), true
+		}
+		return time.Time{}, false
+	default:
+		return time.Time{}, false
+	}
 }
 
 // checkUsageLimits validates tenant usage limits

@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
+
+	"github.com/yanolja/ogem/auth"
 )
 
 func TestNewTenantMiddleware(t *testing.T) {
@@ -954,4 +957,173 @@ func TestTenantMiddleware_NoTenantContext(t *testing.T) {
 // Helper function to create a time pointer
 func middlewareTimePtr(t time.Time) *time.Time {
 	return &t
+}
+
+func TestTenantEnforcementMiddleware_SessionTimeout(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	manager := createTestTenantManager(t)
+	defer manager.Stop()
+
+	now := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
+
+	tenant := &Tenant{
+		ID:     "session-tenant",
+		Name:   "Session Tenant",
+		Type:   TenantTypeEnterprise,
+		Status: TenantStatusActive,
+		Security: &TenantSecurity{
+			SessionTimeout: 30 * time.Minute,
+		},
+	}
+	require.NoError(t, manager.CreateTenant(context.Background(), tenant))
+
+	strictTenant := &Tenant{
+		ID:     "strict-session-tenant",
+		Name:   "Strict Session Tenant",
+		Type:   TenantTypeEnterprise,
+		Status: TenantStatusActive,
+		Security: &TenantSecurity{
+			SessionTimeout:            30 * time.Minute,
+			RequireInteractiveSession: true,
+		},
+	}
+	require.NoError(t, manager.CreateTenant(context.Background(), strictTenant))
+
+	enforcement := NewTenantEnforcementMiddleware(manager, logger)
+	enforcement.nowFn = func() time.Time { return now }
+
+	handler := enforcement.Middleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	runWith := func(activeTenant *Tenant, mutator func(*http.Request) *http.Request) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		ctx := WithTenantContext(req.Context(), &TenantContext{Tenant: activeTenant, UserID: "u-1"})
+		req = req.WithContext(ctx)
+		if mutator != nil {
+			req = mutator(req)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("fresh AuthContext iat int64 passes", func(t *testing.T) {
+		rec := runWith(tenant, func(r *http.Request) *http.Request {
+			ctx := auth.WithAuthContext(r.Context(), &auth.AuthContext{
+				UserID: "u-1",
+				Claims: map[string]interface{}{"iat": now.Add(-10 * time.Minute).Unix()},
+			})
+			return r.WithContext(ctx)
+		})
+		assert.Equal(t, http.StatusOK, rec.Code)
+	})
+
+	t.Run("fresh AuthContext float64, json.Number, time.Time, and RFC3339 string pass", func(t *testing.T) {
+		freshTime := now.Add(-5 * time.Minute)
+		claimVariants := []map[string]interface{}{
+			{"iat": float64(freshTime.Unix())},
+			{"iat": json.Number(strconv.FormatInt(freshTime.Unix(), 10))},
+			{"auth_time": freshTime},
+			{"session_created_at": freshTime.Format(time.RFC3339)},
+		}
+
+		for _, claims := range claimVariants {
+			rec := runWith(tenant, func(r *http.Request) *http.Request {
+				return r.WithContext(auth.WithAuthContext(r.Context(), &auth.AuthContext{
+					UserID: "u-1",
+					Claims: claims,
+				}))
+			})
+			assert.Equal(t, http.StatusOK, rec.Code, "claims=%v", claims)
+		}
+	})
+
+	t.Run("expired AuthContext iat rejected with 401", func(t *testing.T) {
+		rec := runWith(tenant, func(r *http.Request) *http.Request {
+			ctx := auth.WithAuthContext(r.Context(), &auth.AuthContext{
+				UserID: "u-1",
+				Claims: map[string]interface{}{"iat": now.Add(-45 * time.Minute).Unix()},
+			})
+			return r.WithContext(ctx)
+		})
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		assert.Contains(t, rec.Body.String(), "session expired")
+	})
+
+	t.Run("future session timestamp beyond 5m clock skew rejected with 401", func(t *testing.T) {
+		rec := runWith(tenant, func(r *http.Request) *http.Request {
+			ctx := auth.WithAuthContext(r.Context(), &auth.AuthContext{
+				UserID: "u-1",
+				Claims: map[string]interface{}{"auth_time": now.Add(10 * time.Minute)},
+			})
+			return r.WithContext(ctx)
+		})
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		assert.Contains(t, rec.Body.String(), "clock skew")
+	})
+
+	t.Run("verified Identity session_iat metadata fresh passes and expired rejects", func(t *testing.T) {
+		freshID := auth.VirtualKeyIdentity(&auth.VirtualKey{
+			ID:       "jwt:user-1",
+			Name:     "alice",
+			IsActive: true,
+			Metadata: map[string]string{
+				auth.MetaAuthMethod: "jwt",
+				"session_iat":       now.Add(-5 * time.Minute).Format(time.RFC3339),
+			},
+		})
+		recFresh := runWith(tenant, func(r *http.Request) *http.Request {
+			return r.WithContext(auth.WithIdentity(r.Context(), freshID))
+		})
+		assert.Equal(t, http.StatusOK, recFresh.Code)
+
+		expiredID := auth.VirtualKeyIdentity(&auth.VirtualKey{
+			ID:       "jwt:user-1",
+			Name:     "alice",
+			IsActive: true,
+			Metadata: map[string]string{
+				auth.MetaAuthMethod: "jwt",
+				"session_iat":       now.Add(-2 * time.Hour).Format(time.RFC3339),
+			},
+		})
+		recExpired := runWith(tenant, func(r *http.Request) *http.Request {
+			return r.WithContext(auth.WithIdentity(r.Context(), expiredID))
+		})
+		assert.Equal(t, http.StatusUnauthorized, recExpired.Code)
+		assert.Contains(t, recExpired.Body.String(), "session expired")
+	})
+
+	t.Run("stateless API key allowed normally but rejected when RequireInteractiveSession is true", func(t *testing.T) {
+		apiKeyID := auth.VirtualKeyIdentity(&auth.VirtualKey{
+			ID:       "key_stateless_1",
+			Name:     "Backend Service Key",
+			IsActive: true,
+			Metadata: map[string]string{"env": "prod"},
+		})
+		recAllowed := runWith(tenant, func(r *http.Request) *http.Request {
+			return r.WithContext(auth.WithIdentity(r.Context(), apiKeyID))
+		})
+		assert.Equal(t, http.StatusOK, recAllowed.Code)
+
+		recStrict := runWith(strictTenant, func(r *http.Request) *http.Request {
+			return r.WithContext(auth.WithIdentity(r.Context(), apiKeyID))
+		})
+		assert.Equal(t, http.StatusUnauthorized, recStrict.Code)
+		assert.Contains(t, recStrict.Body.String(), "session required")
+	})
+
+	t.Run("interactive OIDC session missing timestamp rejected with 401", func(t *testing.T) {
+		oidcNoIat := auth.VirtualKeyIdentity(&auth.VirtualKey{
+			ID:       "oidc:org1:abc",
+			Name:     "alice",
+			IsActive: true,
+			Metadata: map[string]string{auth.MetaAuthMethod: "oidc"},
+		})
+		rec := runWith(tenant, func(r *http.Request) *http.Request {
+			return r.WithContext(auth.WithIdentity(r.Context(), oidcNoIat))
+		})
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		assert.Contains(t, rec.Body.String(), "session invalid")
+	})
 }

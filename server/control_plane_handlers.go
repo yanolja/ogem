@@ -18,6 +18,7 @@ import (
 	"github.com/yanolja/ogem/oauthpool"
 	"github.com/yanolja/ogem/payload"
 	"github.com/yanolja/ogem/protocol"
+	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/store"
 )
@@ -132,9 +133,10 @@ func (s *ModelProxy) RegisterControlPlaneRoutes(m *http.ServeMux) {
 	m.HandleFunc("/admin/api/pricing/status", s.HandleAdminPricingStatus)
 	m.HandleFunc("/admin/api/pricing/sync", s.HandleAdminPricingSync)
 
-	// Routing Cooldowns
+	// Routing Cooldowns & Credential Pools
 	m.HandleFunc("/admin/api/routing/cooldowns", s.HandleAdminRoutingCooldowns)
 	m.HandleFunc("/admin/api/routing/cooldowns/clear", s.HandleAdminRoutingCooldownsClear)
+	m.HandleFunc("/admin/api/routing/credentials", s.HandleAdminRoutingCredentials)
 
 	// Payload Rules
 	m.HandleFunc("/admin/api/payload-rules", s.HandleAdminPayloadRules)
@@ -1712,6 +1714,58 @@ func (s *ModelProxy) HandleAdminRoutingCooldownsClear(w http.ResponseWriter, r *
 	_ = writeJSON(w, map[string]any{
 		"cleared":   true,
 		"remaining": remaining,
+	})
+}
+
+type routingCredentialsResponse struct {
+	Pools map[string][]provider.CredentialSnapshot `json:"pools"`
+	Count int                                      `json:"count"`
+}
+
+func credentialPoolKey(providerName, region string) string {
+	prov := strings.TrimSpace(providerName)
+	reg := strings.TrimSpace(region)
+	if reg == "" || reg == prov {
+		return prov
+	}
+	return prov + "/" + reg
+}
+
+// HandleAdminRoutingCredentials implements GET /admin/api/routing/credentials
+// returning masked credential pool snapshots across all active CredentialPoolEndpoints.
+// Raw API keys and proxy passwords are never exposed.
+func (s *ModelProxy) HandleAdminRoutingCredentials(w http.ResponseWriter, r *http.Request) {
+	setControlPlaneSecurityHeaders(w)
+	if r.Method != http.MethodGet {
+		protocol.WriteOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if !auth.Enforce(s.RequirePermission(auth.PermProvidersRead), w, r) {
+		return
+	}
+
+	pools := make(map[string][]provider.CredentialSnapshot)
+	totalCreds := 0
+	for _, ep := range s.snapshotEndpoints() {
+		if ep == nil {
+			continue
+		}
+		poolEP, ok := unwrapEndpoint(ep).(*provider.CredentialPoolEndpoint)
+		if !ok || poolEP == nil {
+			continue
+		}
+		snaps := poolEP.Snapshot()
+		if snaps == nil {
+			snaps = []provider.CredentialSnapshot{}
+		}
+		key := credentialPoolKey(ep.Provider(), ep.Region())
+		pools[key] = append(pools[key], snaps...)
+		totalCreds += len(snaps)
+	}
+
+	_ = writeJSON(w, routingCredentialsResponse{
+		Pools: pools,
+		Count: totalCreds,
 	})
 }
 

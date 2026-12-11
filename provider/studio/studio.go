@@ -36,7 +36,10 @@ const (
 	maxInlineMediaBytes   = 50 << 20
 )
 
-var _ provider.AiEndpoint = (*Endpoint)(nil)
+var (
+	_ provider.AiEndpoint             = (*Endpoint)(nil)
+	_ provider.HTTPClientConfigurable = (*Endpoint)(nil)
+)
 
 type geminiModels interface {
 	GenerateContent(ctx context.Context, model string, contents []*genai.Content, config *genai.GenerateContentConfig) (*genai.GenerateContentResponse, error)
@@ -46,25 +49,77 @@ type geminiModels interface {
 }
 
 type Endpoint struct {
+	apiKey          string
+	httpClient      *http.Client
+	streamClient    *http.Client
 	client          *genai.Client
+	streamGenAI     *genai.Client
 	models          geminiModels
+	streamModels    geminiModels
 	imageDownloader *image.Downloader
 }
 
 func NewEndpoint(apiKey string) (*Endpoint, error) {
 	ctx := context.Background()
+	httpClient := provider.NewHTTPClient()
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
 		APIKey:     apiKey,
 		Backend:    genai.BackendGeminiAPI,
-		HTTPClient: provider.NewHTTPClient(),
+		HTTPClient: httpClient,
 	})
 	if err != nil {
+		httpClient.CloseIdleConnections()
 		return nil, err
 	}
 	return &Endpoint{
-		client: client,
-		models: client.Models,
+		apiKey:     apiKey,
+		httpClient: httpClient,
+		client:     client,
+		models:     client.Models,
 	}, nil
+}
+
+// SetHTTPClients replaces the endpoint's standard and/or streaming HTTP clients
+// and rebuilds the corresponding Gemini SDK clients to route through them.
+// Nil arguments are ignored so callers can replace either or both clients safely.
+func (ep *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
+	if ep == nil {
+		return
+	}
+	if client != nil && ep.httpClient != client {
+		if ep.httpClient != nil {
+			ep.httpClient.CloseIdleConnections()
+		}
+		ep.httpClient = client
+		if ep.apiKey != "" {
+			rebuilt, err := genai.NewClient(context.Background(), &genai.ClientConfig{
+				APIKey:     ep.apiKey,
+				Backend:    genai.BackendGeminiAPI,
+				HTTPClient: client,
+			})
+			if err == nil {
+				ep.client = rebuilt
+				ep.models = rebuilt.Models
+			}
+		}
+	}
+	if streamClient != nil && ep.streamClient != streamClient {
+		if ep.streamClient != nil {
+			ep.streamClient.CloseIdleConnections()
+		}
+		ep.streamClient = streamClient
+		if ep.apiKey != "" {
+			rebuilt, err := genai.NewClient(context.Background(), &genai.ClientConfig{
+				APIKey:     ep.apiKey,
+				Backend:    genai.BackendGeminiAPI,
+				HTTPClient: streamClient,
+			})
+			if err == nil {
+				ep.streamGenAI = rebuilt
+				ep.streamModels = rebuilt.Models
+			}
+		}
+	}
 }
 
 func (ep *Endpoint) SetImageDownloader(downloader *image.Downloader) {
@@ -86,6 +141,16 @@ func (ep *Endpoint) getModels() (geminiModels, error) {
 		return ep.client.Models, nil
 	}
 	return nil, fmt.Errorf("studio client is not initialized")
+}
+
+func (ep *Endpoint) getStreamModels() (geminiModels, error) {
+	if ep.streamModels != nil {
+		return ep.streamModels, nil
+	}
+	if ep.streamGenAI != nil && ep.streamGenAI.Models != nil {
+		return ep.streamGenAI.Models, nil
+	}
+	return ep.getModels()
 }
 
 type wrappedGenAIError struct {
@@ -877,7 +942,7 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 			errorCh <- fmt.Errorf("request is required")
 			return
 		}
-		models, err := ep.getModels()
+		models, err := ep.getStreamModels()
 		if err != nil {
 			errorCh <- err
 			return
@@ -1582,6 +1647,12 @@ func (ep *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 }
 
 func (ep *Endpoint) Shutdown() error {
+	if ep.httpClient != nil {
+		ep.httpClient.CloseIdleConnections()
+	}
+	if ep.streamClient != nil {
+		ep.streamClient.CloseIdleConnections()
+	}
 	return nil
 }
 

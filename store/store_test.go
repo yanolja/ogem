@@ -2,7 +2,14 @@ package store
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"io"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -442,4 +449,221 @@ func TestVirtualKeyGracePeriodRotation(t *testing.T) {
 	// Old hash fails once grace period expires.
 	_, err = st.GetVirtualKeyByHash(ctx, "hash_v1", now.Add(15*time.Minute))
 	assert.ErrorIs(t, err, ErrNotFound)
+}
+
+type testAESGCMFieldCipher struct {
+	aead cipher.AEAD
+}
+
+func newTestAESGCMFieldCipher(t *testing.T) *testAESGCMFieldCipher {
+	t.Helper()
+	key := make([]byte, 32)
+	_, err := io.ReadFull(rand.Reader, key)
+	require.NoError(t, err)
+	block, err := aes.NewCipher(key)
+	require.NoError(t, err)
+	aead, err := cipher.NewGCM(block)
+	require.NoError(t, err)
+	return &testAESGCMFieldCipher{aead: aead}
+}
+
+func (c *testAESGCMFieldCipher) Encrypt(plaintext string) (string, error) {
+	nonce := make([]byte, c.aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	sealed := c.aead.Seal(nonce, nonce, []byte(plaintext), nil)
+	return encryptedFieldPrefix + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+func (c *testAESGCMFieldCipher) Decrypt(ciphertext string) (string, error) {
+	if !strings.HasPrefix(ciphertext, encryptedFieldPrefix) {
+		return "", errors.New("bad prefix")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(ciphertext, encryptedFieldPrefix))
+	if err != nil {
+		return "", err
+	}
+	ns := c.aead.NonceSize()
+	plain, err := c.aead.Open(nil, raw[:ns], raw[ns:], nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+func TestStore_AtRestFieldEncryptionAndLegacyPlaintextCompatibility(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// 1. Write legacy plaintext rows BEFORE enabling FieldCipher.
+	legacyOrg := &Organization{
+		ID:       "org_legacy",
+		Name:     "Legacy Org",
+		Slug:     "legacy-org",
+		Metadata: map[string]string{"legacy_tag": "plain-org"},
+	}
+	require.NoError(t, st.CreateOrganization(ctx, legacyOrg))
+	legacyTeam := &Team{
+		ID:       "team_legacy",
+		OrgID:    legacyOrg.ID,
+		Name:     "Legacy Team",
+		Metadata: map[string]string{"legacy_tag": "plain-team"},
+	}
+	require.NoError(t, st.CreateTeam(ctx, legacyTeam))
+	legacyUser := &User{
+		ID:       "usr_legacy",
+		OrgID:    legacyOrg.ID,
+		TeamID:   legacyTeam.ID,
+		Email:    "legacy@example.com",
+		Name:     "Legacy User",
+		Metadata: map[string]string{"legacy_tag": "plain-user"},
+	}
+	require.NoError(t, st.CreateUser(ctx, legacyUser))
+	legacyKey := &VirtualKeyRecord{
+		ID:          "key_legacy",
+		KeyHash:     "hash_legacy",
+		KeyPrefix:   "ogem-legacy",
+		KeyEncOrRaw: "ogem-legacy-plaintext-secret",
+		Name:        "Legacy Key",
+		OrgID:       legacyOrg.ID,
+		IsActive:    true,
+		Metadata:    map[string]string{"legacy_tag": "plain-key"},
+	}
+	require.NoError(t, st.InsertVirtualKey(ctx, legacyKey))
+	require.NoError(t, st.UpsertTenant(ctx, "tenant_legacy", []byte(`{"id":"tenant_legacy","secret":"plain-tenant"}`)))
+
+	// 2. Enable transparent AES-256-GCM at-rest FieldCipher.
+	fc := newTestAESGCMFieldCipher(t)
+	st.SetFieldCipher(fc)
+
+	// 3. Verify all legacy plaintext rows still read cleanly after enabling encryption.
+	gotLegacyOrg, err := st.GetOrganization(ctx, legacyOrg.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "plain-org", gotLegacyOrg.Metadata["legacy_tag"])
+
+	gotLegacyTeam, err := st.GetTeam(ctx, legacyTeam.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "plain-team", gotLegacyTeam.Metadata["legacy_tag"])
+
+	gotLegacyUser, err := st.GetUser(ctx, legacyUser.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "plain-user", gotLegacyUser.Metadata["legacy_tag"])
+
+	gotLegacyKey, err := st.GetVirtualKeyByID(ctx, legacyKey.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "ogem-legacy-plaintext-secret", gotLegacyKey.KeyEncOrRaw)
+	assert.Equal(t, "plain-key", gotLegacyKey.Metadata["legacy_tag"])
+
+	gotLegacyTenant, err := st.GetTenant(ctx, "tenant_legacy")
+	require.NoError(t, err)
+	assert.Contains(t, string(gotLegacyTenant), "plain-tenant")
+
+	// 4. Write new rows AFTER enabling FieldCipher and inspect raw SQLite columns.
+	encOrg := &Organization{
+		ID:       "org_enc",
+		Name:     "Encrypted Org",
+		Slug:     "enc-org",
+		Metadata: map[string]string{"billing_secret": "org-sensitive-value"},
+	}
+	require.NoError(t, st.CreateOrganization(ctx, encOrg))
+
+	encTeam := &Team{
+		ID:       "team_enc",
+		OrgID:    encOrg.ID,
+		Name:     "Encrypted Team",
+		Metadata: map[string]string{"webhook_secret": "team-sensitive-value"},
+	}
+	require.NoError(t, st.CreateTeam(ctx, encTeam))
+
+	encUser := &User{
+		ID:       "usr_enc",
+		OrgID:    encOrg.ID,
+		TeamID:   encTeam.ID,
+		Email:    "enc@example.com",
+		Name:     "Encrypted User",
+		Metadata: map[string]string{"phone": "user-sensitive-value"},
+	}
+	require.NoError(t, st.CreateUser(ctx, encUser))
+
+	encKey := &VirtualKeyRecord{
+		ID:          "key_enc",
+		KeyHash:     "hash_enc_v1",
+		KeyPrefix:   "ogem-enc1",
+		KeyEncOrRaw: "ogem-super-secret-raw-token-v1",
+		Name:        "Encrypted Key",
+		OrgID:       encOrg.ID,
+		TeamID:      encTeam.ID,
+		UserID:      encUser.ID,
+		IsActive:    true,
+		Metadata:    map[string]string{"owner_note": "key-sensitive-value"},
+	}
+	require.NoError(t, st.InsertVirtualKey(ctx, encKey))
+	require.NoError(t, st.UpsertTenant(ctx, "tenant_enc", []byte(`{"id":"tenant_enc","api_token":"tenant-sensitive-value"}`)))
+
+	// Inspect raw SQLite columns directly to verify ciphertext prefix and absence of plaintext.
+	assertRawEncrypted := func(query, id, forbiddenPlaintext string) {
+		t.Helper()
+		var raw string
+		require.NoError(t, st.DB().QueryRowContext(ctx, query, id).Scan(&raw))
+		assert.True(t, strings.HasPrefix(raw, "enc:v1:"), "raw column must start with enc:v1:, got %q", raw)
+		assert.NotContains(t, raw, forbiddenPlaintext)
+	}
+	assertRawEncrypted("SELECT metadata FROM organizations WHERE id = ?", encOrg.ID, "org-sensitive-value")
+	assertRawEncrypted("SELECT metadata FROM teams WHERE id = ?", encTeam.ID, "team-sensitive-value")
+	assertRawEncrypted("SELECT metadata FROM users WHERE id = ?", encUser.ID, "user-sensitive-value")
+	assertRawEncrypted("SELECT key_enc_or_raw FROM virtual_keys WHERE id = ?", encKey.ID, "ogem-super-secret-raw-token-v1")
+	assertRawEncrypted("SELECT metadata FROM virtual_keys WHERE id = ?", encKey.ID, "key-sensitive-value")
+	assertRawEncrypted("SELECT payload FROM tenants WHERE id = ?", "tenant_enc", "tenant-sensitive-value")
+
+	// Rotate virtual key and ensure rotated secret is also encrypted on disk and decrypted on read.
+	rotated, err := st.RotateVirtualKey(ctx, encKey.ID, "hash_enc_v2", "ogem-enc2", "ogem-super-secret-raw-token-v2", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "ogem-super-secret-raw-token-v2", rotated.KeyEncOrRaw)
+	assertRawEncrypted("SELECT key_enc_or_raw FROM virtual_keys WHERE id = ?", encKey.ID, "ogem-super-secret-raw-token-v2")
+
+	// Verify reads decrypt every entity transparently.
+	gotOrg, err := st.GetOrganization(ctx, encOrg.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "org-sensitive-value", gotOrg.Metadata["billing_secret"])
+
+	gotTeam, err := st.GetTeam(ctx, encTeam.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "team-sensitive-value", gotTeam.Metadata["webhook_secret"])
+
+	gotUser, err := st.GetUser(ctx, encUser.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "user-sensitive-value", gotUser.Metadata["phone"])
+
+	gotKey, err := st.GetVirtualKeyByID(ctx, encKey.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "ogem-super-secret-raw-token-v2", gotKey.KeyEncOrRaw)
+	assert.Equal(t, "key-sensitive-value", gotKey.Metadata["owner_note"])
+
+	gotTenant, err := st.GetTenant(ctx, "tenant_enc")
+	require.NoError(t, err)
+	assert.Contains(t, string(gotTenant), "tenant-sensitive-value")
+
+	allTenants, err := st.ListTenants(ctx)
+	require.NoError(t, err)
+	assert.Len(t, allTenants, 2)
+	assert.Contains(t, string(allTenants["tenant_enc"]), "tenant-sensitive-value")
+	assert.Contains(t, string(allTenants["tenant_legacy"]), "plain-tenant")
+
+	// 5. Removing cipher fails closed when reading encrypted rows (never returns raw ciphertext).
+	st.SetFieldCipher(nil)
+	_, err = st.GetVirtualKeyByID(ctx, encKey.ID)
+	require.Error(t, err)
+	_, err = st.GetTenant(ctx, "tenant_enc")
+	require.Error(t, err)
+
+	// 6. Verify Postgres JSONB wrapping & unwrapping helper round-trip.
+	pgHelper := &Store{dialect: DialectPostgres, cipher: fc}
+	pgStored, err := pgHelper.encryptJSONField(`{"k":"v"}`)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(pgStored, `"enc:v1:`))
+	assert.True(t, strings.HasSuffix(pgStored, `"`))
+	pgPlain, err := pgHelper.decryptJSONField(pgStored)
+	require.NoError(t, err)
+	assert.Equal(t, `{"k":"v"}`, pgPlain)
 }

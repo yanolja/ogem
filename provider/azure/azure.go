@@ -28,6 +28,7 @@ var (
 	_ provider.TextCompletionEndpoint     = (*Endpoint)(nil)
 	_ provider.ImageEditEndpoint          = (*Endpoint)(nil)
 	_ provider.FineTuningExtendedEndpoint = (*Endpoint)(nil)
+	_ provider.HTTPClientConfigurable     = (*Endpoint)(nil)
 )
 
 type Endpoint struct {
@@ -66,6 +67,26 @@ func NewEndpoint(region string, baseUrl string, apiKey string, apiVersion string
 		client:       provider.NewHTTPClient(),
 		streamClient: provider.NewStreamHTTPClient(),
 	}, nil
+}
+
+// SetHTTPClients replaces the endpoint's standard and/or streaming HTTP clients.
+// Nil arguments are ignored so callers can replace either or both clients safely.
+func (p *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
+	if p == nil {
+		return
+	}
+	if client != nil && p.client != client {
+		if p.client != nil {
+			p.client.CloseIdleConnections()
+		}
+		p.client = client
+	}
+	if streamClient != nil && p.streamClient != streamClient {
+		if p.streamClient != nil {
+			p.streamClient.CloseIdleConnections()
+		}
+		p.streamClient = streamClient
+	}
 }
 
 func (p *Endpoint) setAuthHeader(req *http.Request) {

@@ -21,6 +21,11 @@ func (s *Store) UpsertTenant(ctx context.Context, id string, payload []byte) err
 	ctx = normalizeContext(ctx)
 	now := time.Now().UTC()
 
+	storedPayload, err := s.encryptJSONField(string(payload))
+	if err != nil {
+		return fmt.Errorf("store: encrypt tenant %q payload: %w", id, err)
+	}
+
 	unlock := s.lockWrite()
 	defer unlock()
 
@@ -30,7 +35,7 @@ func (s *Store) UpsertTenant(ctx context.Context, id string, payload []byte) err
 			payload = excluded.payload,
 			updated_at = excluded.updated_at`)
 
-	if _, err := s.db.ExecContext(ctx, query, id, string(payload), s.formatTime(now)); err != nil {
+	if _, err := s.db.ExecContext(ctx, query, id, storedPayload, s.formatTime(now)); err != nil {
 		return fmt.Errorf("store: upsert tenant %q: %w", id, err)
 	}
 	return nil
@@ -47,7 +52,11 @@ func (s *Store) GetTenant(ctx context.Context, id string) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("store: get tenant %q: %w", id, err)
 	}
-	return []byte(raw), nil
+	decrypted, err := s.decryptJSONField(raw)
+	if err != nil {
+		return nil, fmt.Errorf("store: decrypt tenant %q payload: %w", id, err)
+	}
+	return []byte(decrypted), nil
 }
 
 // ListTenants returns all persisted tenant JSON payloads keyed by tenant ID.
@@ -65,7 +74,11 @@ func (s *Store) ListTenants(ctx context.Context) (map[string][]byte, error) {
 		if scanErr := rows.Scan(&id, &raw); scanErr != nil {
 			return nil, fmt.Errorf("store: scan tenant: %w", scanErr)
 		}
-		out[id] = []byte(raw)
+		decrypted, decErr := s.decryptJSONField(raw)
+		if decErr != nil {
+			return nil, fmt.Errorf("store: decrypt tenant %q payload: %w", id, decErr)
+		}
+		out[id] = []byte(decrypted)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: iterate tenants: %w", err)

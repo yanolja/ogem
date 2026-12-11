@@ -130,9 +130,10 @@ type ModelLimits struct {
 // TenantSecurity configures tenant-specific security settings
 type TenantSecurity struct {
 	// Authentication requirements
-	RequireSSO         bool          `json:"require_sso" yaml:"require_sso"`
-	AllowedAuthMethods []string      `json:"allowed_auth_methods" yaml:"allowed_auth_methods"`
-	SessionTimeout     time.Duration `json:"session_timeout" yaml:"session_timeout"`
+	RequireSSO                bool          `json:"require_sso" yaml:"require_sso"`
+	RequireInteractiveSession bool          `json:"require_interactive_session,omitempty" yaml:"require_interactive_session,omitempty"`
+	AllowedAuthMethods        []string      `json:"allowed_auth_methods" yaml:"allowed_auth_methods"`
+	SessionTimeout            time.Duration `json:"session_timeout" yaml:"session_timeout"`
 
 	// Network security
 	AllowedIPs       []string `json:"allowed_ips,omitempty" yaml:"allowed_ips,omitempty"`
