@@ -2,15 +2,33 @@ export type Locale = 'ko' | 'en';
 
 export type ThemeMode = 'light' | 'dark';
 
-export type ViewId = 'chat' | 'models' | 'providers' | 'activity' | 'docs';
+export type ViewId = 'chat' | 'models' | 'providers' | 'activity' | 'admin' | 'docs';
 
 export type AuthMode = 'host' | 'oidc' | 'apikey';
 
+export type RBACRole =
+  | 'platform_admin'
+  | 'org_admin'
+  | 'team_admin'
+  | 'auditor'
+  | 'member'
+  | 'viewer'
+  | 'service_account'
+  | string;
+
 export interface AuthUser {
+  id?: string;
   sub: string;
   email?: string;
   name?: string;
   orgId?: string;
+  teamId?: string;
+  projectId?: string;
+  role?: string;
+  rbacRole?: string;
+  permissions?: string[];
+  groups?: string[];
+  authMethod?: string;
 }
 
 export interface AuthConfig {

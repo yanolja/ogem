@@ -18,144 +18,344 @@ const maxDecompressedEntryBytes int64 = 32 << 20 // 32 MiB gzip bomb protection
 
 // lookupExact performs exact cache matching
 func (cm *CacheManager) lookupExact(req *CacheRequest, tenantID string) (*CacheLookupResult, error) {
+	return cm.lookupExactCtx(context.Background(), req, tenantID)
+}
+
+func (cm *CacheManager) lookupExactCtx(ctx context.Context, req *CacheRequest, tenantID string) (*CacheLookupResult, error) {
 	key := cm.generateCacheKey(req, tenantID)
+	defaultSource := "memory"
+	switch cm.backend {
+	case BackendRedis:
+		defaultSource = "redis"
+	case BackendMultiTier:
+		defaultSource = "l1"
+	}
+
 	if key == "" {
 		return &CacheLookupResult{
 			Found:    false,
 			Strategy: StrategyExact,
-			Source:   "memory",
+			Source:   defaultSource,
 		}, nil
 	}
 
+	// BackendRedis reads directly from Valkey without keeping an unbounded L1 copy.
+	if cm.backend == BackendRedis {
+		entry, found, err := cm.loadEntryRedis(ctx, tenantID, key)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return &CacheLookupResult{
+				Found:    false,
+				Strategy: StrategyExact,
+				Source:   "redis",
+			}, nil
+		}
+		materialized, err := cm.materializeEntry(entry)
+		if err != nil {
+			return nil, err
+		}
+		return &CacheLookupResult{
+			Found:      true,
+			Entry:      materialized,
+			Strategy:   StrategyExact,
+			Similarity: 1.0,
+			Source:     "redis",
+		}, nil
+	}
+
+	// BackendMemory and BackendMultiTier check L1 memory first.
 	cm.mutex.RLock()
 	entry, exists := cm.memoryCache[key]
 	valid := exists && entry.TenantID == tenantID && !time.Now().After(entry.ExpiresAt)
 	cm.mutex.RUnlock()
 
-	if !valid {
+	if valid {
+		cm.updateEntryAccess(entry)
+		materialized, err := cm.materializeEntry(entry)
+		if err != nil {
+			return nil, err
+		}
+		source := "memory"
+		if cm.backend == BackendMultiTier {
+			source = "l1"
+		}
 		return &CacheLookupResult{
-			Found:    false,
-			Strategy: StrategyExact,
-			Source:   "memory",
+			Found:      true,
+			Entry:      materialized,
+			Strategy:   StrategyExact,
+			Similarity: 1.0,
+			Source:     source,
 		}, nil
 	}
 
-	// Update access tracking
-	cm.updateEntryAccess(entry)
-
-	materialized, err := cm.materializeEntry(entry)
-	if err != nil {
-		return nil, err
+	// For BackendMultiTier, fall through to L2 Valkey and promote hit into L1.
+	if cm.backend == BackendMultiTier {
+		l2Entry, found, err := cm.loadEntryRedis(ctx, tenantID, key)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			cm.promoteToL1(l2Entry)
+			materialized, err := cm.materializeEntry(l2Entry)
+			if err != nil {
+				return nil, err
+			}
+			return &CacheLookupResult{
+				Found:      true,
+				Entry:      materialized,
+				Strategy:   StrategyExact,
+				Similarity: 1.0,
+				Source:     "l2",
+			}, nil
+		}
+		return &CacheLookupResult{
+			Found:    false,
+			Strategy: StrategyExact,
+			Source:   "l2",
+		}, nil
 	}
 
 	return &CacheLookupResult{
-		Found:      true,
-		Entry:      materialized,
-		Strategy:   StrategyExact,
-		Similarity: 1.0,
-		Source:     "memory",
+		Found:    false,
+		Strategy: StrategyExact,
+		Source:   "memory",
 	}, nil
 }
 
-// lookupSemantic performs semantic similarity-based cache matching
+// lookupSemantic performs semantic similarity-based cache matching using
+// bucketed pre-normalized unit vectors, cached L2 norms, and bounded candidate caps.
 func (cm *CacheManager) lookupSemantic(ctx context.Context, req *CacheRequest, tenantID string) (*CacheLookupResult, error) {
-	// Generate embedding for the request
-	reqEmbedding, err := cm.generateEmbedding(ctx, req)
+	// Generate embedding for the request (reusing cached embedding vector when enabled).
+	reqEmbedding, err := cm.generateEmbeddingWithTenant(ctx, req, tenantID)
 	if err != nil {
 		if cm.logger != nil {
 			cm.logger.Warnw("Failed to generate embedding for semantic lookup", "error", err)
 		}
 		// Fall back to exact matching
-		return cm.lookupExact(req, tenantID)
+		return cm.lookupExactCtx(ctx, req, tenantID)
 	}
 
-	cm.mutex.RLock()
-	if cm.config == nil || cm.config.SemanticConfig == nil {
-		cm.mutex.RUnlock()
-		return cm.lookupExact(req, tenantID)
+	cfg := cm.getConfig()
+	if cfg == nil || cfg.SemanticConfig == nil {
+		return cm.lookupExactCtx(ctx, req, tenantID)
 	}
 
-	var bestMatch *CacheEntry
-	var bestSimilarity float64
-	threshold := cm.config.SemanticConfig.SimilarityThreshold
-	now := time.Now()
-
-	// Search through cached entries for semantic matches
-	for _, entry := range cm.memoryCache {
-		// Enforce tenant isolation unconditionally regardless of PerTenantLimits.
-		if entry.TenantID != tenantID {
-			continue
-		}
-
-		// Skip expired entries
-		if now.After(entry.ExpiresAt) {
-			continue
-		}
-
-		// Skip entries without embeddings
-		if len(entry.Embedding) == 0 {
-			continue
-		}
-
-		// Skip entries with different models or policy versions
-		if entry.Request == nil || entry.Request.Model != req.Model || entry.Request.PolicyVersion != req.PolicyVersion {
-			continue
-		}
-
-		// Calculate semantic similarity
-		similarity := cm.calculateCosineSimilarity(reqEmbedding, entry.Embedding)
-
-		if similarity >= threshold && similarity > bestSimilarity {
-			bestSimilarity = similarity
-			bestMatch = entry
-		}
+	unitReq, reqNorm := normalizeEmbedding(reqEmbedding)
+	if reqNorm <= 0 {
+		return cm.lookupExactCtx(ctx, req, tenantID)
 	}
-	cm.mutex.RUnlock()
 
-	if bestMatch == nil {
+	threshold := cfg.SemanticConfig.SimilarityThreshold
+	algorithm := cfg.SemanticConfig.SimilarityAlgorithm
+
+	// Pure Redis backend: query bounded Valkey semantic hash directly.
+	if cm.backend == BackendRedis {
+		bestEntry, bestSim, err := cm.lookupSemanticRedis(ctx, req, tenantID, unitReq, reqNorm, threshold, algorithm)
+		if err != nil {
+			return nil, err
+		}
+		if bestEntry == nil {
+			return &CacheLookupResult{
+				Found:    false,
+				Strategy: StrategySemantic,
+				Source:   "redis",
+			}, nil
+		}
+		materialized, err := cm.materializeEntry(bestEntry)
+		if err != nil {
+			return nil, err
+		}
 		return &CacheLookupResult{
-			Found:    false,
-			Strategy: StrategySemantic,
-			Source:   "memory",
+			Found:      true,
+			Entry:      materialized,
+			Strategy:   StrategySemantic,
+			Similarity: bestSim,
+			Source:     "redis",
 		}, nil
 	}
 
-	// Update access tracking
-	cm.updateEntryAccess(bestMatch)
+	// Memory and MultiTier L1: evaluate bucketed pre-normalized vectors with bounded candidate cap.
+	bestMatch, bestSimilarity := cm.lookupSemanticMemory(req, tenantID, unitReq, reqNorm, threshold, algorithm)
+	if bestMatch != nil {
+		cm.updateEntryAccess(bestMatch)
+		materialized, err := cm.materializeEntry(bestMatch)
+		if err != nil {
+			return nil, err
+		}
+		source := "memory"
+		if cm.backend == BackendMultiTier {
+			source = "l1"
+		}
+		return &CacheLookupResult{
+			Found:      true,
+			Entry:      materialized,
+			Strategy:   StrategySemantic,
+			Similarity: bestSimilarity,
+			Source:     source,
+		}, nil
+	}
 
-	materialized, err := cm.materializeEntry(bestMatch)
-	if err != nil {
-		return nil, err
+	// MultiTier L2 fallback with read-through promotion into L1.
+	if cm.backend == BackendMultiTier {
+		l2Entry, l2Sim, err := cm.lookupSemanticRedis(ctx, req, tenantID, unitReq, reqNorm, threshold, algorithm)
+		if err != nil {
+			return nil, err
+		}
+		if l2Entry != nil {
+			cm.promoteToL1(l2Entry)
+			materialized, err := cm.materializeEntry(l2Entry)
+			if err != nil {
+				return nil, err
+			}
+			return &CacheLookupResult{
+				Found:      true,
+				Entry:      materialized,
+				Strategy:   StrategySemantic,
+				Similarity: l2Sim,
+				Source:     "l2",
+			}, nil
+		}
+		return &CacheLookupResult{
+			Found:    false,
+			Strategy: StrategySemantic,
+			Source:   "l2",
+		}, nil
 	}
 
 	return &CacheLookupResult{
-		Found:      true,
-		Entry:      materialized,
-		Strategy:   StrategySemantic,
-		Similarity: bestSimilarity,
-		Source:     "memory",
+		Found:    false,
+		Strategy: StrategySemantic,
+		Source:   "memory",
 	}, nil
+}
+
+func (cm *CacheManager) lookupSemanticMemory(
+	req *CacheRequest,
+	tenantID string,
+	unitReq []float32,
+	reqNorm float64,
+	threshold float64,
+	algorithm string,
+) (*CacheEntry, float64) {
+	maxCand := cm.semanticMaxCandidates()
+	bk := semanticBucketKey{
+		TenantID:      tenantID,
+		Model:         req.Model,
+		PolicyVersion: req.PolicyVersion,
+	}
+
+	cm.mutex.RLock()
+	defer cm.mutex.RUnlock()
+
+	var (
+		bestMatch      *CacheEntry
+		bestSimilarity float64
+		evaluated      int
+	)
+	now := time.Now()
+
+	if bucket, ok := cm.semanticIndex[bk]; ok && len(bucket.entries) > 0 {
+		// Evaluate newest candidates first up to bounded maxCand.
+		for i := len(bucket.order) - 1; i >= 0 && evaluated < maxCand; i-- {
+			k := bucket.order[i]
+			vec, exists := bucket.entries[k]
+			if !exists || now.After(vec.ExpiresAt) {
+				continue
+			}
+			entry, inMem := cm.memoryCache[k]
+			if !inMem || entry == nil || entry.TenantID != tenantID || now.After(entry.ExpiresAt) {
+				continue
+			}
+			if entry.Request == nil || entry.Request.Model != req.Model || entry.Request.PolicyVersion != req.PolicyVersion {
+				continue
+			}
+			evaluated++
+			sim := computeNormalizedSimilarity(unitReq, reqNorm, vec.UnitVec, vec.Norm, algorithm)
+			if sim >= threshold && sim > bestSimilarity {
+				bestSimilarity = sim
+				bestMatch = entry
+			}
+		}
+		return bestMatch, bestSimilarity
+	}
+
+	// Fallback scan (bounded by maxCand) for entries inserted directly into memoryCache without Store().
+	for _, entry := range cm.memoryCache {
+		if evaluated >= maxCand {
+			break
+		}
+		if entry == nil || entry.TenantID != tenantID || now.After(entry.ExpiresAt) || len(entry.Embedding) == 0 {
+			continue
+		}
+		if entry.Request == nil || entry.Request.Model != req.Model || entry.Request.PolicyVersion != req.PolicyVersion {
+			continue
+		}
+		unitEntry, entryNorm := normalizeEmbedding(entry.Embedding)
+		if entryNorm <= 0 {
+			continue
+		}
+		evaluated++
+		sim := computeNormalizedSimilarity(unitReq, reqNorm, unitEntry, entryNorm, algorithm)
+		if sim >= threshold && sim > bestSimilarity {
+			bestSimilarity = sim
+			bestMatch = entry
+		}
+	}
+
+	return bestMatch, bestSimilarity
 }
 
 // lookupToken performs token-based fuzzy cache matching
 func (cm *CacheManager) lookupToken(req *CacheRequest, tenantID string) (*CacheLookupResult, error) {
-	cm.mutex.RLock()
-	if cm.config == nil || cm.config.TokenConfig == nil {
-		cm.mutex.RUnlock()
+	return cm.lookupTokenCtx(context.Background(), req, tenantID)
+}
+
+func (cm *CacheManager) lookupTokenCtx(ctx context.Context, req *CacheRequest, tenantID string) (*CacheLookupResult, error) {
+	cfg := cm.getConfig()
+	if cfg == nil || cfg.TokenConfig == nil {
 		return &CacheLookupResult{
 			Found:    false,
 			Strategy: StrategyToken,
 			Source:   "memory",
 		}, nil
 	}
+	tokenCfg := cfg.TokenConfig
 
+	if cm.backend == BackendRedis {
+		bestEntry, bestSim, err := cm.lookupTokenRedis(ctx, req, tenantID, tokenCfg)
+		if err != nil {
+			return nil, err
+		}
+		if bestEntry == nil {
+			return &CacheLookupResult{
+				Found:    false,
+				Strategy: StrategyToken,
+				Source:   "redis",
+			}, nil
+		}
+		materialized, err := cm.materializeEntry(bestEntry)
+		if err != nil {
+			return nil, err
+		}
+		return &CacheLookupResult{
+			Found:      true,
+			Entry:      materialized,
+			Strategy:   StrategyToken,
+			Similarity: bestSim,
+			Source:     "redis",
+		}, nil
+	}
+
+	cm.mutex.RLock()
 	var bestMatch *CacheEntry
 	var bestSimilarity float64
-	threshold := cm.config.TokenConfig.TokenSimilarityThreshold
+	threshold := tokenCfg.TokenSimilarityThreshold
 	now := time.Now()
 
 	// Extract normalized tokens from the request
-	reqTokens := cm.extractTokensLocked(req, cm.config.TokenConfig)
+	reqTokens := cm.extractTokensLocked(req, tokenCfg)
 
 	for _, entry := range cm.memoryCache {
 		// Enforce tenant isolation unconditionally regardless of PerTenantLimits.
@@ -174,10 +374,10 @@ func (cm *CacheManager) lookupToken(req *CacheRequest, tenantID string) (*CacheL
 		}
 
 		// Extract tokens from cached entry
-		entryTokens := cm.extractTokensLocked(entry.Request, cm.config.TokenConfig)
+		entryTokens := cm.extractTokensLocked(entry.Request, tokenCfg)
 
 		// Calculate token similarity
-		similarity := cm.calculateTokenSimilarityWithConfig(reqTokens, entryTokens, cm.config.TokenConfig)
+		similarity := cm.calculateTokenSimilarityWithConfig(reqTokens, entryTokens, tokenCfg)
 
 		if similarity >= threshold && similarity > bestSimilarity {
 			bestSimilarity = similarity
@@ -186,35 +386,62 @@ func (cm *CacheManager) lookupToken(req *CacheRequest, tenantID string) (*CacheL
 	}
 	cm.mutex.RUnlock()
 
-	if bestMatch == nil {
+	if bestMatch != nil {
+		cm.updateEntryAccess(bestMatch)
+		materialized, err := cm.materializeEntry(bestMatch)
+		if err != nil {
+			return nil, err
+		}
+		source := "memory"
+		if cm.backend == BackendMultiTier {
+			source = "l1"
+		}
 		return &CacheLookupResult{
-			Found:    false,
-			Strategy: StrategyToken,
-			Source:   "memory",
+			Found:      true,
+			Entry:      materialized,
+			Strategy:   StrategyToken,
+			Similarity: bestSimilarity,
+			Source:     source,
 		}, nil
 	}
 
-	// Update access tracking
-	cm.updateEntryAccess(bestMatch)
-
-	materialized, err := cm.materializeEntry(bestMatch)
-	if err != nil {
-		return nil, err
+	if cm.backend == BackendMultiTier {
+		l2Entry, l2Sim, err := cm.lookupTokenRedis(ctx, req, tenantID, tokenCfg)
+		if err != nil {
+			return nil, err
+		}
+		if l2Entry != nil {
+			cm.promoteToL1(l2Entry)
+			materialized, err := cm.materializeEntry(l2Entry)
+			if err != nil {
+				return nil, err
+			}
+			return &CacheLookupResult{
+				Found:      true,
+				Entry:      materialized,
+				Strategy:   StrategyToken,
+				Similarity: l2Sim,
+				Source:     "l2",
+			}, nil
+		}
+		return &CacheLookupResult{
+			Found:    false,
+			Strategy: StrategyToken,
+			Source:   "l2",
+		}, nil
 	}
 
 	return &CacheLookupResult{
-		Found:      true,
-		Entry:      materialized,
-		Strategy:   StrategyToken,
-		Similarity: bestSimilarity,
-		Source:     "memory",
+		Found:    false,
+		Strategy: StrategyToken,
+		Source:   "memory",
 	}, nil
 }
 
 // lookupHybrid combines multiple caching strategies
 func (cm *CacheManager) lookupHybrid(ctx context.Context, req *CacheRequest, tenantID string) (*CacheLookupResult, error) {
 	// Try exact match first (fastest)
-	if result, err := cm.lookupExact(req, tenantID); err == nil && result.Found {
+	if result, err := cm.lookupExactCtx(ctx, req, tenantID); err == nil && result.Found {
 		result.Strategy = StrategyHybrid
 		return result, nil
 	}
@@ -231,22 +458,33 @@ func (cm *CacheManager) lookupHybrid(ctx context.Context, req *CacheRequest, ten
 
 	// Try token-based matching as fallback
 	if cfg != nil && cfg.TokenConfig != nil {
-		if result, err := cm.lookupToken(req, tenantID); err == nil && result.Found {
+		if result, err := cm.lookupTokenCtx(ctx, req, tenantID); err == nil && result.Found {
 			result.Strategy = StrategyHybrid
 			return result, nil
 		}
 	}
 
+	source := "memory"
+	switch cm.backend {
+	case BackendRedis:
+		source = "redis"
+	case BackendMultiTier:
+		source = "l2"
+	}
 	return &CacheLookupResult{
 		Found:    false,
 		Strategy: StrategyHybrid,
-		Source:   "memory",
+		Source:   source,
 	}, nil
 }
 
 // generateEmbedding creates an embedding for semantic caching using the configured Embedder.
 // When no Embedder is configured, it fails explicitly so semantic lookups fall back safely to exact matching.
 func (cm *CacheManager) generateEmbedding(ctx context.Context, req *CacheRequest) ([]float32, error) {
+	return cm.generateEmbeddingWithTenant(ctx, req, "")
+}
+
+func (cm *CacheManager) generateEmbeddingWithTenant(ctx context.Context, req *CacheRequest, tenantID string) ([]float32, error) {
 	cfg := cm.getConfig()
 	if cfg == nil || cfg.SemanticConfig == nil {
 		return nil, fmt.Errorf("semantic config not available")
@@ -285,12 +523,22 @@ func (cm *CacheManager) generateEmbedding(ctx context.Context, req *CacheRequest
 		model = req.Model
 	}
 
+	if cfg.SemanticConfig.CacheEmbeddings {
+		if cachedVec, found, err := cm.GetEmbeddingVector(ctx, tenantID, model, text); err == nil && found && len(cachedVec) > 0 {
+			return cachedVec, nil
+		}
+	}
+
 	embedding, err := embedder.Embed(ctx, model, text)
 	if err != nil {
 		return nil, fmt.Errorf("failed to compute semantic embedding: %w", err)
 	}
 	if len(embedding) == 0 {
 		return nil, fmt.Errorf("embedder returned empty embedding")
+	}
+
+	if cfg.SemanticConfig.CacheEmbeddings {
+		_ = cm.SetEmbeddingVector(ctx, tenantID, model, text, embedding, 0)
 	}
 
 	return embedding, nil
@@ -517,35 +765,67 @@ func (cm *CacheManager) updateEntryAccess(entry *CacheEntry) {
 	entry.AccessCount++
 	entry.LastAccess = now
 
-	// Update LRU order
-	// Remove from current position
-	cm.removeFromAccessOrder(entry.Key)
-
-	// Add to end (most recently used)
-	cm.accessOrder = append(cm.accessOrder, entry.Key)
+	// Update LRU order only if present in L1/memory cache.
+	if _, inMem := cm.memoryCache[entry.Key]; inMem {
+		cm.removeFromAccessOrder(entry.Key)
+		cm.accessOrder = append(cm.accessOrder, entry.Key)
+	}
 }
 
-// storeEntry stores a cache entry in the backend
+// storeEntry stores a cache entry in the configured backend.
 func (cm *CacheManager) storeEntry(entry *CacheEntry) error {
+	return cm.storeEntryCtx(context.Background(), entry)
+}
+
+func (cm *CacheManager) storeEntryCtx(ctx context.Context, entry *CacheEntry) error {
+	switch cm.backend {
+	case BackendRedis:
+		return cm.storeEntryRedis(ctx, entry)
+	case BackendMultiTier:
+		// Write-through to L2 Valkey first, then populate L1 memory with L1 TTL cap.
+		if err := cm.storeEntryRedis(ctx, entry); err != nil {
+			return err
+		}
+		l1Entry := *entry
+		if rem := time.Until(entry.ExpiresAt); rem > 0 {
+			if l1TTL := cm.l1TTL(rem); l1TTL > 0 && l1TTL < rem {
+				l1Entry.ExpiresAt = time.Now().Add(l1TTL)
+			}
+		}
+		cm.storeEntryMemory(&l1Entry)
+		return nil
+	default:
+		cm.storeEntryMemory(entry)
+		return nil
+	}
+}
+
+func (cm *CacheManager) storeEntryMemory(entry *CacheEntry) {
 	cm.mutex.Lock()
 	defer cm.mutex.Unlock()
 
-	if _, exists := cm.memoryCache[entry.Key]; exists {
+	if prev, exists := cm.memoryCache[entry.Key]; exists {
+		cm.removeSemanticEntryLocked(prev)
 		cm.removeFromAccessOrder(entry.Key)
-	} else if cm.config != nil && cm.config.MaxEntries > 0 && int64(len(cm.memoryCache)) >= cm.config.MaxEntries {
-		// Evict oldest entry
-		if len(cm.accessOrder) > 0 {
-			oldestKey := cm.accessOrder[0]
-			delete(cm.memoryCache, oldestKey)
-			cm.accessOrder = cm.accessOrder[1:]
+	} else {
+		maxEntries := cm.l1MaxEntriesLocked()
+		if maxEntries > 0 && int64(len(cm.memoryCache)) >= maxEntries {
+			// Evict oldest entry
+			if len(cm.accessOrder) > 0 {
+				oldestKey := cm.accessOrder[0]
+				if evicted, ok := cm.memoryCache[oldestKey]; ok {
+					cm.removeSemanticEntryLocked(evicted)
+				}
+				delete(cm.memoryCache, oldestKey)
+				cm.accessOrder = cm.accessOrder[1:]
+			}
 		}
 	}
 
-	// Store in memory cache
+	// Store in memory cache and index normalized semantic vector if present.
 	cm.memoryCache[entry.Key] = entry
 	cm.accessOrder = append(cm.accessOrder, entry.Key)
-
-	return nil
+	cm.indexSemanticEntryLocked(entry)
 }
 
 // compressEntry gzip-compresses a cache entry's serialized response when compression is enabled.

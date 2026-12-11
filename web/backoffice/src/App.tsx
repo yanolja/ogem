@@ -31,6 +31,7 @@ import {
   saveStandaloneConfig,
 } from './lib/host';
 import {
+  canAccessAdmin,
   consumeAuthErrorFromUrl,
   fetchAuthConfig,
   fetchAuthMe,
@@ -64,6 +65,7 @@ import { ChatView } from './views/ChatView';
 import { ModelsView } from './views/ModelsView';
 import { ProvidersView } from './views/ProvidersView';
 import { ActivityView } from './views/ActivityView';
+import { AdminView } from './views/AdminView';
 import { DocsView } from './views/DocsView';
 
 const INITIAL_HEALTH: GatewayHealth = {
@@ -270,7 +272,7 @@ export function App() {
     let cancelled = false;
     setAuthStatus('checking');
 
-    Promise.all([fetchAuthConfig(), fetchAuthMe()]).then(([cfg, me]) => {
+    Promise.all([fetchAuthConfig(), fetchAuthMe()]).then(async ([cfg, me]) => {
       if (cancelled) return;
       setAuthConfig(cfg);
       if (me) {
@@ -279,7 +281,9 @@ export function App() {
         setAuthStatus('authenticated');
         setAuthError(null);
       } else if (standaloneConfig.apiKey.trim()) {
-        setAuthUser(null);
+        const keyMe = await fetchAuthMe(standaloneConfig.apiKey, standaloneConfig.baseUrl);
+        if (cancelled) return;
+        setAuthUser(keyMe);
         setStandaloneAuthMode('apikey');
         setAuthStatus('authenticated');
       } else {
@@ -415,14 +419,23 @@ export function App() {
     setStandaloneAuthMode('apikey');
     setAuthError(null);
     setAuthStatus('authenticated');
+    if (next.apiKey.trim()) {
+      void fetchAuthMe(next.apiKey, next.baseUrl).then((me) => {
+        setAuthUser(me);
+      });
+    }
   };
 
   const handleSaveStandalone = (next: StandaloneConfig) => {
     saveStandaloneConfig(next);
     setStandaloneConfig(next);
     if (!next.apiKey.trim()) {
-      handleSignOut();
+      void handleSignOut();
+      return;
     }
+    void fetchAuthMe(next.apiKey, next.baseUrl).then((me) => {
+      setAuthUser(me);
+    });
   };
 
   const handleSignOut = async () => {
@@ -751,6 +764,15 @@ export function App() {
           />
         )}
 
+        {activeView === 'admin' && (
+          <AdminView
+            apiCtx={apiCtx}
+            authUser={authUser}
+            t={t}
+            onGoToChat={() => setActiveView('chat')}
+          />
+        )}
+
         {activeView === 'docs' && (
           <DocsView
             activeBaseUrl={activeBaseUrl}
@@ -774,6 +796,7 @@ export function App() {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         models={models}
+        showAdmin={canAccessAdmin(authUser)}
         t={t}
         onSelectView={setActiveView}
         onInspectModel={(model) => {

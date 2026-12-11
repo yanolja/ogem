@@ -1,13 +1,28 @@
 package security
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/yanolja/ogem/guardrails"
+	"github.com/yanolja/ogem/store"
 )
 
 // AuditEventType represents different types of audit events
@@ -94,11 +109,20 @@ type AuditConfig struct {
 
 // AuditDestination represents an external audit destination
 type AuditDestination struct {
-	Name     string            `yaml:"name"`
-	Type     string            `yaml:"type"` // "syslog", "webhook", "elasticsearch", "file"
-	Endpoint string            `yaml:"endpoint"`
-	Headers  map[string]string `yaml:"headers,omitempty"`
-	Format   string            `yaml:"format"` // "json", "cef", "leef"
+	Name                 string            `yaml:"name" json:"name"`
+	Type                 string            `yaml:"type" json:"type"` // "syslog", "webhook", "file"
+	Endpoint             string            `yaml:"endpoint" json:"endpoint"`
+	Headers              map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+	Format               string            `yaml:"format" json:"format"` // "json", "ocsf", "cef", "leef"
+	AllowPrivateNetworks bool              `yaml:"allow_private_networks,omitempty" json:"allow_private_networks,omitempty"`
+	Timeout              time.Duration     `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	MaxRetries           int               `yaml:"max_retries,omitempty" json:"max_retries,omitempty"`
+}
+
+// AuditStoreSink persists audit events into the tamper-evident SQL audit_logs table.
+// *store.Store satisfies this interface directly.
+type AuditStoreSink interface {
+	InsertAuditLog(ctx context.Context, entry *store.AuditLog) error
 }
 
 // RedactedPIIDetection records metadata about a PII match without exposing raw PII values.
@@ -110,6 +134,13 @@ type RedactedPIIDetection struct {
 	Pattern    string  `json:"pattern"`
 }
 
+const (
+	defaultAuditWebhookTimeout = 5 * time.Second
+	defaultAuditWebhookRetries = 2
+	defaultAuditSyslogTimeout  = 3 * time.Second
+	auditWebhookBaseBackoff    = 50 * time.Millisecond
+)
+
 // AuditLogger handles security audit logging
 type AuditLogger struct {
 	config       *AuditConfig
@@ -120,6 +151,13 @@ type AuditLogger struct {
 	doneChan     chan struct{}
 	stopOnce     sync.Once
 	closed       atomic.Bool
+
+	fileMu           sync.Mutex
+	sinkMu           sync.RWMutex
+	storeSink        AuditStoreSink
+	publicTransport  *http.Transport
+	privateTransport *http.Transport
+	hostname         string
 }
 
 // NewAuditLogger creates a new audit logger
@@ -133,12 +171,20 @@ func NewAuditLogger(config *AuditConfig, logger *zap.SugaredLogger) *AuditLogger
 		bufSize = 1000
 	}
 
+	hostname, err := os.Hostname()
+	if err != nil || strings.TrimSpace(hostname) == "" {
+		hostname = "ogem"
+	}
+
 	auditor := &AuditLogger{
-		config:       config,
-		logger:       logger,
-		eventChan:    make(chan AuditEvent, bufSize),
-		destinations: config.Destinations,
-		stopChan:     make(chan struct{}),
+		config:           config,
+		logger:           logger,
+		eventChan:        make(chan AuditEvent, bufSize),
+		destinations:     append([]AuditDestination(nil), config.Destinations...),
+		stopChan:         make(chan struct{}),
+		publicTransport:  guardrails.SafeTransport(false),
+		privateTransport: guardrails.SafeTransport(true),
+		hostname:         hostname,
 	}
 
 	// Start async processing if enabled
@@ -148,6 +194,27 @@ func NewAuditLogger(config *AuditConfig, logger *zap.SugaredLogger) *AuditLogger
 	}
 
 	return auditor
+}
+
+// SetStore attaches a SQL AuditStoreSink (such as *store.Store) so every processed
+// audit event is also persisted into the tamper-evident SQL audit_logs hash chain.
+func (a *AuditLogger) SetStore(sink AuditStoreSink) {
+	if a == nil {
+		return
+	}
+	a.sinkMu.Lock()
+	a.storeSink = sink
+	a.sinkMu.Unlock()
+}
+
+func (a *AuditLogger) getStoreSink() AuditStoreSink {
+	if a == nil {
+		return nil
+	}
+	a.sinkMu.RLock()
+	sink := a.storeSink
+	a.sinkMu.RUnlock()
+	return sink
 }
 
 // Close stops the background event processor and flushes pending events idempotently.
@@ -163,6 +230,12 @@ func (a *AuditLogger) Close() error {
 	})
 	if a.doneChan != nil {
 		<-a.doneChan
+	}
+	if a.publicTransport != nil {
+		a.publicTransport.CloseIdleConnections()
+	}
+	if a.privateTransport != nil {
+		a.privateTransport.CloseIdleConnections()
 	}
 	return nil
 }
@@ -181,6 +254,7 @@ func DefaultAuditConfig() *AuditConfig {
 			AuditEventRateLimit,
 			AuditEventError,
 			AuditEventSecurityEvent,
+			AuditEventConfiguration,
 		},
 		BufferSize:      1000,
 		FlushInterval:   5 * time.Second,
@@ -222,6 +296,29 @@ func (a *AuditLogger) LogEvent(event AuditEvent) {
 		// Buffer full, log synchronously to avoid losing critical events
 		a.processEvent(event)
 	}
+}
+
+// LogEventSync processes an audit event synchronously before returning.
+// Use this for low-volume, high-value control-plane mutations (keys, orgs, teams,
+// users, config reloads) so records are durably committed into the tamper-evident
+// SQL hash chain and external sinks before the HTTP response completes.
+func (a *AuditLogger) LogEventSync(event AuditEvent) {
+	if a == nil || a.config == nil || !a.config.Enabled || a.closed.Load() {
+		return
+	}
+	if !a.shouldLogSeverity(event.Severity) {
+		return
+	}
+	if !a.shouldLogEventType(event.Type) {
+		return
+	}
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now().UTC()
+	}
+	if event.ID == "" {
+		event.ID = generateEventID()
+	}
+	a.processEvent(event)
 }
 
 // LogRequest logs a request audit event
@@ -487,12 +584,100 @@ func (a *AuditLogger) processEvent(event AuditEvent) {
 	// Log to structured logger
 	a.logToStructuredLogger(event)
 
+	// Persist to SQL audit store sink when configured
+	if sink := a.getStoreSink(); sink != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := sink.InsertAuditLog(ctx, auditEventToStoreLog(event)); err != nil && a.logger != nil {
+			a.logger.Warnw("Failed to persist audit event to SQL store", "event_id", event.ID, "error", err)
+		}
+		cancel()
+	}
+
+	// Write to configured top-level LogFile when set
+	if a.config != nil && strings.TrimSpace(a.config.LogFile) != "" {
+		if err := a.writeToFile(event, AuditDestination{
+			Name:     "log_file",
+			Type:     "file",
+			Endpoint: a.config.LogFile,
+			Format:   "json",
+		}); err != nil && a.logger != nil {
+			a.logger.Warnw("Failed to write audit event to log file", "file", a.config.LogFile, "error", err)
+		}
+	}
+
 	// Send to external destinations
 	for _, dest := range a.destinations {
-		if err := a.sendToDestination(event, dest); err != nil {
+		if err := a.sendToDestination(event, dest); err != nil && a.logger != nil {
 			a.logger.Warnw("Failed to send audit event to destination",
 				"destination", dest.Name, "error", err)
 		}
+	}
+}
+
+func auditEventToStoreLog(event AuditEvent) *store.AuditLog {
+	detailsJSON := ""
+	if len(event.Details) > 0 || event.Message != "" || event.Endpoint != "" || event.StatusCode != 0 || event.ErrorCode != "" {
+		payload := make(map[string]interface{}, len(event.Details)+5)
+		for k, v := range event.Details {
+			payload[k] = v
+		}
+		if event.Message != "" {
+			payload["message"] = event.Message
+		}
+		if event.Endpoint != "" {
+			payload["endpoint"] = event.Endpoint
+		}
+		if event.Method != "" {
+			payload["method"] = event.Method
+		}
+		if event.StatusCode != 0 {
+			payload["status_code"] = event.StatusCode
+		}
+		if event.ErrorCode != "" {
+			payload["error_code"] = event.ErrorCode
+		}
+		if raw, err := json.Marshal(payload); err == nil {
+			detailsJSON = string(raw)
+		}
+	}
+
+	var actorEmail, actorRole, orgID, teamID, resourceID string
+	if event.Metadata != nil {
+		actorEmail = event.Metadata["actor_email"]
+		actorRole = event.Metadata["actor_role"]
+		orgID = event.Metadata["org_id"]
+		teamID = event.Metadata["team_id"]
+		resourceID = event.Metadata["resource_id"]
+	}
+
+	action := event.Action
+	if action == "" {
+		action = event.Method
+	}
+	category := string(event.Type)
+	if category == "" {
+		category = "security"
+	}
+
+	return &store.AuditLog{
+		ID:           event.ID,
+		Timestamp:    event.Timestamp,
+		EventType:    string(event.Type),
+		Category:     category,
+		Severity:     string(event.Severity),
+		ActorID:      event.UserID,
+		ActorEmail:   actorEmail,
+		ActorRole:    actorRole,
+		Action:       action,
+		ResourceType: event.Resource,
+		ResourceID:   resourceID,
+		OrgID:        orgID,
+		TeamID:       teamID,
+		IPAddress:    event.IPAddress,
+		UserAgent:    event.UserAgent,
+		RequestID:    event.RequestID,
+		Result:       event.Result,
+		DetailsJSON:  detailsJSON,
 	}
 }
 
@@ -544,35 +729,381 @@ func (a *AuditLogger) logToStructuredLogger(event AuditEvent) {
 	}
 }
 
-// sendToDestination sends event to external destination
+// sendToDestination sends event to an external destination.
 func (a *AuditLogger) sendToDestination(event AuditEvent, dest AuditDestination) error {
-	// This is a simplified implementation - in production you'd implement
-	// proper webhook, syslog, Elasticsearch, etc. clients
-
-	switch dest.Type {
+	switch strings.ToLower(strings.TrimSpace(dest.Type)) {
 	case "webhook":
 		return a.sendWebhook(event, dest)
 	case "file":
 		return a.writeToFile(event, dest)
+	case "syslog":
+		return a.sendSyslog(event, dest)
 	default:
 		return fmt.Errorf("unsupported destination type: %s", dest.Type)
 	}
 }
 
-// sendWebhook sends event to webhook endpoint
+// formatAuditEvent serializes event according to format ("json" or "ocsf").
+func formatAuditEvent(event AuditEvent, format string) ([]byte, error) {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "ocsf":
+		return json.Marshal(buildOCSFEvent(event))
+	default:
+		return json.Marshal(event)
+	}
+}
+
+// buildOCSFEvent translates an AuditEvent into an OCSF (Open Cybersecurity Schema Framework) v1.1 payload.
+func buildOCSFEvent(event AuditEvent) map[string]interface{} {
+	ts := event.Timestamp.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+
+	severityID := 1 // Informational
+	switch event.Severity {
+	case AuditSeverityWarning:
+		severityID = 3 // Medium
+	case AuditSeverityError:
+		severityID = 4 // High
+	case AuditSeverityCritical:
+		severityID = 5 // Critical
+	}
+
+	classUID := 6003 // API Activity
+	className := "API Activity"
+	categoryUID := 6 // Application Activity
+	categoryName := "Application Activity"
+	switch event.Type {
+	case AuditEventAuthentication:
+		classUID = 3002
+		className = "Authentication"
+		categoryUID = 3
+		categoryName = "Identity & Access Management"
+	case AuditEventAuthorization:
+		classUID = 3003
+		className = "Authorize Session"
+		categoryUID = 3
+		categoryName = "Identity & Access Management"
+	case AuditEventSecurityEvent, AuditEventPIIDetection, AuditEventRateLimit:
+		classUID = 2001
+		className = "Security Finding"
+		categoryUID = 2
+		categoryName = "Findings"
+	}
+
+	status := event.Result
+	if status == "" {
+		if event.StatusCode >= 400 || event.Severity == AuditSeverityError || event.Severity == AuditSeverityCritical {
+			status = "Failure"
+		} else {
+			status = "Success"
+		}
+	}
+
+	return map[string]interface{}{
+		"class_uid":     classUID,
+		"class_name":    className,
+		"category_uid":  categoryUID,
+		"category_name": categoryName,
+		"activity_id":   1,
+		"activity_name": string(event.Type),
+		"severity_id":   severityID,
+		"severity":      string(event.Severity),
+		"time":          ts.UnixMilli(),
+		"status":        status,
+		"message":       event.Message,
+		"actor": map[string]interface{}{
+			"user": map[string]interface{}{
+				"uid": event.UserID,
+			},
+			"session": map[string]interface{}{
+				"uid": event.SessionID,
+			},
+		},
+		"src_endpoint": map[string]interface{}{
+			"ip": event.IPAddress,
+		},
+		"http_request": map[string]interface{}{
+			"http_method": event.Method,
+			"url":         map[string]interface{}{"path": event.Endpoint},
+			"user_agent":  event.UserAgent,
+		},
+		"metadata": map[string]interface{}{
+			"version":         "1.1.0",
+			"uid":             event.ID,
+			"correlation_uid": event.RequestID,
+			"product": map[string]interface{}{
+				"name":        "ogem",
+				"vendor_name": "ogem",
+			},
+		},
+		"unmapped": map[string]interface{}{
+			"resource":    event.Resource,
+			"action":      event.Action,
+			"status_code": event.StatusCode,
+			"error_code":  event.ErrorCode,
+			"details":     event.Details,
+			"metadata":    event.Metadata,
+		},
+	}
+}
+
+func (a *AuditLogger) webhookClient(dest AuditDestination) *http.Client {
+	timeout := dest.Timeout
+	if timeout <= 0 {
+		timeout = defaultAuditWebhookTimeout
+	}
+	transport := a.publicTransport
+	if dest.AllowPrivateNetworks {
+		transport = a.privateTransport
+	}
+	if transport == nil {
+		transport = guardrails.SafeTransport(dest.AllowPrivateNetworks)
+	}
+	allowPrivate := dest.AllowPrivateNetworks
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) > guardrails.DefaultMaxRedirects {
+				return fmt.Errorf("%w: too many redirects", guardrails.ErrBlockedURL)
+			}
+			if _, err := guardrails.ValidateWebhookURL(req.URL.String(), allowPrivate); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
+}
+
+// sendWebhook delivers an audit event via HTTP POST with SSRF validation, custom headers, and bounded retry/backoff.
 func (a *AuditLogger) sendWebhook(event AuditEvent, dest AuditDestination) error {
-	// Simplified webhook implementation
-	a.logger.Debugw("Would send audit event to webhook",
-		"destination", dest.Name, "endpoint", dest.Endpoint, "event_id", event.ID)
+	parsedURL, err := guardrails.ValidateWebhookURL(dest.Endpoint, dest.AllowPrivateNetworks)
+	if err != nil {
+		return fmt.Errorf("audit webhook url rejected: %w", err)
+	}
+
+	for k, v := range dest.Headers {
+		if strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+			return fmt.Errorf("audit webhook header %q contains invalid control characters", k)
+		}
+	}
+
+	payload, err := formatAuditEvent(event, dest.Format)
+	if err != nil {
+		return fmt.Errorf("marshal audit webhook payload: %w", err)
+	}
+
+	maxRetries := dest.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	} else if maxRetries == 0 {
+		maxRetries = defaultAuditWebhookRetries
+	}
+
+	client := a.webhookClient(dest)
+	var lastErr error
+	backoff := auditWebhookBaseBackoff
+
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-a.stopChan:
+				timer.Stop()
+				return fmt.Errorf("audit webhook interrupted on shutdown: %w", lastErr)
+			case <-timer.C:
+			}
+			backoff = min(backoff*2, 2*time.Second)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), client.Timeout)
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, parsedURL.String(), bytes.NewReader(payload))
+		if reqErr != nil {
+			cancel()
+			return fmt.Errorf("create audit webhook request: %w", reqErr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Ogem-Event-ID", event.ID)
+		for k, v := range dest.Headers {
+			key := strings.TrimSpace(k)
+			if key != "" {
+				req.Header.Set(key, v)
+			}
+		}
+
+		// #nosec G704 -- URL validated with guardrails.ValidateWebhookURL and dialed through guardrails.SafeTransport
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			cancel()
+			lastErr = doErr
+			if !isRetriableWebhookErr(doErr) {
+				return fmt.Errorf("audit webhook request failed: %w", doErr)
+			}
+			continue
+		}
+
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil
+		}
+		lastErr = fmt.Errorf("audit webhook returned HTTP %d", resp.StatusCode)
+		// Retry only on 429 Too Many Requests or 5xx server errors.
+		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+			return lastErr
+		}
+	}
+
+	return lastErr
+}
+
+func isRetriableWebhookErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, guardrails.ErrBlockedURL) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return false
+	}
+	return true
+}
+
+// writeToFile appends an audit event as an NDJSON line (JSON or OCSF format) with 0600 permissions.
+func (a *AuditLogger) writeToFile(event AuditEvent, dest AuditDestination) error {
+	rawPath := strings.TrimSpace(dest.Endpoint)
+	if rawPath == "" {
+		return errors.New("audit file destination path is empty")
+	}
+	cleanPath := filepath.Clean(rawPath)
+	dir := filepath.Dir(cleanPath)
+
+	payload, err := formatAuditEvent(event, dest.Format)
+	if err != nil {
+		return fmt.Errorf("marshal audit file entry: %w", err)
+	}
+	line := append(payload, '\n')
+
+	a.fileMu.Lock()
+	defer a.fileMu.Unlock()
+
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return fmt.Errorf("create audit log directory %q: %w", dir, err)
+		}
+	}
+
+	// #nosec G304 -- audit log path is an operator-configured file destination
+	f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("open audit log file %q: %w", cleanPath, err)
+	}
+	if _, err := f.Write(line); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write audit log file %q: %w", cleanPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close audit log file %q: %w", cleanPath, err)
+	}
 	return nil
 }
 
-// writeToFile writes event to file
-func (a *AuditLogger) writeToFile(event AuditEvent, dest AuditDestination) error {
-	// Simplified file writing implementation
-	a.logger.Debugw("Would write audit event to file",
-		"destination", dest.Name, "file", dest.Endpoint, "event_id", event.ID)
+// sendSyslog delivers an RFC 5424 formatted syslog message over UDP or TCP.
+func (a *AuditLogger) sendSyslog(event AuditEvent, dest AuditDestination) error {
+	network, address, err := parseSyslogEndpoint(dest.Endpoint)
+	if err != nil {
+		return err
+	}
+
+	payload, err := formatAuditEvent(event, dest.Format)
+	if err != nil {
+		return fmt.Errorf("marshal syslog payload: %w", err)
+	}
+
+	timeout := dest.Timeout
+	if timeout <= 0 {
+		timeout = defaultAuditSyslogTimeout
+	}
+
+	conn, err := net.DialTimeout(network, address, timeout)
+	if err != nil {
+		return fmt.Errorf("dial syslog %s://%s: %w", network, address, err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		return fmt.Errorf("set syslog write deadline: %w", err)
+	}
+
+	msg := formatRFC5424Syslog(a.hostname, event, string(payload))
+	if _, err := conn.Write([]byte(msg)); err != nil {
+		return fmt.Errorf("write syslog message: %w", err)
+	}
 	return nil
+}
+
+func parseSyslogEndpoint(endpoint string) (network, address string, err error) {
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" {
+		return "", "", errors.New("syslog endpoint is empty")
+	}
+	if strings.Contains(trimmed, "://") {
+		u, parseErr := url.Parse(trimmed)
+		if parseErr != nil {
+			return "", "", fmt.Errorf("invalid syslog endpoint %q: %w", endpoint, parseErr)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		switch scheme {
+		case "udp", "udp4", "udp6", "tcp", "tcp4", "tcp6":
+			if u.Host == "" {
+				return "", "", fmt.Errorf("syslog endpoint %q missing host:port", endpoint)
+			}
+			return scheme, u.Host, nil
+		default:
+			return "", "", fmt.Errorf("unsupported syslog transport scheme %q", u.Scheme)
+		}
+	}
+	if _, _, splitErr := net.SplitHostPort(trimmed); splitErr != nil {
+		return "", "", fmt.Errorf("invalid syslog host:port %q: %w", endpoint, splitErr)
+	}
+	return "udp", trimmed, nil
+}
+
+func formatRFC5424Syslog(hostname string, event AuditEvent, msgPayload string) string {
+	// Facility local0 (16) * 8 + RFC 5424 severity code.
+	const facilityLocal0 = 16
+	sevCode := 6 // Informational
+	switch event.Severity {
+	case AuditSeverityWarning:
+		sevCode = 4 // Warning
+	case AuditSeverityError:
+		sevCode = 3 // Error
+	case AuditSeverityCritical:
+		sevCode = 2 // Critical
+	}
+	pri := facilityLocal0*8 + sevCode
+
+	ts := event.Timestamp.UTC()
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	host := strings.TrimSpace(hostname)
+	if host == "" {
+		host = "-"
+	}
+	msgID := strings.TrimSpace(event.ID)
+	if msgID == "" {
+		msgID = "-"
+	}
+	// Strip control newlines from structured message body so TCP syslog framing stays clean.
+	sanitized := strings.ReplaceAll(strings.ReplaceAll(msgPayload, "\r", " "), "\n", " ")
+	return fmt.Sprintf("<%d>1 %s %s ogem - %s - %s\n", pri, ts.Format(time.RFC3339Nano), host, msgID, sanitized)
 }
 
 // Helper functions
@@ -617,7 +1148,11 @@ func (a *AuditLogger) getRequestSeverity(statusCode int) AuditSeverity {
 }
 
 func generateEventID() string {
-	return fmt.Sprintf("audit_%d", time.Now().UnixNano())
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("audit_%d", time.Now().UnixNano())
+	}
+	return fmt.Sprintf("audit_%d_%s", time.Now().UnixNano(), hex.EncodeToString(buf))
 }
 
 // GetAuditStats returns audit logging statistics
@@ -629,5 +1164,6 @@ func (a *AuditLogger) GetAuditStats() map[string]interface{} {
 		"buffer_size":        a.config.BufferSize,
 		"destinations_count": len(a.destinations),
 		"queue_length":       len(a.eventChan),
+		"sql_store_enabled":  a.getStoreSink() != nil,
 	}
 }

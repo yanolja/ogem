@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/yanolja/ogem/auth"
@@ -14,19 +15,37 @@ type authConfigResponse struct {
 }
 
 type authMeUser struct {
-	ID         string `json:"id,omitempty"`
-	Sub        string `json:"sub,omitempty"`
-	Email      string `json:"email,omitempty"`
-	Name       string `json:"name,omitempty"`
-	OrgID      string `json:"org_id,omitempty"`
-	ProjectID  string `json:"project_id,omitempty"`
-	Role       string `json:"role"`
-	AuthMethod string `json:"auth_method"`
+	ID          string   `json:"id,omitempty"`
+	Sub         string   `json:"sub,omitempty"`
+	Email       string   `json:"email,omitempty"`
+	Name        string   `json:"name,omitempty"`
+	OrgID       string   `json:"org_id,omitempty"`
+	TeamID      string   `json:"team_id,omitempty"`
+	ProjectID   string   `json:"project_id,omitempty"`
+	Role        string   `json:"role"`
+	RBACRole    string   `json:"rbac_role,omitempty"`
+	Groups      []string `json:"groups,omitempty"`
+	Permissions []string `json:"permissions,omitempty"`
+	AuthMethod  string   `json:"auth_method"`
 }
 
 type authMeResponse struct {
 	Authenticated bool        `json:"authenticated"`
+	Role          string      `json:"role,omitempty"`
+	Permissions   []string    `json:"permissions,omitempty"`
 	User          *authMeUser `json:"user,omitempty"`
+}
+
+func permissionStrings(perms []auth.Permission) []string {
+	if len(perms) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(perms))
+	for i, p := range perms {
+		out[i] = string(p)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (s *ModelProxy) getOIDCAuthenticator() *auth.OIDCAuthenticator {
@@ -186,9 +205,9 @@ func (s *ModelProxy) HandleAuthCallback(w http.ResponseWriter, r *http.Request) 
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
-// HandleAuthMe implements GET /auth/me returning 200 {"authenticated": true, "user": {...}}
-// when a valid OIDC session cookie or valid Bearer/API-key/backoffice JWT is present,
-// and 401 {"authenticated": false} otherwise.
+// HandleAuthMe implements GET /auth/me returning 200 {"authenticated": true, "role": "...",
+// "permissions": [...], "user": {...}} when a valid OIDC session cookie, Master API key,
+// static API key, virtual key, or external bearer token is present, and 401 {"authenticated": false} otherwise.
 func (s *ModelProxy) HandleAuthMe(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		protocol.WriteOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -197,7 +216,31 @@ func (s *ModelProxy) HandleAuthMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
-	id, decision := s.getAuthGate().Authenticate(r)
+	gate := s.getAuthGate()
+	policy := s.getRBACPolicy()
+
+	// Check Master API key first so control-plane master callers also resolve cleanly on /auth/me.
+	if gate.AuthorizeMaster(r) == auth.DecisionAllow {
+		perms := permissionStrings(policy.PermissionsForRole(auth.RBACPlatformAdmin))
+		if err := writeJSON(w, authMeResponse{
+			Authenticated: true,
+			Role:          string(auth.RBACPlatformAdmin),
+			Permissions:   perms,
+			User: &authMeUser{
+				ID:          "master",
+				Name:        "master",
+				Role:        "master",
+				RBACRole:    string(auth.RBACPlatformAdmin),
+				Permissions: perms,
+				AuthMethod:  "master_key",
+			},
+		}); err != nil && s.logger != nil {
+			s.logger.Errorw("Failed to encode /auth/me response", "error", err)
+		}
+		return
+	}
+
+	id, decision := gate.Authenticate(r)
 	if decision != auth.DecisionAllow || id.Role() == auth.RoleAnonymous {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -207,9 +250,20 @@ func (s *ModelProxy) HandleAuthMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	principal := auth.PrincipalFromIdentity(id)
+	rbacRole := auth.RBACViewer
+	var groups []string
+	if principal != nil {
+		rbacRole = principal.Role
+		groups = principal.Groups
+	}
+	perms := permissionStrings(policy.PermissionsForRole(rbacRole))
+
 	user := &authMeUser{
-		Role:       "master",
-		AuthMethod: "api_key",
+		Role:        "master",
+		RBACRole:    string(rbacRole),
+		Permissions: perms,
+		AuthMethod:  "api_key",
 	}
 
 	if id.Role() == auth.RoleVirtualKey {
@@ -221,10 +275,15 @@ func (s *ModelProxy) HandleAuthMe(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		user = &authMeUser{
-			ID:         vk.ID,
-			Name:       vk.Name,
-			Role:       "virtual_key",
-			AuthMethod: "virtual_key",
+			ID:          vk.ID,
+			Name:        vk.Name,
+			OrgID:       vk.OrgID,
+			TeamID:      vk.TeamID,
+			Role:        "virtual_key",
+			RBACRole:    string(rbacRole),
+			Groups:      groups,
+			Permissions: perms,
+			AuthMethod:  "virtual_key",
 		}
 		if vk.Metadata != nil {
 			switch {
@@ -235,11 +294,15 @@ func (s *ModelProxy) HandleAuthMe(w http.ResponseWriter, r *http.Request) {
 				if n := vk.Metadata["user_name"]; n != "" {
 					user.Name = n
 				}
-				user.OrgID = vk.Metadata["org_id"]
+				if o := vk.Metadata["org_id"]; o != "" {
+					user.OrgID = o
+				}
 			case vk.Metadata[auth.MetaAuthMethod] == auth.ExternalAuthMethod:
 				user.AuthMethod = auth.ExternalAuthMethod
 				user.Sub = vk.Metadata[auth.MetaExternalUser]
-				user.OrgID = vk.Metadata[auth.MetaExternalOrg]
+				if o := vk.Metadata[auth.MetaExternalOrg]; o != "" {
+					user.OrgID = o
+				}
 				user.ProjectID = vk.Metadata[auth.MetaExternalProject]
 			}
 		}
@@ -247,6 +310,8 @@ func (s *ModelProxy) HandleAuthMe(w http.ResponseWriter, r *http.Request) {
 
 	if err := writeJSON(w, authMeResponse{
 		Authenticated: true,
+		Role:          string(rbacRole),
+		Permissions:   perms,
 		User:          user,
 	}); err != nil && s.logger != nil {
 		s.logger.Errorw("Failed to encode /auth/me response", "error", err)

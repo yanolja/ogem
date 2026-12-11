@@ -1417,3 +1417,245 @@ oidc:
 		assert.Equal(t, "https://yaml-idp.example.com/custom-discovery", cfg.OIDC.DiscoveryURL)
 	})
 }
+
+func TestLoadConfig_EnterpriseFieldsAndRedaction(t *testing.T) {
+	logger := zap.NewNop().Sugar()
+
+	t.Run("loads all enterprise YAML fields and redacts secrets without mutating original", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "enterprise.yaml")
+		//nolint:gosec // G101: synthetic test credentials verifying Config.Redacted()
+		yamlBody := `
+port: 8080
+database:
+  driver: postgres
+  dsn: "postgres://ogem_user:super-secret-pw@db.internal:5432/ogem?sslmode=require"
+  max_open_conns: 16
+oidc:
+  issuer: "https://idp.example.com"
+  client_id: "client-1"
+  redirect_url: "https://gw.example.com/auth/callback"
+  group_role_mapping:
+    "Platform Admins": "platform_admin"
+    "Engineering": "team_admin"
+  admin_emails:
+    - "alice@example.com"
+monitoring:
+  enabled: true
+  datadog:
+    enabled: true
+    api_key: "dd-api-secret"
+    app_key: "dd-app-secret"
+    site: "datadoghq.com"
+  langfuse:
+    enabled: true
+    host: "https://cloud.langfuse.com"
+    public_key: "pk-lf-123"
+    secret_key: "sk-lf-secret"
+  clickhouse:
+    enabled: true
+    endpoint: "http://ch.internal:8123"
+    password: "ch-secret-password"
+  s3_jsonl:
+    enabled: true
+    bucket: "ogem-logs"
+    access_key_id: "AKIAEXAMPLE"
+    secret_access_key: "aws-secret-key"
+cache:
+  enabled: true
+  backend: multi_tier
+  redis_config:
+    address: "redis.internal:6379"
+    password: "redis-password-secret"
+remote_pricing:
+  enabled: true
+  url: "https://pricing.example.com/models.json"
+payload_rules:
+  default:
+    - name: "disable-store"
+      models:
+        - "gpt-*"
+      params:
+        store: false
+keepalive:
+  interval: 15s
+  non_stream_interval: 10s
+stream_bootstrap:
+  max_frames: 64
+fallbacks:
+  enable_pre_call_checks: true
+  context_window_fallbacks:
+    gpt-4o:
+      - claude-sonnet-4-6
+  content_policy_fallbacks:
+    gpt-4o:
+      - gemini-2.5-pro
+diagnostics:
+  enabled: true
+  max_entries: 500
+watch_config: true
+watch_debounce: "750ms"
+provider_credentials:
+  OpenAI:
+    - name: "primary"
+      api_key: "sk-openai-secret"
+      proxy_url: "http://proxyuser:proxypass@proxy.internal:8080"
+      headers:
+        X-Custom-Secret: "hdr-secret"
+oauth_pool:
+  enabled: true
+  store_dir: "/var/lib/ogem/oauth"
+  encryption_key_env: "TEST_OAUTH_ENC_KEY"
+  providers:
+    claude:
+      client_secret_env: "TEST_CLAUDE_OAUTH_SECRET"
+      proxy_url: "socks5://u:p@127.0.0.1:1080"
+      extra_headers:
+        Authorization: "Bearer hidden"
+audit_log:
+  enabled: true
+  destinations:
+    - type: webhook
+      endpoint: "https://siem.example.com/ingest"
+      headers:
+        Authorization: "Bearer siem-token"
+content_filter:
+  enabled: true
+  moderation_api:
+    enabled: true
+    api_key: "mod-api-secret"
+encryption:
+  enabled: true
+  key: "enc-master-secret-key"
+enable_responses_ws: true
+responses_ws_upstream_url: "wss://api.openai.com/v1/responses"
+`
+		require.NoError(t, os.WriteFile(configFile, []byte(yamlBody), 0o600))
+		t.Setenv("TEST_OAUTH_ENC_KEY", "0123456789abcdef0123456789abcdef")
+		t.Setenv("TEST_CLAUDE_OAUTH_SECRET", "oauth-client-secret")
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		require.NotNil(t, cfg.Database)
+		assert.Equal(t, "postgres", cfg.Database.Driver)
+		assert.Contains(t, cfg.Database.DSN, "super-secret-pw")
+		assert.Equal(t, 16, cfg.Database.MaxOpenConns)
+
+		require.NotNil(t, cfg.OIDC)
+		assert.Equal(t, "platform_admin", cfg.OIDC.GroupRoleMapping["Platform Admins"])
+		assert.Equal(t, []string{"alice@example.com"}, cfg.OIDC.AdminEmails)
+
+		require.NotNil(t, cfg.Monitoring)
+		assert.True(t, cfg.Monitoring.Enabled)
+		require.NotNil(t, cfg.Monitoring.Datadog)
+		assert.Equal(t, "dd-api-secret", cfg.Monitoring.Datadog.APIKey)
+		require.NotNil(t, cfg.Monitoring.Langfuse)
+		assert.Equal(t, "sk-lf-secret", cfg.Monitoring.Langfuse.SecretKey)
+		require.NotNil(t, cfg.Monitoring.ClickHouse)
+		assert.Equal(t, "ch-secret-password", cfg.Monitoring.ClickHouse.Password)
+		require.NotNil(t, cfg.Monitoring.S3JSONL)
+		assert.Equal(t, "aws-secret-key", cfg.Monitoring.S3JSONL.SecretAccessKey)
+
+		require.NotNil(t, cfg.Cache)
+		assert.True(t, cfg.Cache.Enabled)
+		require.NotNil(t, cfg.Cache.RedisConfig)
+		assert.Equal(t, "redis-password-secret", cfg.Cache.RedisConfig.Password)
+
+		require.NotNil(t, cfg.RemotePricing)
+		assert.True(t, cfg.RemotePricing.Enabled)
+		require.NotNil(t, cfg.PayloadRules)
+		assert.Len(t, cfg.PayloadRules.Default, 1)
+		require.NotNil(t, cfg.Keepalive)
+		assert.Equal(t, int64(15), int64(cfg.Keepalive.Interval.Seconds()))
+		require.NotNil(t, cfg.StreamBootstrap)
+		assert.Equal(t, 64, cfg.StreamBootstrap.MaxFrames)
+		require.NotNil(t, cfg.Fallbacks)
+		assert.True(t, cfg.Fallbacks.EnablePreCallChecks)
+		assert.Equal(t, []string{"claude-sonnet-4-6"}, cfg.Fallbacks.ContextWindowFallbacks["gpt-4o"])
+		require.NotNil(t, cfg.Diagnostics)
+		assert.True(t, cfg.Diagnostics.Enabled)
+		assert.Equal(t, 500, cfg.Diagnostics.MaxEntries)
+		assert.True(t, cfg.WatchConfig)
+		assert.Equal(t, "750ms", cfg.WatchDebounce)
+		require.Len(t, cfg.ProviderCredentials["openai"], 1)
+		assert.Equal(t, "sk-openai-secret", cfg.ProviderCredentials["openai"][0].APIKey)
+		require.NotNil(t, cfg.OAuthPool)
+		assert.True(t, cfg.OAuthPool.Enabled)
+		assert.Equal(t, "0123456789abcdef0123456789abcdef", cfg.OAuthPool.EncryptionKey)
+		require.NotNil(t, cfg.AuditLog)
+		assert.True(t, cfg.AuditLog.Enabled)
+		require.NotNil(t, cfg.ContentFilter)
+		assert.True(t, cfg.ContentFilter.Enabled)
+		require.NotNil(t, cfg.Encryption)
+		assert.True(t, cfg.Encryption.Enabled)
+		assert.True(t, cfg.EnableResponsesWS)
+		assert.Equal(t, "wss://api.openai.com/v1/responses", cfg.ResponsesWSUpstreamURL)
+
+		redacted := cfg.Redacted()
+		require.NotNil(t, redacted.Database)
+		assert.NotContains(t, redacted.Database.DSN, "super-secret-pw")
+		assert.Contains(t, redacted.Database.DSN, "REDACTED")
+		assert.Contains(t, cfg.Database.DSN, "super-secret-pw")
+
+		assert.Equal(t, "[REDACTED]", redacted.Monitoring.Datadog.APIKey)
+		assert.Equal(t, "[REDACTED]", redacted.Monitoring.Datadog.AppKey)
+		assert.Equal(t, "[REDACTED]", redacted.Monitoring.Langfuse.SecretKey)
+		assert.Equal(t, "[REDACTED]", redacted.Monitoring.ClickHouse.Password)
+		assert.Equal(t, "[REDACTED]", redacted.Monitoring.S3JSONL.AccessKeyID)
+		assert.Equal(t, "[REDACTED]", redacted.Monitoring.S3JSONL.SecretAccessKey)
+		assert.Equal(t, "dd-api-secret", cfg.Monitoring.Datadog.APIKey)
+
+		assert.Equal(t, "[REDACTED]", redacted.Cache.RedisConfig.Password)
+		assert.Equal(t, "redis-password-secret", cfg.Cache.RedisConfig.Password)
+
+		assert.Equal(t, "[REDACTED]", redacted.ProviderCredentials["openai"][0].APIKey)
+		assert.NotContains(t, redacted.ProviderCredentials["openai"][0].ProxyURL, "proxypass")
+		assert.Equal(t, "[REDACTED]", redacted.ProviderCredentials["openai"][0].Headers["X-Custom-Secret"])
+		assert.Equal(t, "sk-openai-secret", cfg.ProviderCredentials["openai"][0].APIKey)
+
+		assert.Equal(t, "[REDACTED]", redacted.OAuthPool.EncryptionKey)
+		assert.Equal(t, "[REDACTED]", redacted.OAuthPool.Providers["claude"].ClientSecret)
+		assert.NotContains(t, redacted.OAuthPool.Providers["claude"].ProxyURL, ":p@")
+		assert.Equal(t, "[REDACTED]", redacted.OAuthPool.Providers["claude"].ExtraHeaders["Authorization"])
+		assert.Equal(t, "0123456789abcdef0123456789abcdef", cfg.OAuthPool.EncryptionKey)
+
+		assert.Equal(t, "[REDACTED]", redacted.AuditLog.Destinations[0].Headers["Authorization"])
+		assert.Equal(t, "Bearer siem-token", cfg.AuditLog.Destinations[0].Headers["Authorization"])
+
+		assert.Equal(t, "[REDACTED]", redacted.ContentFilter.ModerationAPI.APIKey)
+		assert.Equal(t, "mod-api-secret", cfg.ContentFilter.ModerationAPI.APIKey)
+
+		assert.Equal(t, "[REDACTED]", redacted.Encryption.Key)
+		assert.Equal(t, "enc-master-secret-key", cfg.Encryption.Key)
+	})
+
+	t.Run("applies enterprise environment variable overrides", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "env_override.yaml")
+		require.NoError(t, os.WriteFile(configFile, []byte("port: 8080\n"), 0o600))
+
+		t.Setenv("OGEM_DATABASE_DRIVER", "sqlite")
+		t.Setenv("OGEM_DATABASE_DSN", "/tmp/ogem-test.db")
+		t.Setenv("OGEM_OIDC_ADMIN_EMAILS", "admin1@example.com, admin2@example.com")
+		t.Setenv("OGEM_WATCH_CONFIG", "true")
+		t.Setenv("OGEM_WATCH_DEBOUNCE", "1s")
+		t.Setenv("OGEM_ENABLE_RESPONSES_WS", "true")
+		t.Setenv("OGEM_RESPONSES_WS_UPSTREAM_URL", "wss://upstream.example.com/v1/responses")
+
+		cfg, err := LoadConfig(configFile, logger)
+		require.NoError(t, err)
+
+		require.NotNil(t, cfg.Database)
+		assert.Equal(t, "sqlite", cfg.Database.Driver)
+		assert.Equal(t, "/tmp/ogem-test.db", cfg.Database.DSN)
+
+		require.NotNil(t, cfg.OIDC)
+		assert.Equal(t, []string{"admin1@example.com", "admin2@example.com"}, cfg.OIDC.AdminEmails)
+
+		assert.True(t, cfg.WatchConfig)
+		assert.Equal(t, "1s", cfg.WatchDebounce)
+		assert.True(t, cfg.EnableResponsesWS)
+		assert.Equal(t, "wss://upstream.example.com/v1/responses", cfg.ResponsesWSUpstreamURL)
+	})
+}

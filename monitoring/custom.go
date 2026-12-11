@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -18,7 +20,11 @@ type CustomMonitor struct {
 	config     *CustomEndpointConfig
 	logger     *zap.SugaredLogger
 	httpClient *http.Client
+	asyncWG    sync.WaitGroup
 }
+
+// CustomEndpointMonitor is an alias for CustomMonitor for clearer wiring ergonomics.
+type CustomEndpointMonitor = CustomMonitor
 
 // CustomMetricPayload represents the payload structure for custom metrics
 type CustomMetricPayload struct {
@@ -203,7 +209,7 @@ func (c *CustomMonitor) RecordError(errorMsg string, labels map[string]string) e
 	return c.RecordMetric(metric)
 }
 
-// StartRequest starts request tracing (no-op for custom endpoint)
+// StartRequest tracks request operation duration and reports it asynchronously on completion.
 func (c *CustomMonitor) StartRequest(ctx context.Context, operation string) (context.Context, func()) {
 	start := time.Now()
 
@@ -218,9 +224,11 @@ func (c *CustomMonitor) StartRequest(ctx context.Context, operation string) (con
 			Timestamp: time.Now(),
 		}
 
-		// Send asynchronously
+		// Send asynchronously with WaitGroup tracking for graceful Flush/Shutdown
+		c.asyncWG.Add(1)
 		go func() {
-			if err := c.RecordMetric(metric); err != nil {
+			defer c.asyncWG.Done()
+			if err := c.RecordMetric(metric); err != nil && c.logger != nil {
 				c.logger.Errorw("Failed to record operation duration", "error", err)
 			}
 		}()
@@ -283,7 +291,10 @@ func (c *CustomMonitor) sendStatsDMetric(metric *Metric) error {
 
 // sendHTTPRequest sends an HTTP request to the custom endpoint
 func (c *CustomMonitor) sendHTTPRequest(data []byte, contentType string) error {
-	req, err := http.NewRequest("POST", c.config.URL, bytes.NewBuffer(data))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.config.URL, bytes.NewBuffer(data))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -295,11 +306,13 @@ func (c *CustomMonitor) sendHTTPRequest(data []byte, contentType string) error {
 		req.Header.Set(key, value)
 	}
 
+	// #nosec G704 -- URL is an operator-configured custom metrics endpoint
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send request: %w", err)
 	}
 	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		if closeErr := resp.Body.Close(); closeErr != nil && c.logger != nil {
 			c.logger.Warnw("Failed to close custom endpoint response body", "error", closeErr)
 		}
@@ -427,14 +440,45 @@ func (c *CustomMonitor) convertLabelsToStatsDTags(labels map[string]string) []st
 	return tags
 }
 
-// Flush flushes any pending metrics (no-op for HTTP-based custom endpoint)
+// Flush waits for all in-flight asynchronous metric submissions to complete.
 func (c *CustomMonitor) Flush() error {
+	if c == nil {
+		return nil
+	}
+	c.asyncWG.Wait()
 	return nil
 }
 
-// Close closes the monitor
+// Shutdown drains in-flight asynchronous submissions bounded by ctx and closes idle connections.
+func (c *CustomMonitor) Shutdown(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := make(chan struct{})
+	go func() {
+		c.asyncWG.Wait()
+		close(done)
+	}()
+	var waitErr error
+	select {
+	case <-done:
+	case <-ctx.Done():
+		waitErr = ctx.Err()
+	}
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+	return waitErr
+}
+
+// Close flushes in-flight submissions and closes idle HTTP connections.
 func (c *CustomMonitor) Close() error {
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return c.Shutdown(ctx)
 }
 
 // SendBatchMetrics sends multiple metrics in a single request
@@ -449,7 +493,7 @@ func (c *CustomMonitor) SendBatchMetrics(metrics []*Metric) error {
 	case "influxdb":
 		return c.sendInfluxDBBatchMetrics(metrics)
 	case "statsd":
-		return c.sendStatsDatchMetrics(metrics)
+		return c.sendStatsDBatchMetrics(metrics)
 	default:
 		return c.sendJSONBatchMetrics(metrics)
 	}
@@ -506,8 +550,8 @@ func (c *CustomMonitor) sendInfluxDBBatchMetrics(metrics []*Metric) error {
 	return c.sendHTTPRequest([]byte(builder.String()), "text/plain")
 }
 
-// sendStatsDatchMetrics sends multiple metrics in StatsD format
-func (c *CustomMonitor) sendStatsDatchMetrics(metrics []*Metric) error {
+// sendStatsDBatchMetrics sends multiple metrics in StatsD format
+func (c *CustomMonitor) sendStatsDBatchMetrics(metrics []*Metric) error {
 	var builder strings.Builder
 
 	for i, metric := range metrics {

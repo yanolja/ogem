@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -17,6 +19,7 @@ type DatadogMonitor struct {
 	logger     *zap.SugaredLogger
 	httpClient *http.Client
 	baseURL    string
+	asyncWG    sync.WaitGroup
 }
 
 // DatadogMetric represents a Datadog metric
@@ -226,12 +229,16 @@ func (d *DatadogMonitor) RecordError(errorMsg string, labels map[string]string) 
 	}
 
 	// Also send as an event
-	go d.sendErrorEvent(errorMsg, labels)
+	d.asyncWG.Add(1)
+	go func() {
+		defer d.asyncWG.Done()
+		d.sendErrorEvent(errorMsg, labels)
+	}()
 
 	return d.sendMetrics(payload)
 }
 
-// StartRequest starts request tracing for Datadog APM (simplified implementation)
+// StartRequest starts request tracing for Datadog APM
 func (d *DatadogMonitor) StartRequest(ctx context.Context, operation string) (context.Context, func()) {
 	start := time.Now()
 
@@ -255,8 +262,10 @@ func (d *DatadogMonitor) StartRequest(ctx context.Context, operation string) (co
 		}
 
 		// Send asynchronously to avoid blocking
+		d.asyncWG.Add(1)
 		go func() {
-			if err := d.sendMetrics(payload); err != nil {
+			defer d.asyncWG.Done()
+			if err := d.sendMetrics(payload); err != nil && d.logger != nil {
 				d.logger.Errorw("Failed to send operation duration metric", "error", err)
 			}
 		}()
@@ -270,8 +279,11 @@ func (d *DatadogMonitor) sendMetrics(payload DatadogMetricsPayload) error {
 		return fmt.Errorf("failed to marshal metrics: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/api/v1/series", d.baseURL)
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	endpoint := fmt.Sprintf("%s/api/v1/series", d.baseURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -282,11 +294,13 @@ func (d *DatadogMonitor) sendMetrics(payload DatadogMetricsPayload) error {
 		req.Header.Set("DD-APPLICATION-KEY", d.config.AppKey)
 	}
 
+	// #nosec G704 -- baseURL is derived from operator-configured Datadog site
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send metrics: %w", err)
 	}
 	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		if closeErr := resp.Body.Close(); closeErr != nil && d.logger != nil {
 			d.logger.Warnw("Failed to close Datadog response body", "error", closeErr)
 		}
@@ -322,33 +336,46 @@ func (d *DatadogMonitor) sendErrorEvent(errorMsg string, labels map[string]strin
 
 	jsonData, err := json.Marshal(event)
 	if err != nil {
-		d.logger.Errorw("Failed to marshal error event", "error", err)
+		if d.logger != nil {
+			d.logger.Errorw("Failed to marshal error event", "error", err)
+		}
 		return
 	}
 
-	url := fmt.Sprintf("%s/api/v1/events", d.baseURL)
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	endpoint := fmt.Sprintf("%s/api/v1/events", d.baseURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBuffer(jsonData))
 	if err != nil {
-		d.logger.Errorw("Failed to create error event request", "error", err)
+		if d.logger != nil {
+			d.logger.Errorw("Failed to create error event request", "error", err)
+		}
 		return
 	}
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("DD-API-KEY", d.config.APIKey)
 
+	// #nosec G704 -- baseURL is derived from operator-configured Datadog site
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		d.logger.Errorw("Failed to send error event", "error", err)
+		if d.logger != nil {
+			d.logger.Errorw("Failed to send error event", "error", err)
+		}
 		return
 	}
 	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		if closeErr := resp.Body.Close(); closeErr != nil && d.logger != nil {
 			d.logger.Warnw("Failed to close Datadog events response body", "error", closeErr)
 		}
 	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		d.logger.Errorw("Datadog events API returned error", "status", resp.StatusCode)
+		if d.logger != nil {
+			d.logger.Errorw("Datadog events API returned error", "status", resp.StatusCode)
+		}
 	}
 }
 
@@ -388,17 +415,45 @@ func (d *DatadogMonitor) convertLabelsToTags(labels map[string]string) []string 
 	return tags
 }
 
-// Flush flushes any pending metrics (no-op for HTTP-based Datadog)
+// Flush waits for all in-flight asynchronous Datadog submissions to complete.
 func (d *DatadogMonitor) Flush() error {
-	// For HTTP-based implementation, metrics are sent immediately
-	// In a production setup, you might want to batch metrics
+	if d == nil {
+		return nil
+	}
+	d.asyncWG.Wait()
 	return nil
 }
 
-// Close closes the monitor
+// Shutdown waits for in-flight Datadog requests bounded by ctx and closes idle connections.
+func (d *DatadogMonitor) Shutdown(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := make(chan struct{})
+	go func() {
+		d.asyncWG.Wait()
+		close(done)
+	}()
+	var waitErr error
+	select {
+	case <-done:
+	case <-ctx.Done():
+		waitErr = ctx.Err()
+	}
+	if d.httpClient != nil {
+		d.httpClient.CloseIdleConnections()
+	}
+	return waitErr
+}
+
+// Close flushes in-flight requests and closes idle HTTP connections.
 func (d *DatadogMonitor) Close() error {
-	// Close HTTP client if needed
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return d.Shutdown(ctx)
 }
 
 // SendCustomEvent sends a custom event to Datadog
@@ -419,8 +474,11 @@ func (d *DatadogMonitor) SendCustomEvent(title, text string, tags map[string]str
 		return fmt.Errorf("failed to marshal event: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/api/v1/events", d.baseURL)
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	endpoint := fmt.Sprintf("%s/api/v1/events", d.baseURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -428,11 +486,13 @@ func (d *DatadogMonitor) SendCustomEvent(title, text string, tags map[string]str
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("DD-API-KEY", d.config.APIKey)
 
+	// #nosec G704 -- baseURL is derived from operator-configured Datadog site
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send event: %w", err)
 	}
 	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		if closeErr := resp.Body.Close(); closeErr != nil && d.logger != nil {
 			d.logger.Warnw("Failed to close Datadog custom event response body", "error", closeErr)
 		}

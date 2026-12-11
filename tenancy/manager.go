@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,7 @@ type TenantManager struct {
 	config          *TenantConfig
 	tenants         map[string]*Tenant
 	usageTracking   map[string]*UsageMetrics
+	persistence     TenantPersistence
 	securityManager *security.SecurityManager
 	monitor         *monitoring.MonitoringManager
 	logger          *zap.SugaredLogger
@@ -56,8 +58,9 @@ type TenantConfig struct {
 	SharedResources bool `yaml:"shared_resources"`
 
 	// Storage configuration
-	StorageType string `yaml:"storage_type"` // "memory", "redis", "database"
+	StorageType string `yaml:"storage_type"` // "memory", "database", "sqlite", "postgres", "file", "redis"
 	DatabaseURL string `yaml:"database_url,omitempty"`
+	FilePath    string `yaml:"file_path,omitempty"`
 	RedisURL    string `yaml:"redis_url,omitempty"`
 
 	// Background service intervals
@@ -75,6 +78,12 @@ type TenantConfig struct {
 
 // NewTenantManager creates a new tenant manager
 func NewTenantManager(config *TenantConfig, securityManager *security.SecurityManager, monitor *monitoring.MonitoringManager, logger *zap.SugaredLogger) (*TenantManager, error) {
+	return NewTenantManagerWithPersistence(config, nil, securityManager, monitor, logger)
+}
+
+// NewTenantManagerWithPersistence creates a new tenant manager backed by an explicit TenantPersistence
+// implementation (for example, NewSQLTenantPersistence sharing the gateway's *store.Store).
+func NewTenantManagerWithPersistence(config *TenantConfig, persistence TenantPersistence, securityManager *security.SecurityManager, monitor *monitoring.MonitoringManager, logger *zap.SugaredLogger) (*TenantManager, error) {
 	if config == nil {
 		config = DefaultTenantConfig()
 	} else {
@@ -91,13 +100,14 @@ func NewTenantManager(config *TenantConfig, securityManager *security.SecurityMa
 		config:          config,
 		tenants:         make(map[string]*Tenant),
 		usageTracking:   make(map[string]*UsageMetrics),
+		persistence:     persistence,
 		securityManager: securityManager,
 		monitor:         monitor,
 		logger:          logger,
 		stopChan:        make(chan struct{}),
 	}
 
-	// Initialize storage backend
+	// Initialize storage backend and reload persisted tenants
 	if err := manager.initializeStorage(); err != nil {
 		return nil, fmt.Errorf("failed to initialize tenant storage: %w", err)
 	}
@@ -352,6 +362,7 @@ func (tm *TenantManager) DeleteTenant(ctx context.Context, tenantID string) erro
 	}
 
 	// Soft delete
+	previous := cloneTenant(tenant)
 	now := time.Now()
 	tenant.Status = TenantStatusDeleted
 	tenant.DeletedAt = &now
@@ -359,12 +370,15 @@ func (tm *TenantManager) DeleteTenant(ctx context.Context, tenantID string) erro
 
 	// Persist to storage
 	if err := tm.persistTenant(tenant); err != nil {
+		tm.tenants[tenantID] = previous
 		return fmt.Errorf("failed to persist tenant deletion: %w", err)
 	}
 
-	tm.logger.Infow("Tenant deleted",
-		"tenant_id", tenantID,
-		"tenant_name", tenant.Name)
+	if tm.logger != nil {
+		tm.logger.Infow("Tenant deleted",
+			"tenant_id", tenantID,
+			"tenant_name", tenant.Name)
+	}
 
 	if tm.monitor != nil {
 		tm.recordTenantMetric("tenant_deleted", tenant)
@@ -540,7 +554,8 @@ func (tm *TenantManager) RecordInferenceUsage(ctx context.Context, tenantID, mod
 	now := time.Now()
 
 	tm.mutex.Lock()
-	if _, exists := tm.tenants[tenantID]; !exists {
+	tenant, exists := tm.tenants[tenantID]
+	if !exists {
 		tm.mutex.Unlock()
 		return fmt.Errorf("tenant %s not found", tenantID)
 	}
@@ -559,6 +574,9 @@ func (tm *TenantManager) RecordInferenceUsage(ctx context.Context, tenantID, mod
 	metrics.CostThisDay += cost
 	metrics.CostThisMonth += cost
 	metrics.LastUpdated = now
+	if err := tm.persistTenant(tenant); err != nil && tm.logger != nil {
+		tm.logger.Warnw("Failed to persist tenant inference usage", "tenant_id", tenantID, "error", err)
+	}
 	monitor := tm.monitor
 	tm.mutex.Unlock()
 
@@ -606,6 +624,12 @@ func (tm *TenantManager) RecordUsage(ctx context.Context, tenantID string, usage
 	}
 
 	metrics.LastUpdated = time.Now()
+
+	if tenant, ok := tm.tenants[tenantID]; ok {
+		if err := tm.persistTenant(tenant); err != nil && tm.logger != nil {
+			tm.logger.Warnw("Failed to persist tenant usage", "tenant_id", tenantID, "error", err)
+		}
+	}
 
 	// Record metrics for monitoring
 	if tm.monitor != nil {
@@ -884,16 +908,117 @@ func (tm *TenantManager) checkUsageLimitsWithDeltaLocked(
 }
 
 func (tm *TenantManager) initializeStorage() error {
-	// This is a simplified implementation
-	// In production, you would implement proper database/Redis storage
-	tm.logger.Infow("Tenant storage initialized", "type", tm.config.StorageType)
+	if tm.persistence == nil {
+		storageType := strings.ToLower(strings.TrimSpace(tm.config.StorageType))
+		dbURL := strings.TrimSpace(tm.config.DatabaseURL)
+		filePath := strings.TrimSpace(tm.config.FilePath)
+
+		switch storageType {
+		case "", "memory":
+			if dbURL != "" {
+				p, err := newOwnedSQLTenantPersistence("", dbURL)
+				if err != nil {
+					return err
+				}
+				tm.persistence = p
+			} else if filePath != "" {
+				p, err := NewFileTenantPersistence(filePath)
+				if err != nil {
+					return err
+				}
+				tm.persistence = p
+			}
+		case "database", "sql", "sqlite", "sqlite3", "postgres", "postgresql":
+			if dbURL != "" {
+				driver := ""
+				switch storageType {
+				case "sqlite", "sqlite3":
+					driver = "sqlite"
+				case "postgres", "postgresql":
+					driver = "postgres"
+				}
+				p, err := newOwnedSQLTenantPersistence(driver, dbURL)
+				if err != nil {
+					return err
+				}
+				tm.persistence = p
+			} else if filePath != "" {
+				p, err := NewFileTenantPersistence(filePath)
+				if err != nil {
+					return err
+				}
+				tm.persistence = p
+			} else {
+				return fmt.Errorf("storage_type %q requires database_url or file_path", tm.config.StorageType)
+			}
+		case "file":
+			target := filePath
+			if target == "" {
+				target = dbURL
+			}
+			p, err := NewFileTenantPersistence(target)
+			if err != nil {
+				return err
+			}
+			tm.persistence = p
+		default:
+			if dbURL != "" {
+				p, err := newOwnedSQLTenantPersistence("", dbURL)
+				if err != nil {
+					return err
+				}
+				tm.persistence = p
+			} else if filePath != "" {
+				p, err := NewFileTenantPersistence(filePath)
+				if err != nil {
+					return err
+				}
+				tm.persistence = p
+			}
+		}
+	}
+
+	if tm.persistence != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		snapshots, err := tm.persistence.LoadAll(ctx)
+		if err != nil {
+			_ = tm.persistence.Close()
+			tm.persistence = nil
+			return fmt.Errorf("failed to reload persisted tenants: %w", err)
+		}
+		for _, snap := range snapshots {
+			if snap == nil || snap.Tenant == nil || snap.Tenant.ID == "" {
+				continue
+			}
+			cloned := cloneTenant(snap.Tenant)
+			tm.tenants[cloned.ID] = cloned
+			if snap.Usage != nil {
+				u := *snap.Usage
+				tm.usageTracking[cloned.ID] = &u
+			} else if tm.config.TrackUsage {
+				tm.usageTracking[cloned.ID] = &UsageMetrics{LastUpdated: cloned.UpdatedAt}
+			}
+		}
+	}
+
+	if tm.logger != nil {
+		tm.logger.Infow("Tenant storage initialized",
+			"type", tm.config.StorageType,
+			"persistent", tm.persistence != nil,
+			"loaded_tenants", len(tm.tenants))
+	}
 	return nil
 }
 
 func (tm *TenantManager) persistTenant(tenant *Tenant) error {
-	// This is a simplified implementation
-	// In production, you would persist to database/Redis
-	return nil
+	if tm.persistence == nil || tenant == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return tm.persistence.SaveTenant(ctx, tenant, tm.usageTracking[tenant.ID])
 }
 
 func (tm *TenantManager) startBackgroundServices() {
@@ -935,7 +1060,7 @@ func (tm *TenantManager) resetUsageCounters() {
 	defer tm.mutex.Unlock()
 
 	now := time.Now()
-	for _, usage := range tm.usageTracking {
+	for tenantID, usage := range tm.usageTracking {
 		// Reset hourly counters every hour
 		if now.Sub(usage.LastUpdated) >= time.Hour {
 			usage.RequestsThisHour = 0
@@ -958,6 +1083,11 @@ func (tm *TenantManager) resetUsageCounters() {
 		}
 
 		usage.LastUpdated = now
+		if tenant, ok := tm.tenants[tenantID]; ok {
+			if err := tm.persistTenant(tenant); err != nil && tm.logger != nil {
+				tm.logger.Warnw("Failed to persist tenant usage reset", "tenant_id", tenantID, "error", err)
+			}
+		}
 	}
 }
 
@@ -981,6 +1111,13 @@ func (tm *TenantManager) cleanupExpiredData() {
 			if now.Sub(*tenant.DeletedAt) > retentionPeriod {
 				delete(tm.tenants, tenantID)
 				delete(tm.usageTracking, tenantID)
+				if tm.persistence != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					if err := tm.persistence.DeleteTenant(ctx, tenantID); err != nil && tm.logger != nil {
+						tm.logger.Warnw("Failed to purge deleted tenant from persistence", "tenant_id", tenantID, "error", err)
+					}
+					cancel()
+				}
 			}
 		}
 	}
@@ -1038,6 +1175,11 @@ func (tm *TenantManager) Stop() {
 		}
 		if tm.cleanupTicker != nil {
 			tm.cleanupTicker.Stop()
+		}
+		if tm.persistence != nil {
+			if err := tm.persistence.Close(); err != nil && tm.logger != nil {
+				tm.logger.Warnw("Failed to close tenant persistence", "error", err)
+			}
 		}
 
 		if tm.logger != nil {

@@ -7,6 +7,7 @@ import {
   MessageSquare,
   Search,
   Server,
+  Shield,
   X,
 } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
@@ -23,6 +24,7 @@ interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   models: NormalizedModel[];
+  showAdmin?: boolean;
   t: TranslationStrings;
   onSelectView: (view: ViewId) => void;
   onInspectModel: (model: NormalizedModel) => void;
@@ -48,6 +50,7 @@ export function CommandPalette({
   open,
   onClose,
   models,
+  showAdmin = false,
   t,
   onSelectView,
   onInspectModel,
@@ -158,15 +161,16 @@ export function CommandPalette({
     );
   });
 
-  const navEntries: PaletteEntry[] = (
-    [
-      { id: 'chat', label: t.nav.chat, desc: t.chat.title },
-      { id: 'models', label: t.nav.models, desc: t.models.title },
-      { id: 'providers', label: t.nav.providers, desc: t.providers.title },
-      { id: 'activity', label: t.nav.activity, desc: t.activity.title },
-      { id: 'docs', label: t.nav.docs, desc: t.docs.title },
-    ] as Array<{ id: ViewId; label: string; desc: string }>
-  )
+  const baseNavItems: Array<{ id: ViewId; label: string; desc: string }> = [
+    { id: 'chat', label: t.nav.chat, desc: t.chat.title },
+    { id: 'models', label: t.nav.models, desc: t.models.title },
+    { id: 'providers', label: t.nav.providers, desc: t.providers.title },
+    { id: 'activity', label: t.nav.activity, desc: t.activity.title },
+    ...(showAdmin ? [{ id: 'admin' as ViewId, label: t.nav.admin, desc: t.admin.title }] : []),
+    { id: 'docs', label: t.nav.docs, desc: t.docs.title },
+  ];
+
+  const navEntries: PaletteEntry[] = baseNavItems
     .filter((item) => {
       if (!trimmed) return true;
       return (
@@ -236,6 +240,9 @@ export function CommandPalette({
     }
     if (entry.id === 'nav-activity') {
       return <Activity size={14} strokeWidth={1.75} aria-hidden="true" />;
+    }
+    if (entry.id === 'nav-admin') {
+      return <Shield size={14} strokeWidth={1.75} aria-hidden="true" />;
     }
     return <BookOpen size={14} strokeWidth={1.75} aria-hidden="true" />;
   };

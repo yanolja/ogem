@@ -93,6 +93,8 @@ type OIDCConfig struct {
 	Scopes            []string
 	AllowedOrgs       []string
 	AllowedDomains    []string
+	GroupRoleMapping  map[string]string
+	AdminEmails       []string
 	SessionSecret     string
 	SessionTTL        time.Duration
 	ProviderName      string
@@ -110,16 +112,20 @@ type OIDCUser struct {
 	Name     string   `json:"name,omitempty"`
 	OrgID    string   `json:"org_id,omitempty"`
 	OrgRoles []string `json:"org_roles,omitempty"`
+	Groups   []string `json:"groups,omitempty"`
+	Role     string   `json:"role,omitempty"`
 }
 
 // OIDCSession is the HMAC-SHA256–signed JSON payload persisted inside the ogem_session cookie.
 type OIDCSession struct {
-	Sub   string `json:"sub"`
-	Email string `json:"email,omitempty"`
-	Name  string `json:"name,omitempty"`
-	OrgID string `json:"org_id,omitempty"`
-	Exp   int64  `json:"exp"`
-	Iat   int64  `json:"iat"`
+	Sub    string   `json:"sub"`
+	Email  string   `json:"email,omitempty"`
+	Name   string   `json:"name,omitempty"`
+	OrgID  string   `json:"org_id,omitempty"`
+	Groups []string `json:"groups,omitempty"`
+	Role   string   `json:"role,omitempty"`
+	Exp    int64    `json:"exp"`
+	Iat    int64    `json:"iat"`
 }
 
 type oidcDiscoveryDocument struct {
@@ -161,6 +167,8 @@ type oidcIDTokenPayload struct {
 	OrgID             string          `json:"org_id"`
 	OrganizationID    string          `json:"organization_id"`
 	OrgRoles          json.RawMessage `json:"org_roles"`
+	Groups            json.RawMessage `json:"groups"`
+	Roles             json.RawMessage `json:"roles"`
 }
 
 // OIDCAuthenticator implements OIDC Authorization Code + PKCE S256 login, RS256 JWKS
@@ -176,6 +184,9 @@ type OIDCAuthenticator struct {
 	scopes            []string
 	allowedOrgs       map[string]struct{}
 	allowedDomains    map[string]struct{}
+	groupRoleMapping  map[string]RBACRole
+	adminEmails       []string
+	rbacPolicy        *RBACPolicy
 	stateHMACKey      []byte
 	sessionHMACKey    []byte
 	sessionTTL        time.Duration
@@ -283,6 +294,21 @@ func NewOIDCAuthenticator(cfg OIDCConfig) (*OIDCAuthenticator, error) {
 	sessionKey := deriveDomainKey("ogem:oidc:session:v1", sessionSecret)
 	redirectOrigin := strings.ToLower(parsedRedirect.Scheme) + "://" + strings.ToLower(parsedRedirect.Host)
 
+	var groupRoleMapping map[string]RBACRole
+	if len(cfg.GroupRoleMapping) > 0 {
+		groupRoleMapping = make(map[string]RBACRole, len(cfg.GroupRoleMapping))
+		for group, rawRole := range cfg.GroupRoleMapping {
+			g := strings.TrimSpace(group)
+			if g == "" {
+				continue
+			}
+			if role, ok := ParseRBACRole(rawRole); ok {
+				groupRoleMapping[g] = role
+			}
+		}
+	}
+	adminEmails := cleanNonEmptyStrings(cfg.AdminEmails)
+
 	return &OIDCAuthenticator{
 		issuer:            issuer,
 		clientID:          clientID,
@@ -293,6 +319,9 @@ func NewOIDCAuthenticator(cfg OIDCConfig) (*OIDCAuthenticator, error) {
 		scopes:            scopes,
 		allowedOrgs:       allowedOrgs,
 		allowedDomains:    allowedDomains,
+		groupRoleMapping:  groupRoleMapping,
+		adminEmails:       adminEmails,
+		rbacPolicy:        NewDefaultRBACPolicy(),
 		stateHMACKey:      stateKey,
 		sessionHMACKey:    sessionKey,
 		sessionTTL:        sessionTTL,
@@ -533,12 +562,18 @@ func (a *OIDCAuthenticator) validateIDTokenClaims(claims *oidcIDTokenPayload, ex
 		}
 	}
 
+	groups := extractOIDCStringClaims(claims.Groups)
+	roleClaims := extractOIDCRoleClaims(claims.Roles, claims.OrgRoles, a.allowedOrgs)
+	effectiveRole := a.rbacPolicy.MapOIDCGroupsToRole(groups, roleClaims, email, a.groupRoleMapping, a.adminEmails)
+
 	return &OIDCUser{
 		Subject:  sub,
 		Email:    email,
 		Name:     displayName,
 		OrgID:    matchedOrg,
 		OrgRoles: orgIDs,
+		Groups:   groups,
+		Role:     string(effectiveRole),
 	}, nil
 }
 
@@ -559,13 +594,26 @@ func (a *OIDCAuthenticator) MintSessionCookieForRequest(user *OIDCUser, r *http.
 
 	now := a.now().UTC()
 	exp := now.Add(a.sessionTTL)
+	groups := cleanNonEmptyStrings(user.Groups)
+	role := strings.TrimSpace(user.Role)
+	if parsed, ok := ParseRBACRole(role); ok {
+		role = string(parsed)
+	} else {
+		policy := a.rbacPolicy
+		if policy == nil {
+			policy = NewDefaultRBACPolicy()
+		}
+		role = string(policy.MapOIDCGroupsToRole(groups, user.OrgRoles, user.Email, a.groupRoleMapping, a.adminEmails))
+	}
 	session := OIDCSession{
-		Sub:   strings.TrimSpace(user.Subject),
-		Email: strings.TrimSpace(user.Email),
-		Name:  strings.TrimSpace(user.Name),
-		OrgID: strings.TrimSpace(user.OrgID),
-		Exp:   exp.Unix(),
-		Iat:   now.Unix(),
+		Sub:    strings.TrimSpace(user.Subject),
+		Email:  strings.TrimSpace(user.Email),
+		Name:   strings.TrimSpace(user.Name),
+		OrgID:  strings.TrimSpace(user.OrgID),
+		Groups: groups,
+		Role:   role,
+		Exp:    exp.Unix(),
+		Iat:    now.Unix(),
 	}
 
 	token, err := signPayload(a.sessionHMACKey, session)
@@ -600,6 +648,16 @@ func (a *OIDCAuthenticator) VerifySessionCookie(cookieValue string) (*OIDCSessio
 	session.Email = strings.TrimSpace(session.Email)
 	session.Name = strings.TrimSpace(session.Name)
 	session.OrgID = strings.TrimSpace(session.OrgID)
+	session.Groups = cleanNonEmptyStrings(session.Groups)
+	if parsedRole, ok := ParseRBACRole(session.Role); ok {
+		session.Role = string(parsedRole)
+	} else {
+		policy := a.rbacPolicy
+		if policy == nil {
+			policy = NewDefaultRBACPolicy()
+		}
+		session.Role = string(policy.MapOIDCGroupsToRole(session.Groups, nil, session.Email, a.groupRoleMapping, a.adminEmails))
+	}
 
 	if session.Sub == "" || session.Exp <= 0 || session.Iat <= 0 {
 		return nil, errors.New("incomplete session payload")
@@ -784,10 +842,19 @@ func (a *OIDCAuthenticator) AuthenticateCookieRequest(r *http.Request) (Identity
 	if session.OrgID != "" {
 		metadata["org_id"] = session.OrgID
 	}
+	if session.Role != "" {
+		metadata["rbac_role"] = session.Role
+	} else {
+		metadata["rbac_role"] = string(RBACViewer)
+	}
+	if len(session.Groups) > 0 {
+		metadata["user_groups"] = strings.Join(session.Groups, ",")
+	}
 
 	return VirtualKeyIdentity(&VirtualKey{
 		ID:       fmt.Sprintf("oidc:%s:%s", orgSeg, subHash),
 		Name:     name,
+		OrgID:    session.OrgID,
 		IsActive: true,
 		Metadata: metadata,
 	}), DecisionAllow
@@ -1082,6 +1149,133 @@ func extractOIDCOrgIDs(rawOrgRoles json.RawMessage, topOrgID, topOrganizationID 
 
 	add(topOrgID)
 	add(topOrganizationID)
+	return out
+}
+
+func extractOIDCStringClaims(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(val string) {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		for _, item := range list {
+			add(item)
+		}
+		return out
+	}
+
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		for _, part := range strings.FieldsFunc(single, func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t'
+		}) {
+			add(part)
+		}
+		return out
+	}
+
+	return nil
+}
+
+func extractOIDCRoleClaims(rawRoles, rawOrgRoles json.RawMessage, allowedOrgs map[string]struct{}) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(val string) {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+
+	for _, r := range extractOIDCStringClaims(rawRoles) {
+		add(r)
+	}
+
+	if len(rawOrgRoles) > 0 {
+		orgAllowed := func(orgID string) bool {
+			if len(allowedOrgs) == 0 {
+				return true
+			}
+			_, ok := allowedOrgs[strings.TrimSpace(orgID)]
+			return ok
+		}
+
+		// Shape 1: [{"id":"org_1","role":"admin","roles":["owner"]}]
+		var objList []struct {
+			ID             string   `json:"id"`
+			OrgID          string   `json:"org_id"`
+			OrganizationID string   `json:"organization_id"`
+			Role           string   `json:"role"`
+			Roles          []string `json:"roles"`
+		}
+		if err := json.Unmarshal(rawOrgRoles, &objList); err == nil {
+			for _, item := range objList {
+				oid := strings.TrimSpace(item.ID)
+				if oid == "" {
+					oid = strings.TrimSpace(item.OrgID)
+				}
+				if oid == "" {
+					oid = strings.TrimSpace(item.OrganizationID)
+				}
+				if !orgAllowed(oid) {
+					continue
+				}
+				if r := strings.TrimSpace(item.Role); r != "" {
+					add(r)
+					if oid != "" {
+						add(oid + ":" + r)
+					}
+				}
+				for _, r := range item.Roles {
+					if trimmed := strings.TrimSpace(r); trimmed != "" {
+						add(trimmed)
+						if oid != "" {
+							add(oid + ":" + trimmed)
+						}
+					}
+				}
+			}
+		} else {
+			// Shape 2: {"org_1": "admin"} or {"org_1": ["admin"]}
+			var objMap map[string]json.RawMessage
+			if err := json.Unmarshal(rawOrgRoles, &objMap); err == nil {
+				keys := make([]string, 0, len(objMap))
+				for k := range objMap {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				for _, oid := range keys {
+					if !orgAllowed(oid) {
+						continue
+					}
+					for _, r := range extractOIDCStringClaims(objMap[oid]) {
+						add(r)
+						add(oid + ":" + r)
+					}
+				}
+			}
+		}
+	}
+
 	return out
 }
 

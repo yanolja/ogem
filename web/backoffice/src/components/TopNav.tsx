@@ -6,12 +6,13 @@ import {
   Moon,
   Plug,
   Search,
+  Shield,
   Sun,
 } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
 import { HOST_NAME } from '../lib/host';
 import type { AuthMode, AuthUser, GatewayHealth, Locale, ThemeMode, ViewId } from '../types';
-import { getUserInitials } from '../lib/auth';
+import { canAccessAdmin, getEffectiveRole, getUserInitials } from '../lib/auth';
 import { OgemMark } from './ProviderIcon';
 
 interface TopNavProps {
@@ -31,7 +32,7 @@ interface TopNavProps {
   onSignOut: () => void;
 }
 
-const VIEW_IDS: ViewId[] = ['chat', 'models', 'providers', 'activity', 'docs'];
+const BASE_VIEW_IDS: ViewId[] = ['chat', 'models', 'providers', 'activity', 'docs'];
 
 export function TopNav({
   activeView,
@@ -70,13 +71,27 @@ export function TopNav({
     };
   }, [userMenuOpen]);
 
+  const showAdmin = canAccessAdmin(authUser);
+  const viewIds: ViewId[] = showAdmin
+    ? ['chat', 'models', 'providers', 'activity', 'admin', 'docs']
+    : BASE_VIEW_IDS;
+
   const navLabels: Record<ViewId, string> = {
     chat: t.nav.chat,
     models: t.nav.models,
     providers: t.nav.providers,
     activity: t.nav.activity,
+    admin: t.nav.admin,
     docs: t.nav.docs,
   };
+
+  const effectiveRole = getEffectiveRole(authUser);
+  const roleLabels = t.nav.roles as Record<string, string>;
+  const roleDisplay = (effectiveRole && roleLabels[effectiveRole]) || effectiveRole;
+  const isAdminRole =
+    effectiveRole === 'platform_admin' ||
+    effectiveRole === 'org_admin' ||
+    effectiveRole === 'team_admin';
 
   const dotClass =
     healthStatus === 'healthy'
@@ -126,7 +141,7 @@ export function TopNav({
 
         <div className="topnav__right">
           <nav className="topnav__links" aria-label="Primary">
-            {VIEW_IDS.map((viewId) => (
+            {viewIds.map((viewId) => (
               <button
                 key={viewId}
                 type="button"
@@ -189,81 +204,97 @@ export function TopNav({
                 {projectId || HOST_NAME}
               </span>
             ) : (
-              <div className="user-menu" ref={menuRef}>
-                <button
-                  type="button"
-                  className="user-menu__trigger"
-                  aria-haspopup="menu"
-                  aria-expanded={userMenuOpen}
-                  onClick={() => setUserMenuOpen((v) => !v)}
-                >
-                  {authMode === 'oidc' ? (
-                    <>
-                      <span className="user-avatar" aria-hidden="true">
-                        {initials}
-                      </span>
-                      <span className="user-menu__name">{displayName}</span>
-                    </>
-                  ) : (
-                    <>
-                      <KeyRound size={13} strokeWidth={1.8} aria-hidden="true" />
-                      <span className="user-menu__name">API Key</span>
-                    </>
-                  )}
-                  <ChevronDown size={13} strokeWidth={1.75} aria-hidden="true" />
-                </button>
+              <div className="topnav__identity">
+                {roleDisplay && (
+                  <span
+                    className={isAdminRole ? 'role-pill role-pill--admin' : 'role-pill'}
+                    title={`${t.nav.rolePrefix}: ${roleDisplay}`}
+                  >
+                    {isAdminRole && <Shield size={11} strokeWidth={1.85} aria-hidden="true" />}
+                    <span>{roleDisplay}</span>
+                  </span>
+                )}
+                <div className="user-menu" ref={menuRef}>
+                  <button
+                    type="button"
+                    className="user-menu__trigger"
+                    aria-haspopup="menu"
+                    aria-expanded={userMenuOpen}
+                    onClick={() => setUserMenuOpen((v) => !v)}
+                  >
+                    {authMode === 'oidc' ? (
+                      <>
+                        <span className="user-avatar" aria-hidden="true">
+                          {initials}
+                        </span>
+                        <span className="user-menu__name">{displayName}</span>
+                      </>
+                    ) : (
+                      <>
+                        <KeyRound size={13} strokeWidth={1.8} aria-hidden="true" />
+                        <span className="user-menu__name">API Key</span>
+                      </>
+                    )}
+                    <ChevronDown size={13} strokeWidth={1.75} aria-hidden="true" />
+                  </button>
 
-                {userMenuOpen && (
-                  <div className="user-menu__dropdown" role="menu">
-                    <div className="user-menu__profile">
-                      <div className="user-menu__profile-top">
-                        <span className="user-menu__profile-name">
-                          {authMode === 'oidc' ? displayName : t.nav.signedInViaKey}
-                        </span>
-                        <span className="tag tag--ok">
-                          {authMode === 'oidc' ? t.nav.signedInViaOidc : t.nav.connected}
-                        </span>
-                      </div>
-                      {authUser?.email && (
-                        <div className="user-menu__profile-email mono">{authUser.email}</div>
-                      )}
-                      {authUser?.orgId && (
-                        <div className="user-menu__profile-meta mono">
-                          {t.nav.orgPrefix}: {authUser.orgId}
+                  {userMenuOpen && (
+                    <div className="user-menu__dropdown" role="menu">
+                      <div className="user-menu__profile">
+                        <div className="user-menu__profile-top">
+                          <span className="user-menu__profile-name">
+                            {authMode === 'oidc' ? displayName : t.nav.signedInViaKey}
+                          </span>
+                          <span className="tag tag--ok">
+                            {authMode === 'oidc' ? t.nav.signedInViaOidc : t.nav.connected}
+                          </span>
                         </div>
-                      )}
-                    </div>
+                        {authUser?.email && (
+                          <div className="user-menu__profile-email mono">{authUser.email}</div>
+                        )}
+                        {roleDisplay && (
+                          <div className="user-menu__profile-meta mono">
+                            {t.nav.rolePrefix}: {roleDisplay}
+                          </div>
+                        )}
+                        {authUser?.orgId && (
+                          <div className="user-menu__profile-meta mono">
+                            {t.nav.orgPrefix}: {authUser.orgId}
+                          </div>
+                        )}
+                      </div>
 
-                    <div className="user-menu__items">
-                      {authMode === 'apikey' && (
+                      <div className="user-menu__items">
+                        {authMode === 'apikey' && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="user-menu__item"
+                            onClick={() => {
+                              setUserMenuOpen(false);
+                              onOpenConnect();
+                            }}
+                          >
+                            <Plug size={14} strokeWidth={1.75} aria-hidden="true" />
+                            <span>{t.nav.connectionSettings}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           role="menuitem"
-                          className="user-menu__item"
+                          className="user-menu__item user-menu__item--danger"
                           onClick={() => {
                             setUserMenuOpen(false);
-                            onOpenConnect();
+                            onSignOut();
                           }}
                         >
-                          <Plug size={14} strokeWidth={1.75} aria-hidden="true" />
-                          <span>{t.nav.connectionSettings}</span>
+                          <LogOut size={14} strokeWidth={1.75} aria-hidden="true" />
+                          <span>{t.nav.signOut}</span>
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="user-menu__item user-menu__item--danger"
-                        onClick={() => {
-                          setUserMenuOpen(false);
-                          onSignOut();
-                        }}
-                      >
-                        <LogOut size={14} strokeWidth={1.75} aria-hidden="true" />
-                        <span>{t.nav.signOut}</span>
-                      </button>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -271,7 +302,7 @@ export function TopNav({
       </div>
 
       <nav className="topnav__mobile-bar" aria-label="Mobile navigation">
-        {VIEW_IDS.map((viewId) => (
+        {viewIds.map((viewId) => (
           <button
             key={viewId}
             type="button"

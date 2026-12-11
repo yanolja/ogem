@@ -2,6 +2,7 @@ package monitoring
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -44,6 +45,8 @@ type OpenTelemetryMonitor struct {
 	customCounters   map[string]metric.Int64Counter
 	customGauges     map[string]metric.Float64UpDownCounter
 	customHistograms map[string]metric.Float64Histogram
+	shutdownOnce     sync.Once
+	shutdownErr      error
 }
 
 // NewOpenTelemetryMonitor creates a new OpenTelemetry monitor
@@ -463,36 +466,59 @@ func (o *OpenTelemetryMonitor) SetSpanError(ctx context.Context, err error) {
 
 // Flush flushes metrics and traces
 func (o *OpenTelemetryMonitor) Flush() error {
+	if o == nil {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	// Flush metrics
-	if err := o.meterProvider.ForceFlush(ctx); err != nil {
-		return fmt.Errorf("failed to flush metrics: %w", err)
+	if o.meterProvider != nil {
+		if err := o.meterProvider.ForceFlush(ctx); err != nil {
+			return fmt.Errorf("failed to flush metrics: %w", err)
+		}
 	}
 
 	// Flush traces
-	if err := o.tracerProvider.ForceFlush(ctx); err != nil {
-		return fmt.Errorf("failed to flush traces: %w", err)
+	if o.tracerProvider != nil {
+		if err := o.tracerProvider.ForceFlush(ctx); err != nil {
+			return fmt.Errorf("failed to flush traces: %w", err)
+		}
 	}
 
 	return nil
+}
+
+// Shutdown gracefully shuts down OpenTelemetry meter and tracer providers idempotently.
+func (o *OpenTelemetryMonitor) Shutdown(ctx context.Context) error {
+	if o == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	o.shutdownOnce.Do(func() {
+		var errs []error
+		if o.meterProvider != nil {
+			if err := o.meterProvider.Shutdown(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("failed to shutdown meter provider: %w", err))
+			}
+		}
+		if o.tracerProvider != nil {
+			if err := o.tracerProvider.Shutdown(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("failed to shutdown tracer provider: %w", err))
+			}
+		}
+		if len(errs) > 0 {
+			o.shutdownErr = errors.Join(errs...)
+		}
+	})
+	return o.shutdownErr
 }
 
 // Close closes the monitor
 func (o *OpenTelemetryMonitor) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	// Shutdown metrics
-	if err := o.meterProvider.Shutdown(ctx); err != nil {
-		return fmt.Errorf("failed to shutdown meter provider: %w", err)
-	}
-
-	// Shutdown traces
-	if err := o.tracerProvider.Shutdown(ctx); err != nil {
-		return fmt.Errorf("failed to shutdown tracer provider: %w", err)
-	}
-
-	return nil
+	return o.Shutdown(ctx)
 }

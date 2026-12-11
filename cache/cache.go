@@ -139,6 +139,9 @@ type SemanticConfig struct {
 
 	// Cache embeddings for reuse
 	CacheEmbeddings bool `yaml:"cache_embeddings"`
+
+	// Maximum candidate vectors evaluated per semantic lookup (defaults to 1024)
+	MaxCandidates int `yaml:"max_candidates,omitempty"`
 }
 
 // TokenConfig configures token-based caching
@@ -225,6 +228,8 @@ type RedisConfig struct {
 	ReadTimeout  time.Duration `yaml:"read_timeout"`
 	WriteTimeout time.Duration `yaml:"write_timeout"`
 	IdleTimeout  time.Duration `yaml:"idle_timeout"`
+	KeyPrefix    string        `yaml:"key_prefix,omitempty"`
+	TLS          bool          `yaml:"tls,omitempty"`
 }
 
 // CacheEntry represents a cached item
@@ -272,18 +277,27 @@ type CacheRequest struct {
 
 // CacheManager provides intelligent caching capabilities
 type CacheManager struct {
-	config        *CacheConfig
-	memoryCache   map[string]*CacheEntry
-	accessOrder   []string
-	mutex         sync.RWMutex
-	stats         *CacheStats
-	adaptiveState *AdaptiveState
-	backend       CacheBackend
-	strategy      CacheStrategy
-	embedder      Embedder
-	policyVersion string
-	monitor       *monitoring.MonitoringManager
-	logger        *zap.SugaredLogger
+	config         *CacheConfig
+	memoryCache    map[string]*CacheEntry
+	accessOrder    []string
+	semanticIndex  map[semanticBucketKey]*semanticBucket
+	streamCache    map[string]*CachedStreamEntry
+	streamOrder    []string
+	embeddingCache map[string]*CachedEmbeddingEntry
+	embeddingOrder []string
+	vectorCache    map[string]*CachedVectorEntry
+	vectorOrder    []string
+	valkeyClient   ValkeyClient
+	ownsValkey     bool
+	mutex          sync.RWMutex
+	stats          *CacheStats
+	adaptiveState  *AdaptiveState
+	backend        CacheBackend
+	strategy       CacheStrategy
+	embedder       Embedder
+	policyVersion  string
+	monitor        *monitoring.MonitoringManager
+	logger         *zap.SugaredLogger
 
 	// Background services
 	cleanupTicker *time.Ticker
@@ -413,20 +427,35 @@ type CacheLookupResult struct {
 
 // NewCacheManager creates a new cache manager
 func NewCacheManager(config *CacheConfig, monitor *monitoring.MonitoringManager, logger *zap.SugaredLogger) (*CacheManager, error) {
+	return NewCacheManagerWithValkey(config, nil, monitor, logger)
+}
+
+// NewCacheManagerWithValkey creates a new cache manager using an optional pre-configured
+// ValkeyClient for BackendRedis or BackendMultiTier. When valkeyClient is nil and a Redis
+// or MultiTier backend is configured, initializeBackend dials Valkey using config.RedisConfig.
+func NewCacheManagerWithValkey(config *CacheConfig, valkeyClient ValkeyClient, monitor *monitoring.MonitoringManager, logger *zap.SugaredLogger) (*CacheManager, error) {
 	if config == nil {
 		config = DefaultCacheConfig()
 	}
 
 	manager := &CacheManager{
-		config:      config,
-		backend:     config.Backend,
-		strategy:    config.Strategy,
-		monitor:     monitor,
-		logger:      logger,
-		memoryCache: make(map[string]*CacheEntry),
-		accessOrder: make([]string, 0),
-		stats:       &CacheStats{TenantStats: make(map[string]*TenantCacheStats)},
-		stopChan:    make(chan struct{}),
+		config:         config,
+		backend:        config.Backend,
+		strategy:       config.Strategy,
+		monitor:        monitor,
+		logger:         logger,
+		valkeyClient:   valkeyClient,
+		memoryCache:    make(map[string]*CacheEntry),
+		accessOrder:    make([]string, 0),
+		semanticIndex:  make(map[semanticBucketKey]*semanticBucket),
+		streamCache:    make(map[string]*CachedStreamEntry),
+		streamOrder:    make([]string, 0),
+		embeddingCache: make(map[string]*CachedEmbeddingEntry),
+		embeddingOrder: make([]string, 0),
+		vectorCache:    make(map[string]*CachedVectorEntry),
+		vectorOrder:    make([]string, 0),
+		stats:          &CacheStats{TenantStats: make(map[string]*TenantCacheStats)},
+		stopChan:       make(chan struct{}),
 	}
 
 	// Initialize adaptive state if using adaptive strategy
@@ -529,11 +558,11 @@ func (cm *CacheManager) Lookup(ctx context.Context, request *openai.ChatCompleti
 	// Perform lookup based on strategy
 	switch strategy {
 	case StrategyExact:
-		result, err = cm.lookupExact(cacheReq, tenantID)
+		result, err = cm.lookupExactCtx(ctx, cacheReq, tenantID)
 	case StrategySemantic:
 		result, err = cm.lookupSemantic(ctx, cacheReq, tenantID)
 	case StrategyToken:
-		result, err = cm.lookupToken(cacheReq, tenantID)
+		result, err = cm.lookupTokenCtx(ctx, cacheReq, tenantID)
 	case StrategyHybrid:
 		result, err = cm.lookupHybrid(ctx, cacheReq, tenantID)
 	default:
@@ -619,7 +648,7 @@ func (cm *CacheManager) Set(ctx context.Context, request *openai.ChatCompletionR
 	// Add semantic embedding if using semantic or hybrid caching
 	activeStrategy := cm.getActiveStrategy()
 	if activeStrategy == StrategySemantic || activeStrategy == StrategyHybrid {
-		if embedding, err := cm.generateEmbedding(ctx, cacheReq); err == nil {
+		if embedding, err := cm.generateEmbeddingWithTenant(ctx, cacheReq, tenantID); err == nil {
 			entry.Embedding = embedding
 		}
 	}
@@ -632,7 +661,7 @@ func (cm *CacheManager) Set(ctx context.Context, request *openai.ChatCompletionR
 	}
 
 	// Store in backend
-	if err := cm.storeEntry(entry); err != nil {
+	if err := cm.storeEntryCtx(ctx, entry); err != nil {
 		if cm.logger != nil {
 			cm.logger.Errorw("Failed to store cache entry", "error", err, "key", key)
 		}
@@ -648,14 +677,28 @@ func (cm *CacheManager) Set(ctx context.Context, request *openai.ChatCompletionR
 // Clear removes all cached entries
 func (cm *CacheManager) Clear() error {
 	cm.mutex.Lock()
-	defer cm.mutex.Unlock()
 
-	// Clear all entries from memory cache
+	// Clear all entries from memory cache and auxiliary indexes/caches
 	cm.memoryCache = make(map[string]*CacheEntry)
 	cm.accessOrder = make([]string, 0)
+	cm.semanticIndex = make(map[semanticBucketKey]*semanticBucket)
+	cm.streamCache = make(map[string]*CachedStreamEntry)
+	cm.streamOrder = make([]string, 0)
+	cm.embeddingCache = make(map[string]*CachedEmbeddingEntry)
+	cm.embeddingOrder = make([]string, 0)
+	cm.vectorCache = make(map[string]*CachedVectorEntry)
+	cm.vectorOrder = make([]string, 0)
 
 	// Clear all tenant statistics
 	cm.stats = &CacheStats{TenantStats: make(map[string]*TenantCacheStats)}
+	hasValkey := cm.valkeyClient != nil && (cm.backend == BackendRedis || cm.backend == BackendMultiTier)
+	cm.mutex.Unlock()
+
+	if hasValkey {
+		if err := cm.deleteRedisPattern(context.Background(), cm.redisKeyPrefix()+"*"); err != nil {
+			return fmt.Errorf("failed to clear valkey cache: %w", err)
+		}
+	}
 
 	if cm.logger != nil {
 		cm.logger.Info("Full cache cleared")
@@ -666,18 +709,53 @@ func (cm *CacheManager) Clear() error {
 // ClearTenant removes all cached entries for a specific tenant
 func (cm *CacheManager) ClearTenant(tenantID string) error {
 	cm.mutex.Lock()
-	defer cm.mutex.Unlock()
 
 	// Remove tenant entries from memory cache
 	for key, entry := range cm.memoryCache {
 		if entry.TenantID == tenantID {
+			cm.removeSemanticEntryLocked(entry)
 			delete(cm.memoryCache, key)
 			cm.removeFromAccessOrder(key)
+		}
+	}
+	for bk := range cm.semanticIndex {
+		if bk.TenantID == tenantID {
+			delete(cm.semanticIndex, bk)
+		}
+	}
+	for key, entry := range cm.streamCache {
+		if entry.TenantID == tenantID {
+			delete(cm.streamCache, key)
+			cm.removeFromOrderLocked(&cm.streamOrder, key)
+		}
+	}
+	for key, entry := range cm.embeddingCache {
+		if entry.TenantID == tenantID {
+			delete(cm.embeddingCache, key)
+			cm.removeFromOrderLocked(&cm.embeddingOrder, key)
+		}
+	}
+	for key, entry := range cm.vectorCache {
+		if entry.TenantID == tenantID {
+			delete(cm.vectorCache, key)
+			cm.removeFromOrderLocked(&cm.vectorOrder, key)
 		}
 	}
 
 	// Clear tenant statistics
 	delete(cm.stats.TenantStats, tenantID)
+	hasValkey := cm.valkeyClient != nil && (cm.backend == BackendRedis || cm.backend == BackendMultiTier)
+	cm.mutex.Unlock()
+
+	if hasValkey {
+		ns := tenantKeyNamespace(tenantID)
+		prefix := cm.redisKeyPrefix()
+		for _, sub := range []string{"entry:", "sem:", "stream:", "emb:", "vec:"} {
+			if err := cm.deleteRedisPattern(context.Background(), prefix+sub+ns+":*"); err != nil {
+				return fmt.Errorf("failed to clear tenant valkey cache: %w", err)
+			}
+		}
+	}
 
 	if cm.logger != nil {
 		cm.logger.Infow("Tenant cache cleared", "tenant_id", tenantID)
@@ -901,17 +979,27 @@ func (cm *CacheManager) getActiveStrategy() CacheStrategy {
 }
 
 func (cm *CacheManager) initializeBackend() error {
-	// Initialize backend-specific components
-	if cm.logger == nil {
-		return nil
-	}
 	switch cm.backend {
-	case BackendRedis:
-		cm.logger.Info("Redis cache backend initialized")
-	case BackendMultiTier:
-		cm.logger.Info("Multi-tier cache backend initialized")
+	case BackendRedis, BackendMultiTier:
+		if cm.valkeyClient == nil {
+			vc, err := NewValkeyClient(cm.config.RedisConfig)
+			if err != nil {
+				return err
+			}
+			cm.valkeyClient = vc
+			cm.ownsValkey = true
+		}
+		if cm.logger != nil {
+			if cm.backend == BackendRedis {
+				cm.logger.Info("Valkey/Redis cache backend initialized")
+			} else {
+				cm.logger.Info("Multi-tier (L1 memory + L2 Valkey/Redis) cache backend initialized")
+			}
+		}
 	default:
-		cm.logger.Info("Memory cache backend initialized")
+		if cm.logger != nil {
+			cm.logger.Info("Memory cache backend initialized")
+		}
 	}
 	return nil
 }
@@ -993,14 +1081,48 @@ func (cm *CacheManager) performCleanup() {
 
 	// Remove expired entries
 	for _, key := range expiredKeys {
+		cm.removeSemanticEntryLocked(cm.memoryCache[key])
 		delete(cm.memoryCache, key)
 		cm.removeFromAccessOrder(key)
 	}
 
+	// Clean expired vectors in semantic buckets
+	for bk, bucket := range cm.semanticIndex {
+		for k, vec := range bucket.entries {
+			if now.After(vec.ExpiresAt) {
+				bucket.remove(k)
+			}
+		}
+		if len(bucket.entries) == 0 {
+			delete(cm.semanticIndex, bk)
+		}
+	}
+
+	// Clean expired stream, embedding, and vector cache entries
+	for key, entry := range cm.streamCache {
+		if now.After(entry.ExpiresAt) {
+			delete(cm.streamCache, key)
+			cm.removeFromOrderLocked(&cm.streamOrder, key)
+		}
+	}
+	for key, entry := range cm.embeddingCache {
+		if now.After(entry.ExpiresAt) {
+			delete(cm.embeddingCache, key)
+			cm.removeFromOrderLocked(&cm.embeddingOrder, key)
+		}
+	}
+	for key, entry := range cm.vectorCache {
+		if now.After(entry.ExpiresAt) {
+			delete(cm.vectorCache, key)
+			cm.removeFromOrderLocked(&cm.vectorOrder, key)
+		}
+	}
+
 	// Enforce memory limits
 	evictedOverflow := int64(0)
-	if cm.config != nil && cm.config.MaxEntries > 0 && int64(len(cm.memoryCache)) > cm.config.MaxEntries {
-		evictedOverflow = int64(len(cm.memoryCache)) - cm.config.MaxEntries
+	maxEntries := cm.l1MaxEntriesLocked()
+	if maxEntries > 0 && int64(len(cm.memoryCache)) > maxEntries {
+		evictedOverflow = int64(len(cm.memoryCache)) - maxEntries
 		cm.evictOldestEntries(evictedOverflow)
 	}
 
@@ -1075,6 +1197,9 @@ func (cm *CacheManager) evictOldestEntries(count int64) {
 	// This is a simplified LRU implementation
 	for i := int64(0); i < count && len(cm.accessOrder) > 0; i++ {
 		oldestKey := cm.accessOrder[0]
+		if evicted, ok := cm.memoryCache[oldestKey]; ok {
+			cm.removeSemanticEntryLocked(evicted)
+		}
 		delete(cm.memoryCache, oldestKey)
 		cm.accessOrder = cm.accessOrder[1:]
 	}
@@ -1095,6 +1220,18 @@ func (cm *CacheManager) Stop() {
 		}
 		if cm.metricsTicker != nil {
 			cm.metricsTicker.Stop()
+		}
+
+		cm.mutex.Lock()
+		var toClose ValkeyClient
+		if cm.ownsValkey && cm.valkeyClient != nil {
+			toClose = cm.valkeyClient
+			cm.valkeyClient = nil
+			cm.ownsValkey = false
+		}
+		cm.mutex.Unlock()
+		if toClose != nil {
+			toClose.Close()
 		}
 
 		if cm.logger != nil {

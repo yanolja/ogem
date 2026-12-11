@@ -775,10 +775,19 @@ func (s *ModelProxy) findConfiguredModel(modelID string) (openai.ModelObject, bo
 // It defers message_start until the first chunk arrives so real upstream ID and initial
 // usage/cache metrics populate message_start, followed by an Anthropic SSE ping event.
 type anthropicStreamSink struct {
-	w          http.ResponseWriter
-	flusher    http.Flusher
-	translator *protocol.AnthropicStreamTranslator
-	started    bool
+	w            http.ResponseWriter
+	flusher      http.Flusher
+	translator   *protocol.AnthropicStreamTranslator
+	started      bool
+	keepaliveCfg *protocol.KeepaliveConfig
+	kw           *protocol.KeepaliveWriter
+}
+
+func (s *anthropicStreamSink) Close() {
+	if s != nil && s.kw != nil {
+		_ = s.kw.Close()
+		s.kw = nil
+	}
 }
 
 var anthropicPingFrame = []byte("event: ping\ndata: {\"type\":\"ping\"}\n\n")
@@ -788,11 +797,22 @@ func (s *anthropicStreamSink) writeFrames(frames [][]byte) error {
 		if len(f) == 0 {
 			continue
 		}
-		if _, err := s.w.Write(f); err != nil {
-			return err
+		if s.kw != nil {
+			if _, err := s.kw.Write(f); err != nil {
+				return err
+			}
+		} else {
+			// #nosec G705 -- SSE text/event-stream JSON frames served with X-Content-Type-Options: nosniff
+			if _, err := s.w.Write(f); err != nil {
+				return err
+			}
 		}
 	}
-	s.flusher.Flush()
+	if s.kw != nil {
+		s.kw.Flush()
+	} else {
+		s.flusher.Flush()
+	}
 	return nil
 }
 
@@ -816,6 +836,9 @@ func (s *anthropicStreamSink) WriteStart(meta executionMeta) error {
 	writeAttributionHeaders(s.w, meta)
 	s.w.WriteHeader(http.StatusOK)
 	s.flusher.Flush()
+	if s.keepaliveCfg != nil && s.keepaliveCfg.Interval > 0 {
+		s.kw = protocol.NewKeepaliveWriterWithConfig(s.w, s.flusher, *s.keepaliveCfg)
+	}
 	return nil
 }
 
@@ -856,13 +879,14 @@ func (s *anthropicStreamSink) WriteMidStreamError(err error) {
 	if marshalErr != nil {
 		payload = []byte(`{"type":"error","error":{"type":"api_error","message":"Internal server error"}}`)
 	}
-	_, _ = fmt.Fprintf(s.w, "event: error\ndata: %s\n\n", payload)
-	s.flusher.Flush()
+	frame := []byte(fmt.Sprintf("event: error\ndata: %s\n\n", payload))
+	_ = s.writeFrames([][]byte{frame})
 }
 
 // HandleMessages implements the native Anthropic Messages API (POST /v1/messages),
 // supporting both synchronous and streaming execution with Anthropic-native JSON errors.
 func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	reqStart := time.Now()
 	setAnthropicRequestIDHeader(httpResponse, httpRequest)
 	if httpRequest.Method != http.MethodPost {
 		protocol.WriteAnthropicError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "Method not allowed")
@@ -879,15 +903,19 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 		return
 	}
 
+	bodyBytes = s.applyRequestPayloadRules(bodyBytes, "anthropic", httpRequest.Header)
+
 	var anthReq protocol.AnthropicMessagesRequest
 	if err := json.Unmarshal(bodyBytes, &anthReq); err != nil {
 		s.logger.Warnw("Invalid Anthropic messages request JSON", "reason", classifyDecodeError(err))
+		s.spoolRequestError(httpRequest, bodyBytes, "", "", http.StatusBadRequest, time.Since(reqStart), err.Error())
 		protocol.WriteAnthropicError(httpResponse, http.StatusBadRequest, "invalid_request_error", "Invalid request body")
 		return
 	}
 
 	chatReq, err := protocol.AnthropicToOpenAI(&anthReq)
 	if err != nil {
+		s.spoolRequestError(httpRequest, bodyBytes, "", anthReq.Model, http.StatusBadRequest, time.Since(reqStart), err.Error())
 		protocol.WriteAnthropicError(httpResponse, http.StatusBadRequest, "invalid_request_error", sanitizePublicErrorMessage(err.Error(), "Invalid request"))
 		return
 	}
@@ -916,19 +944,27 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 		}
 		estInput := clampInt32(int64(protocol.EstimateChatTokens(chatReq)))
 		sink := &anthropicStreamSink{
-			w:          httpResponse,
-			flusher:    flusher,
-			translator: protocol.NewAnthropicStreamTranslator("", anthReq.Model, estInput),
+			w:            httpResponse,
+			flusher:      flusher,
+			translator:   protocol.NewAnthropicStreamTranslator("", anthReq.Model, estInput),
+			keepaliveCfg: s.getKeepaliveConfig(),
 		}
+		defer sink.Close()
 		committed, streamErr := s.executeChatStream(reqCtx, chatReq, "/v1/messages", sink)
-		if streamErr != nil && !committed {
-			handleAnthropicError(httpResponse, streamErr)
+		if streamErr != nil {
+			ce := classifyError(streamErr)
+			s.spoolRequestError(httpRequest, bodyBytes, "", anthReq.Model, ce.status, time.Since(reqStart), streamErr.Error())
+			if !committed {
+				handleAnthropicError(httpResponse, streamErr)
+			}
 		}
 		return
 	}
 
 	chatResp, meta, err := s.executeChatCompletion(reqCtx, chatReq, "/v1/messages")
 	if err != nil {
+		ce := classifyError(err)
+		s.spoolRequestError(httpRequest, bodyBytes, meta.Provider, anthReq.Model, ce.status, time.Since(reqStart), err.Error())
 		handleAnthropicError(httpResponse, err)
 		return
 	}
@@ -938,7 +974,7 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 		s.recordGeneration(reqCtx, anthResp.ID, meta)
 	}
 	writeAttributionHeaders(httpResponse, meta)
-	if err := writeJSON(httpResponse, anthResp); err != nil {
+	if err := s.writeJSONWithPayloadRules(httpResponse, httpRequest, anthResp, meta.Model, "anthropic", meta.Provider); err != nil {
 		s.logger.Errorw("Failed to encode Anthropic messages response", "error", err)
 	}
 }
@@ -1033,12 +1069,21 @@ func (s *ModelProxy) HandleMessagesCountTokens(httpResponse http.ResponseWriter,
 
 // responsesStreamSink translates OpenAI stream chunks into OpenAI Responses API SSE frames.
 type responsesStreamSink struct {
-	w          http.ResponseWriter
-	flusher    http.Flusher
-	translator *protocol.ResponsesStreamTranslator
-	startMeta  executionMeta
-	lastUsage  *openai.Usage
-	onComplete func(resp *protocol.ResponsesResponse, meta executionMeta, usage *openai.Usage)
+	w            http.ResponseWriter
+	flusher      http.Flusher
+	translator   *protocol.ResponsesStreamTranslator
+	startMeta    executionMeta
+	lastUsage    *openai.Usage
+	onComplete   func(resp *protocol.ResponsesResponse, meta executionMeta, usage *openai.Usage)
+	keepaliveCfg *protocol.KeepaliveConfig
+	kw           *protocol.KeepaliveWriter
+}
+
+func (s *responsesStreamSink) Close() {
+	if s != nil && s.kw != nil {
+		_ = s.kw.Close()
+		s.kw = nil
+	}
 }
 
 func (s *responsesStreamSink) writeFrames(frames [][]byte) error {
@@ -1046,11 +1091,22 @@ func (s *responsesStreamSink) writeFrames(frames [][]byte) error {
 		if len(f) == 0 {
 			continue
 		}
-		if _, err := s.w.Write(f); err != nil {
-			return err
+		if s.kw != nil {
+			if _, err := s.kw.Write(f); err != nil {
+				return err
+			}
+		} else {
+			// #nosec G705 -- SSE text/event-stream JSON frames served with X-Content-Type-Options: nosniff
+			if _, err := s.w.Write(f); err != nil {
+				return err
+			}
 		}
 	}
-	s.flusher.Flush()
+	if s.kw != nil {
+		s.kw.Flush()
+	} else {
+		s.flusher.Flush()
+	}
 	return nil
 }
 
@@ -1062,6 +1118,10 @@ func (s *responsesStreamSink) WriteStart(meta executionMeta) error {
 	s.w.Header().Set("Connection", "keep-alive")
 	writeAttributionHeaders(s.w, meta)
 	s.w.WriteHeader(http.StatusOK)
+	s.flusher.Flush()
+	if s.keepaliveCfg != nil && s.keepaliveCfg.Interval > 0 {
+		s.kw = protocol.NewKeepaliveWriterWithConfig(s.w, s.flusher, *s.keepaliveCfg)
+	}
 	return s.writeFrames(s.translator.StartFrames())
 }
 
@@ -1160,14 +1220,18 @@ func (s *responsesStreamSink) WriteMidStreamError(err error) {
 		}
 		frame = []byte(fmt.Sprintf("event: error\ndata: %s\n\n", payload))
 	}
-	_, _ = s.w.Write(frame)
-	s.flusher.Flush()
+	_ = s.writeFrames([][]byte{frame})
 }
 
-// HandleResponses implements the OpenAI Responses API (POST /v1/responses),
-// supporting synchronous, streaming, stateful previous_response_id continuation,
-// in-flight cancellation, and native provider.ResponsesEndpoint passthrough.
+// HandleResponses implements the OpenAI Responses API (POST /v1/responses and
+// WebSocket GET /v1/responses when Upgrade: websocket), supporting synchronous,
+// streaming, stateful previous_response_id continuation, in-flight cancellation,
+// WebSocket relay/bridge, and native provider.ResponsesEndpoint passthrough.
 func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	if protocol.IsWebSocketUpgrade(httpRequest) {
+		s.HandleResponsesWS(httpResponse, httpRequest)
+		return
+	}
 	reqStart := time.Now()
 	if httpRequest.Method != http.MethodPost {
 		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -1184,9 +1248,12 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 		return
 	}
 
+	bodyBytes = s.applyRequestPayloadRules(bodyBytes, "responses", httpRequest.Header)
+
 	var respReq protocol.ResponsesRequest
 	if err := json.Unmarshal(bodyBytes, &respReq); err != nil {
 		s.logger.Warnw("Invalid Responses API request JSON", "reason", classifyDecodeError(err))
+		s.spoolRequestError(httpRequest, bodyBytes, "", "", http.StatusBadRequest, time.Since(reqStart), err.Error())
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
@@ -1271,9 +1338,10 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 		translator := protocol.NewResponsesStreamTranslator(respID, respReq.Model)
 		translator.SetRequest(&respReq)
 		sink := &responsesStreamSink{
-			w:          httpResponse,
-			flusher:    flusher,
-			translator: translator,
+			w:            httpResponse,
+			flusher:      flusher,
+			translator:   translator,
+			keepaliveCfg: s.getKeepaliveConfig(),
 			onComplete: func(completed *protocol.ResponsesResponse, startMeta executionMeta, usage *openai.Usage) {
 				if completed == nil {
 					return
@@ -1326,15 +1394,22 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 				}
 			},
 		}
+		defer sink.Close()
 		committed, streamErr := s.executeChatStream(execCtx, chatReq, "/v1/responses", sink)
-		if streamErr != nil && !committed {
-			handleError(httpResponse, streamErr)
+		if streamErr != nil {
+			ce := classifyError(streamErr)
+			s.spoolRequestError(httpRequest, bodyBytes, "", respReq.Model, ce.status, time.Since(reqStart), streamErr.Error())
+			if !committed {
+				handleError(httpResponse, streamErr)
+			}
 		}
 		return
 	}
 
 	chatResp, meta, err := s.executeChatCompletion(execCtx, chatReq, "/v1/responses")
 	if err != nil {
+		ce := classifyError(err)
+		s.spoolRequestError(httpRequest, bodyBytes, meta.Provider, respReq.Model, ce.status, time.Since(reqStart), err.Error())
 		handleError(httpResponse, err)
 		return
 	}
@@ -1360,7 +1435,7 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 	}
 
 	writeAttributionHeaders(httpResponse, meta)
-	if err := writeJSON(httpResponse, responsesResp); err != nil {
+	if err := s.writeJSONWithPayloadRules(httpResponse, httpRequest, responsesResp, meta.Model, "responses", meta.Provider); err != nil {
 		s.logger.Errorw("Failed to encode Responses API response", "error", err)
 	}
 }

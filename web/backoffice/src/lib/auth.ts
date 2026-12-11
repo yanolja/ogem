@@ -60,12 +60,83 @@ export async function fetchAuthConfig(): Promise<AuthConfig> {
   }
 }
 
-export async function fetchAuthMe(): Promise<AuthUser | null> {
+const ADMIN_ACCESS_PERMISSIONS = [
+  'keys:read',
+  'orgs:read',
+  'teams:read',
+  'users:read',
+  'spend:read',
+  'audit:read',
+  'diagnostics:read',
+  'oauth:manage',
+  'config:reload',
+] as const;
+
+const ADMIN_ACCESS_ROLES = new Set([
+  'platform_admin',
+  'org_admin',
+  'team_admin',
+  'auditor',
+]);
+
+function normalizeStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((v): v is string => typeof v === 'string')
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+export function getEffectiveRole(user: AuthUser | null): string {
+  if (!user) return '';
+  const rbac = user.rbacRole?.trim();
+  if (rbac) return rbac;
+  const role = user.role?.trim();
+  if (role && role !== 'virtual_key' && role !== 'master') return role;
+  if (role === 'master') return 'platform_admin';
+  return role || '';
+}
+
+export function hasPermission(user: AuthUser | null, permission: string): boolean {
+  if (!user) return false;
+  const perms = user.permissions;
+  if (perms && perms.length > 0) {
+    return perms.includes('*') || perms.includes(permission);
+  }
+  const effective = getEffectiveRole(user);
+  return effective === 'platform_admin';
+}
+
+export function hasAnyPermission(user: AuthUser | null, permissions: readonly string[]): boolean {
+  return permissions.some((p) => hasPermission(user, p));
+}
+
+export function canAccessAdmin(user: AuthUser | null): boolean {
+  if (!user) return false;
+  const effectiveRole = getEffectiveRole(user).toLowerCase();
+  if (effectiveRole && ADMIN_ACCESS_ROLES.has(effectiveRole)) {
+    return true;
+  }
+  return hasAnyPermission(user, ADMIN_ACCESS_PERMISSIONS);
+}
+
+export async function fetchAuthMe(
+  apiKey?: string,
+  baseUrl?: string,
+): Promise<AuthUser | null> {
   try {
-    const res = await fetch('/auth/me', {
+    const cleanKey = apiKey?.trim() || '';
+    const cleanBase = baseUrl?.trim().replace(/\/+$/, '') || '';
+    const url = cleanBase ? `${cleanBase}/auth/me` : '/auth/me';
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (cleanKey) {
+      headers.Authorization = `Bearer ${cleanKey}`;
+    }
+
+    const res = await fetch(url, {
       method: 'GET',
       credentials: 'same-origin',
-      headers: { Accept: 'application/json' },
+      headers,
     });
     if (!res.ok) {
       return null;
@@ -86,6 +157,7 @@ export async function fetchAuthMe(): Promise<AuthUser | null> {
           : raw
     ) as Record<string, unknown>;
 
+    const id = typeof candidate.id === 'string' ? candidate.id.trim() : undefined;
     const sub = typeof candidate.sub === 'string' ? candidate.sub.trim() : '';
     const email = typeof candidate.email === 'string' ? candidate.email.trim() : undefined;
     const name = typeof candidate.name === 'string' ? candidate.name.trim() : undefined;
@@ -95,16 +167,63 @@ export async function fetchAuthMe(): Promise<AuthUser | null> {
         : typeof candidate.orgId === 'string'
           ? candidate.orgId.trim()
           : undefined;
+    const teamId =
+      typeof candidate.team_id === 'string'
+        ? candidate.team_id.trim()
+        : typeof candidate.teamId === 'string'
+          ? candidate.teamId.trim()
+          : undefined;
+    const projectId =
+      typeof candidate.project_id === 'string'
+        ? candidate.project_id.trim()
+        : typeof candidate.projectId === 'string'
+          ? candidate.projectId.trim()
+          : undefined;
 
-    if (!sub && !email && !name) {
+    const topRole = typeof raw.role === 'string' ? raw.role.trim() : undefined;
+    const candidateRbacRole =
+      typeof candidate.rbac_role === 'string'
+        ? candidate.rbac_role.trim()
+        : typeof candidate.rbacRole === 'string'
+          ? candidate.rbacRole.trim()
+          : undefined;
+    const candidateRole =
+      typeof candidate.role === 'string' ? candidate.role.trim() : undefined;
+
+    const rbacRole = candidateRbacRole || topRole || undefined;
+    const role = topRole || candidateRbacRole || candidateRole || undefined;
+
+    const topPermissions = normalizeStringArray(raw.permissions);
+    const candidatePermissions = normalizeStringArray(candidate.permissions);
+    const permissions = topPermissions.length > 0 ? topPermissions : candidatePermissions;
+
+    const groups = normalizeStringArray(candidate.groups ?? raw.groups);
+    const authMethod =
+      typeof candidate.auth_method === 'string'
+        ? candidate.auth_method.trim()
+        : typeof candidate.authMethod === 'string'
+          ? candidate.authMethod.trim()
+          : typeof raw.auth_method === 'string'
+            ? raw.auth_method.trim()
+            : undefined;
+
+    if (!sub && !id && !email && !name && !role) {
       return null;
     }
 
     return {
-      sub: sub || email || name || 'user',
+      id,
+      sub: sub || id || email || name || 'user',
       email,
       name,
-      orgId,
+      orgId: orgId || undefined,
+      teamId: teamId || undefined,
+      projectId: projectId || undefined,
+      role,
+      rbacRole,
+      permissions,
+      groups: groups.length > 0 ? groups : undefined,
+      authMethod,
     };
   } catch {
     return null;

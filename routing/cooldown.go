@@ -1,0 +1,514 @@
+package routing
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/state"
+)
+
+const (
+	defaultCooldownBaseDuration      = 15 * time.Second
+	defaultCooldownMaxDuration       = 5 * time.Minute
+	defaultCooldownBackoffMultiplier = 2.0
+	defaultCooldownResetAfter        = 10 * time.Minute
+
+	cooldownModelKeyPrefix   = "ogem:cooldown:model:"
+	cooldownAccountKeyPrefix = "ogem:cooldown:account:"
+)
+
+// CooldownConfig configures exponential backoff behavior for model-scoped and
+// account-level cooldowns.
+type CooldownConfig struct {
+	BaseDuration      time.Duration `yaml:"base_duration,omitempty" json:"base_duration,omitempty"`
+	MaxDuration       time.Duration `yaml:"max_duration,omitempty" json:"max_duration,omitempty"`
+	BackoffMultiplier float64       `yaml:"backoff_multiplier,omitempty" json:"backoff_multiplier,omitempty"`
+	ResetAfter        time.Duration `yaml:"reset_after,omitempty" json:"reset_after,omitempty"`
+}
+
+func normalizeCooldownConfig(cfg CooldownConfig) CooldownConfig {
+	if cfg.BaseDuration <= 0 {
+		cfg.BaseDuration = defaultCooldownBaseDuration
+	}
+	if cfg.MaxDuration <= 0 {
+		cfg.MaxDuration = defaultCooldownMaxDuration
+	}
+	if cfg.MaxDuration < cfg.BaseDuration {
+		cfg.MaxDuration = cfg.BaseDuration
+	}
+	if cfg.BackoffMultiplier < 1.0 || math.IsNaN(cfg.BackoffMultiplier) || math.IsInf(cfg.BackoffMultiplier, 0) {
+		cfg.BackoffMultiplier = defaultCooldownBackoffMultiplier
+	}
+	if cfg.ResetAfter <= 0 {
+		cfg.ResetAfter = defaultCooldownResetAfter
+	}
+	return cfg
+}
+
+// CooldownScope indicates whether a cooldown applies to a single model on an
+// endpoint or to an entire provider account/credential.
+type CooldownScope string
+
+const (
+	CooldownScopeModel   CooldownScope = "model"
+	CooldownScopeAccount CooldownScope = "account"
+)
+
+// CooldownSnapshot is an immutable diagnostic view of a single active cooldown.
+type CooldownSnapshot struct {
+	Scope               CooldownScope `json:"scope"`
+	Provider            string        `json:"provider"`
+	Region              string        `json:"region"`
+	Model               string        `json:"model,omitempty"`
+	AccountID           string        `json:"account_id,omitempty"`
+	Until               time.Time     `json:"until"`
+	Remaining           time.Duration `json:"remaining"`
+	ConsecutiveFailures int           `json:"consecutive_failures"`
+	Reason              string        `json:"reason,omitempty"`
+}
+
+type cooldownEntry struct {
+	Scope               CooldownScope `json:"scope"`
+	Provider            string        `json:"provider"`
+	Region              string        `json:"region"`
+	Model               string        `json:"model,omitempty"`
+	AccountID           string        `json:"account_id,omitempty"`
+	Until               time.Time     `json:"until"`
+	LastFailure         time.Time     `json:"last_failure"`
+	ConsecutiveFailures int           `json:"consecutive_failures"`
+	Reason              string        `json:"reason,omitempty"`
+}
+
+// ModelCooldownTracker tracks independent cooldowns keyed by (provider, region, model)
+// AND optional account-level cooldowns keyed by (provider, region, accountID), so a 429
+// on one model (e.g. claude-opus-4-6) does NOT cool down other models (e.g. claude-sonnet-4-6)
+// sharing the same provider/key. Supports exponential backoff, Retry-After overrides,
+// optional cross-pod sync via state.Manager (Valkey/Redis), and admin Snapshot().
+type ModelCooldownTracker struct {
+	mu           sync.RWMutex
+	cfg          CooldownConfig
+	modelEntries map[string]*cooldownEntry
+	acctEntries  map[string]*cooldownEntry
+	stateManager state.Manager
+	now          func() time.Time
+}
+
+// NewModelCooldownTracker creates a thread-safe ModelCooldownTracker.
+func NewModelCooldownTracker(cfg CooldownConfig, sm state.Manager) *ModelCooldownTracker {
+	return &ModelCooldownTracker{
+		cfg:          normalizeCooldownConfig(cfg),
+		modelEntries: make(map[string]*cooldownEntry),
+		acctEntries:  make(map[string]*cooldownEntry),
+		stateManager: sm,
+		now:          time.Now,
+	}
+}
+
+// SetStateManager updates the optional cross-pod state manager (e.g. ValkeyManager).
+func (t *ModelCooldownTracker) SetStateManager(sm state.Manager) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.stateManager = sm
+	t.mu.Unlock()
+}
+
+func modelCooldownKey(prov, region, model string) string {
+	return strings.ToLower(strings.TrimSpace(prov)) + "\x00" +
+		strings.ToLower(strings.TrimSpace(region)) + "\x00" +
+		strings.ToLower(strings.TrimSpace(model))
+}
+
+func accountCooldownKey(prov, region, accountID string) string {
+	return strings.ToLower(strings.TrimSpace(prov)) + "\x00" +
+		strings.ToLower(strings.TrimSpace(region)) + "\x00" +
+		strings.ToLower(strings.TrimSpace(accountID))
+}
+
+func sharedModelCooldownKey(prov, region, model string) string {
+	return cooldownModelKeyPrefix +
+		strings.ToLower(strings.TrimSpace(prov)) + ":" +
+		strings.ToLower(strings.TrimSpace(region)) + ":" +
+		strings.ToLower(strings.TrimSpace(model))
+}
+
+func sharedAccountCooldownKey(prov, region, accountID string) string {
+	return cooldownAccountKeyPrefix +
+		strings.ToLower(strings.TrimSpace(prov)) + ":" +
+		strings.ToLower(strings.TrimSpace(region)) + ":" +
+		strings.ToLower(strings.TrimSpace(accountID))
+}
+
+func (t *ModelCooldownTracker) currentTime() time.Time {
+	if t != nil && t.now != nil {
+		return t.now()
+	}
+	return time.Now()
+}
+
+func (t *ModelCooldownTracker) computeDurationLocked(consecutiveFailures int, retryAfter time.Duration) time.Duration {
+	if retryAfter > 0 {
+		if retryAfter > provider.MaxRetryAfter {
+			return provider.MaxRetryAfter
+		}
+		return retryAfter
+	}
+	exp := float64(consecutiveFailures - 1)
+	if exp < 0 {
+		exp = 0
+	}
+	raw := float64(t.cfg.BaseDuration) * math.Pow(t.cfg.BackoffMultiplier, exp)
+	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw >= float64(t.cfg.MaxDuration) {
+		return t.cfg.MaxDuration
+	}
+	d := time.Duration(raw)
+	if d < t.cfg.BaseDuration {
+		return t.cfg.BaseDuration
+	}
+	return d
+}
+
+// RecordModelFailure puts (prov, region, model) into cooldown using exponential
+// backoff or retryAfter when > 0, and returns the applied cooldown duration.
+func (t *ModelCooldownTracker) RecordModelFailure(
+	ctx context.Context,
+	prov, region, model string,
+	retryAfter time.Duration,
+	reason string,
+) time.Duration {
+	if t == nil {
+		return 0
+	}
+	key := modelCooldownKey(prov, region, model)
+	now := t.currentTime()
+
+	t.mu.Lock()
+	entry, exists := t.modelEntries[key]
+	if !exists {
+		entry = &cooldownEntry{
+			Scope:    CooldownScopeModel,
+			Provider: prov,
+			Region:   region,
+			Model:    model,
+		}
+		t.modelEntries[key] = entry
+	}
+	if !entry.LastFailure.IsZero() && now.Sub(entry.LastFailure) > t.cfg.ResetAfter {
+		entry.ConsecutiveFailures = 0
+	}
+	entry.ConsecutiveFailures++
+	dur := t.computeDurationLocked(entry.ConsecutiveFailures, retryAfter)
+	entry.LastFailure = now
+	entry.Until = now.Add(dur)
+	entry.Reason = reason
+	entryCopy := *entry
+	sm := t.stateManager
+	t.mu.Unlock()
+
+	if sm != nil {
+		t.saveSharedEntry(ctx, sm, sharedModelCooldownKey(prov, region, model), entryCopy, dur)
+	}
+	return dur
+}
+
+// RecordAccountFailure puts an entire account/key into cooldown across all models
+// (e.g., on HTTP 401/402 auth or billing exhaustion).
+func (t *ModelCooldownTracker) RecordAccountFailure(
+	ctx context.Context,
+	prov, region, accountID string,
+	retryAfter time.Duration,
+	reason string,
+) time.Duration {
+	if t == nil {
+		return 0
+	}
+	key := accountCooldownKey(prov, region, accountID)
+	now := t.currentTime()
+
+	t.mu.Lock()
+	entry, exists := t.acctEntries[key]
+	if !exists {
+		entry = &cooldownEntry{
+			Scope:     CooldownScopeAccount,
+			Provider:  prov,
+			Region:    region,
+			AccountID: accountID,
+		}
+		t.acctEntries[key] = entry
+	}
+	if !entry.LastFailure.IsZero() && now.Sub(entry.LastFailure) > t.cfg.ResetAfter {
+		entry.ConsecutiveFailures = 0
+	}
+	entry.ConsecutiveFailures++
+	dur := t.computeDurationLocked(entry.ConsecutiveFailures, retryAfter)
+	entry.LastFailure = now
+	entry.Until = now.Add(dur)
+	entry.Reason = reason
+	entryCopy := *entry
+	sm := t.stateManager
+	t.mu.Unlock()
+
+	if sm != nil {
+		t.saveSharedEntry(ctx, sm, sharedAccountCooldownKey(prov, region, accountID), entryCopy, dur)
+	}
+	return dur
+}
+
+// RecordSuccess clears any active cooldown and failure streak for (prov, region, model).
+func (t *ModelCooldownTracker) RecordSuccess(ctx context.Context, prov, region, model string) {
+	if t == nil {
+		return
+	}
+	key := modelCooldownKey(prov, region, model)
+	t.mu.Lock()
+	delete(t.modelEntries, key)
+	sm := t.stateManager
+	t.mu.Unlock()
+
+	if sm != nil {
+		t.clearSharedEntry(ctx, sm, sharedModelCooldownKey(prov, region, model))
+	}
+}
+
+// RecordAccountSuccess clears any active account-level cooldown and failure streak.
+func (t *ModelCooldownTracker) RecordAccountSuccess(ctx context.Context, prov, region, accountID string) {
+	if t == nil {
+		return
+	}
+	key := accountCooldownKey(prov, region, accountID)
+	t.mu.Lock()
+	delete(t.acctEntries, key)
+	sm := t.stateManager
+	t.mu.Unlock()
+
+	if sm != nil {
+		t.clearSharedEntry(ctx, sm, sharedAccountCooldownKey(prov, region, accountID))
+	}
+}
+
+// IsModelCooledDown reports whether (prov, region, model) is currently in cooldown,
+// along with the remaining duration. Checks both local memory and optional Valkey state.
+func (t *ModelCooldownTracker) IsModelCooledDown(ctx context.Context, prov, region, model string) (bool, time.Duration) {
+	if t == nil {
+		return false, 0
+	}
+	key := modelCooldownKey(prov, region, model)
+	now := t.currentTime()
+
+	t.mu.RLock()
+	entry, exists := t.modelEntries[key]
+	sm := t.stateManager
+	var until time.Time
+	if exists && entry != nil {
+		until = entry.Until
+	}
+	t.mu.RUnlock()
+
+	if exists && now.Before(until) {
+		return true, until.Sub(now)
+	}
+
+	if sm != nil {
+		if remote, ok := t.loadSharedEntry(ctx, sm, sharedModelCooldownKey(prov, region, model)); ok && now.Before(remote.Until) {
+			t.mu.Lock()
+			local, hasLocal := t.modelEntries[key]
+			if !hasLocal || remote.Until.After(local.Until) {
+				cp := remote
+				t.modelEntries[key] = &cp
+			}
+			t.mu.Unlock()
+			return true, remote.Until.Sub(now)
+		}
+	}
+
+	return false, 0
+}
+
+// IsAccountCooledDown reports whether (prov, region, accountID) has an active account-level cooldown.
+func (t *ModelCooldownTracker) IsAccountCooledDown(ctx context.Context, prov, region, accountID string) (bool, time.Duration) {
+	if t == nil {
+		return false, 0
+	}
+	key := accountCooldownKey(prov, region, accountID)
+	now := t.currentTime()
+
+	t.mu.RLock()
+	entry, exists := t.acctEntries[key]
+	sm := t.stateManager
+	var until time.Time
+	if exists && entry != nil {
+		until = entry.Until
+	}
+	t.mu.RUnlock()
+
+	if exists && now.Before(until) {
+		return true, until.Sub(now)
+	}
+
+	if sm != nil {
+		if remote, ok := t.loadSharedEntry(ctx, sm, sharedAccountCooldownKey(prov, region, accountID)); ok && now.Before(remote.Until) {
+			t.mu.Lock()
+			local, hasLocal := t.acctEntries[key]
+			if !hasLocal || remote.Until.After(local.Until) {
+				cp := remote
+				t.acctEntries[key] = &cp
+			}
+			t.mu.Unlock()
+			return true, remote.Until.Sub(now)
+		}
+	}
+
+	return false, 0
+}
+
+// IsAvailable reports whether (prov, region, model, accountID) is clear of BOTH
+// account-level and model-scoped cooldowns. When unavailable, returns the longest
+// remaining cooldown duration.
+func (t *ModelCooldownTracker) IsAvailable(ctx context.Context, prov, region, model, accountID string) (bool, time.Duration) {
+	if t == nil {
+		return true, 0
+	}
+	var maxRem time.Duration
+	if cd, rem := t.IsAccountCooledDown(ctx, prov, region, accountID); cd && rem > maxRem {
+		maxRem = rem
+	}
+	if model != "" {
+		if cd, rem := t.IsModelCooledDown(ctx, prov, region, model); cd && rem > maxRem {
+			maxRem = rem
+		}
+	}
+	if maxRem > 0 {
+		return false, maxRem
+	}
+	return true, 0
+}
+
+// Clear removes a specific model cooldown entry from local tracking.
+func (t *ModelCooldownTracker) Clear(prov, region, model string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	delete(t.modelEntries, modelCooldownKey(prov, region, model))
+	t.mu.Unlock()
+}
+
+// ClearAll resets all local model and account cooldown entries.
+func (t *ModelCooldownTracker) ClearAll() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.modelEntries = make(map[string]*cooldownEntry)
+	t.acctEntries = make(map[string]*cooldownEntry)
+	t.mu.Unlock()
+}
+
+// Snapshot returns a deterministically sorted slice of all currently active
+// model-scoped and account-level cooldowns for admin diagnostics.
+func (t *ModelCooldownTracker) Snapshot() []CooldownSnapshot {
+	if t == nil {
+		return nil
+	}
+	now := t.currentTime()
+
+	t.mu.RLock()
+	out := make([]CooldownSnapshot, 0, len(t.modelEntries)+len(t.acctEntries))
+	for _, entry := range t.modelEntries {
+		if entry != nil && now.Before(entry.Until) {
+			out = append(out, CooldownSnapshot{
+				Scope:               CooldownScopeModel,
+				Provider:            entry.Provider,
+				Region:              entry.Region,
+				Model:               entry.Model,
+				Until:               entry.Until,
+				Remaining:           entry.Until.Sub(now),
+				ConsecutiveFailures: entry.ConsecutiveFailures,
+				Reason:              entry.Reason,
+			})
+		}
+	}
+	for _, entry := range t.acctEntries {
+		if entry != nil && now.Before(entry.Until) {
+			out = append(out, CooldownSnapshot{
+				Scope:               CooldownScopeAccount,
+				Provider:            entry.Provider,
+				Region:              entry.Region,
+				AccountID:           entry.AccountID,
+				Until:               entry.Until,
+				Remaining:           entry.Until.Sub(now),
+				ConsecutiveFailures: entry.ConsecutiveFailures,
+				Reason:              entry.Reason,
+			})
+		}
+	}
+	t.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Scope != out[j].Scope {
+			return out[i].Scope < out[j].Scope
+		}
+		if out[i].Provider != out[j].Provider {
+			return out[i].Provider < out[j].Provider
+		}
+		if out[i].Region != out[j].Region {
+			return out[i].Region < out[j].Region
+		}
+		if out[i].Model != out[j].Model {
+			return out[i].Model < out[j].Model
+		}
+		return out[i].AccountID < out[j].AccountID
+	})
+	return out
+}
+
+func (t *ModelCooldownTracker) saveSharedEntry(ctx context.Context, sm state.Manager, key string, entry cooldownEntry, ttl time.Duration) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ttl <= 0 {
+		return
+	}
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	_ = sm.SaveCache(ctx, key, raw, ttl)
+}
+
+func (t *ModelCooldownTracker) clearSharedEntry(ctx context.Context, sm state.Manager, key string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Overwrite with an already-expired tombstone with minimal TTL so cross-pod readers immediately clear.
+	tombstone, err := json.Marshal(cooldownEntry{Until: time.Time{}})
+	if err != nil {
+		return
+	}
+	_ = sm.SaveCache(ctx, key, tombstone, time.Millisecond)
+}
+
+func (t *ModelCooldownTracker) loadSharedEntry(ctx context.Context, sm state.Manager, key string) (cooldownEntry, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw, err := sm.LoadCache(ctx, key)
+	if err != nil || len(raw) == 0 {
+		return cooldownEntry{}, false
+	}
+	var entry cooldownEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return cooldownEntry{}, false
+	}
+	if entry.Until.IsZero() {
+		return cooldownEntry{}, false
+	}
+	return entry, true
+}

@@ -920,6 +920,15 @@ type geminiStreamSink struct {
 	translator   *protocol.GeminiStreamTranslator
 	sse          bool
 	emittedCount int
+	keepaliveCfg *protocol.KeepaliveConfig
+	kw           *protocol.KeepaliveWriter
+}
+
+func (g *geminiStreamSink) Close() {
+	if g != nil && g.kw != nil {
+		_ = g.kw.Close()
+		g.kw = nil
+	}
 }
 
 func extractJSONFromGeminiSSEFrame(frame []byte) []byte {
@@ -934,8 +943,15 @@ func (g *geminiStreamSink) writeFrames(frames [][]byte) error {
 			continue
 		}
 		if g.sse {
-			if _, err := g.w.Write(f); err != nil {
-				return err
+			if g.kw != nil {
+				if _, err := g.kw.Write(f); err != nil {
+					return err
+				}
+			} else {
+				// #nosec G705 -- SSE text/event-stream JSON frames served with X-Content-Type-Options: nosniff
+				if _, err := g.w.Write(f); err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -948,12 +964,17 @@ func (g *geminiStreamSink) writeFrames(frames [][]byte) error {
 				return err
 			}
 		}
+		// #nosec G705 -- application/json stream payload served with X-Content-Type-Options: nosniff
 		if _, err := g.w.Write(rawJSON); err != nil {
 			return err
 		}
 		g.emittedCount++
 	}
-	g.flusher.Flush()
+	if g.kw != nil {
+		g.kw.Flush()
+	} else {
+		g.flusher.Flush()
+	}
 	return nil
 }
 
@@ -974,6 +995,9 @@ func (g *geminiStreamSink) WriteStart(meta executionMeta) error {
 		}
 	}
 	g.flusher.Flush()
+	if g.sse && g.keepaliveCfg != nil && g.keepaliveCfg.Interval > 0 {
+		g.kw = protocol.NewKeepaliveWriterWithConfig(g.w, g.flusher, *g.keepaliveCfg)
+	}
 	return nil
 }
 
@@ -1012,7 +1036,13 @@ func (g *geminiStreamSink) WriteMidStreamError(err error) {
 		payload = []byte(`{"error":{"code":500,"message":"Internal server error","status":"INTERNAL"}}`)
 	}
 	if g.sse {
-		_, _ = fmt.Fprintf(g.w, "data: %s\n\n", payload)
+		frame := []byte(fmt.Sprintf("data: %s\n\n", payload))
+		if g.kw != nil {
+			_, _ = g.kw.Write(frame)
+			g.kw.Flush()
+			return
+		}
+		_, _ = g.w.Write(frame)
 	} else {
 		if g.emittedCount > 0 {
 			_, _ = g.w.Write([]byte(",\n"))
@@ -1259,14 +1289,20 @@ func (s *ModelProxy) HandleGeminiModelAction(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		sink := &geminiStreamSink{
-			w:          w,
-			flusher:    flusher,
-			translator: protocol.NewGeminiStreamTranslator(model),
-			sse:        useSSE,
+			w:            w,
+			flusher:      flusher,
+			translator:   protocol.NewGeminiStreamTranslator(model),
+			sse:          useSSE,
+			keepaliveCfg: s.getKeepaliveConfig(),
 		}
+		defer sink.Close()
 		committed, streamErr := s.executeChatStream(r.Context(), chatReq, "/v1beta/models/streamGenerateContent", sink)
-		if streamErr != nil && !committed {
-			handleGeminiError(w, streamErr)
+		if streamErr != nil {
+			ce := classifyError(streamErr)
+			s.spoolRequestError(r, bodyBytes, "", model, ce.status, 0, streamErr.Error())
+			if !committed {
+				handleGeminiError(w, streamErr)
+			}
 		}
 	}
 }

@@ -12,18 +12,29 @@ import (
 type VirtualKey struct {
 	ID             string            `json:"id"`
 	Key            string            `json:"key"`
+	KeyPrefix      string            `json:"key_prefix,omitempty"`
 	Name           string            `json:"name"`
 	Description    string            `json:"description,omitempty"`
+	OrgID          string            `json:"org_id,omitempty"`
+	TeamID         string            `json:"team_id,omitempty"`
+	UserID         string            `json:"user_id,omitempty"`
 	Models         []string          `json:"models,omitempty"`
 	MaxTokens      *int64            `json:"max_tokens,omitempty"`
 	MaxRequests    *int64            `json:"max_requests,omitempty"`
+	MaxRPM         *int64            `json:"max_rpm,omitempty"`
+	MaxTPM         *int64            `json:"max_tpm,omitempty"`
 	Budget         *float64          `json:"budget,omitempty"`
 	BudgetDuration time.Duration     `json:"budget_duration,omitempty"`
 	BudgetResetAt  *time.Time        `json:"budget_reset_at,omitempty"`
+	SoftBudgetPct  float64           `json:"soft_budget_pct,omitempty"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 	CreatedAt      time.Time         `json:"created_at"`
 	ExpiresAt      *time.Time        `json:"expires_at,omitempty"`
 	IsActive       bool              `json:"is_active"`
+	Blocked        bool              `json:"blocked,omitempty"`
+	BlockedReason  string            `json:"blocked_reason,omitempty"`
+	RotatedFrom    string            `json:"rotated_from,omitempty"`
+	GraceUntil     *time.Time        `json:"grace_until,omitempty"`
 	UsageStats     *UsageStats       `json:"usage_stats,omitempty"`
 }
 
@@ -44,6 +55,14 @@ func cloneVirtualKey(src *VirtualKey) *VirtualKey {
 		v := *src.MaxRequests
 		dst.MaxRequests = &v
 	}
+	if src.MaxRPM != nil {
+		v := *src.MaxRPM
+		dst.MaxRPM = &v
+	}
+	if src.MaxTPM != nil {
+		v := *src.MaxTPM
+		dst.MaxTPM = &v
+	}
 	if src.Budget != nil {
 		v := *src.Budget
 		dst.Budget = &v
@@ -61,6 +80,10 @@ func cloneVirtualKey(src *VirtualKey) *VirtualKey {
 	if src.ExpiresAt != nil {
 		t := *src.ExpiresAt
 		dst.ExpiresAt = &t
+	}
+	if src.GraceUntil != nil {
+		t := *src.GraceUntil
+		dst.GraceUntil = &t
 	}
 	if src.UsageStats != nil {
 		stats := *src.UsageStats
@@ -161,11 +184,17 @@ type VirtualKeyManager interface {
 type KeyRequest struct {
 	Name           string            `json:"name"`
 	Description    string            `json:"description,omitempty"`
+	OrgID          string            `json:"org_id,omitempty"`
+	TeamID         string            `json:"team_id,omitempty"`
+	UserID         string            `json:"user_id,omitempty"`
 	Models         []string          `json:"models,omitempty"`
 	MaxTokens      *int64            `json:"max_tokens,omitempty"`
 	MaxRequests    *int64            `json:"max_requests,omitempty"`
+	MaxRPM         *int64            `json:"max_rpm,omitempty"`
+	MaxTPM         *int64            `json:"max_tpm,omitempty"`
 	Budget         *float64          `json:"budget,omitempty"`
 	BudgetDuration time.Duration     `json:"budget_duration,omitempty"`
+	SoftBudgetPct  float64           `json:"soft_budget_pct,omitempty"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 	ExpiresAt      *time.Time        `json:"expires_at,omitempty"`
 }
@@ -173,18 +202,27 @@ type KeyRequest struct {
 type KeyResponse struct {
 	ID             string            `json:"id"`
 	Key            string            `json:"key"`
+	KeyPrefix      string            `json:"key_prefix,omitempty"`
 	Name           string            `json:"name"`
 	Description    string            `json:"description,omitempty"`
+	OrgID          string            `json:"org_id,omitempty"`
+	TeamID         string            `json:"team_id,omitempty"`
+	UserID         string            `json:"user_id,omitempty"`
 	Models         []string          `json:"models,omitempty"`
 	MaxTokens      *int64            `json:"max_tokens,omitempty"`
 	MaxRequests    *int64            `json:"max_requests,omitempty"`
+	MaxRPM         *int64            `json:"max_rpm,omitempty"`
+	MaxTPM         *int64            `json:"max_tpm,omitempty"`
 	Budget         *float64          `json:"budget,omitempty"`
 	BudgetDuration time.Duration     `json:"budget_duration,omitempty"`
 	BudgetResetAt  *time.Time        `json:"budget_reset_at,omitempty"`
+	SoftBudgetPct  float64           `json:"soft_budget_pct,omitempty"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 	CreatedAt      time.Time         `json:"created_at"`
 	ExpiresAt      *time.Time        `json:"expires_at,omitempty"`
 	IsActive       bool              `json:"is_active"`
+	Blocked        bool              `json:"blocked,omitempty"`
+	BlockedReason  string            `json:"blocked_reason,omitempty"`
 	UsageStats     *UsageStats       `json:"usage_stats,omitempty"`
 }
 
@@ -230,4 +268,13 @@ func GenerateKeyID() (string, error) {
 		return "", fmt.Errorf("failed to generate random bytes: %w", err)
 	}
 	return "key_" + hex.EncodeToString(bytes), nil
+}
+
+// FormatKeyPrefix returns a non-secret display prefix for an API key (e.g. "ogem-1a2b3c4d").
+func FormatKeyPrefix(rawKey string) string {
+	const prefixLen = 13
+	if len(rawKey) <= prefixLen {
+		return rawKey
+	}
+	return rawKey[:prefixLen]
 }

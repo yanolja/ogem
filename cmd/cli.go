@@ -59,6 +59,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdDoctor(args[1:], stdout, stderr)
 	case "providers":
 		return cmdProviders(args[1:], stdout, stderr)
+	case "login":
+		return cmdLogin(args[1:], os.Stdin, stdout, stderr)
 	default:
 		if strings.HasPrefix(args[0], "-") {
 			return cmdServe(args, stdout, stderr)
@@ -80,6 +82,7 @@ Usage:
   ogem env [flags]                            Print shell-safe client exports (Claude Code, Codex, Gemini CLI, etc.)
   ogem doctor [flags]                         Verify config, providers, storage permissions, and auth mode
   ogem providers [flags]                      List all 137 built-in providers (17 native + 120 compat presets)
+  ogem login <provider> [flags]               Manage opt-in consumer OAuth pool accounts (claude, codex, copilot, gemini)
   ogem version                                Print build version, commit, and Go runtime
   ogem help                                   Show this help message
 
@@ -87,6 +90,7 @@ Serve flags:
   --config <path>       Path to config YAML file (default "config.yaml")
   --auto                Force zero-config environment auto-discovery
   --detect-local        Probe local inference engines (ollama, lmstudio, vllm, sglang)
+  --watch               Watch config file and hot-reload on changes
   --port <port>         Override HTTP listen port (1-65535)
 
 Run flags:
@@ -123,6 +127,19 @@ Doctor flags:
 Providers flags:
   --category <cat>      Filter by category: enterprise, inference, aggregator, regional, local
   --configured          Show only providers currently detected in environment
+
+Login flags:
+  --config <path>       Path to config YAML file (default "config.yaml")
+  --enable              Allow CLI OAuth pool login even when oauth_pool.enabled is false
+  --store-dir <dir>     Override encrypted OAuth token store directory (implies --enable)
+  --list                List all accounts currently stored in the OAuth pool
+  --status              Show OAuth pool health summary
+  --remove <id>         Remove an account from the OAuth pool by account ID
+  --label <text>        Optional human-friendly label for the new account
+  --proxy <url>         Optional HTTP/SOCKS5 proxy URL for OAuth & upstream calls
+  --flow <mode>         Auth flow: auto, pkce, or device (default "auto")
+  --no-loopback         Disable localhost callback listener and paste code/URL manually
+  --code <code-or-url>  Non-interactive authorization code or full callback URL (implies --no-loopback)
 `)
 }
 
@@ -138,6 +155,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	configPath := fs.String("config", "config.yaml", "path to config file")
 	autoDiscover := fs.Bool("auto", false, "enable zero-config environment auto-discovery")
 	detectLocal := fs.Bool("detect-local", false, "probe local inference engines (ollama, lmstudio, vllm, sglang)")
+	watch := fs.Bool("watch", false, "watch config file and hot-reload on changes")
 	port := fs.Int("port", 0, "override HTTP listen port")
 
 	if err := fs.Parse(args); err != nil {
@@ -167,6 +185,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 		ConfigPath:   *configPath,
 		AutoDiscover: *autoDiscover,
 		DetectLocal:  *detectLocal,
+		Watch:        *watch,
 		Port:         *port,
 	}, logger.Sugar())
 	if err != nil {

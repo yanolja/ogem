@@ -121,7 +121,15 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	// Core inference & protocol-translation endpoints
 	registerAPI("/v1/chat/completions", proxy.HandleAuthentication(proxy.HandleChatCompletions))
 	registerAPI("/v1/completions", proxy.HandleAuthentication(proxy.HandleCompletions))
-	registerAPI("/v1/responses", proxy.HandleAuthentication(proxy.HandleResponses))
+	responsesEndpointHandler := func(w http.ResponseWriter, r *http.Request) {
+		if protocol.IsWebSocketUpgrade(r) {
+			proxy.HandleRealtimeAuthentication(proxy.HandleResponsesWS)(w, r)
+			return
+		}
+		proxy.HandleAuthentication(proxy.HandleResponses)(w, r)
+	}
+	registerAPI("/v1/responses", responsesEndpointHandler)
+	registerAPI("/backend-api/codex/responses", responsesEndpointHandler)
 	registerAPI("/v1/responses/input_tokens", proxy.HandleAuthentication(proxy.HandleResponsesInputTokens))
 	registerAPI("/v1/responses/compact", proxy.HandleAuthentication(proxy.HandleResponsesCompact))
 	registerAPI("/v1/responses/", func(w http.ResponseWriter, r *http.Request) {
@@ -408,7 +416,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	registerAPI("/completions", proxy.HandleAuthentication(proxy.HandleCompletions))
 	registerAPI("/embeddings", proxy.HandleAuthentication(proxy.HandleEmbeddings))
 	registerAPI("/models", proxy.HandleAuthentication(proxy.HandleListModels))
-	registerAPI("/responses", proxy.HandleAuthentication(proxy.HandleResponses))
+	registerAPI("/responses", responsesEndpointHandler)
 
 	// Config-defined generic HTTP pass-through routes (authenticated, never clobbering canonical routes)
 	for _, prefix := range proxy.PassthroughPrefixes() {
@@ -475,16 +483,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 				writeMethodNotAllowed(w)
 			}
 		})
-		controlMux.HandleFunc("/v1/keys/", func(w http.ResponseWriter, r *http.Request) {
-			switch r.Method {
-			case http.MethodGet:
-				proxy.HandleGetKey(w, r)
-			case http.MethodDelete:
-				proxy.HandleDeleteKey(w, r)
-			default:
-				writeMethodNotAllowed(w)
-			}
-		})
+		controlMux.HandleFunc("/v1/keys/", proxy.HandleKeysSubpath)
 		controlMux.HandleFunc("/key/generate", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				writeMethodNotAllowed(w)
@@ -494,6 +493,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 		})
 	}
 	proxy.RegisterAdminRoutes(controlMux)
+	proxy.RegisterControlPlaneRoutes(controlMux)
 	proxy.RegisterRoutingRoutes(controlMux)
 	proxy.RegisterAlertsRoutes(controlMux)
 	if cfg != nil && cfg.EnableTenancyAPI {
@@ -520,11 +520,13 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	rootMux.HandleFunc("/auth/me", proxy.HandleAuthMe)
 	rootMux.HandleFunc("/auth/logout", proxy.HandleAuthLogout)
 
-	// Control-plane routes
+	// Control-plane routes (never CORS)
 	rootMux.Handle("/admin", controlMux)
 	rootMux.Handle("/admin/", controlMux)
 	rootMux.Handle("/v1/keys", controlMux)
 	rootMux.Handle("/v1/keys/", controlMux)
+	rootMux.Handle("/v1/oauth-pool", controlMux)
+	rootMux.Handle("/v1/oauth-pool/", controlMux)
 	rootMux.Handle("/key/generate", controlMux)
 	rootMux.Handle("/v1/routing/", controlMux)
 	rootMux.Handle("/v1/alerts/", controlMux)

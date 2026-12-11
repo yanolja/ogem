@@ -48,6 +48,14 @@ const (
 
 	// StrategyAdaptive dynamically adapts strategy based on conditions
 	StrategyAdaptive RoutingStrategy = "adaptive"
+
+	// StrategyFillFirst sticks to the highest-priority healthy, non-cooled-down
+	// endpoint until it hits quota/rate-limit/cooldown, maximizing prompt-cache hits.
+	StrategyFillFirst RoutingStrategy = "fill_first"
+
+	// StrategyUsageBased routes to the endpoint with the lowest current RPM/TPM
+	// utilization ratio using local sliding-window counters and an optional shared hook.
+	StrategyUsageBased RoutingStrategy = "usage_based"
 )
 
 // RoutingConfig represents routing configuration
@@ -142,6 +150,7 @@ type EndpointMetrics struct {
 	AverageLatency time.Duration `json:"average_latency"`
 	AverageCost    float64       `json:"average_cost"`
 	ThroughputRPM  float64       `json:"throughput_rpm"`
+	ThroughputTPM  float64       `json:"throughput_tpm"`
 	ThroughputTPS  float64       `json:"throughput_tps"`
 
 	// Time-windowed metrics (last 5 minutes)
@@ -172,11 +181,16 @@ type EndpointMetrics struct {
 	lastPublishedAt       time.Time
 
 	// Internal tracking
-	windowStart    time.Time
-	windowRequests int64
-	tpsSamples     int64
-	lastUpdated    time.Time
-	mutex          sync.RWMutex
+	windowStart       time.Time
+	windowRequests    int64
+	usageWindowStart  time.Time
+	usageWindowReqs   int64
+	usageWindowTokens int64
+	prevWindowReqs    int64
+	prevWindowTokens  int64
+	tpsSamples        int64
+	lastUpdated       time.Time
+	mutex             sync.RWMutex
 }
 
 // recordLatencySample inserts a latency sample into the fixed-size ring buffer.
@@ -263,6 +277,19 @@ const (
 	CircuitHalfOpen CircuitState = "half_open"
 )
 
+// UsageSnapshot represents current RPM/TPM usage and optional ceilings for an endpoint,
+// typically supplied by a Valkey/Redis shared usage counter hook for StrategyUsageBased.
+type UsageSnapshot struct {
+	CurrentRPM float64 `json:"current_rpm"`
+	CurrentTPM float64 `json:"current_tpm"`
+	RPMLimit   int     `json:"rpm_limit,omitempty"`
+	TPMLimit   int     `json:"tpm_limit,omitempty"`
+}
+
+// SharedUsageHook reads optional cross-pod (e.g. Valkey/Redis) RPM/TPM usage counters
+// for (provider, region, model) during StrategyUsageBased endpoint selection.
+type SharedUsageHook func(ctx context.Context, provider, region, model string) (UsageSnapshot, bool)
+
 // Router provides intelligent routing capabilities
 type Router struct {
 	config            *RoutingConfig
@@ -273,6 +300,8 @@ type Router struct {
 	stateManager      state.Manager
 	residencyRegistry *ResidencyRegistry
 	affinityRouter    *SessionAffinityRouter
+	cooldownTracker   *ModelCooldownTracker
+	sharedUsageHook   SharedUsageHook
 	knownEndpoints    map[string]struct{}
 	lastMergedRemote  map[string]remoteMergeStamp
 	warmupCounter     atomic.Uint64
@@ -314,7 +343,9 @@ func IsValidStrategy(s RoutingStrategy) bool {
 		StrategyLeastConnections,
 		StrategyRandomWeighted,
 		StrategyPerformanceBased,
-		StrategyAdaptive:
+		StrategyAdaptive,
+		StrategyFillFirst,
+		StrategyUsageBased:
 		return true
 	default:
 		return false
@@ -612,6 +643,48 @@ func (r *Router) ResidencyRegistry() *ResidencyRegistry {
 	return reg
 }
 
+// SetCooldownTracker attaches a model-scoped ModelCooldownTracker to the router.
+func (r *Router) SetCooldownTracker(tracker *ModelCooldownTracker) {
+	if r == nil {
+		return
+	}
+	r.mutex.Lock()
+	r.cooldownTracker = tracker
+	r.mutex.Unlock()
+}
+
+// CooldownTracker returns the router's attached ModelCooldownTracker, if any.
+func (r *Router) CooldownTracker() *ModelCooldownTracker {
+	if r == nil {
+		return nil
+	}
+	r.mutex.RLock()
+	t := r.cooldownTracker
+	r.mutex.RUnlock()
+	return t
+}
+
+// SetSharedUsageHook attaches an optional cross-pod (e.g. Valkey) RPM/TPM usage
+// reader hook used by StrategyUsageBased.
+func (r *Router) SetSharedUsageHook(hook SharedUsageHook) {
+	if r == nil {
+		return
+	}
+	r.mutex.Lock()
+	r.sharedUsageHook = hook
+	r.mutex.Unlock()
+}
+
+func (r *Router) getSharedUsageHook() SharedUsageHook {
+	if r == nil {
+		return nil
+	}
+	r.mutex.RLock()
+	hook := r.sharedUsageHook
+	r.mutex.RUnlock()
+	return hook
+}
+
 // RouteRequest intelligently routes a request to the best endpoint
 func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, request *openai.ChatCompletionRequest) (*EndpointStatus, error) {
 	if r == nil {
@@ -667,6 +740,22 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 		availableEndpoints = endpoints
 	}
 
+	// Filter out endpoints currently in model-scoped cooldown when a tracker is attached.
+	if tracker := r.CooldownTracker(); tracker != nil && request != nil && strings.TrimSpace(request.Model) != "" {
+		nonCooled := make([]*EndpointStatus, 0, len(availableEndpoints))
+		for _, ep := range availableEndpoints {
+			if ep == nil || ep.Endpoint == nil {
+				continue
+			}
+			if cooled, _ := tracker.IsModelCooledDown(ctx, ep.Endpoint.Provider(), ep.Endpoint.Region(), request.Model); !cooled {
+				nonCooled = append(nonCooled, ep)
+			}
+		}
+		if len(nonCooled) > 0 {
+			availableEndpoints = nonCooled
+		}
+	}
+
 	// Check session-affinity (sticky) routing first when enabled and a session ID is present.
 	var selectedEndpoint *EndpointStatus
 	var err error
@@ -674,15 +763,31 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 
 	if cfg.SessionAffinity != nil && cfg.SessionAffinity.Enabled {
 		sessionID := SessionIDFromContext(ctx)
+		if sessionID == "" && request != nil && request.PromptCacheKey != nil {
+			if pck := strings.TrimSpace(*request.PromptCacheKey); pck != "" {
+				sessionID = "pck:" + pck
+			}
+		}
 		if sessionID == "" && cfg.SessionAffinity.FallbackToUser && request != nil && request.User != nil {
 			sessionID = strings.TrimSpace(*request.User)
 		}
+		model := ""
+		if request != nil {
+			model = request.Model
+		}
 		if sessionID != "" {
-			model := ""
-			if request != nil {
-				model = request.Model
-			}
 			if stickyEp, ok := r.selectWithSessionAffinityCandidates(ctx, availableEndpoints, model, sessionID, cfg); ok {
+				selectedEndpoint = stickyEp
+			}
+		} else if cfg.SessionAffinity.EnablePrefixHash && request != nil && len(request.Messages) > 0 {
+			r.mutex.RLock()
+			aff := r.affinityRouter
+			sm := r.stateManager
+			r.mutex.RUnlock()
+			if aff == nil {
+				aff = NewSessionAffinityRouter(cfg.SessionAffinity, sm, r.logger)
+			}
+			if stickyEp, ok := aff.SelectByMessages(ctx, availableEndpoints, model, request.Messages); ok {
 				selectedEndpoint = stickyEp
 			}
 		}
@@ -710,6 +815,10 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 			selectedEndpoint, err = r.routeRandomWeighted(availableEndpoints)
 		case StrategyPerformanceBased:
 			selectedEndpoint, err = r.routePerformanceBased(availableEndpoints, request, cfg)
+		case StrategyFillFirst:
+			selectedEndpoint, err = r.routeFillFirst(ctx, availableEndpoints, request)
+		case StrategyUsageBased:
+			selectedEndpoint, err = r.routeUsageBased(ctx, availableEndpoints, request)
 		default: // StrategyLatency
 			selectedEndpoint, err = r.routeByLatency(availableEndpoints)
 		}
@@ -726,6 +835,10 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 				selectedEndpoint, err = r.routeRoundRobin(availableEndpoints)
 			case StrategyLeastConnections:
 				selectedEndpoint, err = r.routeLeastConnections(availableEndpoints)
+			case StrategyFillFirst:
+				selectedEndpoint, err = r.routeFillFirst(ctx, availableEndpoints, request)
+			case StrategyUsageBased:
+				selectedEndpoint, err = r.routeUsageBased(ctx, availableEndpoints, request)
 			default:
 				selectedEndpoint, err = r.routeByLatency(availableEndpoints)
 			}
@@ -936,8 +1049,93 @@ func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Dura
 		}
 	}
 
+	// Update 1-minute sliding-window request usage for StrategyUsageBased.
+	metrics.advanceUsageWindowLocked(now)
+	metrics.usageWindowReqs++
+
 	metrics.LastUsed = now
 	metrics.lastUpdated = now
+}
+
+// RecordTokenUsage records observed prompt+completion tokens against (provider, region)
+// into a 1-minute sliding window used by StrategyUsageBased to track TPM utilization.
+func (r *Router) RecordTokenUsage(provider, region string, tokens int) {
+	if r == nil || tokens <= 0 {
+		return
+	}
+	endpointKey := fmt.Sprintf("%s/%s", provider, region)
+
+	r.mutex.RLock()
+	metrics, exists := r.endpointMetrics[endpointKey]
+	r.mutex.RUnlock()
+
+	if !exists {
+		r.mutex.Lock()
+		metrics, exists = r.endpointMetrics[endpointKey]
+		if !exists {
+			metrics = &EndpointMetrics{
+				CircuitState: CircuitClosed,
+			}
+			r.endpointMetrics[endpointKey] = metrics
+		}
+		r.mutex.Unlock()
+	}
+
+	now := time.Now()
+	metrics.mutex.Lock()
+	metrics.advanceUsageWindowLocked(now)
+	metrics.usageWindowTokens += int64(tokens)
+	_, tpm := metrics.currentUsageRatesLocked(now)
+	metrics.ThroughputTPM = tpm
+	metrics.mutex.Unlock()
+}
+
+func (m *EndpointMetrics) advanceUsageWindowLocked(now time.Time) {
+	if m.usageWindowStart.IsZero() {
+		m.usageWindowStart = now
+		return
+	}
+	elapsed := now.Sub(m.usageWindowStart)
+	if elapsed >= 2*time.Minute {
+		m.prevWindowReqs = 0
+		m.prevWindowTokens = 0
+		m.usageWindowReqs = 0
+		m.usageWindowTokens = 0
+		m.usageWindowStart = now
+	} else if elapsed >= time.Minute {
+		m.prevWindowReqs = m.usageWindowReqs
+		m.prevWindowTokens = m.usageWindowTokens
+		m.usageWindowReqs = 0
+		m.usageWindowTokens = 0
+		m.usageWindowStart = m.usageWindowStart.Add(time.Minute)
+	}
+}
+
+func (m *EndpointMetrics) currentUsageRatesLocked(now time.Time) (rpm float64, tpm float64) {
+	if m.usageWindowStart.IsZero() {
+		return m.ThroughputRPM, m.ThroughputTPM
+	}
+	elapsed := now.Sub(m.usageWindowStart)
+	if elapsed >= 2*time.Minute {
+		return 0, 0
+	}
+	var curReqs, prevReqs, curToks, prevToks int64
+	if elapsed >= time.Minute {
+		prevReqs = m.usageWindowReqs
+		prevToks = m.usageWindowTokens
+		elapsed -= time.Minute
+	} else {
+		curReqs = m.usageWindowReqs
+		curToks = m.usageWindowTokens
+		prevReqs = m.prevWindowReqs
+		prevToks = m.prevWindowTokens
+	}
+	prevWeight := 1.0 - (elapsed.Seconds() / 60.0)
+	if prevWeight < 0 {
+		prevWeight = 0
+	}
+	return float64(curReqs) + prevWeight*float64(prevReqs),
+		float64(curToks) + prevWeight*float64(prevToks)
 }
 
 // RecordOutputTokens records observed generated output tokens over duration for
@@ -1228,6 +1426,181 @@ func (r *Router) routePerformanceBased(endpoints []*EndpointStatus, request *ope
 	})
 
 	return endpointScores[0].endpoint, nil
+}
+
+// routeFillFirst sticks strictly to the highest-priority (lowest Priority value,
+// then lowest slice index) healthy, non-cooled-down endpoint until it hits
+// rate-limit/quota/cooldown, maximizing upstream prompt-cache hit rates.
+func (r *Router) routeFillFirst(ctx context.Context, endpoints []*EndpointStatus, request *openai.ChatCompletionRequest) (*EndpointStatus, error) {
+	if len(endpoints) == 0 {
+		return nil, fmt.Errorf("no endpoints available")
+	}
+
+	type indexedEndpoint struct {
+		ep        *EndpointStatus
+		index     int
+		priority  int
+		cooled    bool
+		remaining time.Duration
+	}
+
+	model := ""
+	if request != nil {
+		model = strings.TrimSpace(request.Model)
+	}
+	tracker := r.CooldownTracker()
+
+	ranked := make([]indexedEndpoint, 0, len(endpoints))
+	for i, ep := range endpoints {
+		if ep == nil {
+			continue
+		}
+		item := indexedEndpoint{
+			ep:       ep,
+			index:    i,
+			priority: ep.Priority,
+		}
+		if tracker != nil && ep.Endpoint != nil && model != "" {
+			item.cooled, item.remaining = tracker.IsModelCooledDown(ctx, ep.Endpoint.Provider(), ep.Endpoint.Region(), model)
+		}
+		ranked = append(ranked, item)
+	}
+	if len(ranked) == 0 {
+		return nil, fmt.Errorf("no endpoints available")
+	}
+
+	sort.SliceStable(ranked, func(i, j int) bool {
+		// Healthy, non-cooled-down endpoints strictly precede cooled-down ones.
+		if ranked[i].cooled != ranked[j].cooled {
+			return !ranked[i].cooled
+		}
+		// If both are cooled down, prefer shortest remaining cooldown.
+		if ranked[i].cooled && ranked[i].remaining != ranked[j].remaining {
+			return ranked[i].remaining < ranked[j].remaining
+		}
+		if ranked[i].priority != ranked[j].priority {
+			return ranked[i].priority < ranked[j].priority
+		}
+		return ranked[i].index < ranked[j].index
+	})
+
+	return ranked[0].ep, nil
+}
+
+// routeUsageBased selects the endpoint with the lowest current RPM/TPM utilization
+// ratio, combining local sliding-window usage counters with an optional cross-pod
+// SharedUsageHook (e.g. Valkey/Redis shared counters).
+func (r *Router) routeUsageBased(ctx context.Context, endpoints []*EndpointStatus, request *openai.ChatCompletionRequest) (*EndpointStatus, error) {
+	if len(endpoints) == 0 {
+		return nil, fmt.Errorf("no endpoints available")
+	}
+
+	model := ""
+	if request != nil {
+		model = strings.TrimSpace(request.Model)
+	}
+	hook := r.getSharedUsageHook()
+	now := time.Now()
+
+	type usageCandidate struct {
+		ep       *EndpointStatus
+		ratio    float64
+		priority int
+		index    int
+	}
+
+	candidates := make([]usageCandidate, 0, len(endpoints))
+
+	for i, ep := range endpoints {
+		if ep == nil || ep.Endpoint == nil {
+			continue
+		}
+		prov := ep.Endpoint.Provider()
+		reg := ep.Endpoint.Region()
+		endpointKey := fmt.Sprintf("%s/%s", prov, reg)
+
+		var (
+			localRPM   float64
+			localTPM   float64
+			activeConn int64
+		)
+		r.mutex.RLock()
+		metrics, exists := r.endpointMetrics[endpointKey]
+		r.mutex.RUnlock()
+		if exists {
+			metrics.mutex.RLock()
+			localRPM, localTPM = metrics.currentUsageRatesLocked(now)
+			activeConn = metrics.ActiveConnections
+			metrics.mutex.RUnlock()
+		}
+
+		rpmLimit := ep.RPMLimit
+		tpmLimit := ep.TPMLimit
+		if ep.ModelStatus != nil {
+			if rpmLimit <= 0 && ep.ModelStatus.MaxRequestsPerMinute > 0 {
+				rpmLimit = ep.ModelStatus.MaxRequestsPerMinute
+			}
+			if tpmLimit <= 0 && ep.ModelStatus.MaxTokensPerMinute > 0 {
+				tpmLimit = ep.ModelStatus.MaxTokensPerMinute
+			}
+		}
+
+		curRPM := localRPM
+		curTPM := localTPM
+		if hook != nil {
+			if snap, ok := hook(ctx, prov, reg, model); ok {
+				if snap.CurrentRPM > curRPM {
+					curRPM = snap.CurrentRPM
+				}
+				if snap.CurrentTPM > curTPM {
+					curTPM = snap.CurrentTPM
+				}
+				if rpmLimit <= 0 && snap.RPMLimit > 0 {
+					rpmLimit = snap.RPMLimit
+				}
+				if tpmLimit <= 0 && snap.TPMLimit > 0 {
+					tpmLimit = snap.TPMLimit
+				}
+			}
+		}
+
+		var utilization float64
+		hasLimit := false
+		if rpmLimit > 0 {
+			utilization = math.Max(utilization, curRPM/float64(rpmLimit))
+			hasLimit = true
+		}
+		if tpmLimit > 0 {
+			utilization = math.Max(utilization, curTPM/float64(tpmLimit))
+			hasLimit = true
+		}
+		if !hasLimit {
+			// Fall back to observed load when explicit RPM/TPM ceilings are not configured.
+			utilization = float64(activeConn) + curRPM/60.0 + curTPM/100000.0
+		}
+
+		candidates = append(candidates, usageCandidate{
+			ep:       ep,
+			ratio:    utilization,
+			priority: ep.Priority,
+			index:    i,
+		})
+	}
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no endpoints available")
+	}
+
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if math.Abs(candidates[i].ratio-candidates[j].ratio) > 1e-9 {
+			return candidates[i].ratio < candidates[j].ratio
+		}
+		if candidates[i].priority != candidates[j].priority {
+			return candidates[i].priority < candidates[j].priority
+		}
+		return candidates[i].index < candidates[j].index
+	})
+
+	return candidates[0].ep, nil
 }
 
 // Helper methods
@@ -1584,6 +1957,7 @@ func (r *Router) GetEndpointMetrics(endpoint *EndpointStatus) *EndpointMetrics {
 			AverageLatency:       metrics.AverageLatency,
 			AverageCost:          metrics.AverageCost,
 			ThroughputRPM:        metrics.ThroughputRPM,
+			ThroughputTPM:        metrics.ThroughputTPM,
 			ThroughputTPS:        metrics.ThroughputTPS,
 			RecentLatency:        metrics.RecentLatency,
 			RecentSuccessRate:    metrics.RecentSuccessRate,
@@ -1633,4 +2007,7 @@ type EndpointStatus struct {
 	Latency     time.Duration
 	ModelStatus *ogem.SupportedModel
 	Tags        []string
+	Priority    int
+	RPMLimit    int
+	TPMLimit    int
 }

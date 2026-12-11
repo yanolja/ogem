@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -915,5 +916,170 @@ func TestValidatePathSegmentID(t *testing.T) {
 			require.Error(t, err)
 			assert.Equal(t, "invalid job ID", err.Error())
 		}
+	})
+}
+
+func TestProxyClients_HTTPHTTPSAndSOCKS5(t *testing.T) {
+	t.Run("empty proxy URL falls back cleanly to standard isolated transport", func(t *testing.T) {
+		c1, err := NewHTTPClientWithProxy("")
+		require.NoError(t, err)
+		c2, err := NewHTTPClientWithProxy("")
+		require.NoError(t, err)
+		assert.NotSame(t, c1.Transport, c2.Transport)
+		assert.NotNil(t, c1.CheckRedirect)
+
+		sc, err := NewStreamHTTPClientWithProxy("")
+		require.NoError(t, err)
+		tr := sc.Transport.(*http.Transport)
+		assert.Equal(t, 120*time.Second, tr.ResponseHeaderTimeout)
+	})
+
+	t.Run("invalid proxy URLs fail closed without leaking credentials", func(t *testing.T) {
+		for _, raw := range []string{
+			"ftp://user:topsecret@proxy.local:21",
+			"http://",
+			"socks5://:1080",
+			"http://proxy.local:99999",
+			"http://proxy.local:8080\r\nX-Injected: 1",
+		} {
+			_, err := NewHTTPClientWithProxy(raw)
+			require.ErrorIs(t, err, ErrInvalidProxyURL)
+			assert.NotContains(t, err.Error(), "topsecret")
+		}
+	})
+
+	t.Run("HTTP proxy routes request through configured proxy and rejects cross-origin redirect", func(t *testing.T) {
+		var proxiedPath atomic.Value
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxiedPath.Store(r.URL.String())
+			if strings.Contains(r.URL.Path, "/redirect") {
+				http.Redirect(w, r, "http://evil.example.com/steal", http.StatusTemporaryRedirect)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("via-http-proxy"))
+		}))
+		defer proxySrv.Close()
+
+		client, err := NewHTTPClientWithProxy(proxySrv.URL)
+		require.NoError(t, err)
+
+		resp, err := client.Get("http://upstream.example.com/v1/chat/completions")
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+		assert.Equal(t, "via-http-proxy", string(body))
+		assert.Equal(t, "http://upstream.example.com/v1/chat/completions", proxiedPath.Load())
+
+		// Cross-origin redirect through proxied client is still rejected fail-closed!
+		redirResp, err := client.Get("http://upstream.example.com/redirect")
+		if redirResp != nil {
+			_ = redirResp.Body.Close()
+		}
+		require.ErrorIs(t, err, ErrCrossOriginRedirect)
+	})
+
+	t.Run("SOCKS5 / SOCKS5H transport performs real RFC1928 handshake over isolated transport", func(t *testing.T) {
+		// Minimal local SOCKS5 listener that speaks RFC 1928 greeting + domain connect to a local HTTP backend.
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("via-socks5-proxy"))
+		}))
+		defer backend.Close()
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }()
+
+		var sawDomainAddr atomic.Value
+		go func() {
+			for {
+				conn, accErr := ln.Accept()
+				if accErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer func() { _ = c.Close() }()
+					// 1. Read greeting: [VER=5, NMETHODS, METHODS...]
+					hdr := make([]byte, 2)
+					if _, err := io.ReadFull(c, hdr); err != nil {
+						return
+					}
+					methods := make([]byte, hdr[1])
+					if _, err := io.ReadFull(c, methods); err != nil {
+						return
+					}
+					// Reply: no-auth (0x00)
+					_, _ = c.Write([]byte{0x05, 0x00})
+
+					// 2. Read CONNECT request: [VER, CMD, RSV, ATYP, ...]
+					reqHdr := make([]byte, 4)
+					if _, err := io.ReadFull(c, reqHdr); err != nil {
+						return
+					}
+					var host string
+					switch reqHdr[3] {
+					case 0x01: // IPv4
+						ip := make([]byte, 4)
+						if _, err := io.ReadFull(c, ip); err != nil {
+							return
+						}
+						host = net.IP(ip).String()
+					case 0x03: // Domain (socks5h remote DNS)
+						l := make([]byte, 1)
+						if _, err := io.ReadFull(c, l); err != nil {
+							return
+						}
+						dom := make([]byte, l[0])
+						if _, err := io.ReadFull(c, dom); err != nil {
+							return
+						}
+						host = string(dom)
+						sawDomainAddr.Store(host)
+					default:
+						return
+					}
+					portBytes := make([]byte, 2)
+					if _, err := io.ReadFull(c, portBytes); err != nil {
+						return
+					}
+					_ = host
+
+					// Dial actual local test backend and bridge bytes.
+					up, err := net.Dial("tcp", backend.Listener.Addr().String())
+					if err != nil {
+						return
+					}
+					defer func() { _ = up.Close() }()
+					// Reply success bound to 127.0.0.1:0
+					_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+
+					done := make(chan struct{}, 2)
+					go func() {
+						_, _ = io.Copy(up, c)
+						done <- struct{}{}
+					}()
+					go func() {
+						_, _ = io.Copy(c, up)
+						done <- struct{}{}
+					}()
+					<-done
+				}(conn)
+			}
+		}()
+
+		client, err := NewHTTPClientWithProxy("socks5h://" + ln.Addr().String())
+		require.NoError(t, err)
+		tr := client.Transport.(*http.Transport)
+		assert.Nil(t, tr.Proxy, "SOCKS5 transport must not fall back to HTTP ProxyFromEnvironment")
+
+		resp, err := client.Get("http://remote-host.invalid/v1/models")
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+		assert.Equal(t, "via-socks5-proxy", string(body))
+		assert.Equal(t, "remote-host.invalid", sawDomainAddr.Load(), "socks5h must send hostname to proxy for remote DNS")
 	})
 }

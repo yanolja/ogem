@@ -17,6 +17,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/extension"
 	"github.com/yanolja/ogem/gateway"
@@ -35,6 +36,7 @@ type serveOptions struct {
 	ConfigPath   string
 	AutoDiscover bool
 	DetectLocal  bool
+	Watch        bool
 	Port         int
 }
 
@@ -148,22 +150,79 @@ func runServe(opts serveOptions, sugar *zap.SugaredLogger) error {
 	var pingWG sync.WaitGroup
 	startPingWorker(pingCtx, &pingWG, proxy, sugar)
 
+	var configWatcher *config.ConfigWatcher
+	if (opts.Watch || cfg.WatchConfig) && reloadPath != "" &&
+		!strings.HasPrefix(reloadPath, "http://") && !strings.HasPrefix(reloadPath, "https://") {
+		var debounce time.Duration
+		if rawDeb := strings.TrimSpace(cfg.WatchDebounce); rawDeb != "" {
+			if parsed, parseErr := time.ParseDuration(rawDeb); parseErr == nil && parsed > 0 {
+				debounce = parsed
+			}
+		}
+		w, wErr := config.NewConfigWatcher(config.WatcherConfig{
+			ConfigPath: reloadPath,
+			Debounce:   debounce,
+			Logger:     sugar,
+			OnReload: func(ctx context.Context) error {
+				rCtx, cancel := context.WithTimeout(ctx, reloadTimeout)
+				defer cancel()
+				return proxy.Reload(rCtx)
+			},
+		})
+		if wErr != nil {
+			pingCancel()
+			pingWG.Wait()
+			proxy.Shutdown()
+			if valkeyClose != nil {
+				valkeyClose()
+			}
+			return fmt.Errorf("failed to initialize config watcher: %w", wErr)
+		}
+		if startErr := w.Start(pingCtx); startErr != nil {
+			pingCancel()
+			pingWG.Wait()
+			proxy.Shutdown()
+			if valkeyClose != nil {
+				valkeyClose()
+			}
+			return fmt.Errorf("failed to start config watcher: %w", startErr)
+		}
+		configWatcher = w
+		defer func() {
+			if stopErr := configWatcher.Stop(); stopErr != nil && sugar != nil {
+				sugar.Warnw("Failed to stop config watcher", "error", stopErr)
+			}
+		}()
+		if sugar != nil {
+			sugar.Infow("Config file watcher enabled", "path", reloadPath)
+		}
+	}
+
 	shutdownTimeout := parseShutdownTimeout(cfg.ShutdownTimeout)
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigCh)
 
+	stopBackground := func() {
+		if configWatcher != nil {
+			if stopErr := configWatcher.Stop(); stopErr != nil && sugar != nil {
+				sugar.Warnw("Failed to stop config watcher", "error", stopErr)
+			}
+		}
+		pingCancel()
+	}
+
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
-		handleSignals(sigCh, httpServer, shutdownTimeout, pingCancel, &pingWG, proxy, valkeyClose, sugar)
+		handleSignals(sigCh, httpServer, shutdownTimeout, stopBackground, &pingWG, proxy, valkeyClose, sugar)
 	}()
 
 	sugar.Infow("Starting server", "address", httpServer.Addr)
 	if serveErr := httpServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		// Server failed to start; clean up background resources cleanly before exiting.
-		pingCancel()
+		stopBackground()
 		pingWG.Wait()
 		proxy.Shutdown()
 		if valkeyClose != nil {
@@ -225,15 +284,25 @@ func setupProxyRuntime(configPath string, cfg *config.Config, sugar *zap.Sugared
 	}
 
 	// Setup durable or in-memory virtual key manager according to config.
-	authManager, err := server.NewAuthManager(cfg, stateManager, sugar)
-	if err != nil {
-		if memCleanup != nil {
-			memCleanup()
+	// When a SQL database is configured (without explicit FileKeyStore), let NewProxyServer
+	// attach auth.NewSQLKeyManager on its shared *store.Store.
+	useSQLKeyMgr := cfg.EnableVirtualKeys &&
+		cfg.Database != nil &&
+		(strings.TrimSpace(cfg.Database.Driver) != "" || strings.TrimSpace(cfg.Database.DSN) != "") &&
+		strings.TrimSpace(cfg.KeyStorePath) == ""
+
+	var authManager auth.Manager
+	if !useSQLKeyMgr {
+		authManager, err = server.NewAuthManager(cfg, stateManager, sugar)
+		if err != nil {
+			if memCleanup != nil {
+				memCleanup()
+			}
+			if valkeyClose != nil {
+				valkeyClose()
+			}
+			return nil, nil, fmt.Errorf("failed to setup auth manager: %w", err)
 		}
-		if valkeyClose != nil {
-			valkeyClose()
-		}
-		return nil, nil, fmt.Errorf("failed to setup auth manager: %w", err)
 	}
 	if cfg.EnableVirtualKeys && sugar != nil {
 		sugar.Infow("Virtual keys authentication enabled")

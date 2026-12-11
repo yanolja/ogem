@@ -336,8 +336,9 @@ func (api *CacheAPI) DeleteCacheEntry(w http.ResponseWriter, r *http.Request) {
 	key := mux.Vars(r)["key"]
 
 	cm.mutex.Lock()
-	_, exists := cm.memoryCache[key]
+	entry, exists := cm.memoryCache[key]
 	if exists {
+		cm.removeSemanticEntryLocked(entry)
 		delete(cm.memoryCache, key)
 		cm.removeFromAccessOrder(key)
 	}

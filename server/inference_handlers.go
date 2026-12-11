@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/goccy/go-json"
 
+	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/protocol"
@@ -18,6 +20,7 @@ import (
 )
 
 func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, executionMeta, error) {
+	reqStart := time.Now()
 	if embeddingRequest == nil || !embeddingRequest.HasInput() {
 		return nil, executionMeta{}, BadRequestError{fmt.Errorf("no input provided")}
 	}
@@ -39,7 +42,37 @@ func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *op
 	estTokens += embeddingRequest.TokenInputCount()
 	resolvedRawModel := s.resolveModelAlias(strings.TrimSpace(embeddingRequest.Model))
 
-	return executeModelOperation(ctx, s, modelExecOptions[*openai.EmbeddingResponse]{
+	cacheMgr := s.getCacheManager()
+	tenantID := cacheTenantPrefix(ctx)
+	if cacheMgr != nil {
+		if err := s.validateVirtualKeyForModel(ctx, resolvedRawModel); err != nil {
+			return nil, executionMeta{Model: resolvedRawModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, err
+		}
+		if err := s.admitTenantRequest(ctx, resolvedRawModel, 0, 0); err != nil {
+			return nil, executionMeta{Model: resolvedRawModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, err
+		}
+		if cached, hit, err := cacheMgr.GetEmbedding(ctx, embeddingRequest, tenantID); err == nil && hit && cached != nil {
+			hitLease, admitErr := s.admitAndReserveInference(ctx, "/v1/embeddings", resolvedRawModel, 0)
+			if admitErr != nil {
+				return nil, executionMeta{Model: resolvedRawModel, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, admitErr
+			}
+			s.totalRequests.Add(1)
+			meta := executionMeta{
+				Provider:       "cache",
+				Region:         "local",
+				Model:          resolvedRawModel,
+				RequestedModel: embeddingRequest.Model,
+				TotalLatency:   time.Since(reqStart),
+				CostUSD:        0,
+				Cache:          cacheStatusHit,
+			}
+			hitLease.Settle(resolvedRawModel, 0, 0)
+			s.recordInferenceOutcome(ctx, "/v1/embeddings", http.MethodPost, http.StatusOK, meta, "")
+			return cached, meta, nil
+		}
+	}
+
+	resp, meta, err := executeModelOperation(ctx, s, modelExecOptions[*openai.EmbeddingResponse]{
 		EndpointPath:    "/v1/embeddings",
 		RawModel:        resolvedRawModel,
 		EstimatedTokens: estTokens,
@@ -66,9 +99,25 @@ func (s *ModelProxy) generateEmbedding(ctx context.Context, embeddingRequest *op
 			}, nil
 		},
 	})
+	if err != nil {
+		return nil, meta, err
+	}
+	if cacheMgr != nil && resp != nil {
+		meta.Cache = cacheStatusMiss
+		cacheCtx, cacheCancel := context.WithTimeout(
+			auth.WithIdentity(context.Background(), auth.IdentityFromContext(ctx)),
+			cacheStoreTimeout,
+		)
+		if storeErr := cacheMgr.SetEmbedding(cacheCtx, embeddingRequest, resp, tenantID, 0); storeErr != nil && s.logger != nil {
+			s.logger.Warnw("Failed to store embedding in cache", "error", storeErr)
+		}
+		cacheCancel()
+	}
+	return resp, meta, nil
 }
 
 func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	reqStart := time.Now()
 	if httpRequest.Method != http.MethodPost {
 		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
@@ -87,6 +136,7 @@ func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequ
 	var embeddingRequest openai.EmbeddingRequest
 	if err := json.Unmarshal(bodyBytes, &embeddingRequest); err != nil {
 		s.logger.Warnw("Invalid embeddings request JSON", "reason", classifyDecodeError(err))
+		s.spoolRequestError(httpRequest, bodyBytes, "", "", http.StatusBadRequest, time.Since(reqStart), err.Error())
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
@@ -110,6 +160,8 @@ func (s *ModelProxy) HandleEmbeddings(httpResponse http.ResponseWriter, httpRequ
 
 	embeddingResponse, meta, err := s.generateEmbedding(httpRequest.Context(), &embeddingRequest)
 	if err != nil {
+		ce := classifyError(err)
+		s.spoolRequestError(httpRequest, bodyBytes, meta.Provider, embeddingRequest.Model, ce.status, time.Since(reqStart), err.Error())
 		handleError(httpResponse, err)
 		return
 	}

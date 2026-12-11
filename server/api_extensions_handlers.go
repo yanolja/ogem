@@ -314,6 +314,12 @@ func (s *ModelProxy) handleNativeResponsesPassthrough(
 		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
 
+		var kw *protocol.KeepaliveWriter
+		if kaCfg := s.getKeepaliveConfig(); kaCfg != nil && kaCfg.Interval > 0 {
+			kw = protocol.NewKeepaliveWriterWithConfig(w, flusher, *kaCfg)
+			defer func() { _ = kw.Close() }()
+		}
+
 		var completedResp *protocol.ResponsesResponse
 		scanner := bufio.NewScanner(rc)
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -329,11 +335,19 @@ func (s *ModelProxy) handleNativeResponsesPassthrough(
 					completedResp = env.Response
 				}
 			}
-			// #nosec G705 -- SSE stream passthrough from vetted upstream ResponsesEndpoint with text/event-stream and nosniff
-			if _, wErr := w.Write(append(append([]byte(nil), line...), '\n')); wErr != nil {
-				break
+			outLine := append(append([]byte(nil), line...), '\n')
+			if kw != nil {
+				if _, wErr := kw.Write(outLine); wErr != nil {
+					break
+				}
+				kw.Flush()
+			} else {
+				// #nosec G705 -- SSE stream passthrough from vetted upstream ResponsesEndpoint with text/event-stream and nosniff
+				if _, wErr := w.Write(outLine); wErr != nil {
+					break
+				}
+				flusher.Flush()
 			}
-			flusher.Flush()
 		}
 
 		var inToks, outToks, totalToks int64

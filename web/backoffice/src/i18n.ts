@@ -6,6 +6,7 @@ export interface TranslationStrings {
     models: string;
     providers: string;
     activity: string;
+    admin: string;
     docs: string;
     searchPlaceholder: string;
     searchShort: string;
@@ -20,6 +21,16 @@ export interface TranslationStrings {
     signedInViaOidc: string;
     signedInViaKey: string;
     orgPrefix: string;
+    rolePrefix: string;
+    roles: {
+      platform_admin: string;
+      org_admin: string;
+      team_admin: string;
+      auditor: string;
+      member: string;
+      viewer: string;
+      service_account: string;
+    };
   };
   login: {
     title: string;
@@ -348,6 +359,307 @@ export interface TranslationStrings {
     copy: string;
     copied: string;
   };
+  admin: {
+    title: string;
+    subtitle: string;
+    accessDeniedTitle: string;
+    accessDeniedHint: string;
+    backToChat: string;
+    readOnlyBadge: string;
+    refresh: string;
+    cancel: string;
+    save: string;
+    create: string;
+    edit: string;
+    delete: string;
+    confirmDelete: string;
+    close: string;
+    copy: string;
+    copied: string;
+    loading: string;
+    all: string;
+    none: string;
+    unlimited: string;
+    active: string;
+    inactive: string;
+    blocked: string;
+    enabled: string;
+    disabled: string;
+    durableNoticeTitle: string;
+    durableNoticeBody: string;
+    tabs: {
+      keys: string;
+      orgs: string;
+      governance: string;
+      operations: string;
+    };
+    keys: {
+      title: string;
+      subtitle: string;
+      createButton: string;
+      searchPlaceholder: string;
+      filterOrg: string;
+      filterTeam: string;
+      filterStatus: string;
+      statTotal: string;
+      statActive: string;
+      statBlocked: string;
+      statSpend: string;
+      colName: string;
+      colKey: string;
+      colScope: string;
+      colModels: string;
+      colBudget: string;
+      colStatus: string;
+      colRequests: string;
+      colLastUsed: string;
+      colActions: string;
+      allModels: string;
+      neverUsed: string;
+      emptyTitle: string;
+      emptyHint: string;
+      secretBannerTitle: string;
+      secretBannerRotatedTitle: string;
+      secretBannerWarn: string;
+      dismissBanner: string;
+      createModalTitle: string;
+      editModalTitle: string;
+      fieldName: string;
+      fieldNamePlaceholder: string;
+      fieldDescription: string;
+      fieldDescriptionPlaceholder: string;
+      fieldOrg: string;
+      fieldTeam: string;
+      fieldModels: string;
+      fieldModelsPlaceholder: string;
+      fieldBudget: string;
+      fieldBudgetDuration: string;
+      fieldMaxRpm: string;
+      fieldMaxTpm: string;
+      fieldExpiresAt: string;
+      fieldActive: string;
+      durationNone: string;
+      durationDaily: string;
+      durationWeekly: string;
+      durationMonthly: string;
+      duration24h: string;
+      actionEdit: string;
+      actionRotate: string;
+      actionBlock: string;
+      actionUnblock: string;
+      actionResetBudget: string;
+      actionDelete: string;
+      rotateModalTitle: string;
+      rotateModalHint: string;
+      gracePeriodLabel: string;
+      graceNone: string;
+      grace1h: string;
+      grace24h: string;
+      grace7d: string;
+      blockModalTitle: string;
+      blockReasonLabel: string;
+      blockReasonPlaceholder: string;
+      resetBudgetConfirm: string;
+      deleteConfirm: string;
+    };
+    orgTeam: {
+      orgsTab: string;
+      teamsTab: string;
+      usersTab: string;
+      searchPlaceholder: string;
+      newOrg: string;
+      newTeam: string;
+      newUser: string;
+      editOrg: string;
+      editTeam: string;
+      editUser: string;
+      colName: string;
+      colSlug: string;
+      colOrg: string;
+      colTeam: string;
+      colEmail: string;
+      colRole: string;
+      colBudget: string;
+      colLimits: string;
+      colModels: string;
+      colStatus: string;
+      colActions: string;
+      fieldName: string;
+      fieldSlug: string;
+      fieldDescription: string;
+      fieldOrg: string;
+      fieldTeam: string;
+      fieldEmail: string;
+      fieldRole: string;
+      fieldSsoSub: string;
+      fieldBudgetUsd: string;
+      fieldBudgetDuration: string;
+      fieldMaxRpm: string;
+      fieldMaxTpm: string;
+      fieldAllowedModels: string;
+      fieldStatus: string;
+      statusActive: string;
+      statusSuspended: string;
+      emptyOrgs: string;
+      emptyTeams: string;
+      emptyUsers: string;
+      deleteOrgConfirm: string;
+      deleteTeamConfirm: string;
+      deleteUserConfirm: string;
+    };
+    governance: {
+      spendTitle: string;
+      spendSubtitle: string;
+      inMemoryFallback: string;
+      groupByLabel: string;
+      groupDay: string;
+      groupModel: string;
+      groupProvider: string;
+      groupTeam: string;
+      groupOrg: string;
+      groupKey: string;
+      filterProviderPlaceholder: string;
+      filterModelPlaceholder: string;
+      statRequests: string;
+      statSpend: string;
+      statTokens: string;
+      statCacheHit: string;
+      statAvgLatency: string;
+      breakdownTitle: string;
+      logsTitle: string;
+      colTime: string;
+      colModel: string;
+      colProvider: string;
+      colScope: string;
+      colTokens: string;
+      colCost: string;
+      colLatency: string;
+      colStatus: string;
+      emptySpend: string;
+      auditTitle: string;
+      auditSubtitle: string;
+      verifyChainButton: string;
+      verifyingChain: string;
+      chainVerified: string;
+      chainBroken: string;
+      chainNotDurable: string;
+      entriesChecked: string;
+      lastHash: string;
+      brokenAt: string;
+      filterCategory: string;
+      filterAction: string;
+      filterResult: string;
+      colSeq: string;
+      colEvent: string;
+      colActor: string;
+      colResource: string;
+      colResult: string;
+      colHash: string;
+      diffBefore: string;
+      diffAfter: string;
+      diffDetails: string;
+      prevHash: string;
+      entryHash: string;
+      emptyAudit: string;
+    };
+    ops: {
+      pricingTitle: string;
+      pricingSubtitle: string;
+      syncNow: string;
+      syncing: string;
+      pricingModels: string;
+      pricingCatalogModels: string;
+      pricingEtag: string;
+      pricingLastSync: string;
+      pricingSyncCount: string;
+      pricingDisabled: string;
+      cooldownsTitle: string;
+      cooldownsSubtitle: string;
+      clearAllCooldowns: string;
+      clearCooldown: string;
+      colScope: string;
+      colProvider: string;
+      colTarget: string;
+      colRemaining: string;
+      colFailures: string;
+      colReason: string;
+      emptyCooldowns: string;
+      payloadTitle: string;
+      payloadSubtitle: string;
+      payloadRuleCount: string;
+      phaseDefault: string;
+      phaseOverride: string;
+      phaseReplace: string;
+      phaseFilter: string;
+      colRuleName: string;
+      colRulePhase: string;
+      colRuleDirection: string;
+      colRuleMatchers: string;
+      colRuleTargets: string;
+      emptyPayloadRules: string;
+      spoolTitle: string;
+      spoolSubtitle: string;
+      spoolDisabled: string;
+      spoolEntries: string;
+      spoolDiskUsage: string;
+      spoolMode: string;
+      spoolModeAll: string;
+      spoolModeErrors: string;
+      spoolClearAll: string;
+      spoolClearConfirm: string;
+      spoolFilterStatus: string;
+      spoolStatusAll: string;
+      spoolInspect: string;
+      spoolDrawerTitle: string;
+      spoolRequestHeaders: string;
+      spoolRequestBody: string;
+      spoolResponseHeaders: string;
+      spoolResponseBody: string;
+      spoolTruncated: string;
+      emptySpool: string;
+      oauthTitle: string;
+      oauthSubtitle: string;
+      oauthDisabledBadge: string;
+      oauthDisabledHint: string;
+      oauthAddAccount: string;
+      oauthStrategy: string;
+      oauthActiveAccounts: string;
+      oauthProviderHealth: string;
+      colAccount: string;
+      colProviderCol: string;
+      colOauthStatus: string;
+      colPriority: string;
+      colExpires: string;
+      colRefreshed: string;
+      colOauthActions: string;
+      actionRefreshToken: string;
+      actionEnable: string;
+      actionDisable: string;
+      actionRemove: string;
+      removeAccountConfirm: string;
+      emptyOauthAccounts: string;
+      oauthModalTitle: string;
+      oauthFlowPkce: string;
+      oauthFlowDevice: string;
+      oauthProviderLabel: string;
+      oauthAccountLabel: string;
+      oauthAccountLabelPlaceholder: string;
+      oauthProxyUrl: string;
+      oauthStartPkce: string;
+      oauthAuthorizeStep: string;
+      oauthOpenAuthorizeUrl: string;
+      oauthCallbackLabel: string;
+      oauthCallbackPlaceholder: string;
+      oauthCompletePkce: string;
+      oauthStartDevice: string;
+      oauthDeviceCodeLabel: string;
+      oauthOpenVerifyUrl: string;
+      oauthPollDevice: string;
+      oauthPolling: string;
+      oauthPendingMsg: string;
+      oauthCompletedMsg: string;
+    };
+  };
   footer: {
     endpointsUnit: string;
     offline: string;
@@ -360,6 +672,7 @@ const ko: TranslationStrings = {
     models: '모델',
     providers: '프로바이더',
     activity: '사용량',
+    admin: '관리자',
     docs: '가이드',
     searchPlaceholder: '모델, 프로바이더, 작업 검색…',
     searchShort: '검색',
@@ -374,6 +687,16 @@ const ko: TranslationStrings = {
     signedInViaOidc: 'SSO 세션',
     signedInViaKey: 'API Key 연결',
     orgPrefix: '조직',
+    rolePrefix: '권한',
+    roles: {
+      platform_admin: '플랫폼 관리자',
+      org_admin: '조직 관리자',
+      team_admin: '팀 관리자',
+      auditor: '감사자',
+      member: '멤버',
+      viewer: '뷰어',
+      service_account: '서비스 계정',
+    },
   },
   login: {
     title: 'ogem 워크벤치 로그인',
@@ -731,6 +1054,307 @@ const ko: TranslationStrings = {
     copy: '복사',
     copied: '복사됨',
   },
+  admin: {
+    title: '엔터프라이즈 제어판',
+    subtitle: '가상 API 키, 조직·팀·사용자 거버넌스, 비용·감사 로그 및 실시간 게이트웨이 운영을 관리합니다.',
+    accessDeniedTitle: '관리자 권한이 필요합니다',
+    accessDeniedHint: '현재 계정은 제어판에 접근할 수 있는 RBAC 권한을 보유하고 있지 않습니다.',
+    backToChat: '채팅으로 돌아가기',
+    readOnlyBadge: '읽기 전용',
+    refresh: '새로고침',
+    cancel: '취소',
+    save: '저장',
+    create: '생성',
+    edit: '수정',
+    delete: '삭제',
+    confirmDelete: '정말 삭제하시겠습니까?',
+    close: '닫기',
+    copy: '복사',
+    copied: '복사됨',
+    loading: '불러오는 중…',
+    all: '전체',
+    none: '없음',
+    unlimited: '무제한',
+    active: '활성',
+    inactive: '비활성',
+    blocked: '차단됨',
+    enabled: '활성화',
+    disabled: '비활성화',
+    durableNoticeTitle: '영구 SQL 저장소 미구성 상태입니다',
+    durableNoticeBody: '조직, 팀, 사용자 및 무결성 감사 로그 영구 저장을 사용하려면 게이트웨이 설정에 database (SQLite 또는 PostgreSQL)를 구성하세요.',
+    tabs: {
+      keys: '가상 키',
+      orgs: '조직 · 팀 · 사용자',
+      governance: '비용 & 감사 로그',
+      operations: '운영 & 진단',
+    },
+    keys: {
+      title: '가상 API 키 관리',
+      subtitle: '조직·팀별 모델 허용 목록, 예산 한도, RPM/TPM 제한 및 키 회전 수명주기를 제어합니다.',
+      createButton: '새 가상 키 발급',
+      searchPlaceholder: '이름, 키 접두사, 조직·팀 ID 검색…',
+      filterOrg: '조직 필터',
+      filterTeam: '팀 필터',
+      filterStatus: '상태 필터',
+      statTotal: '전체 키',
+      statActive: '활성 키',
+      statBlocked: '차단된 키',
+      statSpend: '누적 사용 금액',
+      colName: '이름',
+      colKey: '키 / 접두사',
+      colScope: '조직 / 팀',
+      colModels: '허용 모델',
+      colBudget: '예산 사용량',
+      colStatus: '상태',
+      colRequests: '요청 수',
+      colLastUsed: '최근 사용',
+      colActions: '작업',
+      allModels: '모든 모델',
+      neverUsed: '미사용',
+      emptyTitle: '등록된 가상 키가 없습니다',
+      emptyHint: '새 가상 키를 발급해 팀 또는 서비스별 예산과 모델 접근 권한을 제어하세요.',
+      secretBannerTitle: '새 가상 API 키가 발급되었습니다',
+      secretBannerRotatedTitle: '키가 안전하게 회전되었습니다',
+      secretBannerWarn: '이 원문 키는 보안상 지금 한 번만 표시됩니다. 창을 닫기 전에 안전한 비밀 저장소에 복사해 두세요.',
+      dismissBanner: '확인 후 닫기',
+      createModalTitle: '새 가상 API 키 발급',
+      editModalTitle: '가상 키 수정',
+      fieldName: '키 이름',
+      fieldNamePlaceholder: '예: prod-search-service',
+      fieldDescription: '설명',
+      fieldDescriptionPlaceholder: '용도 또는 소유 서비스 설명…',
+      fieldOrg: '조직 (Org)',
+      fieldTeam: '팀 (Team)',
+      fieldModels: '허용 모델 (쉼표 구분, 비우면 전체)',
+      fieldModelsPlaceholder: 'gpt-4o, claude-sonnet-4-6',
+      fieldBudget: '예산 한도 (USD)',
+      fieldBudgetDuration: '예산 초기화 주기',
+      fieldMaxRpm: '최대 RPM',
+      fieldMaxTpm: '최대 TPM',
+      fieldExpiresAt: '만료 일시 (선택)',
+      fieldActive: '키 활성화',
+      durationNone: '주기 없음 (누적)',
+      durationDaily: '일간 (daily)',
+      durationWeekly: '주간 (weekly)',
+      durationMonthly: '월간 (monthly)',
+      duration24h: '24시간 (24h)',
+      actionEdit: '수정',
+      actionRotate: '회전',
+      actionBlock: '차단',
+      actionUnblock: '차단 해제',
+      actionResetBudget: '예산 초기화',
+      actionDelete: '삭제',
+      rotateModalTitle: '가상 키 회전 (무중단 유예 기간 지원)',
+      rotateModalHint: '새 키를 즉시 발급합니다. 유예 기간을 설정하면 기존 키도 해당 기간 동안 함께 유효합니다.',
+      gracePeriodLabel: '기존 키 유예 기간',
+      graceNone: '즉시 만료 (0초)',
+      grace1h: '1시간',
+      grace24h: '24시간',
+      grace7d: '7일',
+      blockModalTitle: '가상 키 차단',
+      blockReasonLabel: '차단 사유 (선택)',
+      blockReasonPlaceholder: '예: 키 유출 의심 또는 예산 초과',
+      resetBudgetConfirm: '이 키의 누적 예산 사용량을 $0.00으로 초기화할까요?',
+      deleteConfirm: '이 가상 키를 영구 삭제할까요? 삭제 후에는 복구할 수 없습니다.',
+    },
+    orgTeam: {
+      orgsTab: '조직',
+      teamsTab: '팀',
+      usersTab: '사용자',
+      searchPlaceholder: '이름, 이메일, 슬러그 또는 ID 검색…',
+      newOrg: '조직 추가',
+      newTeam: '팀 추가',
+      newUser: '사용자 추가',
+      editOrg: '조직 수정',
+      editTeam: '팀 수정',
+      editUser: '사용자 수정',
+      colName: '이름',
+      colSlug: '슬러그 / ID',
+      colOrg: '조직',
+      colTeam: '팀',
+      colEmail: '이메일',
+      colRole: '역할',
+      colBudget: '예산 사용량',
+      colLimits: 'RPM / TPM',
+      colModels: '허용 모델',
+      colStatus: '상태',
+      colActions: '작업',
+      fieldName: '이름',
+      fieldSlug: '슬러그 (선택)',
+      fieldDescription: '설명',
+      fieldOrg: '소속 조직',
+      fieldTeam: '소속 팀',
+      fieldEmail: '이메일',
+      fieldRole: 'RBAC 역할',
+      fieldSsoSub: 'SSO Subject (선택)',
+      fieldBudgetUsd: '예산 (USD)',
+      fieldBudgetDuration: '예산 주기',
+      fieldMaxRpm: '최대 RPM',
+      fieldMaxTpm: '최대 TPM',
+      fieldAllowedModels: '허용 모델 (쉼표 구분)',
+      fieldStatus: '상태',
+      statusActive: '활성',
+      statusSuspended: '정지',
+      emptyOrgs: '등록된 조직이 없습니다.',
+      emptyTeams: '등록된 팀이 없습니다.',
+      emptyUsers: '등록된 사용자가 없습니다.',
+      deleteOrgConfirm: '이 조직을 삭제할까요?',
+      deleteTeamConfirm: '이 팀을 삭제할까요?',
+      deleteUserConfirm: '이 사용자를 삭제할까요?',
+    },
+    governance: {
+      spendTitle: '영구 비용 집계 & 로그',
+      spendSubtitle: '기간·모델·프로바이더·조직·팀·키 단위로 사용량과 비용을 집계하고 세부 요청을 조회합니다.',
+      inMemoryFallback: 'SQL 저장소가 비활성화되어 최근 인메모리 링 버퍼 기준으로 집계 중입니다.',
+      groupByLabel: '집계 기준',
+      groupDay: '일별',
+      groupModel: '모델별',
+      groupProvider: '프로바이더별',
+      groupTeam: '팀별',
+      groupOrg: '조직별',
+      groupKey: '키별',
+      filterProviderPlaceholder: '프로바이더 필터…',
+      filterModelPlaceholder: '모델 필터…',
+      statRequests: '총 요청 수',
+      statSpend: '총 비용 (USD)',
+      statTokens: '총 토큰',
+      statCacheHit: '캐시 적중률',
+      statAvgLatency: '평균 지연',
+      breakdownTitle: '그룹별 비용 분포',
+      logsTitle: '세부 비용 로그',
+      colTime: '시각',
+      colModel: '모델',
+      colProvider: '프로바이더',
+      colScope: '조직 / 팀 / 키',
+      colTokens: '토큰',
+      colCost: '비용',
+      colLatency: '지연',
+      colStatus: '상태',
+      emptySpend: '조건에 맞는 비용 로그가 없습니다.',
+      auditTitle: '위변조 방지 감사 로그 (SHA-256 체인)',
+      auditSubtitle: '모든 제어판 변경 이력이 암호학적 해시 체인으로 연결되어 무결성을 검증할 수 있습니다.',
+      verifyChainButton: '해시 체인 검증',
+      verifyingChain: '검증 중…',
+      chainVerified: '해시 체인 무결성 검증 통과',
+      chainBroken: '해시 체인 무결성 손상 감지',
+      chainNotDurable: 'SQL 저장소가 없어 영구 감사 체인이 비활성화되어 있습니다.',
+      entriesChecked: '검증된 항목',
+      lastHash: '최신 해시',
+      brokenAt: '손상 위치',
+      filterCategory: '카테고리 필터…',
+      filterAction: '작업 필터…',
+      filterResult: '결과 필터',
+      colSeq: '순번',
+      colEvent: '이벤트 / 작업',
+      colActor: '수행자',
+      colResource: '대상 리소스',
+      colResult: '결과',
+      colHash: '엔트리 해시',
+      diffBefore: '변경 전 (Before)',
+      diffAfter: '변경 후 (After)',
+      diffDetails: '세부 정보 (Details)',
+      prevHash: '이전 해시',
+      entryHash: '현재 해시',
+      emptyAudit: '기록된 감사 로그가 없습니다.',
+    },
+    ops: {
+      pricingTitle: '원격 모델 단가 동기화',
+      pricingSubtitle: '원격 카탈로그에서 모델 단가 및 컨텍스트 메타데이터를 주기적으로 동기화합니다.',
+      syncNow: '지금 동기화',
+      syncing: '동기화 중…',
+      pricingModels: '적용 모델 수',
+      pricingCatalogModels: '카탈로그 모델 수',
+      pricingEtag: 'ETag',
+      pricingLastSync: '마지막 동기화',
+      pricingSyncCount: '동기화 횟수',
+      pricingDisabled: '원격 단가 동기화가 비활성화되어 있습니다.',
+      cooldownsTitle: '활성 라우팅 쿨다운',
+      cooldownsSubtitle: '속도 제한(429) 또는 장애로 인해 일시 회피 중인 모델·계정 엔드포인트입니다.',
+      clearAllCooldowns: '전체 해제',
+      clearCooldown: '해제',
+      colScope: '범위',
+      colProvider: '프로바이더 / 리전',
+      colTarget: '모델 / 계정',
+      colRemaining: '남은 TTL',
+      colFailures: '연속 실패',
+      colReason: '사유',
+      emptyCooldowns: '현재 쿨다운 상태인 엔드포인트가 없습니다.',
+      payloadTitle: '선언형 페이로드 변환 규칙',
+      payloadSubtitle: '요청·응답 본문에 결정론적 순서(default → override → replace → filter)로 적용되는 JSON 규칙입니다.',
+      payloadRuleCount: '활성 규칙 수',
+      phaseDefault: 'default',
+      phaseOverride: 'override',
+      phaseReplace: 'replace',
+      phaseFilter: 'filter',
+      colRuleName: '규칙 이름',
+      colRulePhase: '단계',
+      colRuleDirection: '방향',
+      colRuleMatchers: '매처 (모델 · 프로바이더)',
+      colRuleTargets: '대상 경로 / 파라미터',
+      emptyPayloadRules: '구성된 페이로드 변환 규칙이 없습니다.',
+      spoolTitle: '진단 오류 와이어 스풀',
+      spoolSubtitle: '민감 정보가 마스킹된 오류 요청·응답 원문을 안전하게 점검합니다.',
+      spoolDisabled: '진단 와이어 스풀이 비활성화되어 있습니다 (diagnostics.enabled: false).',
+      spoolEntries: '저장 항목',
+      spoolDiskUsage: '디스크 사용량',
+      spoolMode: '캡처 모드',
+      spoolModeAll: '전체 요청',
+      spoolModeErrors: '오류 전용 (4xx/5xx)',
+      spoolClearAll: '스풀 비우기',
+      spoolClearConfirm: '저장된 모든 진단 와이어 캡처를 삭제할까요?',
+      spoolFilterStatus: '상태 코드',
+      spoolStatusAll: '전체 상태',
+      spoolInspect: '와이어 점검',
+      spoolDrawerTitle: '와이어 캡처 상세 (민감정보 마스킹됨)',
+      spoolRequestHeaders: '요청 헤더',
+      spoolRequestBody: '요청 본문',
+      spoolResponseHeaders: '응답 헤더',
+      spoolResponseBody: '응답 본문',
+      spoolTruncated: '본문이 크기 제한으로 일부 잘렸습니다.',
+      emptySpool: '기록된 오류 와이어 캡처가 없습니다.',
+      oauthTitle: '컨슈머 OAuth 풀 (옵트인)',
+      oauthSubtitle: '선택적으로 활성화할 수 있는 다중 계정 OAuth 구독 풀입니다. 토큰 원문은 API로 노출되지 않습니다.',
+      oauthDisabledBadge: '비활성화됨 (엔터프라이즈 공식 API 모드)',
+      oauthDisabledHint: '엔터프라이즈 기본값으로 꺼져 있습니다. 사용하려면 설정에서 oauth_pool.enabled: true 를 명시적으로 활성화하세요.',
+      oauthAddAccount: '계정 연결',
+      oauthStrategy: '선택 전략',
+      oauthActiveAccounts: '활성 계정',
+      oauthProviderHealth: '프로바이더별 계정 상태',
+      colAccount: '계정 / 라벨',
+      colProviderCol: '프로바이더',
+      colOauthStatus: '상태',
+      colPriority: '우선순위 / 가중치',
+      colExpires: '토큰 만료',
+      colRefreshed: '최근 갱신',
+      colOauthActions: '작업',
+      actionRefreshToken: '토큰 갱신',
+      actionEnable: '활성화',
+      actionDisable: '비활성화',
+      actionRemove: '제거',
+      removeAccountConfirm: '이 OAuth 계정을 풀에서 제거할까요?',
+      emptyOauthAccounts: '연결된 OAuth 계정이 없습니다.',
+      oauthModalTitle: 'OAuth 구독 계정 연결',
+      oauthFlowPkce: 'PKCE 브라우저 인증',
+      oauthFlowDevice: '디바이스 코드 인증',
+      oauthProviderLabel: '프로바이더',
+      oauthAccountLabel: '계정 라벨 (선택)',
+      oauthAccountLabelPlaceholder: '예: team-sub-1',
+      oauthProxyUrl: '프록시 URL (선택)',
+      oauthStartPkce: '인증 URL 생성',
+      oauthAuthorizeStep: '1) 아래 인증 페이지에서 로그인한 뒤 2) 리디렉션된 콜백 URL 또는 코드를 붙여넣으세요.',
+      oauthOpenAuthorizeUrl: '인증 페이지 열기',
+      oauthCallbackLabel: '콜백 URL 또는 인증 코드',
+      oauthCallbackPlaceholder: 'http://localhost:.../callback?code=... 또는 코드 문자열',
+      oauthCompletePkce: '인증 완료 및 계정 추가',
+      oauthStartDevice: '디바이스 코드 발급',
+      oauthDeviceCodeLabel: '사용자 인증 코드',
+      oauthOpenVerifyUrl: '인증 사이트 열기',
+      oauthPollDevice: '인증 완료 확인 (폴링)',
+      oauthPolling: '확인 중…',
+      oauthPendingMsg: '아직 브라우저 인증이 완료되지 않았습니다. 완료 후 다시 확인하세요.',
+      oauthCompletedMsg: '계정이 성공적으로 연결되었습니다.',
+    },
+  },
   footer: {
     endpointsUnit: '개 엔드포인트',
     offline: '연결 대기',
@@ -743,6 +1367,7 @@ const en: TranslationStrings = {
     models: 'Models',
     providers: 'Providers',
     activity: 'Activity',
+    admin: 'Admin',
     docs: 'Docs',
     searchPlaceholder: 'Search models, providers, actions…',
     searchShort: 'Search',
@@ -757,6 +1382,16 @@ const en: TranslationStrings = {
     signedInViaOidc: 'SSO Session',
     signedInViaKey: 'API Key Session',
     orgPrefix: 'Org',
+    rolePrefix: 'Role',
+    roles: {
+      platform_admin: 'Platform Admin',
+      org_admin: 'Org Admin',
+      team_admin: 'Team Admin',
+      auditor: 'Auditor',
+      member: 'Member',
+      viewer: 'Viewer',
+      service_account: 'Service Account',
+    },
   },
   login: {
     title: 'Sign in to ogem',
@@ -1113,6 +1748,307 @@ const en: TranslationStrings = {
     close: 'Close',
     copy: 'Copy',
     copied: 'Copied',
+  },
+  admin: {
+    title: 'Enterprise Control Plane',
+    subtitle: 'Manage virtual API keys, organizations, teams, users, durable spend & audit governance, and gateway operations.',
+    accessDeniedTitle: 'Administrator permission required',
+    accessDeniedHint: 'Your current account does not hold any RBAC permissions for the control plane.',
+    backToChat: 'Back to Chat',
+    readOnlyBadge: 'Read-only',
+    refresh: 'Refresh',
+    cancel: 'Cancel',
+    save: 'Save',
+    create: 'Create',
+    edit: 'Edit',
+    delete: 'Delete',
+    confirmDelete: 'Are you sure you want to delete this item?',
+    close: 'Close',
+    copy: 'Copy',
+    copied: 'Copied',
+    loading: 'Loading…',
+    all: 'All',
+    none: 'None',
+    unlimited: 'Unlimited',
+    active: 'Active',
+    inactive: 'Inactive',
+    blocked: 'Blocked',
+    enabled: 'Enabled',
+    disabled: 'Disabled',
+    durableNoticeTitle: 'Durable SQL persistence is not configured',
+    durableNoticeBody: 'Configure database: (SQLite or PostgreSQL) in your gateway config to enable persistent organizations, teams, users, and hash-chained audit storage.',
+    tabs: {
+      keys: 'Virtual Keys',
+      orgs: 'Orgs & Teams',
+      governance: 'Spend & Audit',
+      operations: 'Operations',
+    },
+    keys: {
+      title: 'Virtual API Keys',
+      subtitle: 'Issue scoped keys with model allowlists, USD budgets, RPM/TPM caps, rotation grace periods, and instant blocking.',
+      createButton: 'Create Key',
+      searchPlaceholder: 'Search by name, prefix, org or team ID…',
+      filterOrg: 'Filter org',
+      filterTeam: 'Filter team',
+      filterStatus: 'Filter status',
+      statTotal: 'Total Keys',
+      statActive: 'Active',
+      statBlocked: 'Blocked',
+      statSpend: 'Tracked Spend',
+      colName: 'Name',
+      colKey: 'Key / Prefix',
+      colScope: 'Org / Team',
+      colModels: 'Models',
+      colBudget: 'Budget Usage',
+      colStatus: 'Status',
+      colRequests: 'Requests',
+      colLastUsed: 'Last Used',
+      colActions: 'Actions',
+      allModels: 'All models',
+      neverUsed: 'Never',
+      emptyTitle: 'No virtual keys found',
+      emptyHint: 'Create a virtual key to enforce per-team budgets, rate limits, and model scoping.',
+      secretBannerTitle: 'Virtual key created — copy it now',
+      secretBannerRotatedTitle: 'Key rotated — copy the new secret now',
+      secretBannerWarn: 'For security, this raw API key is shown only once and cannot be retrieved again after closing this banner.',
+      dismissBanner: 'Done',
+      createModalTitle: 'Create Virtual API Key',
+      editModalTitle: 'Edit Virtual Key',
+      fieldName: 'Key Name',
+      fieldNamePlaceholder: 'e.g. prod-inference-svc',
+      fieldDescription: 'Description',
+      fieldDescriptionPlaceholder: 'Service or owner notes…',
+      fieldOrg: 'Organization',
+      fieldTeam: 'Team',
+      fieldModels: 'Allowed Models (comma-separated, blank = all)',
+      fieldModelsPlaceholder: 'gpt-4o, claude-sonnet-4-6',
+      fieldBudget: 'Budget Limit (USD)',
+      fieldBudgetDuration: 'Budget Reset Window',
+      fieldMaxRpm: 'Max RPM',
+      fieldMaxTpm: 'Max TPM',
+      fieldExpiresAt: 'Expiration (optional)',
+      fieldActive: 'Key active',
+      durationNone: 'No reset (lifetime)',
+      durationDaily: 'Daily',
+      durationWeekly: 'Weekly',
+      durationMonthly: 'Monthly',
+      duration24h: '24 hours (24h)',
+      actionEdit: 'Edit',
+      actionRotate: 'Rotate',
+      actionBlock: 'Block',
+      actionUnblock: 'Unblock',
+      actionResetBudget: 'Reset Budget',
+      actionDelete: 'Delete',
+      rotateModalTitle: 'Rotate Virtual Key',
+      rotateModalHint: 'Mint a new key secret immediately. Optional grace period keeps the previous secret valid during cutover.',
+      gracePeriodLabel: 'Grace Period',
+      graceNone: 'Immediate cutover (0s)',
+      grace1h: '1 hour',
+      grace24h: '24 hours',
+      grace7d: '7 days',
+      blockModalTitle: 'Block Virtual Key',
+      blockReasonLabel: 'Reason (optional)',
+      blockReasonPlaceholder: 'e.g. Suspected leak or quota violation',
+      resetBudgetConfirm: 'Reset accrued spend on this key to $0.00?',
+      deleteConfirm: 'Permanently delete this virtual key? This cannot be undone.',
+    },
+    orgTeam: {
+      orgsTab: 'Organizations',
+      teamsTab: 'Teams',
+      usersTab: 'Users',
+      searchPlaceholder: 'Search by name, email, slug, or ID…',
+      newOrg: 'New Organization',
+      newTeam: 'New Team',
+      newUser: 'New User',
+      editOrg: 'Edit Organization',
+      editTeam: 'Edit Team',
+      editUser: 'Edit User',
+      colName: 'Name',
+      colSlug: 'Slug / ID',
+      colOrg: 'Organization',
+      colTeam: 'Team',
+      colEmail: 'Email',
+      colRole: 'Role',
+      colBudget: 'Budget Usage',
+      colLimits: 'RPM / TPM',
+      colModels: 'Allowed Models',
+      colStatus: 'Status',
+      colActions: 'Actions',
+      fieldName: 'Name',
+      fieldSlug: 'Slug (optional)',
+      fieldDescription: 'Description',
+      fieldOrg: 'Organization',
+      fieldTeam: 'Team',
+      fieldEmail: 'Email',
+      fieldRole: 'RBAC Role',
+      fieldSsoSub: 'SSO Subject (optional)',
+      fieldBudgetUsd: 'Budget (USD)',
+      fieldBudgetDuration: 'Budget Window',
+      fieldMaxRpm: 'Max RPM',
+      fieldMaxTpm: 'Max TPM',
+      fieldAllowedModels: 'Allowed Models (comma-separated)',
+      fieldStatus: 'Status',
+      statusActive: 'Active',
+      statusSuspended: 'Suspended',
+      emptyOrgs: 'No organizations registered yet.',
+      emptyTeams: 'No teams registered yet.',
+      emptyUsers: 'No users registered yet.',
+      deleteOrgConfirm: 'Delete this organization?',
+      deleteTeamConfirm: 'Delete this team?',
+      deleteUserConfirm: 'Delete this user?',
+    },
+    governance: {
+      spendTitle: 'Durable Spend Rollup & Logs',
+      spendSubtitle: 'Aggregate spend, tokens, cache efficiency, and latency by day, model, provider, org, team, or key.',
+      inMemoryFallback: 'SQL persistence is disabled; showing fallback aggregation from the in-memory activity ring.',
+      groupByLabel: 'Group by',
+      groupDay: 'Day',
+      groupModel: 'Model',
+      groupProvider: 'Provider',
+      groupTeam: 'Team',
+      groupOrg: 'Org',
+      groupKey: 'Key',
+      filterProviderPlaceholder: 'Filter provider…',
+      filterModelPlaceholder: 'Filter model…',
+      statRequests: 'Total Requests',
+      statSpend: 'Total Spend',
+      statTokens: 'Total Tokens',
+      statCacheHit: 'Cache Hit Rate',
+      statAvgLatency: 'Avg Latency',
+      breakdownTitle: 'Spend Breakdown',
+      logsTitle: 'Spend Log Entries',
+      colTime: 'Time',
+      colModel: 'Model',
+      colProvider: 'Provider',
+      colScope: 'Org / Team / Key',
+      colTokens: 'Tokens',
+      colCost: 'Cost',
+      colLatency: 'Latency',
+      colStatus: 'Status',
+      emptySpend: 'No spend records match the active filters.',
+      auditTitle: 'Tamper-Evident Audit Log (SHA-256 Chain)',
+      auditSubtitle: 'Every control-plane mutation is cryptographically hash-chained for integrity verification.',
+      verifyChainButton: 'Verify Hash Chain',
+      verifyingChain: 'Verifying…',
+      chainVerified: 'Cryptographic hash chain verified',
+      chainBroken: 'Hash chain integrity violation detected',
+      chainNotDurable: 'Durable SQL storage is not enabled for audit hash chaining.',
+      entriesChecked: 'Entries checked',
+      lastHash: 'Head hash',
+      brokenAt: 'First broken entry',
+      filterCategory: 'Filter category…',
+      filterAction: 'Filter action…',
+      filterResult: 'Result',
+      colSeq: 'Seq',
+      colEvent: 'Event / Action',
+      colActor: 'Actor',
+      colResource: 'Resource',
+      colResult: 'Result',
+      colHash: 'Entry Hash',
+      diffBefore: 'Before JSON',
+      diffAfter: 'After JSON',
+      diffDetails: 'Details JSON',
+      prevHash: 'Prev Hash',
+      entryHash: 'Entry Hash',
+      emptyAudit: 'No audit log entries recorded yet.',
+    },
+    ops: {
+      pricingTitle: 'Remote Pricing Sync',
+      pricingSubtitle: 'Synchronize upstream model pricing and context window catalogs with ETag caching.',
+      syncNow: 'Sync Now',
+      syncing: 'Syncing…',
+      pricingModels: 'Live Models',
+      pricingCatalogModels: 'Catalog Models',
+      pricingEtag: 'ETag',
+      pricingLastSync: 'Last Sync',
+      pricingSyncCount: 'Sync Runs',
+      pricingDisabled: 'Remote pricing sync is currently disabled.',
+      cooldownsTitle: 'Active Routing Cooldowns',
+      cooldownsSubtitle: 'Model- or account-scoped endpoints temporarily backing off after rate limits or failures.',
+      clearAllCooldowns: 'Clear All',
+      clearCooldown: 'Clear',
+      colScope: 'Scope',
+      colProvider: 'Provider / Region',
+      colTarget: 'Model / Account',
+      colRemaining: 'Remaining TTL',
+      colFailures: 'Failures',
+      colReason: 'Reason',
+      emptyCooldowns: 'No active routing cooldowns.',
+      payloadTitle: 'Declarative Payload Rules',
+      payloadSubtitle: 'Read-only summary of JSON path transforms executed in deterministic phase order (default → override → replace → filter).',
+      payloadRuleCount: 'Active Rules',
+      phaseDefault: 'default',
+      phaseOverride: 'override',
+      phaseReplace: 'replace',
+      phaseFilter: 'filter',
+      colRuleName: 'Rule Name',
+      colRulePhase: 'Phase',
+      colRuleDirection: 'Direction',
+      colRuleMatchers: 'Matchers',
+      colRuleTargets: 'Target Paths / Params',
+      emptyPayloadRules: 'No payload transformation rules configured.',
+      spoolTitle: 'Diagnostics Error Wire Spool',
+      spoolSubtitle: 'Inspect redacted request and response wire captures for failed upstream calls.',
+      spoolDisabled: 'Diagnostics wire spool is disabled (diagnostics.enabled: false).',
+      spoolEntries: 'Captured Entries',
+      spoolDiskUsage: 'Disk Usage',
+      spoolMode: 'Capture Mode',
+      spoolModeAll: 'All requests',
+      spoolModeErrors: 'Errors only (4xx/5xx)',
+      spoolClearAll: 'Clear Spool',
+      spoolClearConfirm: 'Clear all captured wire diagnostics from disk?',
+      spoolFilterStatus: 'Status',
+      spoolStatusAll: 'All statuses',
+      spoolInspect: 'Inspect',
+      spoolDrawerTitle: 'Redacted Wire Capture Detail',
+      spoolRequestHeaders: 'Request Headers',
+      spoolRequestBody: 'Request Body',
+      spoolResponseHeaders: 'Response Headers',
+      spoolResponseBody: 'Response Body',
+      spoolTruncated: 'Body truncated to configured max_body_bytes.',
+      emptySpool: 'No wire error captures stored.',
+      oauthTitle: 'Consumer OAuth Pool (Opt-In)',
+      oauthSubtitle: 'Optional multi-account subscription pool. Access and refresh tokens are encrypted at rest and never exposed via API.',
+      oauthDisabledBadge: 'Disabled (Enterprise Official-API Mode)',
+      oauthDisabledHint: 'Disabled by default for enterprise deployments. Set oauth_pool.enabled: true in gateway config to opt in.',
+      oauthAddAccount: 'Add Account',
+      oauthStrategy: 'Selection Strategy',
+      oauthActiveAccounts: 'Active Accounts',
+      oauthProviderHealth: 'Provider Health',
+      colAccount: 'Account / Label',
+      colProviderCol: 'Provider',
+      colOauthStatus: 'Status',
+      colPriority: 'Priority / Weight',
+      colExpires: 'Token Expiry',
+      colRefreshed: 'Last Refreshed',
+      colOauthActions: 'Actions',
+      actionRefreshToken: 'Refresh',
+      actionEnable: 'Enable',
+      actionDisable: 'Disable',
+      actionRemove: 'Remove',
+      removeAccountConfirm: 'Remove this OAuth account from the pool?',
+      emptyOauthAccounts: 'No OAuth accounts connected yet.',
+      oauthModalTitle: 'Connect OAuth Account',
+      oauthFlowPkce: 'PKCE Browser Flow',
+      oauthFlowDevice: 'Device Code Flow',
+      oauthProviderLabel: 'Provider',
+      oauthAccountLabel: 'Label (optional)',
+      oauthAccountLabelPlaceholder: 'e.g. dev-sub-1',
+      oauthProxyUrl: 'Proxy URL (optional)',
+      oauthStartPkce: 'Generate Authorize URL',
+      oauthAuthorizeStep: '1) Open the authorize URL and sign in, then 2) paste the callback URL or authorization code below.',
+      oauthOpenAuthorizeUrl: 'Open Authorize URL',
+      oauthCallbackLabel: 'Callback URL or Code',
+      oauthCallbackPlaceholder: 'http://localhost:.../callback?code=... or raw code',
+      oauthCompletePkce: 'Complete Login',
+      oauthStartDevice: 'Request Device Code',
+      oauthDeviceCodeLabel: 'User Verification Code',
+      oauthOpenVerifyUrl: 'Open Verification Page',
+      oauthPollDevice: 'Check Authorization',
+      oauthPolling: 'Checking…',
+      oauthPendingMsg: 'Authorization still pending — finish signing in and poll again.',
+      oauthCompletedMsg: 'Account connected successfully.',
+    },
   },
   footer: {
     endpointsUnit: 'endpoints',

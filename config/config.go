@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -16,9 +18,19 @@ import (
 	"github.com/yanolja/ogem"
 	"github.com/yanolja/ogem/alerting"
 	"github.com/yanolja/ogem/billing"
+	"github.com/yanolja/ogem/cache"
+	"github.com/yanolja/ogem/cost"
+	"github.com/yanolja/ogem/diagnostics"
+	"github.com/yanolja/ogem/monitoring"
+	"github.com/yanolja/ogem/oauthpool"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/payload"
+	"github.com/yanolja/ogem/protocol"
+	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/provider/compat"
 	"github.com/yanolja/ogem/routing"
+	"github.com/yanolja/ogem/security"
+	"github.com/yanolja/ogem/store"
 	"github.com/yanolja/ogem/utils/env"
 )
 
@@ -33,20 +45,22 @@ const (
 )
 
 // OIDCConfig configures generic OIDC Authorization Code + PKCE S256 browser SSO
-// with RS256 JWKS ID token verification, org/domain allowlists, and signed HttpOnly cookies.
+// with RS256 JWKS ID token verification, org/domain allowlists, RBAC role mapping, and signed HttpOnly cookies.
 type OIDCConfig struct {
-	Enabled        bool     `yaml:"enabled" json:"enabled"`
-	Issuer         string   `yaml:"issuer,omitempty" json:"issuer,omitempty"`
-	ClientID       string   `yaml:"client_id,omitempty" json:"client_id,omitempty"`
-	ClientSecret   string   `yaml:"-" json:"-"`
-	RedirectURL    string   `yaml:"redirect_url,omitempty" json:"redirect_url,omitempty"`
-	Scopes         []string `yaml:"scopes,omitempty" json:"scopes,omitempty"`
-	AllowedOrgs    []string `yaml:"allowed_orgs,omitempty" json:"allowed_orgs,omitempty"`
-	AllowedDomains []string `yaml:"allowed_domains,omitempty" json:"allowed_domains,omitempty"`
-	SessionSecret  string   `yaml:"-" json:"-"`
-	SessionTTL     string   `yaml:"session_ttl,omitempty" json:"session_ttl,omitempty"`
-	ProviderName   string   `yaml:"provider_name,omitempty" json:"provider_name,omitempty"`
-	DiscoveryURL   string   `yaml:"discovery_url,omitempty" json:"discovery_url,omitempty"`
+	Enabled          bool              `yaml:"enabled" json:"enabled"`
+	Issuer           string            `yaml:"issuer,omitempty" json:"issuer,omitempty"`
+	ClientID         string            `yaml:"client_id,omitempty" json:"client_id,omitempty"`
+	ClientSecret     string            `yaml:"-" json:"-"`
+	RedirectURL      string            `yaml:"redirect_url,omitempty" json:"redirect_url,omitempty"`
+	Scopes           []string          `yaml:"scopes,omitempty" json:"scopes,omitempty"`
+	AllowedOrgs      []string          `yaml:"allowed_orgs,omitempty" json:"allowed_orgs,omitempty"`
+	AllowedDomains   []string          `yaml:"allowed_domains,omitempty" json:"allowed_domains,omitempty"`
+	GroupRoleMapping map[string]string `yaml:"group_role_mapping,omitempty" json:"group_role_mapping,omitempty"`
+	AdminEmails      []string          `yaml:"admin_emails,omitempty" json:"admin_emails,omitempty"`
+	SessionSecret    string            `yaml:"-" json:"-"`
+	SessionTTL       string            `yaml:"session_ttl,omitempty" json:"session_ttl,omitempty"`
+	ProviderName     string            `yaml:"provider_name,omitempty" json:"provider_name,omitempty"`
+	DiscoveryURL     string            `yaml:"discovery_url,omitempty" json:"discovery_url,omitempty"`
 }
 
 // HedgeConfig configures speculative request hedging for tail-latency reduction.
@@ -448,6 +462,52 @@ type Config struct {
 	RateLimitTPM               int    `yaml:"rate_limit_tpm"`
 	EnableCache                bool   `yaml:"enable_cache"`
 	CacheTTL                   string `yaml:"cache_ttl"`
+
+	// Optional SQL persistence (SQLite or PostgreSQL) for virtual keys, orgs/teams/users, tenants, spend logs, and hash-chained audit logs.
+	Database *store.Config `yaml:"database,omitempty" json:"database,omitempty"`
+
+	// Optional comprehensive monitoring & async telemetry export configuration (Prometheus, Datadog, OTel, Custom, Langfuse, ClickHouse, S3/JSONL).
+	Monitoring *monitoring.MonitoringConfig `yaml:"monitoring,omitempty" json:"monitoring,omitempty"`
+
+	// Optional advanced multi-tier / Valkey / Redis / semantic response cache configuration.
+	Cache *cache.CacheConfig `yaml:"cache,omitempty" json:"cache,omitempty"`
+
+	// Optional scheduled remote LiteLLM pricing catalog synchronization.
+	RemotePricing *cost.RemoteSyncConfig `yaml:"remote_pricing,omitempty" json:"remote_pricing,omitempty"`
+
+	// Declarative CLIProxyAPI-compatible JSON-path request/response payload transformation rules.
+	PayloadRules *payload.RulesConfig `yaml:"payload_rules,omitempty" json:"payload_rules,omitempty"`
+
+	// SSE comment keepalives and non-streaming chunked JSON whitespace keepalives.
+	Keepalive *protocol.KeepaliveConfig `yaml:"keepalive,omitempty" json:"keepalive,omitempty"`
+
+	// StreamBootstrapBuffering configuration for HTTP-200 overload error detection and failover.
+	StreamBootstrap *protocol.BootstrapBufferConfig `yaml:"stream_bootstrap,omitempty" json:"stream_bootstrap,omitempty"`
+
+	// Error-class-aware fallback policy (context_window_fallbacks, content_policy_fallbacks, request_scoped_errors, enable_pre_call_checks).
+	Fallbacks *routing.FallbackPolicy `yaml:"fallbacks,omitempty" json:"fallbacks,omitempty"`
+
+	// Optional deferred error-only diagnostics wire spool.
+	Diagnostics *diagnostics.SpoolConfig `yaml:"diagnostics,omitempty" json:"diagnostics,omitempty"`
+
+	// Automatic config file hot-reload watcher settings.
+	WatchConfig   bool   `yaml:"watch_config,omitempty" json:"watch_config,omitempty"`
+	WatchDebounce string `yaml:"watch_debounce,omitempty" json:"watch_debounce,omitempty"`
+
+	// Per-provider multi-account credentials with outbound proxy isolation and routing metadata.
+	ProviderCredentials map[string][]provider.CredentialConfig `yaml:"provider_credentials,omitempty" json:"provider_credentials,omitempty"`
+
+	// Opt-in multi-account consumer subscription OAuth pool (strictly disabled by default).
+	OAuthPool *oauthpool.Config `yaml:"oauth_pool,omitempty" json:"oauth_pool,omitempty"`
+
+	// Enterprise audit logging, content filtering, and AES-256-GCM field encryption.
+	AuditLog      *security.AuditConfig            `yaml:"audit_log,omitempty" json:"audit_log,omitempty"`
+	ContentFilter *security.ContentFilteringConfig `yaml:"content_filter,omitempty" json:"content_filter,omitempty"`
+	Encryption    *security.EncryptionConfig       `yaml:"encryption,omitempty" json:"encryption,omitempty"`
+
+	// OpenAI WebSocket Responses API proxy (/v1/responses upgrade + /backend-api/codex/responses).
+	EnableResponsesWS      bool   `yaml:"enable_responses_ws,omitempty" json:"enable_responses_ws,omitempty"`
+	ResponsesWSUpstreamURL string `yaml:"responses_ws_upstream_url,omitempty" json:"responses_ws_upstream_url,omitempty"`
 }
 
 // Redacted returns a shallow copy of Config with all non-empty API secrets masked
@@ -599,10 +659,206 @@ func (c *Config) Redacted() Config {
 		if c.OIDC.AllowedDomains != nil {
 			oidcCopy.AllowedDomains = append([]string(nil), c.OIDC.AllowedDomains...)
 		}
+		if c.OIDC.GroupRoleMapping != nil {
+			mCopy := make(map[string]string, len(c.OIDC.GroupRoleMapping))
+			for k, v := range c.OIDC.GroupRoleMapping {
+				mCopy[k] = v
+			}
+			oidcCopy.GroupRoleMapping = mCopy
+		}
+		if c.OIDC.AdminEmails != nil {
+			oidcCopy.AdminEmails = append([]string(nil), c.OIDC.AdminEmails...)
+		}
 		cp.OIDC = &oidcCopy
 	}
 
+	if c.Database != nil {
+		dbCopy := *c.Database
+		dbCopy.DSN = redactDSN(dbCopy.DSN)
+		cp.Database = &dbCopy
+	}
+
+	if c.Monitoring != nil {
+		monCopy := *c.Monitoring
+		if c.Monitoring.Prometheus != nil {
+			pCopy := *c.Monitoring.Prometheus
+			monCopy.Prometheus = &pCopy
+		}
+		if c.Monitoring.Datadog != nil {
+			ddCopy := *c.Monitoring.Datadog
+			ddCopy.APIKey = redact(ddCopy.APIKey)
+			ddCopy.AppKey = redact(ddCopy.AppKey)
+			if c.Monitoring.Datadog.Tags != nil {
+				ddCopy.Tags = append([]string(nil), c.Monitoring.Datadog.Tags...)
+			}
+			monCopy.Datadog = &ddCopy
+		}
+		if c.Monitoring.OpenTelemetry != nil {
+			otCopy := *c.Monitoring.OpenTelemetry
+			otCopy.Headers = redactStringMap(c.Monitoring.OpenTelemetry.Headers, redact)
+			monCopy.OpenTelemetry = &otCopy
+		}
+		if c.Monitoring.CustomEndpoint != nil {
+			ceCopy := *c.Monitoring.CustomEndpoint
+			ceCopy.Headers = redactStringMap(c.Monitoring.CustomEndpoint.Headers, redact)
+			monCopy.CustomEndpoint = &ceCopy
+		}
+		if c.Monitoring.Langfuse != nil {
+			lfCopy := *c.Monitoring.Langfuse
+			lfCopy.PublicKey = redact(lfCopy.PublicKey)
+			lfCopy.SecretKey = redact(lfCopy.SecretKey)
+			lfCopy.Headers = redactStringMap(c.Monitoring.Langfuse.Headers, redact)
+			monCopy.Langfuse = &lfCopy
+		}
+		if c.Monitoring.ClickHouse != nil {
+			chCopy := *c.Monitoring.ClickHouse
+			chCopy.Password = redact(chCopy.Password)
+			chCopy.Headers = redactStringMap(c.Monitoring.ClickHouse.Headers, redact)
+			monCopy.ClickHouse = &chCopy
+		}
+		if c.Monitoring.S3JSONL != nil {
+			s3Copy := *c.Monitoring.S3JSONL
+			s3Copy.AccessKeyID = redact(s3Copy.AccessKeyID)
+			s3Copy.SecretAccessKey = redact(s3Copy.SecretAccessKey)
+			s3Copy.SessionToken = redact(s3Copy.SessionToken)
+			s3Copy.BearerToken = redact(s3Copy.BearerToken)
+			s3Copy.Headers = redactStringMap(c.Monitoring.S3JSONL.Headers, redact)
+			monCopy.S3JSONL = &s3Copy
+		}
+		cp.Monitoring = &monCopy
+	}
+
+	if c.Cache != nil {
+		cacheCopy := *c.Cache
+		if c.Cache.RedisConfig != nil {
+			rCopy := *c.Cache.RedisConfig
+			rCopy.Password = redact(rCopy.Password)
+			rCopy.Address = redactURLCredentials(rCopy.Address)
+			cacheCopy.RedisConfig = &rCopy
+		}
+		cp.Cache = &cacheCopy
+	}
+
+	if c.ProviderCredentials != nil {
+		redactedCreds := make(map[string][]provider.CredentialConfig, len(c.ProviderCredentials))
+		for providerName, creds := range c.ProviderCredentials {
+			cloned := make([]provider.CredentialConfig, len(creds))
+			for i, cred := range creds {
+				cCopy := cred.Clone()
+				cCopy.APIKey = redact(cCopy.APIKey)
+				cCopy.ProxyURL = redact(cCopy.ProxyURL)
+				cCopy.Headers = redactStringMap(cCopy.Headers, redact)
+				cloned[i] = cCopy
+			}
+			redactedCreds[providerName] = cloned
+		}
+		cp.ProviderCredentials = redactedCreds
+	}
+
+	if c.OAuthPool != nil {
+		opCopy := *c.OAuthPool
+		opCopy.EncryptionKey = redact(opCopy.EncryptionKey)
+		if c.OAuthPool.Providers != nil {
+			provs := make(map[oauthpool.ProviderType]oauthpool.ProviderOAuthConfig, len(c.OAuthPool.Providers))
+			for pType, pCfg := range c.OAuthPool.Providers {
+				pCopy := pCfg
+				pCopy.ClientSecret = redact(pCopy.ClientSecret)
+				pCopy.ProxyURL = redact(pCopy.ProxyURL)
+				pCopy.ExtraHeaders = redactStringMap(pCfg.ExtraHeaders, redact)
+				provs[pType] = pCopy
+			}
+			opCopy.Providers = provs
+		}
+		cp.OAuthPool = &opCopy
+	}
+
+	if c.AuditLog != nil {
+		alCopy := *c.AuditLog
+		if c.AuditLog.Destinations != nil {
+			dests := make([]security.AuditDestination, len(c.AuditLog.Destinations))
+			for i, d := range c.AuditLog.Destinations {
+				dCopy := d
+				dCopy.Headers = redactStringMap(d.Headers, redact)
+				dests[i] = dCopy
+			}
+			alCopy.Destinations = dests
+		}
+		cp.AuditLog = &alCopy
+	}
+
+	if c.ContentFilter != nil {
+		cfCopy := *c.ContentFilter
+		if c.ContentFilter.ModerationAPI != nil {
+			modCopy := *c.ContentFilter.ModerationAPI
+			modCopy.APIKey = redact(modCopy.APIKey)
+			cfCopy.ModerationAPI = &modCopy
+		}
+		cp.ContentFilter = &cfCopy
+	}
+
+	if c.Encryption != nil {
+		encCopy := *c.Encryption
+		encCopy.Key = redact(encCopy.Key)
+		cp.Encryption = &encCopy
+	}
+
 	return cp
+}
+
+var dsnKVPasswordRe = regexp.MustCompile(`(?i)\b(password|pass|pwd)\s*=\s*(?:'[^']*'|"[^"]*"|\S+)`)
+
+func redactStringMap(src map[string]string, redact func(string) string) map[string]string {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = redact(v)
+	}
+	return out
+}
+
+func redactURLCredentials(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.Contains(trimmed, "://") {
+		return raw
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.User == nil {
+		return raw
+	}
+	if _, hasPass := parsed.User.Password(); hasPass {
+		parsed.User = url.UserPassword(parsed.User.Username(), "REDACTED")
+	} else {
+		parsed.User = url.User("REDACTED")
+	}
+	return parsed.String()
+}
+
+func redactDSN(dsn string) string {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		if parsed, err := url.Parse(trimmed); err == nil && parsed.User != nil {
+			if _, hasPass := parsed.User.Password(); hasPass {
+				parsed.User = url.UserPassword(parsed.User.Username(), "REDACTED")
+			} else {
+				parsed.User = url.User("REDACTED")
+			}
+			// Also scrub password query parameters if any.
+			if q := parsed.Query(); q.Has("password") {
+				q.Set("password", "REDACTED")
+				parsed.RawQuery = q.Encode()
+			}
+			return parsed.String()
+		}
+	}
+	if dsnKVPasswordRe.MatchString(trimmed) {
+		return dsnKVPasswordRe.ReplaceAllString(trimmed, "$1=[REDACTED]")
+	}
+	return dsn
 }
 
 // LoadConfig loads the configuration from the specified path.
@@ -796,6 +1052,7 @@ func LoadConfig(path string, logger *zap.SugaredLogger) (*Config, error) {
 	// Optional usage callback, operational alerting, Vertex batch, pass-through and header env overrides.
 	applyIntegrationEnvOverrides(&config)
 	applyOIDCEnvOverrides(&config)
+	applyEnterpriseEnvOverrides(&config)
 
 	if originsEnv := env.OptionalStringVariable("CORS_ALLOWED_ORIGINS", ""); originsEnv != "" {
 		config.AllowedOrigins = splitTrimmedCSV(originsEnv)
@@ -907,6 +1164,7 @@ func applyOIDCEnvOverrides(cfg *Config) {
 	scopesEnv := firstNonEmptyEnv("", "OGEM_OIDC_SCOPES")
 	allowedOrgsEnv := firstNonEmptyEnv("", "OGEM_OIDC_ALLOWED_ORGS")
 	allowedDomainsEnv := firstNonEmptyEnv("", "OGEM_OIDC_ALLOWED_DOMAINS")
+	adminEmailsEnv := firstNonEmptyEnv("", "OGEM_OIDC_ADMIN_EMAILS")
 	sessionSecret := firstNonEmptyEnv("", "OGEM_SESSION_SECRET")
 	sessionTTL := firstNonEmptyEnv("", "OGEM_SESSION_TTL")
 	providerName := firstNonEmptyEnv("", "OGEM_OIDC_PROVIDER_NAME")
@@ -915,8 +1173,8 @@ func applyOIDCEnvOverrides(cfg *Config) {
 
 	hasAnyEnv := issuer != "" || clientID != "" || clientSecret != "" || redirectURL != "" ||
 		scopesEnv != "" || allowedOrgsEnv != "" || allowedDomainsEnv != "" ||
-		sessionSecret != "" || sessionTTL != "" || providerName != "" ||
-		discoveryURL != "" || enabledRaw != ""
+		adminEmailsEnv != "" || sessionSecret != "" || sessionTTL != "" ||
+		providerName != "" || discoveryURL != "" || enabledRaw != ""
 
 	if cfg.OIDC == nil {
 		if !hasAnyEnv {
@@ -950,6 +1208,9 @@ func applyOIDCEnvOverrides(cfg *Config) {
 	if allowedDomainsEnv != "" {
 		cfg.OIDC.AllowedDomains = splitTrimmedCSV(allowedDomainsEnv)
 	}
+	if adminEmailsEnv != "" {
+		cfg.OIDC.AdminEmails = splitTrimmedCSV(adminEmailsEnv)
+	}
 	if sessionSecret != "" {
 		cfg.OIDC.SessionSecret = sessionSecret
 	}
@@ -981,6 +1242,73 @@ func applyOIDCEnvOverrides(cfg *Config) {
 		strings.TrimSpace(cfg.OIDC.RedirectURL) != "" &&
 		strings.TrimSpace(cfg.OIDC.SessionSecret) != "" {
 		cfg.OIDC.Enabled = true
+	}
+}
+
+func applyEnterpriseEnvOverrides(cfg *Config) {
+	// SQL database persistence overrides.
+	dbDriver := firstNonEmptyEnv("", "OGEM_DATABASE_DRIVER")
+	dbDSN := firstNonEmptyEnv("", "OGEM_DATABASE_DSN")
+	if dbDriver != "" || dbDSN != "" {
+		if cfg.Database == nil {
+			cfg.Database = &store.Config{}
+		}
+		if dbDriver != "" {
+			cfg.Database.Driver = dbDriver
+		}
+		if dbDSN != "" {
+			cfg.Database.DSN = dbDSN
+		}
+	}
+
+	// Watch config & WebSocket Responses API overrides.
+	if strings.TrimSpace(os.Getenv("OGEM_WATCH_CONFIG")) != "" {
+		cfg.WatchConfig = env.OptionalBoolVariable("OGEM_WATCH_CONFIG", cfg.WatchConfig)
+	}
+	if watchDebounce := firstNonEmptyEnv("", "OGEM_WATCH_DEBOUNCE"); watchDebounce != "" {
+		cfg.WatchDebounce = watchDebounce
+	}
+	if strings.TrimSpace(os.Getenv("ENABLE_RESPONSES_WS")) != "" {
+		cfg.EnableResponsesWS = env.OptionalBoolVariable("ENABLE_RESPONSES_WS", cfg.EnableResponsesWS)
+	} else if strings.TrimSpace(os.Getenv("OGEM_ENABLE_RESPONSES_WS")) != "" {
+		cfg.EnableResponsesWS = env.OptionalBoolVariable("OGEM_ENABLE_RESPONSES_WS", cfg.EnableResponsesWS)
+	}
+	if wsURL := firstNonEmptyEnv("", "RESPONSES_WS_UPSTREAM_URL", "OGEM_RESPONSES_WS_UPSTREAM_URL"); wsURL != "" {
+		cfg.ResponsesWSUpstreamURL = wsURL
+	}
+
+	// Resolve OAuthPool secret material strictly from env vars when configured.
+	if cfg.OAuthPool != nil {
+		if strings.TrimSpace(cfg.OAuthPool.EncryptionKey) == "" {
+			envName := strings.TrimSpace(cfg.OAuthPool.EncryptionKeyEnv)
+			if envName == "" {
+				envName = "OGEM_OAUTH_POOL_ENCRYPTION_KEY"
+			}
+			if val := strings.TrimSpace(os.Getenv(envName)); val != "" {
+				cfg.OAuthPool.EncryptionKey = val
+			}
+		}
+		for pType, pCfg := range cfg.OAuthPool.Providers {
+			if strings.TrimSpace(pCfg.ClientSecret) == "" && strings.TrimSpace(pCfg.ClientSecretEnv) != "" {
+				if val := strings.TrimSpace(os.Getenv(strings.TrimSpace(pCfg.ClientSecretEnv))); val != "" {
+					pCfg.ClientSecret = val
+					cfg.OAuthPool.Providers[pType] = pCfg
+				}
+			}
+		}
+	}
+
+	// Normalize ProviderCredentials map keys to lowercase.
+	if len(cfg.ProviderCredentials) > 0 {
+		normalized := make(map[string][]provider.CredentialConfig, len(cfg.ProviderCredentials))
+		for k, creds := range cfg.ProviderCredentials {
+			name := strings.ToLower(strings.TrimSpace(k))
+			if name == "" || len(creds) == 0 {
+				continue
+			}
+			normalized[name] = creds
+		}
+		cfg.ProviderCredentials = normalized
 	}
 }
 

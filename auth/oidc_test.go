@@ -185,6 +185,7 @@ func TestOIDCAuthenticator_FullLoginAndCallbackFlow(t *testing.T) {
 	)
 
 	// #nosec G101 -- synthetic test-only OIDC credentials
+	// #nosec G101 -- synthetic test session secret
 	authClient, err := NewOIDCAuthenticator(OIDCConfig{
 		Issuer:         idp.issuer,
 		ClientID:       "ogem-client",
@@ -632,4 +633,113 @@ func TestOIDCAuthenticator_SessionCookieCSRFAndConcurrency(t *testing.T) {
 	assert.Error(t, err)
 	_, dec = a.AuthenticateCookieRequest(reqGet)
 	assert.Equal(t, DecisionUnauthorized, dec)
+}
+
+func TestOIDCAuthenticator_RBACGroupsRolesAndLegacyCookieCompatibility(t *testing.T) {
+	priv := generateJWKSTestRSAKey(t)
+	now := time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	idp := newMockOIDCProvider(
+		t,
+		"oidc-rbac-kid",
+		func(hdr, claims map[string]any) string {
+			return signTestRS256JWT(t, priv, hdr, claims)
+		},
+		rsaPublicToJWK("oidc-rbac-kid", &priv.PublicKey),
+	)
+
+	// #nosec G101 -- synthetic test session secret
+	authClient, err := NewOIDCAuthenticator(OIDCConfig{
+		Issuer:        idp.issuer,
+		ClientID:      "ogem-rbac",
+		RedirectURL:   "https://gw.example.com/auth/callback",
+		AllowedOrgs:   []string{"org_allowed"},
+		SessionSecret: "rbac-session-secret-0123456789ab",
+		GroupRoleMapping: map[string]string{
+			"platform-ops":      string(RBACPlatformAdmin),
+			"org_allowed:admin": string(RBACOrgAdmin),
+			"team-leads":        string(RBACTeamAdmin),
+		},
+		AdminEmails: []string{"superadmin@example.com"},
+		Now:         nowFn,
+	})
+	require.NoError(t, err)
+
+	// 1. Groups + org_roles claim maps to org_admin, while admin role on non-allowed org is ignored.
+	authURL, stateCookie, err := authClient.StartLogin(context.Background())
+	require.NoError(t, err)
+	parsed, _ := url.Parse(authURL)
+
+	idp.mu.Lock()
+	idp.idTokenClaimsFn = func(_ string) map[string]any {
+		return map[string]any{
+			"iss":            idp.issuer,
+			"sub":            "u-rbac-1",
+			"aud":            "ogem-rbac",
+			"nonce":          parsed.Query().Get("nonce"),
+			"exp":            now.Add(15 * time.Minute).Unix(),
+			"iat":            now.Unix(),
+			"email":          "lead@example.com",
+			"email_verified": true,
+			"groups":         []string{"team-leads", "engineering"},
+			"org_roles": []map[string]any{
+				{"id": "org_other", "role": "platform-ops"},
+				{"id": "org_allowed", "role": "admin"},
+			},
+		}
+	}
+	idp.mu.Unlock()
+
+	user, err := authClient.CompleteCallback(context.Background(), "code-1", parsed.Query().Get("state"), stateCookie.Value)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"team-leads", "engineering"}, user.Groups)
+	assert.Equal(t, string(RBACOrgAdmin), user.Role)
+
+	sessCookie, err := authClient.MintSessionCookie(user)
+	require.NoError(t, err)
+
+	sess, err := authClient.VerifySessionCookie(sessCookie.Value)
+	require.NoError(t, err)
+	assert.Equal(t, string(RBACOrgAdmin), sess.Role)
+	assert.Equal(t, []string{"team-leads", "engineering"}, sess.Groups)
+
+	req := httptest.NewRequest(http.MethodGet, "https://gw.example.com/admin/teams", nil)
+	req.AddCookie(sessCookie)
+	id, dec := authClient.AuthenticateCookieRequest(req)
+	assert.Equal(t, DecisionAllow, dec)
+
+	principal := PrincipalFromIdentity(id)
+	require.NotNil(t, principal)
+	assert.Equal(t, RBACOrgAdmin, principal.Role)
+	assert.Equal(t, "org_allowed", principal.OrgID)
+	assert.Equal(t, []string{"team-leads", "engineering"}, principal.Groups)
+
+	// 2. Legacy cookie payload (without groups/role fields) remains valid and defaults least-privilege (viewer),
+	//    or platform_admin if email matches AdminEmails.
+	legacyToken, err := signPayload(authClient.sessionHMACKey, map[string]any{
+		"sub":    "u-legacy",
+		"email":  "viewer@example.com",
+		"name":   "Legacy Viewer",
+		"org_id": "org_allowed",
+		"exp":    now.Add(time.Hour).Unix(),
+		"iat":    now.Unix(),
+	})
+	require.NoError(t, err)
+	legacySess, err := authClient.VerifySessionCookie(legacyToken)
+	require.NoError(t, err)
+	assert.Equal(t, string(RBACViewer), legacySess.Role)
+
+	legacyAdminToken, err := signPayload(authClient.sessionHMACKey, map[string]any{
+		"sub":    "u-legacy-admin",
+		"email":  "superadmin@example.com",
+		"name":   "Legacy Superadmin",
+		"org_id": "org_allowed",
+		"exp":    now.Add(time.Hour).Unix(),
+		"iat":    now.Unix(),
+	})
+	require.NoError(t, err)
+	legacyAdminSess, err := authClient.VerifySessionCookie(legacyAdminToken)
+	require.NoError(t, err)
+	assert.Equal(t, string(RBACPlatformAdmin), legacyAdminSess.Role)
 }

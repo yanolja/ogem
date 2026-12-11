@@ -12,9 +12,11 @@ import (
 
 	"github.com/yanolja/ogem"
 	"github.com/yanolja/ogem/auth"
+	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/routing"
+	"github.com/yanolja/ogem/store"
 )
 
 const (
@@ -199,6 +201,46 @@ func ownerScopeFromContext(ctx context.Context) string {
 	return "anonymous"
 }
 
+func callerAttributionFromContext(ctx context.Context) (orgID, teamID, userID, keyID, keyName string) {
+	id := auth.IdentityFromContext(ctx)
+	if vk, ok := id.VirtualKey(); ok && vk != nil {
+		keyID = vk.ID
+		keyName = vk.Name
+		orgID = vk.OrgID
+		teamID = vk.TeamID
+		userID = vk.UserID
+		if vk.Metadata != nil {
+			if orgID == "" {
+				orgID = strings.TrimSpace(vk.Metadata["org_id"])
+				if orgID == "" {
+					orgID = strings.TrimSpace(vk.Metadata[auth.MetaExternalOrg])
+				}
+			}
+			if teamID == "" {
+				teamID = strings.TrimSpace(vk.Metadata["team_id"])
+				if teamID == "" {
+					teamID = strings.TrimSpace(vk.Metadata["tenant_id"])
+				}
+			}
+			if userID == "" {
+				userID = strings.TrimSpace(vk.Metadata["user_id"])
+				if userID == "" {
+					userID = strings.TrimSpace(vk.Metadata["oidc_sub"])
+				}
+				if userID == "" {
+					userID = strings.TrimSpace(vk.Metadata[auth.MetaExternalUser])
+				}
+			}
+		}
+		return orgID, teamID, userID, keyID, keyName
+	}
+	if id.IsMaster() {
+		keyID = "master"
+		keyName = "master"
+	}
+	return orgID, teamID, userID, keyID, keyName
+}
+
 func (s *ModelProxy) recordActivityOutcome(
 	ctx context.Context,
 	endpointPath string,
@@ -211,9 +253,14 @@ func (s *ModelProxy) recordActivityOutcome(
 		return
 	}
 
+	now := time.Now().UTC()
 	id := meta.ResponseID
 	if id == "" {
 		id = RequestIDFromContext(ctx)
+	}
+	reqID := RequestIDFromContext(ctx)
+	if reqID == "" {
+		reqID = id
 	}
 	reqModel := meta.RequestedModel
 	if reqModel == "" {
@@ -231,30 +278,102 @@ func (s *ModelProxy) recordActivityOutcome(
 	if math.IsNaN(costUSD) || math.IsInf(costUSD, 0) || costUSD < 0 {
 		costUSD = 0
 	}
+	latencyMS := max(meta.TotalLatency.Milliseconds(), 0)
+	inputTokens := max(meta.InputTokens, 0)
+	outputTokens := max(meta.OutputTokens, 0)
+	cachedTokens := max(meta.CachedTokens, 0)
+	reasoningTokens := max(meta.ReasoningTokens, 0)
+	totalTokens := max(meta.TotalTokens, 0)
+	sanitizedErr := sanitizeActivityError(errMsg)
+	isStream := meta.Stream || meta.Streamed
+	cacheHit := meta.Cache == cacheStatusHit
+	ownerScope := ownerScopeFromContext(ctx)
 
 	ring.Add(ActivityRecord{
 		ID:              id,
-		Timestamp:       time.Now().UTC(),
-		OwnerScope:      ownerScopeFromContext(ctx),
+		Timestamp:       now,
+		OwnerScope:      ownerScope,
 		Endpoint:        endpointPath,
 		Model:           meta.Model,
 		RequestedModel:  reqModel,
 		Provider:        meta.Provider,
 		Region:          meta.Region,
 		StatusCode:      statusCode,
-		LatencyMS:       max(meta.TotalLatency.Milliseconds(), 0),
+		LatencyMS:       latencyMS,
 		OverheadUS:      overheadUS,
-		InputTokens:     max(meta.InputTokens, 0),
-		OutputTokens:    max(meta.OutputTokens, 0),
-		CachedTokens:    max(meta.CachedTokens, 0),
-		ReasoningTokens: max(meta.ReasoningTokens, 0),
-		TotalTokens:     max(meta.TotalTokens, 0),
+		InputTokens:     inputTokens,
+		OutputTokens:    outputTokens,
+		CachedTokens:    cachedTokens,
+		ReasoningTokens: reasoningTokens,
+		TotalTokens:     totalTokens,
 		CostUSD:         costUSD,
 		CacheStatus:     cacheDisp,
-		Stream:          meta.Stream || meta.Streamed,
+		Stream:          isStream,
 		Hedged:          meta.Hedged,
-		Error:           sanitizeActivityError(errMsg),
+		Error:           sanitizedErr,
 	})
+
+	orgID, teamID, userID, keyID, keyName := callerAttributionFromContext(ctx)
+	if s.SQLStore() != nil {
+		spendRec := &store.SpendLog{
+			ID:               id,
+			RequestID:        reqID,
+			Timestamp:        now,
+			OrgID:            orgID,
+			TeamID:           teamID,
+			UserID:           userID,
+			KeyID:            keyID,
+			KeyName:          keyName,
+			Provider:         meta.Provider,
+			Region:           meta.Region,
+			Model:            meta.Model,
+			RequestedModel:   reqModel,
+			Endpoint:         endpointPath,
+			StatusCode:       statusCode,
+			LatencyMs:        latencyMS,
+			PromptTokens:     inputTokens,
+			CompletionTokens: outputTokens,
+			TotalTokens:      totalTokens,
+			CachedTokens:     cachedTokens,
+			CostUSD:          costUSD,
+			CacheHit:         cacheHit,
+			Stream:           isStream,
+			ErrorMsg:         sanitizedErr,
+			Metadata: map[string]string{
+				"owner_scope": ownerScope,
+			},
+		}
+		s.enqueueSpendLog(spendRec)
+	}
+
+	if mon := s.getMonitor(); mon != nil {
+		mon.ExportRecord(monitoring.ExportRecord{
+			ID:               id,
+			RequestID:        reqID,
+			Timestamp:        now,
+			OrgID:            orgID,
+			TeamID:           teamID,
+			UserID:           userID,
+			KeyID:            keyID,
+			KeyName:          keyName,
+			Provider:         meta.Provider,
+			Region:           meta.Region,
+			Model:            meta.Model,
+			RequestedModel:   reqModel,
+			Endpoint:         endpointPath,
+			Method:           http.MethodPost,
+			StatusCode:       statusCode,
+			LatencyMs:        latencyMS,
+			PromptTokens:     inputTokens,
+			CompletionTokens: outputTokens,
+			TotalTokens:      totalTokens,
+			CachedTokens:     cachedTokens,
+			CostUSD:          costUSD,
+			CacheHit:         cacheHit,
+			Stream:           isStream,
+			ErrorMsg:         sanitizedErr,
+		})
+	}
 }
 
 // HandleGetActivity implements GET /v1/activity (and /api/v1/activity) returning
@@ -298,6 +417,78 @@ func (s *ModelProxy) HandleGetActivity(w http.ResponseWriter, r *http.Request) {
 	}
 
 	records := s.getActivityRing().SnapshotNewestFirst()
+
+	if sqlSt := s.SQLStore(); sqlSt != nil {
+		filter := store.SpendFilter{
+			Provider: providerFilter,
+			Model:    modelFilter,
+			Limit:    max(limit, defaultActivityRingCapacity),
+		}
+		if scopeFilter != "" && scopeFilter != "anonymous" && !strings.HasPrefix(scopeFilter, "caller:") {
+			filter.KeyID = scopeFilter
+		}
+		if dbLogs, _, err := sqlSt.QuerySpendLogs(r.Context(), filter); err == nil && len(dbLogs) > 0 {
+			seenIDs := make(map[string]struct{}, len(records))
+			for _, rec := range records {
+				if rec.ID != "" {
+					seenIDs[rec.ID] = struct{}{}
+				}
+			}
+			for _, sl := range dbLogs {
+				if sl == nil {
+					continue
+				}
+				recID := sl.ID
+				if recID == "" {
+					recID = sl.RequestID
+				}
+				if recID != "" {
+					if _, dup := seenIDs[recID]; dup {
+						continue
+					}
+					seenIDs[recID] = struct{}{}
+				}
+				scope := ""
+				if sl.Metadata != nil {
+					scope = sl.Metadata["owner_scope"]
+				}
+				if scope == "" {
+					if sl.KeyID != "" {
+						scope = sl.KeyID
+					} else {
+						scope = "anonymous"
+					}
+				}
+				cacheDisp := string(cacheStatusBypass)
+				if sl.CacheHit {
+					cacheDisp = string(cacheStatusHit)
+				}
+				records = append(records, ActivityRecord{
+					ID:             recID,
+					Timestamp:      sl.Timestamp,
+					OwnerScope:     scope,
+					Endpoint:       sl.Endpoint,
+					Model:          sl.Model,
+					RequestedModel: sl.RequestedModel,
+					Provider:       sl.Provider,
+					Region:         sl.Region,
+					StatusCode:     sl.StatusCode,
+					LatencyMS:      sl.LatencyMs,
+					InputTokens:    sl.PromptTokens,
+					OutputTokens:   sl.CompletionTokens,
+					CachedTokens:   sl.CachedTokens,
+					TotalTokens:    sl.TotalTokens,
+					CostUSD:        sl.CostUSD,
+					CacheStatus:    cacheDisp,
+					Stream:         sl.Stream,
+					Error:          sl.ErrorMsg,
+				})
+			}
+			sort.SliceStable(records, func(i, j int) bool {
+				return records[i].Timestamp.After(records[j].Timestamp)
+			})
+		}
+	}
 
 	type modelAgg struct {
 		model        string

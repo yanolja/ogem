@@ -32,6 +32,7 @@ import (
 	"github.com/yanolja/ogem/gateway"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/server"
 	"github.com/yanolja/ogem/state"
 )
 
@@ -441,7 +442,8 @@ func TestModeB_InProcessHTTP_FullSurfaceAndSSE(t *testing.T) {
 	}{
 		{http.MethodGet, "/v1/keys", "Bearer sk-ogem-master", http.StatusOK},
 		{http.MethodPut, "/v1/keys", "Bearer sk-ogem-master", http.StatusMethodNotAllowed},
-		{http.MethodPut, "/v1/keys/nonexistent", "Bearer sk-ogem-master", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/keys/nonexistent", "Bearer sk-ogem-master", http.StatusMethodNotAllowed},
+		{http.MethodPut, "/v1/keys/nonexistent", "Bearer sk-ogem-master", http.StatusBadRequest},
 		{http.MethodGet, "/v1/keys/nonexistent", "Bearer sk-ogem-master", http.StatusNotFound},
 		{http.MethodDelete, "/v1/keys/nonexistent", "Bearer sk-ogem-master", http.StatusInternalServerError},
 		{http.MethodPost, "/v1/keys", "Bearer sk-ogem-master", http.StatusBadRequest},
@@ -1811,4 +1813,75 @@ func TestBuildHTTPHandler_ExternalAuthActivityAndGatewayHealth(t *testing.T) {
 		_ = cpResp.Body.Close()
 		assert.Equal(t, http.StatusForbidden, cpResp.StatusCode, cpPath)
 	}
+}
+
+func TestBuildHTTPHandler_EnterpriseControlPlaneAndResponsesWS(t *testing.T) {
+	sm, cleanup := state.NewMemoryManager(16 << 20)
+	// #nosec G101 -- synthetic test-only keys
+	cfg := &config.Config{
+		OgemApiKey:        "sk-ogem-client-cp",
+		MasterApiKey:      "sk-ogem-master-cp",
+		EnableVirtualKeys: true,
+		EnableResponsesWS: true,
+		AllowedOrigins:    []string{"https://app.example.com"},
+		FileStorageDir:    t.TempDir(),
+	}
+	proxy, err := server.NewProxyServer(sm, cleanup, cfg, nil, zap.NewNop().Sugar())
+	require.NoError(t, err)
+	defer proxy.Shutdown()
+
+	handler := gateway.BuildHTTPHandler(proxy, cfg)
+
+	// 1. All new enterprise control-plane routes respond 200 for Master key and NEVER emit CORS headers.
+	cpPaths := []string{
+		"/admin/api/orgs",
+		"/admin/api/teams",
+		"/admin/api/users",
+		"/admin/api/spend/logs",
+		"/admin/api/spend/aggregate",
+		"/admin/api/audit/logs",
+		"/admin/api/audit/verify",
+		"/admin/api/diagnostics/spool",
+		"/admin/api/pricing/status",
+		"/admin/api/routing/cooldowns",
+		"/admin/api/payload-rules",
+		"/admin/api/oauth-pool/status",
+		"/v1/oauth-pool/status",
+	}
+	for _, p := range cpPaths {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Header.Set("Authorization", "Bearer sk-ogem-master-cp")
+		req.Header.Set("Origin", "https://app.example.com")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code, p)
+		assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"), "control-plane route must never emit CORS headers: %s", p)
+
+		// Client API key must be rejected with 403 on control-plane routes.
+		reqClient := httptest.NewRequest(http.MethodGet, p, nil)
+		reqClient.Header.Set("Authorization", "Bearer sk-ogem-client-cp")
+		recClient := httptest.NewRecorder()
+		handler.ServeHTTP(recClient, reqClient)
+		assert.Equal(t, http.StatusForbidden, recClient.Code, p)
+	}
+
+	// 2. /backend-api/codex/responses and /v1/responses accept WS upgrade with Bearer or subprotocol auth.
+	for _, wsPath := range []string{"/v1/responses", "/backend-api/codex/responses"} {
+		req := httptest.NewRequest(http.MethodGet, wsPath, nil)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("Sec-WebSocket-Protocol", "openai-insecure-api-key.sk-ogem-client-cp")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		// Auth succeeded and reached the gorilla/websocket upgrader (400 missing Sec-WebSocket-Version, not 401/404/405).
+		assert.Equal(t, http.StatusBadRequest, rec.Code, wsPath)
+	}
+
+	// Unauthenticated WS upgrade on /backend-api/codex/responses fails closed with 401.
+	reqNoAuth := httptest.NewRequest(http.MethodGet, "/backend-api/codex/responses", nil)
+	reqNoAuth.Header.Set("Connection", "Upgrade")
+	reqNoAuth.Header.Set("Upgrade", "websocket")
+	recNoAuth := httptest.NewRecorder()
+	handler.ServeHTTP(recNoAuth, reqNoAuth)
+	assert.Equal(t, http.StatusUnauthorized, recNoAuth.Code)
 }

@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/net/proxy"
+
 	"github.com/yanolja/ogem/openai"
 )
 
@@ -58,6 +60,9 @@ var (
 
 	// ErrStreamTruncated is returned when an upstream SSE stream reaches EOF without [DONE] or a finish_reason.
 	ErrStreamTruncated = errors.New("upstream stream terminated prematurely")
+
+	// ErrInvalidProxyURL is returned when a configured outbound proxy URL is malformed or uses an unsupported scheme.
+	ErrInvalidProxyURL = errors.New("invalid proxy URL")
 )
 
 // SameOrigin reports whether a and b share the same HTTP(S) scheme, lowercase hostname,
@@ -152,6 +157,168 @@ func NewHTTPClient() *http.Client {
 		Transport:     NewTransport(60 * time.Second),
 		CheckRedirect: RejectCrossOriginRedirects,
 	}
+}
+
+// ProxyConfig describes a parsed and validated outbound proxy configuration
+// supporting http://, https://, socks5://, and socks5h:// URLs.
+type ProxyConfig struct {
+	URL    string `yaml:"proxy_url,omitempty" json:"proxy_url,omitempty"`
+	Scheme string `yaml:"-" json:"-"`
+	Host   string `yaml:"-" json:"-"`
+}
+
+// ParseProxyConfig validates proxyURL and returns a normalized ProxyConfig and parsed *url.URL.
+// Empty proxyURL returns a zero ProxyConfig and nil *url.URL (meaning direct / environment proxy).
+// Error messages never include embedded proxy credentials.
+func ParseProxyConfig(proxyURL string) (ProxyConfig, *url.URL, error) {
+	trimmed := strings.TrimSpace(proxyURL)
+	if trimmed == "" {
+		return ProxyConfig{}, nil, nil
+	}
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return ProxyConfig{}, nil, fmt.Errorf("%w: proxy URL contains control characters", ErrInvalidProxyURL)
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return ProxyConfig{}, nil, fmt.Errorf("%w: malformed URL", ErrInvalidProxyURL)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return ProxyConfig{}, nil, fmt.Errorf("%w: unsupported scheme %q (expected http, https, socks5, or socks5h)", ErrInvalidProxyURL, parsed.Scheme)
+	}
+	if strings.TrimSpace(parsed.Hostname()) == "" {
+		return ProxyConfig{}, nil, fmt.Errorf("%w: missing host", ErrInvalidProxyURL)
+	}
+	if port := parsed.Port(); port != "" {
+		if p, err := strconv.Atoi(port); err != nil || p <= 0 || p > 65535 {
+			return ProxyConfig{}, nil, fmt.Errorf("%w: invalid port %q", ErrInvalidProxyURL, port)
+		}
+	}
+
+	return ProxyConfig{
+		URL:    trimmed,
+		Scheme: scheme,
+		Host:   parsed.Host,
+	}, parsed, nil
+}
+
+// RedactProxyURL returns proxyURL with any embedded password masked for safe logging/diagnostics.
+func RedactProxyURL(proxyURL string) string {
+	trimmed := strings.TrimSpace(proxyURL)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "<invalid-proxy-url>"
+	}
+	return parsed.Redacted()
+}
+
+// NewTransportWithProxy creates a fresh, isolated *http.Transport configured to route
+// traffic through proxyURL (supporting http://, https://, socks5://, and socks5h://).
+// When proxyURL is empty, it returns NewTransport(responseHeaderTimeout).
+// Every call returns an independent transport with its own connection pool so accounts
+// using different proxies never share TCP/TLS connections.
+func NewTransportWithProxy(responseHeaderTimeout time.Duration, proxyURL string) (*http.Transport, error) {
+	cfg, parsed, err := ParseProxyConfig(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	if parsed == nil {
+		return NewTransport(responseHeaderTimeout), nil
+	}
+
+	baseDialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+
+	tr := &http.Transport{
+		DialContext:           baseDialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+
+	switch cfg.Scheme {
+	case "http", "https":
+		proxyTarget := *parsed
+		tr.Proxy = http.ProxyURL(&proxyTarget)
+		return tr, nil
+
+	case "socks5", "socks5h":
+		var auth *proxy.Auth
+		if parsed.User != nil {
+			pw, _ := parsed.User.Password()
+			auth = &proxy.Auth{
+				User:     parsed.User.Username(),
+				Password: pw,
+			}
+		}
+		hostPort := parsed.Host
+		if parsed.Port() == "" {
+			hostPort = net.JoinHostPort(parsed.Hostname(), "1080")
+		}
+		socksDialer, err := proxy.SOCKS5("tcp", hostPort, auth, baseDialer)
+		if err != nil {
+			return nil, fmt.Errorf("%w: failed to initialize SOCKS5 dialer for %s: %w", ErrInvalidProxyURL, hostPort, err)
+		}
+		// Never combine HTTP ProxyFromEnvironment with a SOCKS5 dialer.
+		tr.Proxy = nil
+		if ctxDialer, ok := socksDialer.(proxy.ContextDialer); ok {
+			tr.DialContext = ctxDialer.DialContext
+		} else {
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return socksDialer.Dial(network, addr)
+			}
+		}
+		return tr, nil
+
+	default:
+		return nil, fmt.Errorf("%w: unsupported scheme %q", ErrInvalidProxyURL, cfg.Scheme)
+	}
+}
+
+// NewHTTPClientWithProxy returns a tuned *http.Client using an isolated transport
+// configured for proxyURL (http://, https://, socks5://, socks5h://) with strict
+// fail-closed cross-origin redirect protection and no flat total request timeout.
+func NewHTTPClientWithProxy(proxyURL string) (*http.Client, error) {
+	tr, err := NewTransportWithProxy(60*time.Second, proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Client{
+		Transport:     tr,
+		CheckRedirect: RejectCrossOriginRedirects,
+	}, nil
+}
+
+// NewStreamHTTPClientWithProxy returns a tuned *http.Client for long-lived streaming
+// responses using an isolated transport configured for proxyURL, with a generous
+// response header timeout, fail-closed cross-origin redirect protection, and no
+// flat total request timeout.
+func NewStreamHTTPClientWithProxy(proxyURL string) (*http.Client, error) {
+	tr, err := NewTransportWithProxy(120*time.Second, proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Client{
+		Transport:     tr,
+		CheckRedirect: RejectCrossOriginRedirects,
+	}, nil
 }
 
 // NewStreamHTTPClient returns a tuned *http.Client for long-lived streaming responses

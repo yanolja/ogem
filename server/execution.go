@@ -642,6 +642,144 @@ type modelExecOptions[T any] struct {
 	Invoke          func(ctx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[T], error)
 }
 
+func (s *ModelProxy) applyPreCallFallbackSelection(
+	models []string,
+	estInputTokens int,
+	residency *routing.ResidencyGroup,
+) []string {
+	if s == nil || len(models) == 0 || estInputTokens <= 0 {
+		return models
+	}
+	if residency != nil && !residency.AllowFallbacks {
+		return models
+	}
+	fp := s.getFallbackPolicy()
+	if fp == nil || !fp.EnablePreCallChecks {
+		return models
+	}
+	candidates := fp.SelectPreCallCandidates(models[0], estInputTokens)
+	if len(candidates) == 0 {
+		return models
+	}
+	seen := make(map[string]struct{}, len(candidates)+len(models))
+	out := make([]string, 0, len(candidates)+len(models))
+	for _, m := range candidates {
+		trimmed := strings.TrimSpace(m)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; !dup {
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	for _, m := range models {
+		trimmed := strings.TrimSpace(m)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; !dup {
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return models
+	}
+	return out
+}
+
+func (s *ModelProxy) resolveErrorClassFallbacks(
+	failedModel string,
+	err error,
+	seen map[string]struct{},
+	residency *routing.ResidencyGroup,
+) []string {
+	if s == nil || err == nil {
+		return nil
+	}
+	if residency != nil && !residency.AllowFallbacks {
+		return nil
+	}
+	fp := s.getFallbackPolicy()
+	if fp == nil {
+		return nil
+	}
+	errClass := s.getErrorClassifier().Classify(err)
+	if errClass == routing.ErrorClassRequestScoped {
+		return nil
+	}
+	candidates := fp.ResolveFallbacks(failedModel, errClass)
+	if len(candidates) == 0 {
+		return nil
+	}
+	var added []string
+	for _, c := range candidates {
+		trimmed := strings.TrimSpace(c)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		added = append(added, trimmed)
+	}
+	return added
+}
+
+func (s *ModelProxy) isEndpointCooldownAvailable(ctx context.Context, prov, reg, model string) bool {
+	ct := s.CooldownTracker()
+	if ct == nil {
+		return true
+	}
+	avail, _ := ct.IsAvailable(ctx, prov, reg, model, reg)
+	return avail
+}
+
+func (s *ModelProxy) recordEndpointFailureHealth(
+	ctx context.Context,
+	prov, reg, model string,
+	callErr error,
+	breakerAcquired bool,
+) routing.ErrorClass {
+	errClass := s.getErrorClassifier().Classify(callErr)
+	if !routing.ShouldTripHealth(errClass) {
+		// Request-scoped errors (400 invalid params, context window overflow, content policy)
+		// MUST NEVER trip endpoint circuit breakers or model/account cooldowns.
+		if breakerAcquired && s.circuitBreakers != nil {
+			s.circuitBreakers.ReleaseProbe(prov, reg)
+		}
+		return errClass
+	}
+
+	if breakerAcquired && s.circuitBreakers != nil {
+		if isCircuitBreakerFailure(callErr) {
+			s.circuitBreakers.RecordFailure(prov, reg)
+		} else {
+			s.circuitBreakers.ReleaseProbe(prov, reg)
+		}
+	}
+
+	if ct := s.CooldownTracker(); ct != nil {
+		retryAfter, _ := classifyRateLimitError(callErr)
+		switch errClass {
+		case routing.ErrorClassRateLimit, routing.ErrorClassOverload:
+			ct.RecordModelFailure(ctx, prov, reg, model, retryAfter, string(errClass))
+		case routing.ErrorClassAuth, routing.ErrorClassQuota:
+			ct.RecordAccountFailure(ctx, prov, reg, reg, retryAfter, string(errClass))
+		}
+	}
+	return errClass
+}
+
+func (s *ModelProxy) recordEndpointSuccessHealth(ctx context.Context, prov, reg, model string) {
+	if ct := s.CooldownTracker(); ct != nil {
+		ct.RecordSuccess(ctx, prov, reg, model)
+		ct.RecordAccountSuccess(ctx, prov, reg, reg)
+	}
+}
+
 // executeModelOperation is the single unified black-box execution pipeline for all
 // non-streaming inference APIs. It handles atomic virtual-key quota reservation,
 // tenant admission/settlement, inbound TPM limits, server-side fallback model chains,
@@ -683,6 +821,8 @@ func executeModelOperation[T any](
 		return zero, meta, err
 	}
 
+	models = s.applyPreCallFallbackSelection(models, opts.EstimatedTokens, residencyGroup)
+
 	// Atomically reserve virtual-key quota and check tenant admission BEFORE dispatching upstream.
 	lease, admitErr := s.admitAndReserveInference(execCtx, opts.EndpointPath, models[0], int64(opts.EstimatedTokens))
 	if admitErr != nil {
@@ -700,8 +840,14 @@ func executeModelOperation[T any](
 		return zero, meta, err
 	}
 
+	seenModels := make(map[string]struct{}, len(models)+4)
+	for _, m := range models {
+		seenModels[strings.TrimSpace(m)] = struct{}{}
+	}
+
 	var lastErr, requestedErr error
-	for modelIdx, candidateModel := range models {
+	for modelIdx := 0; modelIdx < len(models); modelIdx++ {
+		candidateModel := models[modelIdx]
 		if execCtx.Err() != nil {
 			lastErr = RequestTimeoutError{fmt.Errorf("request canceled")}
 			break
@@ -811,6 +957,7 @@ func executeModelOperation[T any](
 			selectedEP,
 			routerSelected,
 			modelOrAlias,
+			modelIdx < len(models)-1,
 			reqStart,
 			opts,
 		)
@@ -827,6 +974,16 @@ func executeModelOperation[T any](
 		// Never continue fallback chain after caller context cancellation/timeout.
 		if execCtx.Err() != nil {
 			break
+		}
+		// Inject error-class-specific fallback models (context_window, content_policy, rate_limit, etc.) next.
+		if classFallbacks := s.resolveErrorClassFallbacks(candidateModel, execErr, seenModels, residencyGroup); len(classFallbacks) > 0 {
+			nextIdx := modelIdx + 1
+			expanded := make([]string, 0, len(models)+len(classFallbacks))
+			expanded = append(expanded, models[:nextIdx]...)
+			expanded = append(expanded, classFallbacks...)
+			expanded = append(expanded, models[nextIdx:]...)
+			models = expanded
+			continue
 		}
 		// A request the model refuses as invalid (a parameter it does not support) is the
 		// caller's to fix. Another model would answer a request the caller did not make.
@@ -860,6 +1017,7 @@ func executeAcrossEndpoints[T any](
 	selectedEP *endpointStatus,
 	routerSelected bool,
 	modelOrAlias string,
+	hasFallbackModels bool,
 	reqStart time.Time,
 	opts modelExecOptions[T],
 ) (T, executionMeta, error) {
@@ -881,6 +1039,10 @@ func executeAcrossEndpoints[T any](
 
 		for _, ep := range endpoints {
 			if len(ready) < 2 {
+				if !s.isEndpointCooldownAvailable(ctx, ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name) {
+					rest = append(rest, ep)
+					continue
+				}
 				if s.circuitBreakers != nil && s.circuitBreakers.State(ep.endpoint.Provider(), ep.endpoint.Region()) != routing.BreakerClosed {
 					rest = append(rest, ep)
 					continue
@@ -906,6 +1068,22 @@ func executeAcrossEndpoints[T any](
 				return zero, executionMeta{}, hedgeErr
 			}
 			remainingEndpoints = rest
+		}
+	}
+
+	// Prioritize endpoints that are NOT currently in model/account cooldown.
+	// If at least one non-cooled-down endpoint exists (or fallback models remain), skip cooled-down endpoints strictly.
+	if len(remainingEndpoints) > 0 {
+		avail := make([]*endpointStatus, 0, len(remainingEndpoints))
+		for _, ep := range remainingEndpoints {
+			if s.isEndpointCooldownAvailable(ctx, ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name) {
+				avail = append(avail, ep)
+			}
+		}
+		if len(avail) > 0 {
+			remainingEndpoints = avail
+		} else if hasFallbackModels {
+			return zero, executionMeta{}, RateLimitError{fmt.Errorf("all endpoints for model %s are in cooldown", modelOrAlias)}
 		}
 	}
 
@@ -995,13 +1173,7 @@ func executeAcrossEndpoints[T any](
 				estCost := cost.CalculateChatCostForProvider(prov, ep.modelStatus.Name, openai.Usage{PromptTokens: clampInt32(int64(opts.EstimatedTokens))})
 				s.recordRouterOutcome(ep, upstreamLatency, estCost, false, callErr.Error())
 
-				if s.circuitBreakers != nil {
-					if isCircuitBreakerFailure(callErr) {
-						s.circuitBreakers.RecordFailure(prov, reg)
-					} else {
-						s.circuitBreakers.ReleaseProbe(prov, reg)
-					}
-				}
+				_ = s.recordEndpointFailureHealth(ctx, prov, reg, ep.modelStatus.Name, callErr, true)
 
 				if ctx.Err() != nil {
 					return zero, executionMeta{}, RequestTimeoutError{fmt.Errorf("request canceled")}
@@ -1041,6 +1213,7 @@ func executeAcrossEndpoints[T any](
 				s.circuitBreakers.RecordSuccess(prov, reg)
 			}
 			s.clearAccountCooldown(prov, reg)
+			s.recordEndpointSuccessHealth(ctx, prov, reg, ep.modelStatus.Name)
 			s.recordRouterOutcome(ep, upstreamLatency, callRes.CostUSD, true, "")
 			if s.router != nil && callRes.OutputTokens > 0 && upstreamLatency > 0 {
 				s.router.RecordOutputTokens(prov, reg, int(callRes.OutputTokens), upstreamLatency)
@@ -1204,15 +1377,9 @@ func executeHedgedPair[T any](
 					routerRecorded.Store(true)
 				}
 				s.recordRouterOutcome(ep, dur, 0, false, cErr.Error())
+				_ = s.recordEndpointFailureHealth(ctx, prov, reg, ep.modelStatus.Name, cErr, breakerAcquired)
 				if ctx.Err() == nil {
 					s.observeUpstreamFailure(ctx, prov, ep.modelStatus.Name, opts.EndpointPath, cErr)
-				}
-				if breakerAcquired && s.circuitBreakers != nil {
-					if isCircuitBreakerFailure(cErr) {
-						s.circuitBreakers.RecordFailure(prov, reg)
-					} else {
-						s.circuitBreakers.ReleaseProbe(prov, reg)
-					}
 				}
 				if retryAfter, isRL := classifyRateLimitError(cErr); isRL {
 					rateLimitErr = mapUpstreamRateLimitError(cErr)
@@ -1259,6 +1426,7 @@ func executeHedgedPair[T any](
 		s.circuitBreakers.RecordSuccess(winnerProv, winnerReg)
 	}
 	s.clearAccountCooldown(winnerProv, winnerReg)
+	s.recordEndpointSuccessHealth(ctx, winnerProv, winnerReg, winnerEP.modelStatus.Name)
 	s.recordRouterOutcome(winnerEP, hedgeRes.Latency, hedgeRes.Value.CostUSD, true, "")
 	if s.router != nil && hedgeRes.Value.OutputTokens > 0 && hedgeRes.Latency > 0 {
 		s.router.RecordOutputTokens(winnerProv, winnerReg, int(hedgeRes.Value.OutputTokens), hedgeRes.Latency)
@@ -1283,14 +1451,8 @@ func executeHedgedPair[T any](
 				routerRecorded.Store(true)
 			}
 			s.recordRouterOutcome(loserEP, loserDur, 0, false, loserErr.Error())
+			_ = s.recordEndpointFailureHealth(ctx, loserProv, loserReg, loserEP.modelStatus.Name, loserErr, loserBreakerAcquired)
 			s.observeUpstreamFailure(ctx, loserProv, loserEP.modelStatus.Name, opts.EndpointPath, loserErr)
-			if loserBreakerAcquired && s.circuitBreakers != nil {
-				if isCircuitBreakerFailure(loserErr) {
-					s.circuitBreakers.RecordFailure(loserProv, loserReg)
-				} else {
-					s.circuitBreakers.ReleaseProbe(loserProv, loserReg)
-				}
-			}
 			if retryAfter, isRL := classifyRateLimitError(loserErr); isRL {
 				s.disableRateLimitedEndpointFor(ctx, loserEP, effectiveRateKey(loserEP.modelStatus, modelOrAlias), retryAfter)
 			}

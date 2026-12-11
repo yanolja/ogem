@@ -1,6 +1,13 @@
 import type { ViewId } from '../types';
 
-export const VIEW_IDS: readonly ViewId[] = ['chat', 'models', 'providers', 'activity', 'docs'];
+export const VIEW_IDS: readonly ViewId[] = [
+  'chat',
+  'models',
+  'providers',
+  'activity',
+  'admin',
+  'docs',
+];
 
 const isView = (v: string): v is ViewId => (VIEW_IDS as readonly string[]).includes(v);
 

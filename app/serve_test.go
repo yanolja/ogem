@@ -26,6 +26,7 @@ import (
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/server"
 	"github.com/yanolja/ogem/state"
+	"github.com/yanolja/ogem/store"
 )
 
 func newTestHandler(t *testing.T, allowedOrigins []string) http.Handler {
@@ -546,7 +547,8 @@ func TestBuildHandler_NewGatewayRoutesTracingAndControlPlanes(t *testing.T) {
 		{http.MethodPut, "/v1/keys", "master-secret", http.StatusMethodNotAllowed},
 		{http.MethodGet, "/v1/keys/k-missing", "master-secret", http.StatusNotFound},
 		{http.MethodDelete, "/v1/keys/k-missing", "master-secret", http.StatusInternalServerError},
-		{http.MethodPatch, "/v1/keys/k-missing", "master-secret", http.StatusMethodNotAllowed},
+		{http.MethodPatch, "/v1/keys/k-missing", "master-secret", http.StatusBadRequest},
+		{http.MethodPost, "/v1/keys/k-missing", "master-secret", http.StatusMethodNotAllowed},
 	}
 	for _, tc := range methodCases {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
@@ -776,4 +778,29 @@ func TestBuildHandler_AppliesTheRegisteredExtensionHandler(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/host/service.json", nil))
 	assert.Equal(t, `{"ok":true}`, rec.Body.String())
+}
+
+func TestSetupProxyRuntime_UsesSQLKeyManagerWhenDatabaseConfigured(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ogem.db")
+	// #nosec G101 -- synthetic test-only key
+	cfg := &config.Config{
+		Port:              8080,
+		MasterApiKey:      "sk-master-sql",
+		EnableVirtualKeys: true,
+		FileStorageDir:    filepath.Join(dir, "files"),
+		Database: &store.Config{
+			Driver: "sqlite",
+			DSN:    dbPath,
+		},
+	}
+
+	proxy, valkeyClose, err := setupProxyRuntime("", cfg, zap.NewNop().Sugar())
+	require.NoError(t, err)
+	require.Nil(t, valkeyClose)
+	defer proxy.Shutdown()
+
+	require.NotNil(t, proxy.SQLStore())
+	_, isSQLMgr := proxy.AuthManager().(*auth.SQLKeyManager)
+	assert.True(t, isSQLMgr, "setupProxyRuntime must wire auth.SQLKeyManager on shared SQLStore")
 }

@@ -94,6 +94,14 @@ type ContentFilteringConfig struct {
 	// Block spam/promotional content
 	BlockSpam bool `yaml:"block_spam"`
 
+	// Optional overrides for built-in category keyword lists
+	InappropriateTerms []string `yaml:"inappropriate_terms,omitempty"`
+	HarmfulTerms       []string `yaml:"harmful_terms,omitempty"`
+	SpamTerms          []string `yaml:"spam_terms,omitempty"`
+
+	// Additional blocked keywords
+	CustomKeywords []string `yaml:"custom_keywords,omitempty"`
+
 	// Custom filtering rules
 	CustomRules []ContentFilterRule `yaml:"custom_rules,omitempty"`
 
@@ -105,13 +113,15 @@ type ContentFilteringConfig struct {
 type ContentFilterRule struct {
 	Name        string  `yaml:"name"`
 	Pattern     string  `yaml:"pattern"`
-	Action      string  `yaml:"action"` // "block", "warn", "flag"
+	IsRegex     bool    `yaml:"is_regex,omitempty"`
+	Replacement string  `yaml:"replacement,omitempty"`
+	Action      string  `yaml:"action"` // "block", "redact", "log", "warn", "flag"
 	Severity    string  `yaml:"severity"`
 	Description string  `yaml:"description"`
 	Confidence  float64 `yaml:"confidence"`
 }
 
-// ModerationAPIConfig configures external content moderation
+// ModerationAPIConfig configures external content moderation (OpenAI Moderation API compatible)
 type ModerationAPIConfig struct {
 	// Enable external moderation
 	Enabled bool `yaml:"enabled"`
@@ -120,13 +130,25 @@ type ModerationAPIConfig struct {
 	Endpoint string `yaml:"endpoint"`
 
 	// API key
-	APIKey string `yaml:"api_key"`
+	APIKey string `yaml:"api_key" json:"-"`
+
+	// Moderation model name (defaults to omni-moderation-latest)
+	Model string `yaml:"model,omitempty"`
 
 	// Confidence threshold
 	ConfidenceThreshold float64 `yaml:"confidence_threshold"`
 
 	// Categories to check
 	Categories []string `yaml:"categories"`
+
+	// Request timeout
+	Timeout time.Duration `yaml:"timeout,omitempty"`
+
+	// AllowPrivateNetworks permits private/loopback endpoints (e.g. internal moderation servers/tests)
+	AllowPrivateNetworks bool `yaml:"allow_private_networks,omitempty"`
+
+	// FailClosed blocks requests if the external moderation endpoint returns an error
+	FailClosed bool `yaml:"fail_closed,omitempty"`
 }
 
 // EncryptionConfig configures encryption settings
@@ -135,7 +157,13 @@ type EncryptionConfig struct {
 	Enabled bool `yaml:"enabled"`
 
 	// Encryption algorithm
-	Algorithm string `yaml:"algorithm"` // "AES-256-GCM", "ChaCha20-Poly1305"
+	Algorithm string `yaml:"algorithm"` // "AES-256-GCM"
+
+	// Key material (base64 or 64-char hex for 32-byte AES-256 key). Never serialized to JSON.
+	Key string `yaml:"key,omitempty" json:"-"`
+
+	// KeyEnvVar names the environment variable holding the encryption key (default OGEM_ENCRYPTION_KEY)
+	KeyEnvVar string `yaml:"key_env_var,omitempty"`
 
 	// Key rotation interval
 	KeyRotationInterval time.Duration `yaml:"key_rotation_interval"`
@@ -203,11 +231,13 @@ type SessionTokenConfig struct {
 
 // SecurityManager provides comprehensive security management
 type SecurityManager struct {
-	config      *SecurityConfig
-	piiMasker   *PIIMasker
-	auditLogger *AuditLogger
-	rateLimiter *AdvancedRateLimiter
-	logger      *zap.SugaredLogger
+	config        *SecurityConfig
+	piiMasker     *PIIMasker
+	auditLogger   *AuditLogger
+	rateLimiter   *AdvancedRateLimiter
+	contentFilter *ContentFilter
+	encryptor     *FieldEncryptor
+	logger        *zap.SugaredLogger
 }
 
 // NewSecurityManager creates a new security manager
@@ -230,6 +260,27 @@ func NewSecurityManager(config *SecurityConfig, logger *zap.SugaredLogger) (*Sec
 		manager.piiMasker = piiMasker
 	}
 
+	// Initialize content filtering
+	if config.ContentFiltering != nil && config.ContentFiltering.Enabled {
+		contentFilter, err := NewContentFilter(config.ContentFiltering, logger)
+		if err != nil {
+			return nil, fmt.Errorf("failed to initialize content filter: %w", err)
+		}
+		manager.contentFilter = contentFilter
+	}
+
+	// Initialize field encryption
+	if config.Encryption != nil && config.Encryption.Enabled {
+		encryptor, err := NewFieldEncryptor(config.Encryption)
+		if err != nil {
+			if manager.contentFilter != nil {
+				_ = manager.contentFilter.Close()
+			}
+			return nil, fmt.Errorf("failed to initialize field encryptor: %w", err)
+		}
+		manager.encryptor = encryptor
+	}
+
 	// Initialize audit logging
 	if config.AuditLogging != nil && config.AuditLogging.Enabled {
 		manager.auditLogger = NewAuditLogger(config.AuditLogging, logger)
@@ -241,6 +292,45 @@ func NewSecurityManager(config *SecurityConfig, logger *zap.SugaredLogger) (*Sec
 	}
 
 	return manager, nil
+}
+
+// SetAuditStore attaches a SQL AuditStoreSink to the manager's AuditLogger.
+func (s *SecurityManager) SetAuditStore(sink AuditStoreSink) {
+	if s != nil && s.auditLogger != nil {
+		s.auditLogger.SetStore(sink)
+	}
+}
+
+// AuditLogger returns the underlying AuditLogger, if enabled.
+func (s *SecurityManager) AuditLogger() *AuditLogger {
+	if s == nil {
+		return nil
+	}
+	return s.auditLogger
+}
+
+// Encryptor returns the configured AES-256-GCM FieldEncryptor, if enabled.
+func (s *SecurityManager) Encryptor() *FieldEncryptor {
+	if s == nil {
+		return nil
+	}
+	return s.encryptor
+}
+
+// EncryptField encrypts plaintext using the configured AES-256-GCM FieldEncryptor.
+func (s *SecurityManager) EncryptField(plaintext string) (string, error) {
+	if s == nil || s.encryptor == nil {
+		return "", fmt.Errorf("security: field encryption is not enabled")
+	}
+	return s.encryptor.EncryptString(plaintext)
+}
+
+// DecryptField decrypts ciphertext produced by EncryptField.
+func (s *SecurityManager) DecryptField(ciphertext string) (string, error) {
+	if s == nil || s.encryptor == nil {
+		return "", fmt.Errorf("security: field encryption is not enabled")
+	}
+	return s.encryptor.DecryptString(ciphertext)
 }
 
 // DefaultSecurityConfig returns default security configuration
@@ -311,24 +401,34 @@ func (s *SecurityManager) ValidateAndSecureRequest(ctx context.Context, request 
 	}
 
 	// Content filtering
+	activeRequest := request
 	if s.config.ContentFiltering != nil && s.config.ContentFiltering.Enabled {
-		contentResult, err := s.filterContent(ctx, request)
+		filteredReq, contentResult, err := s.filterContent(ctx, activeRequest)
 		if err != nil {
 			result.ValidationErrors = append(result.ValidationErrors, err.Error())
 		}
-		if !contentResult.Allowed {
-			result.Allowed = false
-			result.Detections["content_filtering"] = contentResult
-			s.auditSecurityEvent(ctx, "content_blocked", contentResult.Reason, AuditSeverityWarning)
-			return request, result, nil
+		if contentResult != nil {
+			if !contentResult.Allowed {
+				result.Allowed = false
+				result.Detections["content_filtering"] = contentResult
+				s.auditSecurityEvent(ctx, "content_blocked", contentResult.Reason, AuditSeverityWarning)
+				return request, result, nil
+			}
+			if contentResult.Redacted || len(contentResult.Matches) > 0 {
+				result.Detections["content_filtering"] = contentResult
+				s.auditSecurityEvent(ctx, "content_filtered", contentResult.Reason, AuditSeverityInfo)
+			}
+		}
+		if filteredReq != nil {
+			activeRequest = filteredReq
 		}
 		result.Validations["content_filtering"] = true
 	}
 
 	// Rate limiting
 	if s.rateLimiter != nil {
-		tokenCount := s.estimateTokens(request)
-		cost := s.estimateCost(request, model)
+		tokenCount := s.estimateTokens(activeRequest)
+		cost := s.estimateCost(activeRequest, model)
 
 		rateLimitResult, err := s.rateLimiter.CheckRateLimit(ctx, userID, endpoint, model, tokenCount, cost)
 		if err != nil {
@@ -338,17 +438,17 @@ func (s *SecurityManager) ValidateAndSecureRequest(ctx context.Context, request 
 			result.Allowed = false
 			result.RateLimitResult = rateLimitResult
 			s.auditRateLimit(ctx, userID, endpoint, rateLimitResult)
-			return request, result, nil
+			return activeRequest, result, nil
 		}
 		result.Validations["rate_limiting"] = true
 	}
 
 	// PII masking
-	maskedRequest := request
+	maskedRequest := activeRequest
 	if s.piiMasker != nil {
 		var piiDetections []PIIDetection
 		var err error
-		maskedRequest, piiDetections, err = s.piiMasker.MaskChatRequest(request)
+		maskedRequest, piiDetections, err = s.piiMasker.MaskChatRequest(activeRequest)
 		if err != nil {
 			result.ValidationErrors = append(result.ValidationErrors, err.Error())
 		}
@@ -376,10 +476,13 @@ type RequestSecurityResult struct {
 
 // ContentFilterResult represents content filtering result
 type ContentFilterResult struct {
-	Allowed    bool    `json:"allowed"`
-	Reason     string  `json:"reason,omitempty"`
-	Category   string  `json:"category,omitempty"`
-	Confidence float64 `json:"confidence,omitempty"`
+	Allowed    bool     `json:"allowed"`
+	Action     string   `json:"action,omitempty"`
+	Reason     string   `json:"reason,omitempty"`
+	Category   string   `json:"category,omitempty"`
+	Confidence float64  `json:"confidence,omitempty"`
+	Redacted   bool     `json:"redacted,omitempty"`
+	Matches    []string `json:"matches,omitempty"`
 }
 
 // validateRequest performs request validation
@@ -435,59 +538,17 @@ func (s *SecurityManager) validateRequest(request *openai.ChatCompletionRequest)
 	return nil
 }
 
-// filterContent performs content filtering
-func (s *SecurityManager) filterContent(ctx context.Context, request *openai.ChatCompletionRequest) (*ContentFilterResult, error) {
-	config := s.config.ContentFiltering
-
-	// Extract text content
-	var textContent []string
-	for _, message := range request.Messages {
-		if message.Content != nil {
-			if message.Content.String != nil {
-				textContent = append(textContent, *message.Content.String)
-			}
-			if message.Content.Parts != nil {
-				for _, part := range message.Content.Parts {
-					if part.HasText() {
-						textContent = append(textContent, part.GetText())
-					}
-				}
-			}
-		}
+// filterContent performs configurable regex, keyword, and optional external moderation filtering.
+func (s *SecurityManager) filterContent(ctx context.Context, request *openai.ChatCompletionRequest) (*openai.ChatCompletionRequest, *ContentFilterResult, error) {
+	if s.contentFilter != nil {
+		return s.contentFilter.Evaluate(ctx, request)
 	}
-
-	fullText := strings.Join(textContent, " ")
-
-	// Apply custom rules
-	for _, rule := range config.CustomRules {
-		if strings.Contains(strings.ToLower(fullText), strings.ToLower(rule.Pattern)) {
-			if rule.Action == "block" {
-				return &ContentFilterResult{
-					Allowed:    false,
-					Reason:     rule.Description,
-					Category:   rule.Name,
-					Confidence: rule.Confidence,
-				}, nil
-			}
-		}
+	cf, err := NewContentFilter(s.config.ContentFiltering, s.logger)
+	if err != nil {
+		return request, &ContentFilterResult{Allowed: true}, err
 	}
-
-	// Check for inappropriate content (simplified implementation)
-	inappropriateTerms := []string{"explicit", "harmful", "illegal"}
-	if config.BlockInappropriate {
-		for _, term := range inappropriateTerms {
-			if strings.Contains(strings.ToLower(fullText), term) {
-				return &ContentFilterResult{
-					Allowed:    false,
-					Reason:     "Inappropriate content detected",
-					Category:   "inappropriate",
-					Confidence: 0.8,
-				}, nil
-			}
-		}
-	}
-
-	return &ContentFilterResult{Allowed: true}, nil
+	defer func() { _ = cf.Close() }()
+	return cf.Evaluate(ctx, request)
 }
 
 // estimateTokens estimates token count for a request
@@ -594,6 +655,9 @@ func (s *SecurityManager) Close() error {
 	}
 	if s.auditLogger != nil {
 		_ = s.auditLogger.Close()
+	}
+	if s.contentFilter != nil {
+		_ = s.contentFilter.Close()
 	}
 	return nil
 }

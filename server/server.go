@@ -27,13 +27,16 @@ import (
 	"github.com/yanolja/ogem/cache"
 	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/cost"
+	"github.com/yanolja/ogem/diagnostics"
 	"github.com/yanolja/ogem/extension"
 	"github.com/yanolja/ogem/files"
 	"github.com/yanolja/ogem/guardrails"
 	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/mcp"
 	"github.com/yanolja/ogem/monitoring"
+	"github.com/yanolja/ogem/oauthpool"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/payload"
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/provider/azure"
@@ -58,6 +61,7 @@ import (
 	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/security"
 	"github.com/yanolja/ogem/state"
+	"github.com/yanolja/ogem/store"
 	"github.com/yanolja/ogem/tenancy"
 	deepcopy "github.com/yanolja/ogem/utils/copy"
 )
@@ -65,6 +69,7 @@ import (
 const (
 	defaultInboundRateLimitRPM = 600
 	defaultCacheTTL            = 5 * time.Minute
+	spendLogQueueCapacity      = 4096
 )
 
 type (
@@ -252,6 +257,28 @@ type ModelProxy struct {
 	activity     *activityRing
 	activityOnce sync.Once
 
+	// Enterprise control-plane & data-plane subsystems
+	sqlStore            *store.Store
+	rbacPolicy          *auth.RBACPolicy
+	auditLogger         *security.AuditLogger
+	contentFilter       *security.ContentFilter
+	encryptor           *security.FieldEncryptor
+	fallbackPolicy      *routing.FallbackPolicy
+	errorClassifier     *routing.ErrorClassifier
+	cooldownTracker     *routing.ModelCooldownTracker
+	payloadEngine       *payload.Engine
+	responsesWSProxy    *protocol.ResponsesWSProxy
+	requestSpool        *diagnostics.RequestSpool
+	remotePricingSyncer *cost.RemotePricingSyncer
+	oauthPool           *oauthpool.Pool
+	oauthEndpoints      []provider.AiEndpoint
+
+	// Async SpendLog writer (bounded channel, drained on Shutdown)
+	spendLogMu     sync.RWMutex
+	spendLogCh     chan *store.SpendLog
+	spendLogDone   chan struct{}
+	spendLogClosed bool
+
 	// Live atomic runtime statistics for AdminServer (admin.StatsProvider)
 	startedAt         time.Time
 	totalRequests     atomic.Int64
@@ -420,17 +447,37 @@ func isNativeAPIKeyProvider(providerName string) bool {
 }
 
 func nativeMultiAccountKeys(providerName string, cfg *config.Config) []string {
-	if cfg == nil || len(cfg.ProviderAPIKeys) == 0 || !isNativeAPIKeyProvider(providerName) {
+	if cfg == nil || !isNativeAPIKeyProvider(providerName) {
 		return nil
 	}
 	var rawKeys []string
-	if keys, ok := cfg.ProviderAPIKeys[providerName]; ok && len(keys) > 0 {
-		rawKeys = keys
-	} else {
-		for k, keys := range cfg.ProviderAPIKeys {
-			if strings.EqualFold(strings.TrimSpace(k), providerName) && len(keys) > 0 {
-				rawKeys = keys
-				break
+	if len(cfg.ProviderAPIKeys) > 0 {
+		if keys, ok := cfg.ProviderAPIKeys[providerName]; ok && len(keys) > 0 {
+			rawKeys = keys
+		} else {
+			for k, keys := range cfg.ProviderAPIKeys {
+				if strings.EqualFold(strings.TrimSpace(k), providerName) && len(keys) > 0 {
+					rawKeys = keys
+					break
+				}
+			}
+		}
+	}
+	if len(rawKeys) == 0 && len(cfg.ProviderCredentials) > 0 {
+		var creds []provider.CredentialConfig
+		if list, ok := cfg.ProviderCredentials[providerName]; ok && len(list) > 0 {
+			creds = list
+		} else {
+			for k, list := range cfg.ProviderCredentials {
+				if strings.EqualFold(strings.TrimSpace(k), providerName) && len(list) > 0 {
+					creds = list
+					break
+				}
+			}
+		}
+		for _, c := range creds {
+			if c.IsEnabled() && strings.TrimSpace(c.APIKey) != "" {
+				rawKeys = append(rawKeys, c.APIKey)
 			}
 		}
 	}
@@ -732,6 +779,21 @@ func lookupCompatAPIKeys(cfg *config.Config, preset compat.Preset) []string {
 			}
 		}
 	}
+	if cfg != nil && len(cfg.ProviderCredentials) > 0 {
+		var out []string
+		for k, creds := range cfg.ProviderCredentials {
+			if strings.EqualFold(strings.TrimSpace(k), preset.Name) {
+				for _, c := range creds {
+					if c.IsEnabled() && strings.TrimSpace(c.APIKey) != "" {
+						out = append(out, strings.TrimSpace(c.APIKey))
+					}
+				}
+				if len(out) > 0 {
+					return out
+				}
+			}
+		}
+	}
 	envPrefix := strings.ToUpper(preset.Name)
 	if multi := strings.TrimSpace(os.Getenv(envPrefix + "_API_KEYS")); multi != "" {
 		parts := strings.Split(multi, ",")
@@ -904,6 +966,10 @@ func buildEndpoints(
 		if providerName == "vclaude" && !warnedVClaude && logger != nil {
 			warnedVClaude = true
 			logger.Warnw("Provider 'vclaude' is deprecated; configure claude-* models under 'vertex' instead")
+		}
+		// OAuth pool endpoints are registered separately via oauthpool.NewEndpoints when opt-in oauth_pool.enabled is true.
+		if strings.HasPrefix(providerName, "oauth-") {
+			return false
 		}
 		if providerData.BaseUrl == "" {
 			if multiKeys := nativeMultiAccountKeys(providerName, cfg); len(multiKeys) > 1 {
@@ -1257,17 +1323,19 @@ func buildOIDCAuthenticator(cfg *config.Config) (*auth.OIDCAuthenticator, error)
 		sessionTTL = parsed
 	}
 	return auth.NewOIDCAuthenticator(auth.OIDCConfig{
-		Issuer:         oc.Issuer,
-		ClientID:       oc.ClientID,
-		ClientSecret:   oc.ClientSecret,
-		RedirectURL:    oc.RedirectURL,
-		Scopes:         oc.Scopes,
-		AllowedOrgs:    oc.AllowedOrgs,
-		AllowedDomains: oc.AllowedDomains,
-		SessionSecret:  oc.SessionSecret,
-		SessionTTL:     sessionTTL,
-		ProviderName:   oc.ProviderName,
-		DiscoveryURL:   oc.DiscoveryURL,
+		Issuer:           oc.Issuer,
+		ClientID:         oc.ClientID,
+		ClientSecret:     oc.ClientSecret,
+		RedirectURL:      oc.RedirectURL,
+		Scopes:           oc.Scopes,
+		AllowedOrgs:      oc.AllowedOrgs,
+		AllowedDomains:   oc.AllowedDomains,
+		SessionSecret:    oc.SessionSecret,
+		SessionTTL:       sessionTTL,
+		ProviderName:     oc.ProviderName,
+		DiscoveryURL:     oc.DiscoveryURL,
+		GroupRoleMapping: oc.GroupRoleMapping,
+		AdminEmails:      oc.AdminEmails,
 	})
 }
 
@@ -1368,7 +1436,35 @@ func buildSecuritySubsystems(cfg *config.Config, logger *zap.SugaredLogger) (*se
 }
 
 func buildCacheManager(cfg *config.Config, monitor *monitoring.MonitoringManager, logger *zap.SugaredLogger) (*cache.CacheManager, error) {
-	if cfg == nil || !cfg.EnableCache {
+	if cfg == nil {
+		return nil, nil
+	}
+	if cfg.Cache != nil && cfg.Cache.Enabled {
+		cCfg := *cfg.Cache
+		if cCfg.Strategy == "" {
+			cCfg.Strategy = cache.StrategyExact
+		}
+		if cCfg.Backend == "" {
+			cCfg.Backend = cache.BackendMemory
+		}
+		if cCfg.DefaultTTL <= 0 {
+			cCfg.DefaultTTL = defaultCacheTTL
+		}
+		if cCfg.MaxEntries <= 0 {
+			cCfg.MaxEntries = 10000
+		}
+		if cCfg.MaxMemoryMB <= 0 {
+			cCfg.MaxMemoryMB = 500
+		}
+		if (cCfg.Backend == cache.BackendRedis || cCfg.Backend == cache.BackendMultiTier) &&
+			cCfg.RedisConfig == nil && strings.TrimSpace(cfg.ValkeyEndpoint) != "" {
+			cCfg.RedisConfig = &cache.RedisConfig{
+				Address: strings.TrimSpace(cfg.ValkeyEndpoint),
+			}
+		}
+		return cache.NewCacheManagerWithValkey(&cCfg, nil, monitor, logger)
+	}
+	if !cfg.EnableCache {
 		return nil, nil
 	}
 	ttl := defaultCacheTTL
@@ -1387,7 +1483,192 @@ func buildCacheManager(cfg *config.Config, monitor *monitoring.MonitoringManager
 	cacheCfg.Backend = cache.BackendMemory
 	cacheCfg.DefaultTTL = ttl
 	cacheCfg.EnableMetrics = false // Prometheus cache hit/miss metrics are recorded per-request by ModelProxy
-	return cache.NewCacheManager(cacheCfg, monitor, logger)
+	return cache.NewCacheManagerWithValkey(cacheCfg, nil, monitor, logger)
+}
+
+func buildSQLStore(cfg *config.Config, logger *zap.SugaredLogger) (*store.Store, error) {
+	if cfg == nil || cfg.Database == nil {
+		return nil, nil
+	}
+	if strings.TrimSpace(cfg.Database.Driver) == "" && strings.TrimSpace(cfg.Database.DSN) == "" {
+		return nil, nil
+	}
+	st, err := store.Open(*cfg.Database)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open SQL store: %w", err)
+	}
+	if logger != nil {
+		logger.Infow("SQL persistence store initialized", "dialect", st.Dialect())
+	}
+	return st, nil
+}
+
+func buildMonitoringManager(cfg *config.Config, logger *zap.SugaredLogger) (*monitoring.MonitoringManager, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	if cfg.Monitoring != nil && cfg.Monitoring.Enabled {
+		mCfg := *cfg.Monitoring
+		if mCfg.Prometheus == nil && (cfg.EnableMetrics || (cfg.Routing != nil && cfg.Routing.EnableMetrics)) {
+			def := monitoring.DefaultMonitoringConfig()
+			mCfg.Prometheus = def.Prometheus
+			if mCfg.Prometheus != nil {
+				mCfg.Prometheus.IncludeUserLabel = cfg.PrometheusIncludeUserLabel
+			}
+		}
+		return monitoring.NewMonitoringManager(&mCfg, logger)
+	}
+	if cfg.EnableMetrics || (cfg.Routing != nil && cfg.Routing.EnableMetrics) {
+		monitoringConfig := monitoring.DefaultMonitoringConfig()
+		if monitoringConfig.Prometheus != nil {
+			monitoringConfig.Prometheus.IncludeUserLabel = cfg.PrometheusIncludeUserLabel
+		}
+		monitor, err := monitoring.NewMonitoringManager(monitoringConfig, logger)
+		if err != nil {
+			if logger != nil {
+				logger.Warnw("Failed to initialize monitoring manager", "error", err)
+			}
+			return nil, nil
+		}
+		return monitor, nil
+	}
+	return nil, nil
+}
+
+func buildAuditLogger(cfg *config.Config, sqlStore *store.Store, logger *zap.SugaredLogger) (*security.AuditLogger, error) {
+	if cfg != nil && cfg.AuditLog != nil && cfg.AuditLog.Enabled {
+		al := security.NewAuditLogger(cfg.AuditLog, logger)
+		if sqlStore != nil {
+			al.SetStore(sqlStore)
+		}
+		return al, nil
+	}
+	if sqlStore != nil {
+		al := security.NewAuditLogger(&security.AuditConfig{
+			Enabled:           true,
+			MinSeverity:       security.AuditSeverityInfo,
+			IncludeClientInfo: true,
+			BufferSize:        1024,
+			FlushInterval:     2 * time.Second,
+		}, logger)
+		al.SetStore(sqlStore)
+		return al, nil
+	}
+	return nil, nil
+}
+
+func buildContentFilter(cfg *config.Config, logger *zap.SugaredLogger) (*security.ContentFilter, error) {
+	if cfg == nil || cfg.ContentFilter == nil || !cfg.ContentFilter.Enabled {
+		return nil, nil
+	}
+	cf, err := security.NewContentFilter(cfg.ContentFilter, logger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize content filter: %w", err)
+	}
+	return cf, nil
+}
+
+func buildFieldEncryptor(cfg *config.Config) (*security.FieldEncryptor, error) {
+	if cfg == nil || cfg.Encryption == nil || !cfg.Encryption.Enabled {
+		return nil, nil
+	}
+	enc, err := security.NewFieldEncryptor(cfg.Encryption)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize field encryptor: %w", err)
+	}
+	return enc, nil
+}
+
+func buildPayloadEngine(cfg *config.Config) (*payload.Engine, error) {
+	if cfg == nil || cfg.PayloadRules == nil {
+		return nil, nil
+	}
+	eng, err := payload.NewEngine(*cfg.PayloadRules)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compile payload rules: %w", err)
+	}
+	return eng, nil
+}
+
+func buildRequestSpool(cfg *config.Config) (*diagnostics.RequestSpool, error) {
+	if cfg == nil || cfg.Diagnostics == nil || !cfg.Diagnostics.Enabled {
+		return nil, nil
+	}
+	sp, err := diagnostics.NewRequestSpool(*cfg.Diagnostics)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize diagnostics request spool: %w", err)
+	}
+	return sp, nil
+}
+
+func buildRemotePricingSyncer(cfg *config.Config) (*cost.RemotePricingSyncer, error) {
+	if cfg == nil || cfg.RemotePricing == nil || !cfg.RemotePricing.Enabled {
+		return nil, nil
+	}
+	syncer, err := cost.NewRemotePricingSyncer(*cfg.RemotePricing)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize remote pricing syncer: %w", err)
+	}
+	return syncer, nil
+}
+
+func buildFallbackPolicy(cfg *config.Config) *routing.FallbackPolicy {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.Fallbacks != nil {
+		fp := *cfg.Fallbacks
+		if len(fp.DefaultFallbacks) == 0 && len(cfg.FallbackModels) > 0 {
+			fp.DefaultFallbacks = cloneFallbackModels(cfg.FallbackModels)
+		}
+		return &fp
+	}
+	if len(cfg.FallbackModels) > 0 {
+		return &routing.FallbackPolicy{
+			DefaultFallbacks: cloneFallbackModels(cfg.FallbackModels),
+		}
+	}
+	return nil
+}
+
+func buildErrorClassifier(fp *routing.FallbackPolicy) (*routing.ErrorClassifier, error) {
+	var patterns []string
+	if fp != nil {
+		patterns = fp.RequestScopedErrors
+	}
+	return routing.NewErrorClassifier(patterns)
+}
+
+func buildOAuthPool(cfg *config.Config, bgCtx context.Context, logger *zap.SugaredLogger) (*oauthpool.Pool, []provider.AiEndpoint, error) {
+	if cfg == nil || cfg.OAuthPool == nil || !cfg.OAuthPool.Enabled {
+		return nil, nil, nil
+	}
+	pool, err := oauthpool.NewPool(*cfg.OAuthPool, oauthpool.WithLogger(logger))
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to initialize oauth pool: %w", err)
+	}
+	if err := pool.Start(bgCtx); err != nil {
+		_ = pool.Close()
+		return nil, nil, fmt.Errorf("failed to start oauth pool: %w", err)
+	}
+	epMap, err := oauthpool.NewEndpoints(pool)
+	if err != nil {
+		_ = pool.Close()
+		return nil, nil, fmt.Errorf("failed to build oauth pool endpoints: %w", err)
+	}
+	keys := make([]string, 0, len(epMap))
+	for k := range epMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	eps := make([]provider.AiEndpoint, 0, len(keys))
+	for _, k := range keys {
+		eps = append(eps, epMap[k])
+	}
+	if logger != nil {
+		logger.Infow("Opt-in OAuth pool initialized", "endpoints", keys)
+	}
+	return pool, eps, nil
 }
 
 func parseDurations(cfg *config.Config) (retryInterval, pingInterval, requestTimeout time.Duration, err error) {
@@ -1483,24 +1764,97 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		closeCallbackWithTimeout(usageCallback)
 	}
 
-	imageDownloader, err := buildImageDownloader(stateManager, cfg)
+	// Open optional durable SQL store (SQLite / Postgres) and wire SQL-backed subsystems.
+	sqlStore, err := buildSQLStore(cfg, logger)
 	if err != nil {
 		cleanupParitySubsystems()
 		return nil, err
 	}
 
-	guardrailPipeline, guardrailCloser, err := buildGuardrailsPipeline(cfg.Guardrails, logger)
-	if err != nil {
-		cleanupParitySubsystems()
-		return nil, err
-	}
+	var (
+		auditLogger         *security.AuditLogger
+		contentFilter       *security.ContentFilter
+		encryptor           *security.FieldEncryptor
+		payloadEngine       *payload.Engine
+		requestSpool        *diagnostics.RequestSpool
+		remotePricingSyncer *cost.RemotePricingSyncer
+		oauthPool           *oauthpool.Pool
+		oauthEndpoints      []provider.AiEndpoint
+		monitor             *monitoring.MonitoringManager
+		rateLimiter         *security.AdvancedRateLimiter
+		tokenRateLimiter    *security.AdvancedRateLimiter
+		cacheManager        *cache.CacheManager
+		tenantManager       *tenancy.TenantManager
+		mcpGateway          *mcp.Gateway
+		guardrailCloser     io.Closer
+		endpoints           []provider.AiEndpoint
+		bgCancel            context.CancelFunc
+	)
 
-	mcpGateway, err := buildMCPGateway(cfg, logger)
-	if err != nil {
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if bgCancel != nil {
+			bgCancel()
+		}
+		if remotePricingSyncer != nil {
+			remotePricingSyncer.Stop()
+		}
+		if auditLogger != nil {
+			_ = auditLogger.Close()
+		}
+		if contentFilter != nil {
+			_ = contentFilter.Close()
+		}
+		if oauthPool != nil {
+			_ = oauthPool.Close()
+		}
+		if tenantManager != nil {
+			tenantManager.Stop()
+		}
+		if cacheManager != nil {
+			cacheManager.Stop()
+		}
+		if rateLimiter != nil {
+			_ = rateLimiter.Close()
+		}
+		if tokenRateLimiter != nil {
+			_ = tokenRateLimiter.Close()
+		}
+		if monitor != nil {
+			sCtx, sCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = monitor.Shutdown(sCtx)
+			sCancel()
+		}
+		if mcpGateway != nil {
+			_ = mcpGateway.Close()
+		}
 		if guardrailCloser != nil {
 			_ = guardrailCloser.Close()
 		}
+		shutdownEndpoints(endpoints, logger)
+		shutdownEndpoints(oauthEndpoints, logger)
+		if sqlStore != nil {
+			_ = sqlStore.Close()
+		}
 		cleanupParitySubsystems()
+	}()
+
+	imageDownloader, err := buildImageDownloader(stateManager, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	var guardrailPipeline *guardrails.Pipeline
+	guardrailPipeline, guardrailCloser, err = buildGuardrailsPipeline(cfg.Guardrails, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	mcpGateway, err = buildMCPGateway(cfg, logger)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1509,60 +1863,41 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	if strings.TrimSpace(cfg.PricingFile) != "" {
 		candidatePricingCatalog, err = cost.BuildCatalogFromFile(cfg.PricingFile)
 		if err != nil {
-			if mcpGateway != nil {
-				_ = mcpGateway.Close()
-			}
-			if guardrailCloser != nil {
-				_ = guardrailCloser.Close()
-			}
-			cleanupParitySubsystems()
 			return nil, fmt.Errorf("failed to load pricing file: %w", err)
 		}
 	}
 
 	// Wire durable virtual-key persistence when virtual keys are enabled and no manager was supplied.
+	// When a SQL database is configured (and FileKeyStore is not explicitly set), prefer SQLKeyManager.
 	if authManager == nil && cfg.EnableVirtualKeys {
-		authManager, err = NewAuthManager(cfg, stateManager, logger)
-		if err != nil {
-			if mcpGateway != nil {
-				_ = mcpGateway.Close()
+		if sqlStore != nil && strings.TrimSpace(cfg.KeyStorePath) == "" {
+			authManager, err = auth.NewSQLKeyManager(sqlStore, slog.Default())
+			if err != nil {
+				return nil, fmt.Errorf("failed to initialize SQL virtual key manager: %w", err)
 			}
-			if guardrailCloser != nil {
-				_ = guardrailCloser.Close()
+			logger.Infow("Virtual keys initialized with SQL persistence", "dialect", sqlStore.Dialect())
+		} else {
+			authManager, err = NewAuthManager(cfg, stateManager, logger)
+			if err != nil {
+				return nil, err
 			}
-			cleanupParitySubsystems()
-			return nil, err
 		}
 	}
 
 	endpointStatus, err := deepcopy.Deep(cfg.Providers)
 	if err != nil {
-		if mcpGateway != nil {
-			_ = mcpGateway.Close()
-		}
-		if guardrailCloser != nil {
-			_ = guardrailCloser.Close()
-		}
-		cleanupParitySubsystems()
 		return nil, fmt.Errorf("failed to deep copy provider status: %w", err)
 	}
 	if endpointStatus == nil {
 		endpointStatus = ogem.ProvidersStatus{}
 	}
 
-	endpoints := buildEndpoints(endpointStatus, cfg, imageDownloader, logger)
+	endpoints = buildEndpoints(endpointStatus, cfg, imageDownloader, logger)
 
-	// Initialize monitoring system (Prometheus metrics exposition & request telemetry).
-	var monitor *monitoring.MonitoringManager
-	if cfg.EnableMetrics || (cfg.Routing != nil && cfg.Routing.EnableMetrics) {
-		monitoringConfig := monitoring.DefaultMonitoringConfig()
-		if monitoringConfig.Prometheus != nil {
-			monitoringConfig.Prometheus.IncludeUserLabel = cfg.PrometheusIncludeUserLabel
-		}
-		monitor, err = monitoring.NewMonitoringManager(monitoringConfig, logger)
-		if err != nil {
-			logger.Warnw("Failed to initialize monitoring manager", "error", err)
-		}
+	// Initialize monitoring system (Prometheus + optional Datadog/OTel/Custom/Langfuse/ClickHouse/S3JSONL).
+	monitor, err = buildMonitoringManager(cfg, logger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize monitoring manager: %w", err)
 	}
 
 	// Initialize intelligent router
@@ -1575,66 +1910,72 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	router.SetStateManager(stateManager)
 	router.SetResidencyRegistry(residencyGroups)
 
-	// Initialize speculative hedging coordinator and 3-state circuit breakers
+	// Initialize speculative hedging coordinator, 3-state circuit breakers, error-class fallbacks, and model cooldown tracker.
 	hedgeExecutor := routing.NewHedgeExecutor(hedgePolicy)
 	circuitBreakers := routing.NewCircuitBreakerRegistry(breakerCfg)
-
-	// Initialize security subsystems (PII masker + inbound rate limiters)
-	piiMasker, rateLimiter, tokenRateLimiter, err := buildSecuritySubsystems(cfg, logger)
+	fallbackPolicy := buildFallbackPolicy(cfg)
+	errorClassifier, err := buildErrorClassifier(fallbackPolicy)
 	if err != nil {
-		if mcpGateway != nil {
-			_ = mcpGateway.Close()
-		}
-		if guardrailCloser != nil {
-			_ = guardrailCloser.Close()
-		}
-		shutdownEndpoints(endpoints, logger)
-		cleanupParitySubsystems()
+		return nil, err
+	}
+	cooldownTracker := routing.NewModelCooldownTracker(routing.CooldownConfig{}, stateManager)
+
+	// Initialize security subsystems (PII masker, inbound rate limiters, audit logger, content filter, encryptor)
+	var piiMasker *security.PIIMasker
+	piiMasker, rateLimiter, tokenRateLimiter, err = buildSecuritySubsystems(cfg, logger)
+	if err != nil {
 		return nil, err
 	}
 
-	// Initialize intelligent cache manager if enabled
-	cacheManager, err := buildCacheManager(cfg, monitor, logger)
+	auditLogger, err = buildAuditLogger(cfg, sqlStore, logger)
 	if err != nil {
-		if rateLimiter != nil {
-			_ = rateLimiter.Close()
-		}
-		if tokenRateLimiter != nil {
-			_ = tokenRateLimiter.Close()
-		}
-		if mcpGateway != nil {
-			_ = mcpGateway.Close()
-		}
-		if guardrailCloser != nil {
-			_ = guardrailCloser.Close()
-		}
-		shutdownEndpoints(endpoints, logger)
-		cleanupParitySubsystems()
 		return nil, err
 	}
 
-	// Initialize optional tenant manager for control-plane tenancy API
-	var tenantManager *tenancy.TenantManager
+	contentFilter, err = buildContentFilter(cfg, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	encryptor, err = buildFieldEncryptor(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	// Initialize declarative payload transformation engine, error wire spool, and remote pricing syncer.
+	payloadEngine, err = buildPayloadEngine(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	requestSpool, err = buildRequestSpool(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	remotePricingSyncer, err = buildRemotePricingSyncer(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	// Initialize intelligent cache manager if enabled (Memory / Redis / MultiTier)
+	cacheManager, err = buildCacheManager(cfg, monitor, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	// Initialize optional tenant manager for control-plane tenancy API (backed by SQL store when configured)
 	if cfg.EnableTenancyAPI {
-		tenantManager, err = tenancy.NewTenantManager(tenancy.DefaultTenantConfig(), nil, monitor, logger)
+		if sqlStore != nil {
+			sqlTenantStore, pErr := tenancy.NewSQLTenantPersistence(sqlStore)
+			if pErr != nil {
+				return nil, fmt.Errorf("failed to initialize SQL tenant persistence: %w", pErr)
+			}
+			tenantManager, err = tenancy.NewTenantManagerWithPersistence(tenancy.DefaultTenantConfig(), sqlTenantStore, nil, monitor, logger)
+		} else {
+			tenantManager, err = tenancy.NewTenantManager(tenancy.DefaultTenantConfig(), nil, monitor, logger)
+		}
 		if err != nil {
-			if cacheManager != nil {
-				cacheManager.Stop()
-			}
-			if rateLimiter != nil {
-				_ = rateLimiter.Close()
-			}
-			if tokenRateLimiter != nil {
-				_ = tokenRateLimiter.Close()
-			}
-			if mcpGateway != nil {
-				_ = mcpGateway.Close()
-			}
-			if guardrailCloser != nil {
-				_ = guardrailCloser.Close()
-			}
-			shutdownEndpoints(endpoints, logger)
-			cleanupParitySubsystems()
 			return nil, fmt.Errorf("failed to initialize tenant manager: %w", err)
 		}
 	}
@@ -1642,26 +1983,6 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	// Initialize optional OIDC browser SSO authenticator (fail-closed if enabled with invalid config)
 	oidcAuth, err := buildOIDCAuthenticator(cfg)
 	if err != nil {
-		if tenantManager != nil {
-			tenantManager.Stop()
-		}
-		if cacheManager != nil {
-			cacheManager.Stop()
-		}
-		if rateLimiter != nil {
-			_ = rateLimiter.Close()
-		}
-		if tokenRateLimiter != nil {
-			_ = tokenRateLimiter.Close()
-		}
-		if mcpGateway != nil {
-			_ = mcpGateway.Close()
-		}
-		if guardrailCloser != nil {
-			_ = guardrailCloser.Close()
-		}
-		shutdownEndpoints(endpoints, logger)
-		cleanupParitySubsystems()
 		return nil, fmt.Errorf("failed to initialize OIDC authenticator: %w", err)
 	}
 
@@ -1671,26 +1992,6 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	// Initialize file manager for uploads, fine-tuning, and batch API support
 	fileManager, err := files.NewManager(cfg.FileStorageDir, logger)
 	if err != nil {
-		if tenantManager != nil {
-			tenantManager.Stop()
-		}
-		if cacheManager != nil {
-			cacheManager.Stop()
-		}
-		if rateLimiter != nil {
-			_ = rateLimiter.Close()
-		}
-		if tokenRateLimiter != nil {
-			_ = tokenRateLimiter.Close()
-		}
-		if mcpGateway != nil {
-			_ = mcpGateway.Close()
-		}
-		if guardrailCloser != nil {
-			_ = guardrailCloser.Close()
-		}
-		shutdownEndpoints(endpoints, logger)
-		cleanupParitySubsystems()
 		return nil, fmt.Errorf("failed to initialize file manager: %w", err)
 	}
 
@@ -1701,53 +2002,77 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		responseStore = protocol.NewResponseStore(0, 0)
 	}
 
-	bgCtx, bgCancel := context.WithCancel(context.Background())
+	var bgCtx context.Context
+	bgCtx, bgCancel = context.WithCancel(context.Background())
+
+	// Initialize opt-in consumer OAuth pool (strictly disabled unless oauth_pool.enabled=true)
+	oauthPool, oauthEndpoints, err = buildOAuthPool(cfg, bgCtx, logger)
+	if err != nil {
+		bgCancel()
+		return nil, err
+	}
+	if len(oauthEndpoints) > 0 {
+		endpoints = append(endpoints, oauthEndpoints...)
+	}
 
 	if cfg != nil {
 		setCostResponseHeaders(cfg.CostResponseHeaders)
 	}
 	proxy := &ModelProxy{
-		endpoints:        endpoints,
-		endpointStatus:   endpointStatus,
-		stateManager:     stateManager,
-		cleanup:          cleanup,
-		retryInterval:    retryInterval,
-		pingInterval:     pingInterval,
-		requestTimeout:   requestTimeout,
-		config:           cfg,
-		fallbackModels:   cloneFallbackModels(cfg.FallbackModels),
-		modelAliases:     routing.NewModelAliasResolver(cfg.ModelAliases),
-		presets:          routing.NewPresetRegistry(presetDefs),
-		residencyGroups:  residencyGroups,
-		usageCallback:    usageCallback,
-		alertMonitor:     alertMonitor,
-		vertexBatch:      vertexBatch,
-		passthrough:      passthrough,
-		bgCancel:         bgCancel,
-		accountCooldowns: make(map[string]time.Time),
-		logger:           logger,
-		authManager:      authManager,
-		authGate:         authGate,
-		oidcAuth:         oidcAuth,
-		imageDownloader:  imageDownloader,
-		router:           router,
-		hedgeExecutor:    hedgeExecutor,
-		circuitBreakers:  circuitBreakers,
-		guardrails:       guardrailPipeline,
-		guardrailsCloser: guardrailCloser,
-		mcpGateway:       mcpGateway,
-		responseStore:    responseStore,
-		tenantManager:    tenantManager,
-		monitor:          monitor,
-		piiMasker:        piiMasker,
-		rateLimiter:      rateLimiter,
-		tokenRateLimiter: tokenRateLimiter,
-		cacheManager:     cacheManager,
-		pingUnhealthy:    make(map[string]bool),
-		tpmTracker:       newEndpointTPMTracker(),
-		fileManager:      fileManager,
-		activity:         newActivityRing(defaultActivityRingCapacity),
-		startedAt:        time.Now(),
+		endpoints:           endpoints,
+		endpointStatus:      endpointStatus,
+		stateManager:        stateManager,
+		cleanup:             cleanup,
+		retryInterval:       retryInterval,
+		pingInterval:        pingInterval,
+		requestTimeout:      requestTimeout,
+		config:              cfg,
+		fallbackModels:      cloneFallbackModels(cfg.FallbackModels),
+		modelAliases:        routing.NewModelAliasResolver(cfg.ModelAliases),
+		presets:             routing.NewPresetRegistry(presetDefs),
+		residencyGroups:     residencyGroups,
+		usageCallback:       usageCallback,
+		alertMonitor:        alertMonitor,
+		vertexBatch:         vertexBatch,
+		passthrough:         passthrough,
+		bgCancel:            bgCancel,
+		accountCooldowns:    make(map[string]time.Time),
+		logger:              logger,
+		authManager:         authManager,
+		authGate:            authGate,
+		oidcAuth:            oidcAuth,
+		imageDownloader:     imageDownloader,
+		router:              router,
+		hedgeExecutor:       hedgeExecutor,
+		circuitBreakers:     circuitBreakers,
+		guardrails:          guardrailPipeline,
+		guardrailsCloser:    guardrailCloser,
+		mcpGateway:          mcpGateway,
+		responseStore:       responseStore,
+		tenantManager:       tenantManager,
+		monitor:             monitor,
+		piiMasker:           piiMasker,
+		rateLimiter:         rateLimiter,
+		tokenRateLimiter:    tokenRateLimiter,
+		cacheManager:        cacheManager,
+		pingUnhealthy:       make(map[string]bool),
+		tpmTracker:          newEndpointTPMTracker(),
+		fileManager:         fileManager,
+		activity:            newActivityRing(defaultActivityRingCapacity),
+		sqlStore:            sqlStore,
+		rbacPolicy:          auth.NewDefaultRBACPolicy(),
+		auditLogger:         auditLogger,
+		contentFilter:       contentFilter,
+		encryptor:           encryptor,
+		fallbackPolicy:      fallbackPolicy,
+		errorClassifier:     errorClassifier,
+		cooldownTracker:     cooldownTracker,
+		payloadEngine:       payloadEngine,
+		requestSpool:        requestSpool,
+		remotePricingSyncer: remotePricingSyncer,
+		oauthPool:           oauthPool,
+		oauthEndpoints:      oauthEndpoints,
+		startedAt:           time.Now(),
 	}
 
 	if cfg.Routing != nil && cfg.Routing.SharedMetrics != nil && cfg.Routing.SharedMetrics.Enabled {
@@ -1757,6 +2082,13 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	if alertMonitor != nil && cfg.Alerting != nil && len(cfg.Alerting.BalanceChecks) > 0 {
 		alertMonitor.StartBalanceLoop(bgCtx)
 	}
+	if remotePricingSyncer != nil {
+		remotePricingSyncer.Start(bgCtx)
+	}
+	if sqlStore != nil {
+		proxy.startSpendLogWriter()
+		proxy.startBudgetResetLoop(bgCtx)
+	}
 
 	if cacheManager != nil {
 		cacheManager.SetEmbedder(&proxyCacheEmbedder{proxy: proxy})
@@ -1764,6 +2096,9 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	}
 	if cfg.EnableRealtime {
 		proxy.realtimeProxy = proxy.buildRealtimeProxy(cfg)
+	}
+	if cfg.EnableResponsesWS || strings.TrimSpace(cfg.ResponsesWSUpstreamURL) != "" {
+		proxy.responsesWSProxy = proxy.buildResponsesWSProxy(cfg)
 	}
 
 	proxy.jobOwners = newJobOwnerStore(proxy.ownerStorePath("fine_tuning_owners.json"))
@@ -1784,6 +2119,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	adminServer.SetAccountStatusProvider(proxy)
 	proxy.adminServer = adminServer
 
+	committed = true
 	return proxy, nil
 }
 
@@ -1985,9 +2321,135 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		newRealtimeProxy = s.buildRealtimeProxy(newCfg)
 	}
 
+	var newResponsesWSProxy *protocol.ResponsesWSProxy
+	if newCfg.EnableResponsesWS || strings.TrimSpace(newCfg.ResponsesWSUpstreamURL) != "" {
+		newResponsesWSProxy = s.buildResponsesWSProxy(newCfg)
+	}
+
+	newContentFilter, err := buildContentFilter(newCfg, s.logger)
+	if err != nil {
+		if newCacheManager != nil {
+			newCacheManager.Stop()
+		}
+		if newRateLimiter != nil {
+			_ = newRateLimiter.Close()
+		}
+		if newTokenRateLimiter != nil {
+			_ = newTokenRateLimiter.Close()
+		}
+		if newMCPGateway != nil {
+			_ = newMCPGateway.Close()
+		}
+		if newGuardrailsCloser != nil {
+			_ = newGuardrailsCloser.Close()
+		}
+		cleanupNewParity()
+		return err
+	}
+
+	newPayloadEngine, err := buildPayloadEngine(newCfg)
+	if err != nil {
+		if newContentFilter != nil {
+			_ = newContentFilter.Close()
+		}
+		if newCacheManager != nil {
+			newCacheManager.Stop()
+		}
+		if newRateLimiter != nil {
+			_ = newRateLimiter.Close()
+		}
+		if newTokenRateLimiter != nil {
+			_ = newTokenRateLimiter.Close()
+		}
+		if newMCPGateway != nil {
+			_ = newMCPGateway.Close()
+		}
+		if newGuardrailsCloser != nil {
+			_ = newGuardrailsCloser.Close()
+		}
+		cleanupNewParity()
+		return err
+	}
+
+	newRequestSpool, err := buildRequestSpool(newCfg)
+	if err != nil {
+		if newContentFilter != nil {
+			_ = newContentFilter.Close()
+		}
+		if newCacheManager != nil {
+			newCacheManager.Stop()
+		}
+		if newRateLimiter != nil {
+			_ = newRateLimiter.Close()
+		}
+		if newTokenRateLimiter != nil {
+			_ = newTokenRateLimiter.Close()
+		}
+		if newMCPGateway != nil {
+			_ = newMCPGateway.Close()
+		}
+		if newGuardrailsCloser != nil {
+			_ = newGuardrailsCloser.Close()
+		}
+		cleanupNewParity()
+		return err
+	}
+
+	newRemotePricingSyncer, err := buildRemotePricingSyncer(newCfg)
+	if err != nil {
+		if newContentFilter != nil {
+			_ = newContentFilter.Close()
+		}
+		if newCacheManager != nil {
+			newCacheManager.Stop()
+		}
+		if newRateLimiter != nil {
+			_ = newRateLimiter.Close()
+		}
+		if newTokenRateLimiter != nil {
+			_ = newTokenRateLimiter.Close()
+		}
+		if newMCPGateway != nil {
+			_ = newMCPGateway.Close()
+		}
+		if newGuardrailsCloser != nil {
+			_ = newGuardrailsCloser.Close()
+		}
+		cleanupNewParity()
+		return err
+	}
+
+	newFallbackPolicy := buildFallbackPolicy(newCfg)
+	newErrorClassifier, err := buildErrorClassifier(newFallbackPolicy)
+	if err != nil {
+		if newContentFilter != nil {
+			_ = newContentFilter.Close()
+		}
+		if newCacheManager != nil {
+			newCacheManager.Stop()
+		}
+		if newRateLimiter != nil {
+			_ = newRateLimiter.Close()
+		}
+		if newTokenRateLimiter != nil {
+			_ = newTokenRateLimiter.Close()
+		}
+		if newMCPGateway != nil {
+			_ = newMCPGateway.Close()
+		}
+		if newGuardrailsCloser != nil {
+			_ = newGuardrailsCloser.Close()
+		}
+		cleanupNewParity()
+		return err
+	}
+
 	declaredEndpoints := countConfiguredEndpoints(newStatus)
 	newEndpoints := buildEndpoints(newStatus, newCfg, newDownloader, s.logger)
-	if declaredEndpoints > 0 && len(newEndpoints) == 0 && !s.hasCustomEndpointForStatus(newStatus) {
+	if declaredEndpoints > 0 && len(newEndpoints) == 0 && !s.hasCustomEndpointForStatus(newStatus) && len(s.getOAuthEndpoints()) == 0 {
+		if newContentFilter != nil {
+			_ = newContentFilter.Close()
+		}
 		if newCacheManager != nil {
 			newCacheManager.Stop()
 		}
@@ -2009,6 +2471,9 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 
 	newOIDCAuth, err := buildOIDCAuthenticator(newCfg)
 	if err != nil {
+		if newContentFilter != nil {
+			_ = newContentFilter.Close()
+		}
 		if newCacheManager != nil {
 			newCacheManager.Stop()
 		}
@@ -2065,12 +2530,34 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	oldUsageCallback := s.usageCallback
 	oldAlertMonitor := s.alertMonitor
 	oldPassthrough := s.passthrough
+	oldContentFilter := s.contentFilter
+	oldRemotePricingSyncer := s.remotePricingSyncer
 	oldBgCancel := s.bgCancel
 	activeCacheAPI := s.cacheAPI
+	activeSQLStore := s.sqlStore
 
 	var replacedDuringReload []provider.AiEndpoint
 	newEndpoints, replacedDuringReload = mergeCustomEndpointsLocked(newEndpoints, newStatus, s.customEndpoints, newDownloader)
+	if len(s.oauthEndpoints) > 0 {
+		newEndpoints = append(newEndpoints, s.oauthEndpoints...)
+	}
 	retireEndpoints := filterRetirableEndpoints(oldEndpoints, s.customEndpoints)
+	if len(s.oauthEndpoints) > 0 {
+		filtered := make([]provider.AiEndpoint, 0, len(retireEndpoints))
+		for _, ep := range retireEndpoints {
+			keep := false
+			for _, oep := range s.oauthEndpoints {
+				if sameEndpoint(ep, oep) {
+					keep = true
+					break
+				}
+			}
+			if !keep {
+				filtered = append(filtered, ep)
+			}
+		}
+		retireEndpoints = filtered
+	}
 	retireEndpoints = append(retireEndpoints, replacedDuringReload...)
 
 	s.endpoints = newEndpoints
@@ -2084,6 +2571,8 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.authGate = newAuthGate
 	s.oidcAuth = newOIDCAuth
 	s.fallbackModels = newFallbacks
+	s.fallbackPolicy = newFallbackPolicy
+	s.errorClassifier = newErrorClassifier
 	s.residencyGroups = newResidencyGroups
 	s.usageCallback = newUsageCallback
 	s.alertMonitor = newAlertMonitor
@@ -2099,6 +2588,11 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.guardrailsCloser = newGuardrailsCloser
 	s.mcpGateway = newMCPGateway
 	s.realtimeProxy = newRealtimeProxy
+	s.responsesWSProxy = newResponsesWSProxy
+	s.contentFilter = newContentFilter
+	s.payloadEngine = newPayloadEngine
+	s.requestSpool = newRequestSpool
+	s.remotePricingSyncer = newRemotePricingSyncer
 	s.pingUnhealthy = make(map[string]bool)
 	s.accountCooldowns = make(map[string]time.Time)
 	if s.modelAliases == nil {
@@ -2115,6 +2609,12 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 
 	if newAlertMonitor != nil && newCfg.Alerting != nil && len(newCfg.Alerting.BalanceChecks) > 0 {
 		newAlertMonitor.StartBalanceLoop(newBgCtx)
+	}
+	if newRemotePricingSyncer != nil {
+		newRemotePricingSyncer.Start(newBgCtx)
+	}
+	if activeSQLStore != nil {
+		s.startBudgetResetLoop(newBgCtx)
 	}
 
 	// Commit pricing catalog and live CacheAPI target only after atomic state swap.
@@ -2138,7 +2638,13 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	if oldBgCancel != nil {
 		oldBgCancel()
 	}
+	if oldRemotePricingSyncer != nil {
+		oldRemotePricingSyncer.Stop()
+	}
 	shutdownEndpoints(retireEndpoints, s.logger)
+	if oldContentFilter != nil {
+		_ = oldContentFilter.Close()
+	}
 	if oldRateLimiter != nil {
 		_ = oldRateLimiter.Close()
 	}
@@ -2400,6 +2906,8 @@ func (s *ModelProxy) Shutdown() {
 		copy(endpoints, s.endpoints)
 		monitor := s.monitor
 		secMgr := s.securityManager
+		auditLog := s.auditLogger
+		cf := s.contentFilter
 		rl := s.rateLimiter
 		trl := s.tokenRateLimiter
 		cm := s.cacheManager
@@ -2410,10 +2918,23 @@ func (s *ModelProxy) Shutdown() {
 		usageCB := s.usageCallback
 		alertMon := s.alertMonitor
 		pt := s.passthrough
+		pricingSyncer := s.remotePricingSyncer
+		oPool := s.oauthPool
+		sqlSt := s.sqlStore
 		s.mutex.RUnlock()
 
 		if bgCancel != nil {
 			bgCancel()
+		}
+		if pricingSyncer != nil {
+			pricingSyncer.Stop()
+		}
+		// Drain pending async spend logs and audit events BEFORE closing sqlStore.
+		s.stopSpendLogWriter()
+		if auditLog != nil {
+			if err := auditLog.Close(); err != nil && s.logger != nil {
+				s.logger.Warnw("Failed to close audit logger", "error", err)
+			}
 		}
 		if s.router != nil {
 			_ = s.router.Close()
@@ -2422,9 +2943,14 @@ func (s *ModelProxy) Shutdown() {
 		closeAlertMonitorWithTimeout(alertMon)
 		pt.Close()
 		if monitor != nil {
-			if err := monitor.Close(); err != nil && s.logger != nil {
-				s.logger.Warnw("Failed to close monitoring manager", "error", err)
+			mCtx, mCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := monitor.Shutdown(mCtx); err != nil && s.logger != nil {
+				s.logger.Warnw("Failed to shut down monitoring manager", "error", err)
 			}
+			mCancel()
+		}
+		if cf != nil {
+			_ = cf.Close()
 		}
 		if secMgr != nil {
 			if err := secMgr.Close(); err != nil && s.logger != nil {
@@ -2449,6 +2975,16 @@ func (s *ModelProxy) Shutdown() {
 		if tm != nil {
 			tm.Stop()
 		}
+		if oPool != nil {
+			if err := oPool.Close(); err != nil && s.logger != nil {
+				s.logger.Warnw("Failed to close oauth pool", "error", err)
+			}
+		}
+		if sqlSt != nil {
+			if err := sqlSt.Close(); err != nil && s.logger != nil {
+				s.logger.Warnw("Failed to close SQL store", "error", err)
+			}
+		}
 		if s.cleanup != nil {
 			s.cleanup()
 		}
@@ -2467,10 +3003,28 @@ func (s *ModelProxy) MasterGuard() auth.Guard {
 	})
 }
 
-// RegisterAdminRoutes registers admin UI and reload API routes guarded by the master key.
-func (s *ModelProxy) RegisterAdminRoutes(mux *http.ServeMux) {
-	if s.adminServer != nil {
-		s.adminServer.RegisterRoutes(mux)
+// RegisterAdminRoutes registers admin UI and reload API routes guarded by the master key
+// (and mounts /admin/api/keys with full RBAC GET+POST support without colliding with RegisterControlPlaneRoutes).
+func (s *ModelProxy) RegisterAdminRoutes(m *http.ServeMux) {
+	if s == nil || m == nil || s.adminServer == nil {
+		return
+	}
+	adminMux := http.NewServeMux()
+	s.adminServer.RegisterRoutes(adminMux)
+	for _, pattern := range []string{
+		"/admin",
+		"/admin/",
+		"/admin/api/stats",
+		"/admin/api/keys/create",
+		"/admin/api/keys/delete",
+		"/admin/api/reload",
+		"/admin/api/providers",
+		"/admin/api/accounts",
+	} {
+		m.Handle(pattern, adminMux)
+	}
+	if !muxHasExactPattern(m, "/admin/api/keys") {
+		m.HandleFunc("/admin/api/keys", s.HandleAdminKeysCollection)
 	}
 }
 
@@ -2745,4 +3299,381 @@ func (s *ModelProxy) withRequestTimeout(ctx context.Context) (context.Context, c
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, timeout)
+}
+
+// SQLStore returns the active SQL persistence store, or nil when not configured.
+func (s *ModelProxy) SQLStore() *store.Store {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.sqlStore
+}
+
+// AuthManager returns the active virtual key manager, or nil when disabled.
+func (s *ModelProxy) AuthManager() auth.Manager {
+	return s.getAuthManager()
+}
+
+func (s *ModelProxy) getAuthManager() auth.Manager {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.authManager
+}
+
+func (s *ModelProxy) getMonitor() *monitoring.MonitoringManager {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.monitor
+}
+
+func (s *ModelProxy) getRBACPolicy() *auth.RBACPolicy {
+	if s == nil {
+		return auth.NewDefaultRBACPolicy()
+	}
+	s.mutex.RLock()
+	p := s.rbacPolicy
+	s.mutex.RUnlock()
+	if p == nil {
+		return auth.NewDefaultRBACPolicy()
+	}
+	return p
+}
+
+// AuditLogger returns the active security audit logger, or nil when disabled.
+func (s *ModelProxy) AuditLogger() *security.AuditLogger {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.auditLogger
+}
+
+func (s *ModelProxy) getContentFilter() *security.ContentFilter {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.contentFilter
+}
+
+// FieldEncryptor returns the active AES-256-GCM field encryptor, or nil when disabled.
+func (s *ModelProxy) FieldEncryptor() *security.FieldEncryptor {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.encryptor
+}
+
+func (s *ModelProxy) getFallbackPolicy() *routing.FallbackPolicy {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.fallbackPolicy
+}
+
+func (s *ModelProxy) getErrorClassifier() *routing.ErrorClassifier {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	c := s.errorClassifier
+	s.mutex.RUnlock()
+	if c == nil {
+		fallback, _ := routing.NewErrorClassifier(nil)
+		return fallback
+	}
+	return c
+}
+
+// CooldownTracker returns the model-scoped & account-level cooldown tracker.
+func (s *ModelProxy) CooldownTracker() *routing.ModelCooldownTracker {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.cooldownTracker
+}
+
+// PayloadEngine returns the active declarative JSON-path payload rules engine, or nil.
+func (s *ModelProxy) PayloadEngine() *payload.Engine {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.payloadEngine
+}
+
+// RequestSpool returns the active diagnostics wire spool, or nil when disabled.
+func (s *ModelProxy) RequestSpool() *diagnostics.RequestSpool {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.requestSpool
+}
+
+// RemotePricingSyncer returns the active remote pricing syncer, or nil when disabled.
+func (s *ModelProxy) RemotePricingSyncer() *cost.RemotePricingSyncer {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.remotePricingSyncer
+}
+
+// OAuthPool returns the opt-in consumer OAuth pool, or nil when disabled.
+func (s *ModelProxy) OAuthPool() *oauthpool.Pool {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.oauthPool
+}
+
+func (s *ModelProxy) getOAuthEndpoints() []provider.AiEndpoint {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.oauthEndpoints
+}
+
+func (s *ModelProxy) getResponsesWSProxy() *protocol.ResponsesWSProxy {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.responsesWSProxy
+}
+
+func (s *ModelProxy) getKeepaliveConfig() *protocol.KeepaliveConfig {
+	if s == nil {
+		return nil
+	}
+	s.mutex.RLock()
+	cfg := s.config
+	s.mutex.RUnlock()
+	if cfg == nil || cfg.Keepalive == nil {
+		return nil
+	}
+	cp := *cfg.Keepalive
+	return &cp
+}
+
+func (s *ModelProxy) getStreamBootstrapConfig() (protocol.BootstrapBufferConfig, bool) {
+	if s == nil {
+		return protocol.BootstrapBufferConfig{}, false
+	}
+	s.mutex.RLock()
+	cfg := s.config
+	s.mutex.RUnlock()
+	if cfg != nil && cfg.StreamBootstrap != nil {
+		if cfg.StreamBootstrap.MaxFrames < 0 {
+			return protocol.BootstrapBufferConfig{}, false
+		}
+		return *cfg.StreamBootstrap, true
+	}
+	return protocol.BootstrapBufferConfig{MaxFrames: protocol.DefaultBootstrapMaxFrames}, true
+}
+
+func (s *ModelProxy) startSpendLogWriter() {
+	if s == nil || s.sqlStore == nil {
+		return
+	}
+	s.spendLogMu.Lock()
+	if s.spendLogCh != nil || s.spendLogClosed {
+		s.spendLogMu.Unlock()
+		return
+	}
+	ch := make(chan *store.SpendLog, spendLogQueueCapacity)
+	done := make(chan struct{})
+	s.spendLogCh = ch
+	s.spendLogDone = done
+	st := s.sqlStore
+	s.spendLogMu.Unlock()
+
+	go func() {
+		defer close(done)
+		for rec := range ch {
+			if rec == nil {
+				continue
+			}
+			wCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := st.InsertSpendLog(wCtx, rec); err != nil && s.logger != nil {
+				s.logger.Warnw("Failed to persist async spend log", "request_id", rec.RequestID, "error", err)
+			}
+			if rec.CostUSD > 0 {
+				if rec.OrgID != "" {
+					if _, err := st.IncrementOrgSpend(wCtx, rec.OrgID, rec.CostUSD); err != nil && s.logger != nil {
+						s.logger.Debugw("Failed to increment org spend", "org_id", rec.OrgID, "error", err)
+					}
+				}
+				if rec.TeamID != "" {
+					if _, err := st.IncrementTeamSpend(wCtx, rec.TeamID, rec.CostUSD); err != nil && s.logger != nil {
+						s.logger.Debugw("Failed to increment team spend", "team_id", rec.TeamID, "error", err)
+					}
+				}
+				if rec.UserID != "" {
+					if _, err := st.IncrementUserSpend(wCtx, rec.UserID, rec.CostUSD); err != nil && s.logger != nil {
+						s.logger.Debugw("Failed to increment user spend", "user_id", rec.UserID, "error", err)
+					}
+				}
+			}
+			cancel()
+		}
+	}()
+}
+
+// enqueueSpendLog pushes a spend log record onto the bounded async SQL writer
+// without ever blocking the inference hot path.
+func (s *ModelProxy) enqueueSpendLog(rec *store.SpendLog) {
+	if s == nil || rec == nil {
+		return
+	}
+	s.spendLogMu.RLock()
+	defer s.spendLogMu.RUnlock()
+	if s.spendLogClosed || s.spendLogCh == nil {
+		return
+	}
+	select {
+	case s.spendLogCh <- rec:
+	default:
+		if s.logger != nil {
+			s.logger.Warnw("Async spend log queue full; dropping record", "request_id", rec.RequestID)
+		}
+	}
+}
+
+func (s *ModelProxy) stopSpendLogWriter() {
+	if s == nil {
+		return
+	}
+	s.spendLogMu.Lock()
+	if s.spendLogClosed {
+		done := s.spendLogDone
+		s.spendLogMu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return
+	}
+	s.spendLogClosed = true
+	ch := s.spendLogCh
+	done := s.spendLogDone
+	s.spendLogCh = nil
+	s.spendLogMu.Unlock()
+
+	if ch != nil {
+		close(ch)
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (s *ModelProxy) startBudgetResetLoop(ctx context.Context) {
+	if s == nil || s.sqlStore == nil {
+		return
+	}
+	st := s.sqlStore
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				rCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				n, err := st.CheckAndResetBudgets(rCtx, now.UTC())
+				cancel()
+				if err != nil && ctx.Err() == nil && s.logger != nil {
+					s.logger.Warnw("Periodic budget reset check failed", "error", err)
+				} else if n > 0 && s.logger != nil {
+					s.logger.Infow("Periodic budget reset completed", "reset_count", n)
+				}
+			}
+		}
+	}()
+}
+
+// emitControlPlaneAudit emits a structured security audit event (persisted into the
+// tamper-evident SQL audit_logs hash chain when a SQL store is configured).
+func (s *ModelProxy) emitControlPlaneAudit(
+	r *http.Request,
+	action string,
+	resourceType string,
+	resourceID string,
+	result string,
+	details map[string]any,
+) {
+	al := s.AuditLogger()
+	if al == nil {
+		return
+	}
+	var actorID, actorEmail, actorRole, orgID, teamID, ipAddr, ua, endpoint, method, reqID string
+	if r != nil {
+		endpoint = r.URL.Path
+		method = r.Method
+		ipAddr = clientIPFromRequest(r)
+		ua = r.UserAgent()
+		reqID = RequestIDFromContext(r.Context())
+		if reqID == "" {
+			reqID = strings.TrimSpace(r.Header.Get("X-Request-Id"))
+		}
+		principal := s.resolveCallerPrincipal(r)
+		actorID = principal.Subject
+		actorEmail = principal.Email
+		actorRole = string(principal.Role)
+		orgID = principal.OrgID
+		teamID = principal.TeamID
+	}
+	if result == "" {
+		result = "success"
+	}
+	meta := map[string]string{
+		"actor_email": actorEmail,
+		"actor_role":  actorRole,
+		"org_id":      orgID,
+		"team_id":     teamID,
+		"resource_id": resourceID,
+	}
+	al.LogEventSync(security.AuditEvent{
+		Timestamp: time.Now().UTC(),
+		Type:      security.AuditEventConfiguration,
+		Severity:  security.AuditSeverityInfo,
+		UserID:    actorID,
+		IPAddress: ipAddr,
+		UserAgent: ua,
+		Endpoint:  endpoint,
+		Method:    method,
+		Message:   fmt.Sprintf("%s %s %s (%s)", action, resourceType, resourceID, result),
+		Details:   details,
+		RequestID: reqID,
+		Resource:  resourceType,
+		Action:    action,
+		Result:    result,
+		Metadata:  meta,
+	})
 }

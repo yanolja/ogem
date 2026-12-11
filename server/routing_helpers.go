@@ -669,6 +669,23 @@ func (s *ModelProxy) sortedEndpointsWithContext(
 		return false
 	})
 
+	// Fallback match for opt-in OAuth pool endpoints (oauth-claude, oauth-codex, oauth-copilot, oauth-gemini)
+	// when explicitly targeted by provider prefix even if cfg.Providers did not enumerate models under oauth-*.
+	if len(endpoints) == 0 && strings.HasPrefix(desiredProvider, "oauth-") && model != "" {
+		for _, ep := range s.endpoints {
+			if ep == nil || ep.Provider() != desiredProvider {
+				continue
+			}
+			if desiredRegion != "" && ep.Region() != desiredRegion && baseRegionName(ep.Region()) != desiredBaseRegion {
+				continue
+			}
+			endpoints = append(endpoints, &endpointStatus{
+				endpoint:    ep,
+				modelStatus: &ogem.SupportedModel{Name: model},
+			})
+		}
+	}
+
 	// Apply residency group and/or routing tag constraints strictly before sorting.
 	if len(endpoints) > 0 {
 		routingEps := make([]*routing.EndpointStatus, len(endpoints))
@@ -1228,6 +1245,26 @@ func (s *ModelProxy) resolveInboundChatRequestDetailed(req *openai.ChatCompletio
 	if aliases := s.getModelAliases(); aliases != nil {
 		if resolved, matched := aliases.Resolve(model); matched {
 			model = resolved
+		}
+	}
+
+	// 1b. Parse inline thinking/reasoning suffixes (e.g., claude-sonnet-4-6(high), claude-opus-4-6(16384), :thinking).
+	if baseModel, effort, budgetTokens, matched := routing.ParseThinkingSuffix(model); matched {
+		model = baseModel
+		if effort != "" && out.ReasoningEffort == nil {
+			eff := effort
+			out.ReasoningEffort = &eff
+		}
+		if budgetTokens != nil && out.Thinking == nil {
+			if *budgetTokens == 0 {
+				out.Thinking = &openai.ThinkingConfig{Type: "disabled"}
+			} else {
+				b := clampInt32(int64(*budgetTokens))
+				out.Thinking = &openai.ThinkingConfig{
+					Type:         "enabled",
+					BudgetTokens: &b,
+				}
+			}
 		}
 	}
 	out.Model = model

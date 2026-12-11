@@ -17,9 +17,12 @@ import (
 	"github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/auth"
+	"github.com/yanolja/ogem/cache"
 	"github.com/yanolja/ogem/cost"
+	"github.com/yanolja/ogem/diagnostics"
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/payload"
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/provider/compat"
@@ -29,7 +32,123 @@ import (
 	deepcopy "github.com/yanolja/ogem/utils/copy"
 )
 
-const cacheStoreTimeout = 2 * time.Second
+const (
+	cacheStoreTimeout     = 2 * time.Second
+	maxCachedStreamChunks = 2048
+)
+
+func extractJSONModelField(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var env struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &env); err == nil {
+		return strings.TrimSpace(env.Model)
+	}
+	return ""
+}
+
+func (s *ModelProxy) applyRequestPayloadRules(body []byte, proto string, headers http.Header) []byte {
+	eng := s.PayloadEngine()
+	if eng == nil || !eng.Enabled() || len(body) == 0 {
+		return body
+	}
+	out, _, err := eng.ApplyRequest(payload.MatchContext{
+		Model:    extractJSONModelField(body),
+		Protocol: proto,
+		Headers:  headers,
+	}, body)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warnw("Payload request rules skipped due to error", "protocol", proto, "error", err)
+		}
+		return body
+	}
+	return out
+}
+
+func (s *ModelProxy) applyResponsePayloadRules(body []byte, model, proto, providerName string, headers http.Header) []byte {
+	eng := s.PayloadEngine()
+	if eng == nil || !eng.Enabled() || len(body) == 0 {
+		return body
+	}
+	out, _, err := eng.ApplyResponse(payload.MatchContext{
+		Model:    model,
+		Protocol: proto,
+		Provider: providerName,
+		Headers:  headers,
+	}, body)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warnw("Payload response rules skipped due to error", "protocol", proto, "error", err)
+		}
+		return body
+	}
+	return out
+}
+
+func (s *ModelProxy) writeJSONWithPayloadRules(w http.ResponseWriter, r *http.Request, resp any, model, proto, providerName string) error {
+	eng := s.PayloadEngine()
+	if eng == nil || !eng.Enabled() {
+		return writeJSON(w, resp)
+	}
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	var headers http.Header
+	if r != nil {
+		headers = r.Header
+	}
+	transformed := s.applyResponsePayloadRules(raw, model, proto, providerName, headers)
+	w.Header().Set("Content-Type", "application/json")
+	// #nosec G705 -- serialized JSON response body with explicit application/json and nosniff headers
+	_, err = w.Write(transformed)
+	return err
+}
+
+func (s *ModelProxy) spoolRequestError(
+	r *http.Request,
+	reqBody []byte,
+	providerName string,
+	model string,
+	statusCode int,
+	latency time.Duration,
+	errMsg string,
+) {
+	sp := s.RequestSpool()
+	if sp == nil || !sp.Enabled() {
+		return
+	}
+	if !sp.ShouldCapture(statusCode, errors.New(errMsg)) {
+		return
+	}
+	var method, path, reqID string
+	var reqHeaders http.Header
+	if r != nil {
+		method = r.Method
+		path = r.URL.Path
+		reqHeaders = r.Header
+		reqID = RequestIDFromContext(r.Context())
+	}
+	if err := sp.RecordError(&diagnostics.WireRecord{
+		RequestID:      reqID,
+		Timestamp:      time.Now().UTC(),
+		Method:         method,
+		Path:           path,
+		Provider:       providerName,
+		Model:          model,
+		StatusCode:     statusCode,
+		LatencyMs:      max(latency.Milliseconds(), 0),
+		RequestHeaders: reqHeaders,
+		RequestBody:    string(reqBody),
+		Error:          errMsg,
+	}); err != nil && s.logger != nil {
+		s.logger.Warnw("Failed to spool error wire record", "request_id", reqID, "error", err)
+	}
+}
 
 type explicitPriceLimitContextKey struct{}
 
@@ -73,8 +192,32 @@ type streamSink interface {
 }
 
 type openAIChatStreamSink struct {
-	w       http.ResponseWriter
-	flusher http.Flusher
+	w            http.ResponseWriter
+	flusher      http.Flusher
+	keepaliveCfg *protocol.KeepaliveConfig
+	kw           *protocol.KeepaliveWriter
+}
+
+func (s *openAIChatStreamSink) Close() {
+	if s != nil && s.kw != nil {
+		_ = s.kw.Close()
+		s.kw = nil
+	}
+}
+
+func (s *openAIChatStreamSink) writeRaw(b []byte) error {
+	if s.kw != nil {
+		if _, err := s.kw.Write(b); err != nil {
+			return err
+		}
+		s.kw.Flush()
+		return nil
+	}
+	if _, err := s.w.Write(b); err != nil {
+		return err
+	}
+	s.flusher.Flush()
+	return nil
 }
 
 func (s *openAIChatStreamSink) WriteStart(meta executionMeta) error {
@@ -85,6 +228,9 @@ func (s *openAIChatStreamSink) WriteStart(meta executionMeta) error {
 	writeAttributionHeaders(s.w, meta)
 	s.w.WriteHeader(http.StatusOK)
 	s.flusher.Flush()
+	if s.keepaliveCfg != nil && s.keepaliveCfg.Interval > 0 {
+		s.kw = protocol.NewKeepaliveWriterWithConfig(s.w, s.flusher, *s.keepaliveCfg)
+	}
 	return nil
 }
 
@@ -93,19 +239,11 @@ func (s *openAIChatStreamSink) WriteChunk(chunk *openai.ChatCompletionStreamResp
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(s.w, "data: %s\n\n", responseData); err != nil {
-		return err
-	}
-	s.flusher.Flush()
-	return nil
+	return s.writeRaw([]byte(fmt.Sprintf("data: %s\n\n", responseData)))
 }
 
 func (s *openAIChatStreamSink) WriteFinish() error {
-	if _, err := fmt.Fprintf(s.w, "data: [DONE]\n\n"); err != nil {
-		return err
-	}
-	s.flusher.Flush()
-	return nil
+	return s.writeRaw([]byte("data: [DONE]\n\n"))
 }
 
 func (s *openAIChatStreamSink) WriteMidStreamError(err error) {
@@ -126,11 +264,11 @@ func (s *openAIChatStreamSink) WriteMidStreamError(err error) {
 	if marshalErr != nil {
 		payload = []byte(`{"error":{"message":"Internal server error","type":"server_error","param":null,"code":"internal_error"}}`)
 	}
-	_, _ = fmt.Fprintf(s.w, "data: %s\n\n", payload)
-	s.flusher.Flush()
+	_ = s.writeRaw([]byte(fmt.Sprintf("data: %s\n\n", payload)))
 }
 
 func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, httpRequest *http.Request) {
+	reqStart := time.Now()
 	if httpRequest.Method != http.MethodPost {
 		protocol.WriteOpenAIError(httpResponse, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
@@ -146,9 +284,12 @@ func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, htt
 		return
 	}
 
+	bodyBytes = s.applyRequestPayloadRules(bodyBytes, "openai", httpRequest.Header)
+
 	var openAiRequest openai.ChatCompletionRequest
 	if err := json.Unmarshal(bodyBytes, &openAiRequest); err != nil {
 		s.logger.Warnw("Invalid chat completions request JSON", "reason", classifyDecodeError(err))
+		s.spoolRequestError(httpRequest, bodyBytes, "", "", http.StatusBadRequest, time.Since(reqStart), err.Error())
 		protocol.WriteOpenAIError(httpResponse, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid request body")
 		return
 	}
@@ -174,22 +315,33 @@ func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, htt
 			protocol.WriteOpenAIError(httpResponse, http.StatusInternalServerError, "server_error", "streaming_unsupported", "Streaming unsupported")
 			return
 		}
-		sink := &openAIChatStreamSink{w: httpResponse, flusher: flusher}
+		sink := &openAIChatStreamSink{
+			w:            httpResponse,
+			flusher:      flusher,
+			keepaliveCfg: s.getKeepaliveConfig(),
+		}
+		defer sink.Close()
 		committed, streamErr := s.executeChatStream(reqCtx, &openAiRequest, "/v1/chat/completions", sink)
-		if streamErr != nil && !committed {
-			handleError(httpResponse, streamErr)
+		if streamErr != nil {
+			ce := classifyError(streamErr)
+			s.spoolRequestError(httpRequest, bodyBytes, "", openAiRequest.Model, ce.status, time.Since(reqStart), streamErr.Error())
+			if !committed {
+				handleError(httpResponse, streamErr)
+			}
 		}
 		return
 	}
 
 	openAiResponse, meta, err := s.executeChatCompletion(reqCtx, &openAiRequest, "/v1/chat/completions")
 	if err != nil {
+		ce := classifyError(err)
+		s.spoolRequestError(httpRequest, bodyBytes, meta.Provider, openAiRequest.Model, ce.status, time.Since(reqStart), err.Error())
 		handleError(httpResponse, err)
 		return
 	}
 
 	writeAttributionHeaders(httpResponse, meta)
-	if err := writeJSON(httpResponse, openAiResponse); err != nil {
+	if err := s.writeJSONWithPayloadRules(httpResponse, httpRequest, openAiResponse, meta.Model, "openai", meta.Provider); err != nil {
 		s.logger.Errorw("Failed to encode chat completion response", "error", err)
 	}
 }
@@ -210,6 +362,13 @@ func cloneChatRequestForEndpoint(src *openai.ChatCompletionRequest, ep *endpoint
 		cp = src.StripGatewayExtensionsPreserveSafety()
 	} else {
 		cp = src.StripGatewayExtensions()
+	}
+	if ep != nil && ep.endpoint != nil {
+		targetProvider := ep.endpoint.Provider()
+		if strings.EqualFold(targetProvider, "vertex") && strings.Contains(strings.ToLower(model), "claude") {
+			targetProvider = "vclaude"
+		}
+		cp = routing.SanitizeThinkingForTarget(cp, targetProvider)
 	}
 	cp.Model = model
 	return cp
@@ -401,6 +560,24 @@ func (s *ModelProxy) prepareChatRequest(
 		return nil, guardErr
 	}
 	effectiveReq = guardedReq
+
+	// Evaluate configured security ContentFilter rules & optional external moderation API.
+	if cf := s.getContentFilter(); cf != nil {
+		filteredReq, cfRes, cfErr := cf.Evaluate(ctx, effectiveReq)
+		if cfErr != nil {
+			return nil, GuardrailBlockedError{Status: http.StatusBadRequest, Reason: "request blocked by content filter"}
+		}
+		if cfRes != nil && !cfRes.Allowed {
+			reason := cfRes.Reason
+			if reason == "" {
+				reason = "request blocked by content filter"
+			}
+			return nil, GuardrailBlockedError{Status: http.StatusBadRequest, Reason: reason}
+		}
+		if filteredReq != nil {
+			effectiveReq = filteredReq
+		}
+	}
 
 	// Apply OpenRouter-compatible middle-out context compression with fail-closed context validation.
 	if hasMiddleOutTransform(effectiveReq.Transforms) {
@@ -769,6 +946,75 @@ func (s *ModelProxy) executeChatStream(
 	}
 
 	estInputTokens := protocol.EstimateChatTokens(effectiveReq)
+	models = s.applyPreCallFallbackSelection(models, estInputTokens, residencyGroup)
+
+	// Check streaming replay cache before upstream dispatch (enforcing virtual-key & tenant admission first).
+	if cacheMgr := s.getCacheManager(); cacheMgr != nil && !streamPIIRedact && s.getGuardrails() == nil {
+		if err := s.validateVirtualKeyForModel(ctx, models[0]); err != nil {
+			return false, err
+		}
+		if err := s.admitTenantRequest(ctx, models[0], 0, 0); err != nil {
+			return false, err
+		}
+		tenantID := cacheTenantPrefix(ctx)
+		if cachedChunks, hit, err := cacheMgr.GetStream(ctx, effectiveReq, tenantID); err == nil && hit && len(cachedChunks) > 0 {
+			hitLease, admitErr := s.admitAndReserveInference(ctx, endpointPath, models[0], 0)
+			if admitErr != nil {
+				return false, admitErr
+			}
+			hitModel := models[0]
+			if cachedChunks[0] != nil && cachedChunks[0].Model != "" {
+				hitModel = cachedChunks[0].Model
+			}
+			meta := executionMeta{
+				Provider:       "cache",
+				Region:         "local",
+				Model:          hitModel,
+				RequestedModel: requestedModelFromContext(ctx),
+				TotalLatency:   time.Since(reqStart),
+				CostUSD:        0,
+				Cache:          cacheStatusHit,
+				Streamed:       true,
+				Stream:         true,
+			}
+			if startErr := sink.WriteStart(meta); startErr != nil {
+				hitLease.Release()
+				return true, startErr
+			}
+			replayCh, replayErrCh := cache.ReplayStream(ctx, cachedChunks, 0)
+			for chunk := range replayCh {
+				if chunk == nil {
+					continue
+				}
+				if prepared.excludeReasoning && len(chunk.Choices) > 0 {
+					cp := *chunk
+					cp.Choices = make([]openai.ChoiceDelta, len(chunk.Choices))
+					copy(cp.Choices, chunk.Choices)
+					for i := range cp.Choices {
+						cp.Choices[i].Delta.ReasoningContent = nil
+						cp.Choices[i].Delta.ThoughtSignature = nil
+						cp.Choices[i].Delta.RedactedThinkingData = nil
+					}
+					chunk = &cp
+				}
+				if wErr := sink.WriteChunk(chunk); wErr != nil {
+					hitLease.Settle(hitModel, 0, 0)
+					return true, wErr
+				}
+			}
+			if rErr := <-replayErrCh; rErr != nil {
+				hitLease.Settle(hitModel, 0, 0)
+				return true, rErr
+			}
+			if finErr := sink.WriteFinish(); finErr != nil {
+				hitLease.Settle(hitModel, 0, 0)
+				return true, finErr
+			}
+			hitLease.Settle(hitModel, 0, 0)
+			s.recordInferenceOutcome(ctx, endpointPath, "POST", http.StatusOK, meta, "")
+			return true, nil
+		}
+	}
 
 	// Atomically reserve virtual-key quota and verify tenant admission before dispatching upstream.
 	lease, admitErr := s.admitAndReserveInference(ctx, endpointPath, models[0], int64(estInputTokens))
@@ -785,9 +1031,14 @@ func (s *ModelProxy) executeChatStream(
 	}
 
 	requireNativeGemini := len(effectiveReq.SafetySettings) > 0
+	seenModels := make(map[string]struct{}, len(models)+4)
+	for _, m := range models {
+		seenModels[strings.TrimSpace(m)] = struct{}{}
+	}
 
 	var lastError error
-	for modelIdx, candidateModel := range models {
+	for modelIdx := 0; modelIdx < len(models); modelIdx++ {
+		candidateModel := models[modelIdx]
 		if ctx.Err() != nil {
 			lastError = RequestTimeoutError{fmt.Errorf("request canceled")}
 			break
@@ -885,6 +1136,7 @@ func (s *ModelProxy) executeChatStream(
 			selectedEP,
 			routerSelected,
 			modelOrAlias,
+			modelIdx < len(models)-1,
 			effectiveReq,
 			estInputTokens,
 			endpointPath,
@@ -914,6 +1166,19 @@ func (s *ModelProxy) executeChatStream(
 		if errors.As(streamErr, &gbErr) {
 			break
 		}
+		// Inject error-class-specific fallback models (context_window, content_policy, rate_limit, etc.) next.
+		if classFallbacks := s.resolveErrorClassFallbacks(candidateModel, streamErr, seenModels, residencyGroup); len(classFallbacks) > 0 {
+			nextIdx := modelIdx + 1
+			expanded := make([]string, 0, len(models)+len(classFallbacks))
+			expanded = append(expanded, models[:nextIdx]...)
+			expanded = append(expanded, classFallbacks...)
+			expanded = append(expanded, models[nextIdx:]...)
+			models = expanded
+			continue
+		}
+		if isInvalidRequestError(streamErr) {
+			break
+		}
 	}
 
 	if lastError == nil {
@@ -934,6 +1199,7 @@ func (s *ModelProxy) streamAcrossEndpoints(
 	selectedEP *endpointStatus,
 	routerSelected bool,
 	modelOrAlias string,
+	hasFallbackModels bool,
 	effectiveReq *openai.ChatCompletionRequest,
 	estInputTokens int,
 	endpointPath string,
@@ -951,6 +1217,20 @@ func (s *ModelProxy) streamAcrossEndpoints(
 			s.router.ReleaseConnection(selectedEP.endpoint.Provider(), selectedEP.endpoint.Region())
 		}
 	}()
+
+	if len(endpoints) > 0 {
+		avail := make([]*endpointStatus, 0, len(endpoints))
+		for _, ep := range endpoints {
+			if s.isEndpointCooldownAvailable(ctx, ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name) {
+				avail = append(avail, ep)
+			}
+		}
+		if len(avail) > 0 {
+			endpoints = avail
+		} else if hasFallbackModels {
+			return false, false, RateLimitError{fmt.Errorf("all endpoints for model %s are in cooldown", modelOrAlias)}
+		}
+	}
 
 	var lastErr error
 	for waitAttempt := 0; waitAttempt <= maxLocalRateLimitWaits; waitAttempt++ {
@@ -1109,8 +1389,29 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 
 	callStart := time.Now()
 	responseCh, errorCh := ep.endpoint.GenerateChatCompletionStream(withOpenRouterAttribution(spanCtx, ep), reqCopy)
+
+	var streamErr error
+	// StreamBootstrapBuffering: buffer initial stream frames BEFORE committing HTTP 200 SSE
+	// headers so retryable overload/rate-limit errors returned on an HTTP-200 stream fail over
+	// transparently to the next healthy endpoint.
+	if bootCfg, bootEnabled := s.getStreamBootstrapConfig(); bootEnabled {
+		bootstrapped, bootErr := protocol.BootstrapChatStream(attemptCtx, responseCh, errorCh, bootCfg.MaxFrames)
+		if bootErr != nil {
+			responseCh = nil
+			errorCh = nil
+			if !errors.Is(bootErr, protocol.ErrBootstrapEmpty) {
+				streamErr = bootErr
+			}
+		} else if bootstrapped != nil {
+			responseCh, errorCh = bootstrapped.Replay(attemptCtx)
+		}
+	}
+
 	guardrailPipeline := s.getGuardrails()
 	ownerID := cacheTenantPrefix(ctx)
+	cacheMgr := s.getCacheManager()
+	captureForCache := cacheMgr != nil && !streamPIIRedact && guardrailPipeline == nil
+	var cachedChunks []*openai.ChatCompletionStreamResponse
 
 	choiceStates := make(map[int]*choiceStreamPolicyState)
 	getChoiceState := func(choiceIdx int) *choiceStreamPolicyState {
@@ -1270,12 +1571,11 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 		return nil
 	}
 
-	var streamErr error
 	// Drain BOTH responseCh and errorCh cleanly: when errorCh closes with nil (common because
 	// deferred close(errorCh) often runs before close(responseCh)), set errorCh = nil and keep
 	// draining responseCh until it closes so final chunks and usage frames are NEVER dropped.
 streamLoop:
-	for responseCh != nil || errorCh != nil {
+	for streamErr == nil && (responseCh != nil || errorCh != nil) {
 		select {
 		case chunk, ok := <-responseCh:
 			if !ok {
@@ -1413,6 +1713,9 @@ streamLoop:
 				attemptCancel()
 				break streamLoop
 			}
+			if captureForCache && len(cachedChunks) < maxCachedStreamChunks {
+				cachedChunks = append(cachedChunks, finalized)
+			}
 
 		case errVal, ok := <-errorCh:
 			if !ok {
@@ -1461,12 +1764,10 @@ streamLoop:
 		}
 
 		s.recordRouterOutcome(ep, upstreamLatency, 0, false, streamErr.Error())
+		_ = s.recordEndpointFailureHealth(ctx, prov, reg, ep.modelStatus.Name, streamErr, true)
+		probeSettled = true
 		if !isClientCancel {
 			s.observeUpstreamFailure(ctx, prov, ep.modelStatus.Name, endpointPath, streamErr)
-		}
-		if s.circuitBreakers != nil && isCircuitBreakerFailure(streamErr) {
-			s.circuitBreakers.RecordFailure(prov, reg)
-			probeSettled = true
 		}
 
 		if retryAfter, isRL := classifyRateLimitError(streamErr); isRL {
@@ -1528,6 +1829,18 @@ streamLoop:
 		probeSettled = true
 	}
 	s.clearAccountCooldown(prov, reg)
+	s.recordEndpointSuccessHealth(ctx, prov, reg, ep.modelStatus.Name)
+
+	if captureForCache && len(cachedChunks) > 0 && len(cachedChunks) < maxCachedStreamChunks {
+		cacheCtx, cacheCancel := context.WithTimeout(
+			auth.WithIdentity(context.Background(), auth.IdentityFromContext(ctx)),
+			cacheStoreTimeout,
+		)
+		if err := cacheMgr.SetStream(cacheCtx, effectiveReq, cachedChunks, ownerID, 0); err != nil && s.logger != nil {
+			s.logger.Warnw("Failed to store streaming response in cache", "error", err)
+		}
+		cacheCancel()
+	}
 
 	streamMeta := settleConsumedUsage(http.StatusOK, upstreamLatency, "")
 	monitoring.RecordGenAISpanResult(span, clampInt32(streamMeta.InputTokens), clampInt32(streamMeta.OutputTokens), clampInt32(streamMeta.CachedTokens), streamMeta.CostUSD, nil)

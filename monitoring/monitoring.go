@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -35,6 +36,11 @@ type MonitoringConfig struct {
 
 	// Custom metrics endpoint
 	CustomEndpoint *CustomEndpointConfig `yaml:"custom_endpoint,omitempty"`
+
+	// Batched async telemetry exporters
+	Langfuse   *LangfuseExporterConfig   `yaml:"langfuse,omitempty"`
+	ClickHouse *ClickHouseExporterConfig `yaml:"clickhouse,omitempty"`
+	S3JSONL    *S3JSONLExporterConfig    `yaml:"s3_jsonl,omitempty"`
 
 	// Sampling rate for traces (0.0 to 1.0)
 	TracingSampleRate float64 `yaml:"tracing_sample_rate"`
@@ -114,12 +120,14 @@ type RequestMetrics struct {
 
 // MonitoringManager handles all monitoring integrations
 type MonitoringManager struct {
-	config     *MonitoringConfig
-	prometheus *PrometheusMonitor
-	datadog    *DatadogMonitor
-	otel       *OpenTelemetryMonitor
-	custom     *CustomMonitor
-	logger     *zap.SugaredLogger
+	config      *MonitoringConfig
+	prometheus  *PrometheusMonitor
+	datadog     *DatadogMonitor
+	otel        *OpenTelemetryMonitor
+	custom      *CustomMonitor
+	exportersMu sync.RWMutex
+	exporters   []ExportSink
+	logger      *zap.SugaredLogger
 }
 
 // Monitor interface for different monitoring backends
@@ -182,7 +190,64 @@ func NewMonitoringManager(config *MonitoringConfig, logger *zap.SugaredLogger) (
 		manager.custom = custom
 	}
 
+	// Initialize optional batched telemetry exporters
+	if config.Langfuse != nil && config.Langfuse.Enabled {
+		exp, err := NewLangfuseExporter(*config.Langfuse, logger)
+		if err != nil {
+			_ = manager.Close()
+			return nil, fmt.Errorf("failed to initialize Langfuse exporter: %w", err)
+		}
+		manager.exporters = append(manager.exporters, exp)
+	}
+	if config.ClickHouse != nil && config.ClickHouse.Enabled {
+		exp, err := NewClickHouseExporter(*config.ClickHouse, logger)
+		if err != nil {
+			_ = manager.Close()
+			return nil, fmt.Errorf("failed to initialize ClickHouse exporter: %w", err)
+		}
+		manager.exporters = append(manager.exporters, exp)
+	}
+	if config.S3JSONL != nil && config.S3JSONL.Enabled {
+		exp, err := NewS3JSONLExporter(*config.S3JSONL, logger)
+		if err != nil {
+			_ = manager.Close()
+			return nil, fmt.Errorf("failed to initialize S3 JSONL exporter: %w", err)
+		}
+		manager.exporters = append(manager.exporters, exp)
+	}
+
 	return manager, nil
+}
+
+// AddExporter registers a batched async ExportSink for telemetry fan-out.
+func (m *MonitoringManager) AddExporter(sink ExportSink) {
+	if m == nil || sink == nil {
+		return
+	}
+	m.exportersMu.Lock()
+	m.exporters = append(m.exporters, sink)
+	m.exportersMu.Unlock()
+}
+
+// Exporters returns a snapshot of registered ExportSinks.
+func (m *MonitoringManager) Exporters() []ExportSink {
+	if m == nil {
+		return nil
+	}
+	m.exportersMu.RLock()
+	out := append([]ExportSink(nil), m.exporters...)
+	m.exportersMu.RUnlock()
+	return out
+}
+
+// ExportRecord fans out an ExportRecord non-blockingly to every registered ExportSink.
+func (m *MonitoringManager) ExportRecord(rec ExportRecord) {
+	if m == nil || m.config == nil || !m.config.Enabled {
+		return
+	}
+	for _, sink := range m.Exporters() {
+		sink.Enqueue(rec)
+	}
 }
 
 // RecordMetric records a metric across all enabled monitors
@@ -253,6 +318,13 @@ func (m *MonitoringManager) RecordRequestMetrics(metrics *RequestMetrics) error 
 	if m.custom != nil {
 		if err := m.custom.RecordRequestMetrics(metrics); err != nil {
 			errs = append(errs, fmt.Errorf("custom: %w", err))
+		}
+	}
+
+	if sinks := m.Exporters(); len(sinks) > 0 {
+		rec := ExportRecordFromRequestMetrics(metrics)
+		for _, sink := range sinks {
+			sink.Enqueue(rec)
 		}
 	}
 
@@ -434,6 +506,16 @@ func (m *MonitoringManager) Flush() error {
 		}
 	}
 
+	if sinks := m.Exporters(); len(sinks) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		for _, sink := range sinks {
+			if err := sink.Flush(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("exporter %s: %w", sink.Name(), err))
+			}
+		}
+		cancel()
+	}
+
 	if len(errs) > 0 {
 		return fmt.Errorf("monitoring flush errors: %v", errs)
 	}
@@ -441,10 +523,13 @@ func (m *MonitoringManager) Flush() error {
 	return nil
 }
 
-// Close closes all monitors
-func (m *MonitoringManager) Close() error {
-	if !m.config.Enabled {
+// Shutdown gracefully flushes and shuts down all monitors and async telemetry exporters bounded by ctx.
+func (m *MonitoringManager) Shutdown(ctx context.Context) error {
+	if m == nil || m.config == nil || !m.config.Enabled {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	var errs []error
@@ -456,20 +541,26 @@ func (m *MonitoringManager) Close() error {
 	}
 
 	if m.datadog != nil {
-		if err := m.datadog.Close(); err != nil {
+		if err := m.datadog.Shutdown(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("datadog: %w", err))
 		}
 	}
 
 	if m.otel != nil {
-		if err := m.otel.Close(); err != nil {
+		if err := m.otel.Shutdown(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("opentelemetry: %w", err))
 		}
 	}
 
 	if m.custom != nil {
-		if err := m.custom.Close(); err != nil {
+		if err := m.custom.Shutdown(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("custom: %w", err))
+		}
+	}
+
+	for _, sink := range m.Exporters() {
+		if err := sink.Shutdown(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("exporter %s: %w", sink.Name(), err))
 		}
 	}
 
@@ -478,6 +569,13 @@ func (m *MonitoringManager) Close() error {
 	}
 
 	return nil
+}
+
+// Close closes all monitors and registered exporters.
+func (m *MonitoringManager) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return m.Shutdown(ctx)
 }
 
 // GetPrometheusHandler returns the Prometheus metrics handler if enabled
