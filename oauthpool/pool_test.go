@@ -111,7 +111,7 @@ func TestPoolMinHeapAutoRefreshOrderingAndBackoffUnderRace(t *testing.T) {
 	defer func() { _ = pool.Close() }()
 
 	now := time.Now().UTC()
-	// Add acct-later FIRST, then acct-sooner SECOND — min-heap must still wake on acct-sooner first!
+	// Add acct-later FIRST, then acct-sooner SECOND; min-heap must still wake on acct-sooner first!
 	// #nosec G101 -- synthetic test account fixture
 	if _, err := pool.AddAccount(&Account{
 		ID:           "acct-later",

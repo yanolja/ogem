@@ -640,7 +640,7 @@ export function OrgTeamPanel({ apiCtx, authUser, t }: OrgTeamPanelProps) {
                       {tm.org_id ? (
                         <span className="tag">{orgNameMap.get(tm.org_id) || tm.org_id}</span>
                       ) : (
-                        <span className="params-hint">—</span>
+                        <span className="params-hint">-</span>
                       )}
                     </td>
                     <td>
@@ -654,7 +654,7 @@ export function OrgTeamPanel({ apiCtx, authUser, t }: OrgTeamPanelProps) {
                     <td className="mono admin-cell-muted">
                       {tm.max_rpm || tm.max_tpm
                         ? `${tm.max_rpm ? `${formatCompactNumber(tm.max_rpm)} RPM` : '∞'} · ${tm.max_tpm ? `${formatCompactNumber(tm.max_tpm)} TPM` : '∞'}`
-                        : '—'}
+                        : '-'}
                     </td>
                     <td>
                       {tm.allowed_models && tm.allowed_models.length > 0 ? (
@@ -752,7 +752,7 @@ export function OrgTeamPanel({ apiCtx, authUser, t }: OrgTeamPanelProps) {
                             {teamNameMap.get(u.team_id) || u.team_id}
                           </span>
                         )}
-                        {!u.org_id && !u.team_id && <span className="params-hint">—</span>}
+                        {!u.org_id && !u.team_id && <span className="params-hint">-</span>}
                       </div>
                     </td>
                     <td>

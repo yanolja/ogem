@@ -2,7 +2,7 @@
 
 # Providers & Multi-Account KeyPool
 
-Ogem ships with **137 built-in first-class providers**—**17 native & enterprise adapters** plus **120 declarative OpenAI-compatible presets** across 5 categories (surpassing LiteLLM's ~110 distinct real providers)—powered by universal multi-account `KeyPool` rotation and rich per-account `provider_credentials` pools (with HTTP/HTTPS/SOCKS5 outbound proxy isolation, custom headers, prefixes, priorities, and weights), plus optional opt-in consumer OAuth pool endpoints (`oauth-claude`, `oauth-codex`, `oauth-copilot`, `oauth-gemini`) and arbitrary custom OpenAI-compatible endpoints via `config.yaml`.
+Ogem ships with **137 built-in first-class providers** (**17 native & enterprise adapters** plus **120 declarative OpenAI-compatible presets** across 5 categories, surpassing LiteLLM's ~110 distinct real providers), powered by universal multi-account `KeyPool` rotation and rich per-account `provider_credentials` pools (with HTTP/HTTPS/SOCKS5 outbound proxy isolation, custom headers, prefixes, priorities, and weights), plus optional opt-in consumer OAuth pool endpoints (`oauth-claude`, `oauth-codex`, `oauth-copilot`, `oauth-gemini`) and arbitrary custom OpenAI-compatible endpoints via `config.yaml`.
 
 Inspect all built-in and active providers at runtime via [`GET /v1/providers`](#3-runtime-provider-discovery-get-v1providers).
 
@@ -43,9 +43,9 @@ Inspect all built-in and active providers at runtime via [`GET /v1/providers`](#
   - Forwards `anthropic-beta` and `anthropic-version` headers, supports `thinking.type: "adaptive"` (with optional `display`) alongside `"enabled"`/`"disabled"`, preserves `thinking` `signature` and `redacted_thinking` blocks across multi-turn conversations, and supports `output_config` (`effort` + structured `format`).
   - Maps root JSON Schema `properties`, `required`, and extra fields directly onto Anthropic's `ToolInputSchemaParam`, supports `document` blocks (PDF/text/URL/Files API) and `tool_result` with `is_error` + multimodal nested blocks, and supports `5m` & `1h` ephemeral prompt caching on messages, system blocks, tools, and top-level `cache_control`.
   - Accounts for uncached, `cache_read`, and `cache_creation` (`5m` & `1h`) prompt tokens across both sync and streaming responses (with provider-aware prompt-cache read/write billing using a 1.25× default cache-creation multiplier).
-  - Strictly respects explicit `max_tokens` / `max_completion_tokens` caps when extended thinking or `reasoning_effort` is enabled—clamping thinking budgets rather than silently inflating caller output limits—enforces a shared per-request `image.Budget`, and implements native `POST /v1/messages/count_tokens` and `/v1/messages/batches*` (CRUD, cancel, results).
+  - Strictly respects explicit `max_tokens` / `max_completion_tokens` caps when extended thinking or `reasoning_effort` is enabled (clamping thinking budgets rather than silently inflating caller output limits), enforces a shared per-request `image.Budget`, and implements native `POST /v1/messages/count_tokens` and `/v1/messages/batches*` (CRUD, cancel, results).
 - **Google AI Studio (`studio`) & Google Vertex AI (`vertex`)**:
-  - **Unified Vertex AI Architecture**: `vertex` natively routes both **Gemini / Imagen / embeddings** and **`claude-*` models** on Vertex AI under a single GCP ADC configuration. The legacy `provider/vclaude` package (`vclaude`) is retained solely as a **deprecated backwards-compatibility shim** delegating to `provider/claude`'s Vertex AI backend—new deployments should declare all Gemini and Claude models under `providers.vertex`.
+  - **Unified Vertex AI Architecture**: `vertex` natively routes both **Gemini / Imagen / embeddings** and **`claude-*` models** on Vertex AI under a single GCP ADC configuration. The legacy `provider/vclaude` package (`vclaude`) is retained solely as a **deprecated backwards-compatibility shim** delegating to `provider/claude`'s Vertex AI backend. New deployments should declare all Gemini and Claude models under `providers.vertex`.
   - Supports native embeddings (`gemini-embedding-2`) and image generation across both Imagen 4 (`imagen-4.0-generate-001`) and multimodal Gemini image models (`gemini-nano-banana-2.1`).
   - Uses cycle-safe recursive `$ref`/`$defs` schema expansion (bounded to max depth `32` and max `2048` nodes while preserving shared DAG definitions).
   - Forwards explicit `safetySettings` without overriding to `BLOCK_NONE`, preserves base64 `thoughtSignature` tokens across sync and streaming turns, and enforces the shared per-request `image.Budget`.
@@ -68,7 +68,7 @@ Inspect all built-in and active providers at runtime via [`GET /v1/providers`](#
   - Defaults to the **Inference Providers Router** (`https://router.huggingface.co/v1`, automatically mapping legacy `/hf-inference` URLs) for Chat, SSE Streaming, Embeddings (with `float`/`base64` encoding), Audio Transcriptions & Translations (`json`, `text`, `srt`, `vtt`), **Content Moderation (`ModerateContent` on `/v1/moderations`)**, and `GET /models` health pings, while routing binary image generation and TTS tasks to `/hf-inference/models/{model}`.
 - **ElevenLabs (`elevenlabs`)**:
   - Native TTS (`POST /text-to-speech/{voice_id}` via `/v1/audio/speech`) and STT (`POST /speech-to-text` via `/v1/audio/transcriptions`) using `xi-api-key` auth (default `https://api.elevenlabs.io/v1`).
-  - Maps OpenAI voice aliases (`alloy`/`rachel`, `onyx`/`adam`, `nova`/`aria`, `shimmer`/`domi`, `fable`/`bella`/`sarah`, `echo`/`antoni`, `josh`, or validated raw voice IDs), model aliases (`tts-1` → `eleven_flash_v2_5`, `tts-1-hd` → `eleven_multilingual_v2`, default STT `scribe_v2` with OpenAI Whisper/Transcribe aliases), and audio formats (`mp3`, `pcm`, `opus`, `wav` via `wav_24000`, or native ElevenLabs format strings—failing closed with HTTP 400 on unsupported `flac`/`aac` codecs or `speed` outside `[0.7, 1.2]`).
+  - Maps OpenAI voice aliases (`alloy`/`rachel`, `onyx`/`adam`, `nova`/`aria`, `shimmer`/`domi`, `fable`/`bella`/`sarah`, `echo`/`antoni`, `josh`, or validated raw voice IDs), model aliases (`tts-1` → `eleven_flash_v2_5`, `tts-1-hd` → `eleven_multilingual_v2`, default STT `scribe_v2` with OpenAI Whisper/Transcribe aliases), and audio formats (`mp3`, `pcm`, `opus`, `wav` via `wav_24000`, or native ElevenLabs format strings, failing closed with HTTP 400 on unsupported `flac`/`aac` codecs or `speed` outside `[0.7, 1.2]`).
 - **Deepgram (`deepgram`)**:
   - Native STT (`POST /listen` with `smart_format=true`, default `nova-3` mapping OpenAI STT aliases and forwarding sanitized `prompt` terms as Nova-3 `keyterm` query params, via `/v1/audio/transcriptions`) and TTS (`POST /speak`, default `aura-2-thalia-en`, via `/v1/audio/speech`) using `Authorization: Token <key>` auth (default `https://api.deepgram.com/v1`).
   - Infers audio content-type from filename/extension, maps OpenAI voice aliases (`alloy` → `aura-2-thalia-en`, `nova` → `aura-2-asteria-en`, `onyx` → `aura-2-orion-en`, `echo` → `aura-2-arcas-en`, `shimmer` → `aura-2-luna-en`, `fable` → `aura-2-zeus-en`, or direct `aura-*` model IDs), and maps encoding/container parameters (`mp3`, `wav`, `opus`, `flac`, `pcm`, `aac`).
@@ -90,7 +90,7 @@ Every preset runs on Ogem's unified OpenAI-compatible runtime (`provider/compat`
 - **`max_completion_tokens → max_tokens` Mapping**: Presets marked `` `max_tokens` compat `` automatically rewrite outbound `max_completion_tokens` to legacy `max_tokens` when `max_tokens` is unset.
 - **Origin-Bound ZDR Attestation & Transport Hardening**: Presets marked `ZDR = Yes` attest Zero Data Retention bound to their canonical origin (cleared fail-closed if overridden to another origin), alongside cross-origin redirect rejection, bounded SSE scanning (4 MiB max line size), and `90s` stream idle timeout protection.
 
-### 2.1 Enterprise & Sovereign Cloud (`category=enterprise` — 20 Presets)
+### 2.1 Enterprise & Sovereign Cloud (`category=enterprise`, 20 Presets)
 
 | Preset | Auth Env | Default Base URL | ZDR | Capabilities & Notes |
 |---|---|---|---|---|
@@ -115,7 +115,7 @@ Every preset runs on Ogem's unified OpenAI-compatible runtime (`provider/compat`
 | `gmi` | `GMI_API_KEY` | `https://api.gmi-serving.com/v1` | Yes | Chat, Stream (`deepseek-ai/DeepSeek-V3`) |
 | `oci` | `OCI_API_KEY` | `https://inference.generativeai.us-chicago-1.oci.oraclecloud.com/openai/v1` | Yes | Chat, Stream, Embeddings (`meta.llama-4-scout`) |
 
-### 2.2 Fast Inference & Frontier Labs (`category=inference` — 54 Presets)
+### 2.2 Fast Inference & Frontier Labs (`category=inference`, 54 Presets)
 
 | Preset | Auth Env | Default Base URL | ZDR | Capabilities & Notes |
 |---|---|---|---|---|
@@ -174,7 +174,7 @@ Every preset runs on Ogem's unified OpenAI-compatible runtime (`provider/compat`
 | `refuseless` | `REFUSELESS_API_KEY` | `https://api.refuseless.com/v1` | No | Chat, Stream |
 | `kyma` | `KYMA_API_KEY` | `https://kymaapi.com/v1` | No | Chat, Stream |
 
-### 2.3 Aggregators & Gateways (`category=aggregator` — 14 Presets)
+### 2.3 Aggregators & Gateways (`category=aggregator`, 14 Presets)
 
 | Preset | Auth Env | Default Base URL | ZDR | Capabilities & Notes |
 |---|---|---|---|---|
@@ -193,7 +193,7 @@ Every preset runs on Ogem's unified OpenAI-compatible runtime (`provider/compat`
 | `assemblyai` | `ASSEMBLYAI_API_KEY` | `https://llm-gateway.assemblyai.com/v1` | No | Chat, Stream (raw `Authorization` key without `Bearer` prefix) |
 | `charity_engine` | `CHARITY_ENGINE_API_KEY` | `https://api.charityengine.services/remotejobs/v2/inference` | No | Chat, Stream (`max_tokens` compat) |
 
-### 2.4 APAC & Regional Flagships (`category=regional` — 19 Presets)
+### 2.4 APAC & Regional Flagships (`category=regional`, 19 Presets)
 
 | Preset | Auth Env | Default Base URL | ZDR | Capabilities & Notes |
 |---|---|---|---|---|
@@ -217,7 +217,7 @@ Every preset runs on Ogem's unified OpenAI-compatible runtime (`provider/compat`
 | `maritalk` | `MARITALK_API_KEY` | `https://chat.maritaca.ai/api` | No | Chat, Stream (`sabia-3`) |
 | `yi` | `YI_API_KEY` | `https://api.lingyiwanwu.com/v1` | No | Chat, Stream (`yi-lightning`) |
 
-### 2.5 Self-Hosted / Local Engines (`category=local` — 13 Presets)
+### 2.5 Self-Hosted / Local Engines (`category=local`, 13 Presets)
 
 All 13 local/self-hosted engines default to keyless operation (`RequiresAPIKey = false`), carry `ZDR = Yes`, probe health via `GET /models`, and default to `$0.00` inference cost unless overridden via `PRICING_FILE`.
 
@@ -252,7 +252,7 @@ Inspired by CLIProxyAPI, Ogem supports two tiers of multi-account credential poo
 
 ### Origin-Bound ZDR Attestation
 
-Built-in presets marked `ZDR = Yes` carry Zero Data Retention attestation bound to their canonical default origin (scheme, lowercase hostname, and effective port)—or, for tenant-templated HTTPS presets (`databricks`, `snowflake`, `predibase`), validated against their canonical HTTPS host suffix (`*.cloud.databricks.com`, `*.snowflakecomputing.com`, `serving.app.predibase.com`). If you override `<PROVIDER>_BASE_URL` or `provider_base_urls` to an unverified origin (such as a third-party relay or non-default host), Ogem **automatically clears `ZeroDataRetention` to `false` (fail-closed)** so requests requiring `provider.zdr: true` or `provider.data_collection: "deny"` are never routed to an unattested origin.
+Built-in presets marked `ZDR = Yes` carry Zero Data Retention attestation bound to their canonical default origin (scheme, lowercase hostname, and effective port), or for tenant-templated HTTPS presets (`databricks`, `snowflake`, `predibase`), validated against their canonical HTTPS host suffix (`*.cloud.databricks.com`, `*.snowflakecomputing.com`, `serving.app.predibase.com`). If you override `<PROVIDER>_BASE_URL` or `provider_base_urls` to an unverified origin (such as a third-party relay or non-default host), Ogem **automatically clears `ZeroDataRetention` to `false` (fail-closed)** so requests requiring `provider.zdr: true` or `provider.data_collection: "deny"` are never routed to an unattested origin.
 
 ---
 
@@ -261,8 +261,8 @@ Built-in presets marked `ZDR = Yes` carry Zero Data Retention attestation bound 
 Query `GET /v1/providers` (authenticated via the same `Authorization: Bearer` / `x-api-key` / `x-litellm-api-key` gate as `/v1/models`) to inspect the full built-in catalog of 137 providers plus any configured custom OpenAI-compatible endpoints without exposing raw credentials:
 
 - **Filters**:
-  - `?category=<category>` — filter by provider category (`native`, `enterprise`, `inference`, `aggregator`, `regional`, `local`, `custom`).
-  - `?configured=true` — return only providers that currently have active credentials or endpoints loaded in this gateway instance (`?configured=false` lists unconfigured built-in providers).
+  - `?category=<category>`: filter by provider category (`native`, `enterprise`, `inference`, `aggregator`, `regional`, `local`, `custom`).
+  - `?configured=true`: return only providers that currently have active credentials or endpoints loaded in this gateway instance (`?configured=false` lists unconfigured built-in providers).
 - **Returned Metadata**: Provider `name`, `category`, `default_base_url`, `env_api_key`, `env_base_url`, `zero_data_retention`, `capabilities`, and `configured` state.
 
 ```bash
@@ -321,8 +321,8 @@ When `oauth_pool.enabled: true` is configured, Ogem registers dedicated pooled e
 
 ## Related Guides
 
-- [Protocols & APIs](protocols-and-apis.md) — OpenAI, Anthropic Messages, Gemini v1beta, MCP, and Realtime endpoints
-- [Routing & Reliability](routing-and-reliability.md) — `ogem/auto`, `provider` preferences, hedging, and circuit breakers
-- [Security & Operations](security-and-operations.md) — Zero-trust auth, guardrails, SSRF defense, and observability
-- [Configuration & Deployment](configuration.md) — Full `config.yaml` and environment variable reference
-- [SDKs & Development](sdks-and-development.md) — Official Go, Python, and JS/TS SDKs
+- [Protocols & APIs](protocols-and-apis.md): OpenAI, Anthropic Messages, Gemini v1beta, MCP, and Realtime endpoints
+- [Routing & Reliability](routing-and-reliability.md): `ogem/auto`, `provider` preferences, hedging, and circuit breakers
+- [Security & Operations](security-and-operations.md): Zero-trust auth, guardrails, SSRF defense, and observability
+- [Configuration & Deployment](configuration.md): Full `config.yaml` and environment variable reference
+- [SDKs & Development](sdks-and-development.md): Official Go, Python, and JS/TS SDKs

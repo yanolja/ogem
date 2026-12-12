@@ -1462,7 +1462,7 @@ func encodeWebhookPayload(format string, alert Alert) ([]byte, error) {
 	}
 
 	payload := slackWebhookPayload{
-		Text:      fmt.Sprintf("[%s] %s — %s", strings.ToUpper(alert.Severity), alert.Title, alert.Message),
+		Text:      fmt.Sprintf("[%s] %s: %s", strings.ToUpper(alert.Severity), alert.Title, alert.Message),
 		Blocks:    blocks,
 		Kind:      alert.Kind,
 		Severity:  alert.Severity,

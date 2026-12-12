@@ -2,7 +2,7 @@
 
 # Security & Operations
 
-Every security, guardrail, multi-tenancy, caching, and observability capability in Ogem is built directly into the single Apache 2.0 binary—never gated behind an enterprise paywall.
+Every security, guardrail, multi-tenancy, caching, and observability capability in Ogem is built directly into the single Apache 2.0 binary, never gated behind an enterprise paywall.
 
 ---
 
@@ -83,7 +83,7 @@ Protect sensitive persisted fields (such as virtual-key metadata and encrypted s
 
 ## 4. Network, Multimodal, Timeout, Body-Size & Rate-Limit Hardening
 
-- **Unified `utils/safenet` Socket-Level SSRF Protection**: Every outbound subsystem—multimodal `image.Policy`, `mcp.Client`, `guardrails.WebhookGuardrail`, `ContentFilter` moderation API, `billing.CallbackDispatcher`, `alerting.Monitor` (webhooks & balance checks), `passthrough_routes`, `remote_pricing`, `security.KMSProvider` (Vault/HTTP KMS), `monitoring` exporters (Langfuse/ClickHouse/S3), `audit_log` destinations (webhook/Elasticsearch), and **Realtime & Responses WebSockets** (`realtime_allow_private_networks` / `OGEM_REALTIME_ALLOW_PRIVATE_NETWORKS`, default `false`)—shares `utils/safenet` URL validation and socket-level `DialControl`. It blocks loopback, private RFC 1918/4193, link-local, cloud IMDS (`169.254.169.254`), CGNAT (`100.64.0.0/10`), multicast, and NAT64/reserved ranges at connect time (DNS-rebinding resistant) unless `allow_private_networks: true` is explicitly set. Multimodal image downloads also enforce `IMAGE_TIMEOUT` (`30s`), `IMAGE_CACHE_TTL` (`1h`), and a `20 MiB` per-image cap.
+- **Unified `utils/safenet` Socket-Level SSRF Protection**: Every outbound subsystem shares `utils/safenet` URL validation and socket-level `DialControl`, including multimodal `image.Policy`, `mcp.Client`, `guardrails.WebhookGuardrail`, `ContentFilter` moderation API, `billing.CallbackDispatcher`, `alerting.Monitor` (webhooks & balance checks), `passthrough_routes`, `remote_pricing`, `security.KMSProvider` (Vault/HTTP KMS), `monitoring` exporters (Langfuse/ClickHouse/S3), `audit_log` destinations (webhook/Elasticsearch), and **Realtime & Responses WebSockets** (`realtime_allow_private_networks` / `OGEM_REALTIME_ALLOW_PRIVATE_NETWORKS`, default `false`). It blocks loopback, private RFC 1918/4193, link-local, cloud IMDS (`169.254.169.254`), CGNAT (`100.64.0.0/10`), multicast, and NAT64/reserved ranges at connect time (DNS-rebinding resistant) unless `allow_private_networks: true` is explicitly set. Multimodal image downloads also enforce `IMAGE_TIMEOUT` (`30s`), `IMAGE_CACHE_TTL` (`1h`), and a `20 MiB` per-image cap.
 - **Shared Per-Request `image.Budget`**: Enforces cumulative multimodal bounds (default `16` images and `40 MiB` total bytes per request) atomically across data URLs, cache hits, and fresh downloads across Claude, Vertex Claude, AI Studio, and Vertex AI adapters.
 - **Pass-Through Credential Isolation**: Config-defined `passthrough_routes` strip inbound caller credentials (`Authorization`, `x-api-key`, `x-litellm-api-key`, `API-KEY`, `Cookie`) and RFC 9110 hop-by-hop headers before injecting `api_key_env` secrets upstream, preventing client token leakage.
 - **Cross-Origin Redirect Rejection**: All authenticated provider HTTP clients (`provider.RejectCrossOriginRedirects`), MCP clients, guardrail/billing/alert webhooks, and pass-through routes cap redirects and reject any scheme, host, or effective-port change so API keys and POST bodies cannot leak via 307/308 redirects.
@@ -93,9 +93,9 @@ Protect sensitive persisted fields (such as virtual-key metadata and encrypted s
   - Upstream SSE stream idle deadline: `90s` (`DefaultStreamIdleTimeout`, failing closed with `ErrStreamIdleTimeout`), plus premature-EOF truncation detection (`ErrStreamTruncated`) when an upstream stream ends without `[DONE]` or a `finish_reason`.
   - Per-request upstream timeout: `REQUEST_TIMEOUT` (default `120s`).
 - **Bounded HTTP Body Tiers**:
-  - `64 KiB` — Control-plane JSON (`/v1/keys`, `/v1/routing/config`)
-  - `1 MiB` — Estimation, fine-tuning, and batch JSON (`/v1/cost/estimate`, `/v1/fine_tuning/jobs`, `/v1/batches`)
-  - `32 MiB` — Inference JSON & multipart uploads (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1beta/*`, `/v1/files`, `/v1/images/*`, `/v1/audio/*`)
+  - `64 KiB`: Control-plane JSON (`/v1/keys`, `/v1/routing/config`)
+  - `1 MiB`: Estimation, fine-tuning, and batch JSON (`/v1/cost/estimate`, `/v1/fine_tuning/jobs`, `/v1/batches`)
+  - `32 MiB`: Inference JSON & multipart uploads (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1beta/*`, `/v1/files`, `/v1/images/*`, `/v1/audio/*`)
   - (`2 MiB` inbound / `8 MiB` upstream for MCP; `10 MiB` cap for remote `CONFIG_SOURCE`)
 - **Rule-Scoped Rate Limiting**: `security.AdvancedRateLimiter` preserves `LimitScope` in counter keys with normalized endpoint route templates (collapsing dynamic resource IDs to `:id`) and applies limits in strict specificity order: **virtual key → tenant → model/provider → global**.
 
@@ -109,13 +109,13 @@ Enable response caching with `ENABLE_CACHE=true` (`CACHE_TTL`, default `5m`) or 
 - **Real Valkey/Redis Semantic Cache (`semantic_config`)**: Computes embeddings via Ogem's configured embedding providers (`cache.Embedder`), evaluates vector similarity (`cosine`, `euclidean`, `dot_product`, bounded by `max_candidates` default `1024`), and falls back safely to exact matching if no embedder is configured.
 - **SSE Stream Replay Cache (`SetStream` / `GetStream`)**: Caches ordered SSE chunk sequences (`CachedStreamEntry`) per tenant and canonical request key so repeated streaming prompts replay deterministically as SSE streams with near-zero latency.
 - **Embeddings & Dense Vector Cache (`cache/embeddings_cache.go`)**: Caches `/v1/embeddings` responses (`CachedEmbeddingEntry`) and dense float32 vectors (`CachedVectorEntry`, `semantic_config.cache_embeddings: true`) keyed by tenant, policy version, model, inputs, encoding format, and dimensions.
-- **Unconditional Tenant Isolation & Policy Versioning**: Every exact, semantic, token, stream, and embedding cache lookup is strictly partitioned by tenant identity and an automatic `policy_version` hash covering guardrails and content filters—so updating guardrails or reloading policy config immediately prevents serving stale responses cached under looser rules.
+- **Unconditional Tenant Isolation & Policy Versioning**: Every exact, semantic, token, stream, and embedding cache lookup is strictly partitioned by tenant identity and an automatic `policy_version` hash covering guardrails and content filters, so updating guardrails or reloading policy config immediately prevents serving stale responses cached under looser rules.
 
 ---
 
 ## 6. Async Post-Response Usage/Cost Webhook Callback (`usage_callback`)
 
-`billing.CallbackDispatcher` asynchronously reports completed inference, pass-through, and Vertex AI batch costs to an external billing collector without blocking client responses—following the upstream-callback contract of API gateways that bill after the response:
+`billing.CallbackDispatcher` asynchronously reports completed inference, pass-through, and Vertex AI batch costs to an external billing collector without blocking client responses, following the upstream-callback contract of API gateways that bill after the response:
 
 - **Configuration & Env Vars**: Enable via `usage_callback` in [`config.yaml`](configuration.md#1-annotated-configyaml-reference) or environment variables `OGEM_USAGE_CALLBACK_URL` and `OGEM_USAGE_CALLBACK_API_KEY`. Secrets are never serialized in YAML and are masked by `Config.Redacted()`.
 - **Wire Contract**:
@@ -123,7 +123,7 @@ Enable response caching with `ENABLE_CACHE=true` (`CACHE_TTL`, default `5m`) or 
   - Parses the inbound `X-Ogem-Usage-Metadata` JSON object (configurable via `metadata_header`, comma separated, bounded to `16 KiB`) and merges its top-level fields into the payload while stripping reserved billing keys (`cost`, `upstreamCost`, `attributes`) so untrusted headers cannot spoof billing. Set `require_metadata: true` to skip dispatch when the header is absent.
   - Emits `cost` (sell cost USD) and optional `upstreamCost` (automatically emitted alongside `cost = upstreamCost * margin_multiplier` when `margin_multiplier != 1.0`, or whenever upstream cost is supplied separately).
   - Emits bounded, sanitized `attributes` (max `10` entries, keys matching `^[a-z0-9_-]{1,32}$`, string values ≤ `128` runes; defensively drops sensitive keys such as `prompt`, `response`, `messages`, `content`, `api_key`, `authorization`, `secret`, `email`, `phone`, `ssn`, `pii`).
-- **Delivery & Retry Guarantees**: Runs over a bounded non-blocking worker pool (default `max_queue_size: 2048`, `workers: 4`, per-attempt `timeout: 10s`) with **5× exponential backoff retry (`1s, 2s, 4s, 8s, 16s`) strictly on HTTP `5xx` and transient transport/timeout errors**—never retrying `4xx` responses (including `429`). Pending callbacks drain cleanly during graceful shutdown.
+- **Delivery & Retry Guarantees**: Runs over a bounded non-blocking worker pool (default `max_queue_size: 2048`, `workers: 4`, per-attempt `timeout: 10s`) with **5× exponential backoff retry (`1s, 2s, 4s, 8s, 16s`) strictly on HTTP `5xx` and transient transport/timeout errors**, never retrying `4xx` responses (including `429`). Pending callbacks drain cleanly during graceful shutdown.
 
 ---
 
@@ -133,7 +133,7 @@ Enable response caching with `ENABLE_CACHE=true` (`CACHE_TTL`, default `5m`) or 
 
 | Detector | Config Key | Default | Trigger & Behavior |
 |---|---|---|---|
-| **Multi-Caller 4xx Bursts** | `burst_4xx` | Enabled (`window: 5m`, `min_distinct_callers: 3`) | Fires `passthrough_4xx_burst` when ≥ `min_distinct_callers` distinct callers (resolved from `caller_id_headers` → virtual key ID → client IP) receive upstream 4xx errors on the same route/provider—filtering out single-caller bugs. |
+| **Multi-Caller 4xx Bursts** | `burst_4xx` | Enabled (`window: 5m`, `min_distinct_callers: 3`) | Fires `passthrough_4xx_burst` when ≥ `min_distinct_callers` distinct callers (resolved from `caller_id_headers` → virtual key ID → client IP) receive upstream 4xx errors on the same route/provider, filtering out single-caller bugs. |
 | **Credit/Quota Exhaustion** | `credit_exhaustion` | Enabled (`true`) | Fires `critical` `credit_exhaustion` on upstream HTTP `402` or billing exhaustion messages (`insufficient_quota`, `credit balance is too low`, `out of credits`, `billing hard limit`, `exceeded your current quota`, `payment required`, `insufficient_balance`, `insufficient credits`). |
 | **Failure & Latency Episodes** | `failure_episode` | Disabled (`window: 5m`, `min_requests: 10`, `failure_rate_threshold: 0.25`) | Fires `failure_episode` on rolling 5xx/transport error spikes and `latency_regression` when P95 exceeds `p95_latency_threshold`; automatically emits `episode_recovered` (`info`) when the episode heals. |
 | **Provider Balance Checks** | `balance_checks[]` | None (`interval: 15m`) | Periodically polls upstream credit endpoints (supporting OpenRouter `data.limit_remaining` / `limit - usage` / `total_credits - total_usage` and `remaining_usd` / `balance` / `balance_usd`) and fires `balance_low` when remaining USD falls below `min_balance_usd`. |
@@ -151,10 +151,10 @@ Enable response caching with `ENABLE_CACHE=true` (`CACHE_TTL`, default `5m`) or 
 
 - **SQL Hash-Chained Audit Log (`audit_logs`)**: When `database` is configured, every control-plane and security audit entry is appended atomically with a deterministic **SHA-256 `entry_hash`** chained to the previous row's hash (`prev_hash`, starting from the 64-zero genesis hash, serialized across Postgres replicas with an advisory lock). Verify the entire chain at any time via **`GET /admin/api/audit/verify`** and query entries via **`GET /admin/api/audit/logs`**.
 - **External SIEM Destinations (`destinations[]`)**:
-  - `file` — append-only NDJSON (`format: json`) or **OCSF** (`format: ocsf`) log files (`log_file`).
-  - `webhook` — SSRF-hardened HTTP POST (`json` or `ocsf`) with configurable headers, timeout, and retries.
-  - `syslog` — RFC 5424 structured syslog over TCP or UDP.
-  - `elasticsearch` (aliases `es`, `opensearch`) — SSRF-hardened Elasticsearch/OpenSearch indexing (`format: json` or `ocsf`, configurable `options.index`, API key or basic auth).
+  - `file`: append-only NDJSON (`format: json`) or **OCSF** (`format: ocsf`) log files (`log_file`).
+  - `webhook`: SSRF-hardened HTTP POST (`json` or `ocsf`) with configurable headers, timeout, and retries.
+  - `syslog`: RFC 5424 structured syslog over TCP or UDP.
+  - `elasticsearch` (aliases `es`, `opensearch`): SSRF-hardened Elasticsearch/OpenSearch indexing (`format: json` or `ocsf`, configurable `options.index`, API key or basic auth).
 
 ### Deferred Error-Only Diagnostics Wire Spool (`diagnostics`)
 
@@ -168,7 +168,7 @@ Capture sanitized request/response wire payloads for failed calls without impact
 
 Keep Ogem's cost accounting and context-window catalog automatically synchronized with the upstream LiteLLM JSON pricing catalog (or any custom HTTPS URL):
 
-- **Conditional GET & Anti-Shrinkage Validation**: Sends `If-None-Match` (`ETag`) / `If-Modified-Since` on `interval` (default `6h`) over an SSRF-hardened `utils/safenet` client (`allow_private_networks: false` default). Rejects corrupted or truncated feeds using `min_models` and `max_shrink_ratio` (default `0.50` — blocks >50% model drops), persists an atomic disk snapshot (`cache_path`), and swaps the live catalog lock-free.
+- **Conditional GET & Anti-Shrinkage Validation**: Sends `If-None-Match` (`ETag`) / `If-Modified-Since` on `interval` (default `6h`) over an SSRF-hardened `utils/safenet` client (`allow_private_networks: false` default). Rejects corrupted or truncated feeds using `min_models` and `max_shrink_ratio` (default `0.50`, blocking >50% model drops), persists an atomic disk snapshot (`cache_path`), and swaps the live catalog lock-free.
 - **Control-Plane Access**: Inspect sync state via `GET /admin/api/pricing/status` and trigger immediate refresh via `POST /admin/api/pricing/sync`.
 
 ### Opt-In Consumer OAuth Pool (`oauth_pool`)
@@ -228,7 +228,7 @@ curl -X POST http://localhost:8080/admin/api/reload \
   -H "Authorization: Bearer $MASTER_API_KEY"
 ```
 
-`ConfigWatcher` monitors the config file's parent directory via `fsnotify`, deduplicates writes by **SHA-256 content hash**, coalesces rapid write bursts via `watch_debounce` (default `300ms`), and isolates errors/panics so invalid YAML edits never crash the running gateway—reverting cleanly to the active configuration.
+`ConfigWatcher` monitors the config file's parent directory via `fsnotify`, deduplicates writes by **SHA-256 content hash**, coalesces rapid write bursts via `watch_debounce` (default `300ms`), and isolates errors/panics so invalid YAML edits never crash the running gateway and revert cleanly to the active configuration.
 
 ### HTTP-First Graceful Shutdown
 
@@ -255,8 +255,8 @@ On `SIGINT` or `SIGTERM`, Ogem executes an ordered drain bounded by `SHUTDOWN_TI
 
 ## Related Guides
 
-- [Protocols & APIs](protocols-and-apis.md) — OpenAI, Anthropic, Gemini, MCP, and Realtime endpoints
-- [Providers & KeyPool](providers.md) — Native providers, presets, `KeyPool`, and origin-bound ZDR
-- [Routing & Reliability](routing-and-reliability.md) — Circuit breakers, hedging, `provider` preferences, and `@batch`
-- [Configuration & Deployment](configuration.md) — Full `config.yaml`, env vars, persistence, and Docker stack
-- [SDKs & Development](sdks-and-development.md) — Official Go, Python, and JS/TS SDKs
+- [Protocols & APIs](protocols-and-apis.md): OpenAI, Anthropic, Gemini, MCP, and Realtime endpoints
+- [Providers & KeyPool](providers.md): Native providers, presets, `KeyPool`, and origin-bound ZDR
+- [Routing & Reliability](routing-and-reliability.md): Circuit breakers, hedging, `provider` preferences, and `@batch`
+- [Configuration & Deployment](configuration.md): Full `config.yaml`, env vars, persistence, and Docker stack
+- [SDKs & Development](sdks-and-development.md): Official Go, Python, and JS/TS SDKs

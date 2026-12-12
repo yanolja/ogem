@@ -849,7 +849,7 @@ func verifyBrowserCookieCSRF(oidcAuth *auth.OIDCAuthenticator, r *http.Request) 
 		return true
 	}
 	if strings.TrimSpace(r.Header.Get("Origin")) != "" {
-		// Origin was present and failed VerifySameOrigin — never allow fallback headers to bypass it.
+		// Origin was present and failed VerifySameOrigin; never allow fallback headers to bypass it.
 		return false
 	}
 	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {

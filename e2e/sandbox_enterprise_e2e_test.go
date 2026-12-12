@@ -23,7 +23,7 @@ func writeSyntheticGCPADC(t testing.TB) string {
 }
 
 // =============================================================================
-// Gap 1 — Cloud-IAM Native Providers (Vertex Gemini + Claude, Legacy vclaude,
+// Gap 1: Cloud-IAM Native Providers (Vertex Gemini + Claude, Legacy vclaude,
 // Model Garden MaaS v1/v1beta1, and AWS Bedrock us-east-1 + eu-west-1)
 // =============================================================================
 
@@ -343,7 +343,7 @@ providers:
 }
 
 // =============================================================================
-// Gap 2 — All Remaining Gateway Mux Routes (Closing Coverage to 72/72 = 100%)
+// Gap 2: All Remaining Gateway Mux Routes (Closing Coverage to 72/72 = 100%)
 // =============================================================================
 
 func TestSandboxE2E_RemainingGatewayRoutes(t *testing.T) {
@@ -556,7 +556,7 @@ providers:
 	require.Equal(t, http.StatusOK, status, string(raw))
 	assert.Equal(t, vkID, decodeJSONMap(t, raw)["id"])
 
-	// 13. Routing API (/v1/routing/*) — master-key guarded!
+	// 13. Routing API (/v1/routing/*) is master-key guarded.
 	status, _, _ = inst.doRequest(t, http.MethodGet, "/v1/routing/stats", bearerHdr(vkSecret), nil)
 	assert.Contains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, status, "virtual key must be rejected on /v1/routing/*")
 
@@ -631,7 +631,7 @@ providers:
 }
 
 // =============================================================================
-// Gap 3 — All 6 Enterprise Runtime Subsystems (End-to-End Through Real Binary)
+// Gap 3: All 6 Enterprise Runtime Subsystems (End-to-End Through Real Binary)
 // =============================================================================
 
 func TestSandboxE2E_EnterpriseSubsystems(t *testing.T) {
@@ -696,7 +696,7 @@ providers:
 		assert.Equal(t, "HIT", hdrs.Get("X-Ogem-Cache"))
 		assert.Len(t, sandbox.RequestsForHost("api.openai.com"), 1, "cached response must not hit upstream")
 
-		// Identical call for Key B -> MISS (2 upstream hits — proves tenant isolation!)
+		// Identical call for Key B -> MISS (2 upstream hits, proving tenant isolation)
 		status, hdrs, raw = inst.doJSON(t, http.MethodPost, "/v1/chat/completions", bearerHdr(keyB), reqPayload)
 		require.Equal(t, http.StatusOK, status, string(raw))
 		assert.NotEqual(t, "HIT", hdrs.Get("X-Ogem-Cache"))

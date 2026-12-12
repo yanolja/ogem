@@ -186,7 +186,7 @@ func TestControlPlane_VirtualKeyFullLifecycleAndSQLPersistence(t *testing.T) {
 	require.NotNil(t, resetResp.UsageStats)
 	assert.InDelta(t, 0.0, resetResp.UsageStats.TotalCost, 1e-9)
 
-	// 9. Rotate key with 1h grace period — both new and old secrets validate during grace window!
+	// 9. Rotate key with 1h grace period; both new and old secrets validate during grace window!
 	rec = doJSONRequest(t, m, http.MethodPost, "/v1/keys/"+created.ID+"/rotate", "sk-ogem-master-test", map[string]any{
 		"grace_period_seconds": 3600,
 	}, nil)

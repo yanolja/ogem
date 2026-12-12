@@ -63,12 +63,12 @@ interface OperationsPanelProps {
 const OAUTH_PROVIDERS: OAuthProviderType[] = ['claude', 'codex', 'copilot', 'gemini'];
 
 function formatOptionalTime(iso?: string): string {
-  if (!iso || iso.startsWith('0001-01-01')) return '—';
+  if (!iso || iso.startsWith('0001-01-01')) return '-';
   return formatFullTimestamp(iso);
 }
 
 function prettyPayloadBody(raw?: string): string {
-  if (!raw || !raw.trim()) return '—';
+  if (!raw || !raw.trim()) return '-';
   try {
     return JSON.stringify(JSON.parse(raw), null, 2);
   } catch {
@@ -119,7 +119,7 @@ function flattenPayloadRules(resp: PayloadRulesResponse | null): {
       name: rule.name || `${p}-rule-${idx + 1}`,
       direction: rule.direction || 'request',
       matchers: matcherParts.join(' · ') || '*',
-      targets: targetParts.join(', ') || '—',
+      targets: targetParts.join(', ') || '-',
     });
   };
 
@@ -488,7 +488,7 @@ export function OperationsPanel({ apiCtx, authUser, t }: OperationsPanelProps) {
                 <div className="stat-cell">
                   <div className="stat-cell__label">{t.admin.ops.pricingEtag}</div>
                   <div className="stat-cell__value stat-cell__value--mono mono" title={pricing.etag}>
-                    {pricing.etag || '—'}
+                    {pricing.etag || '-'}
                   </div>
                 </div>
                 <div className="stat-cell">
@@ -573,7 +573,7 @@ export function OperationsPanel({ apiCtx, authUser, t }: OperationsPanelProps) {
                       <td className="mono">{cd.model || cd.account_id || '*'}</td>
                       <td className="num-col">{formatRemainingTtl(cd.remaining, cd.until)}</td>
                       <td className="num-col">{cd.consecutive_failures}</td>
-                      <td>{cd.reason || '—'}</td>
+                      <td>{cd.reason || '-'}</td>
                       {canConfigReload && (
                         <td>
                           <button
@@ -754,7 +754,7 @@ export function OperationsPanel({ apiCtx, authUser, t }: OperationsPanelProps) {
                             <span className="tag">{item.method}</span> {item.path}
                           </td>
                           <td className="mono">
-                            {item.provider || '—'}
+                            {item.provider || '-'}
                             {item.model ? ` / ${item.model}` : ''}
                           </td>
                           <td>

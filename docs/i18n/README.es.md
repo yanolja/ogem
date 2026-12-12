@@ -6,7 +6,7 @@
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](../../LICENSE)
 
-Ogem es un gateway empresarial de IA de alto rendimiento escrito en **Go 1.26+** en un único binario estático (~25 MB de RAM, arranque en frío <20 ms, sin Python ni Prisma). Unifica **tres protocolos de entrada nativos** (OpenAI + alias OpenRouter `/api/v1/*` + WebSocket `/v1/responses` y `/backend-api/codex/responses`, Anthropic Messages + Vertex AI Batch Prediction y Google Gemini `v1beta`), un **MCP Gateway**, **137 proveedores integrados** (17 nativos/empresariales + 120 presets + personalizados + `provider_credentials` por cuenta con aislamiento de proxy HTTP/SOCKS5 + pool OAuth opcional), persistencia SQL **SQLite (WAL) embebido y PostgreSQL (`pgx/v5`)**, **RBAC de 5 roles**, SSO OIDC, registros de auditoría encadenados con SHA-256, cifrado de sobre AES-256-GCM/KMS y un **Workbench React 19 y plano de control RBAC (`/#/admin`, `<100 KiB` precomprimido con Brotli)**—**100 % Apache 2.0 y sin muros de pago**.
+Ogem es un gateway empresarial de IA de alto rendimiento escrito en **Go 1.26+** en un único binario estático (~25 MB de RAM, arranque en frío <20 ms, sin Python ni Prisma). Unifica **tres protocolos de entrada nativos** (OpenAI + alias OpenRouter `/api/v1/*` + WebSocket `/v1/responses` y `/backend-api/codex/responses`, Anthropic Messages + Vertex AI Batch Prediction y Google Gemini `v1beta`), un **MCP Gateway**, **137 proveedores integrados** (17 nativos/empresariales + 120 presets + personalizados + `provider_credentials` por cuenta con aislamiento de proxy HTTP/SOCKS5 + pool OAuth opcional), persistencia SQL **SQLite (WAL) embebido y PostgreSQL (`pgx/v5`)**, **RBAC de 5 roles**, SSO OIDC, registros de auditoría encadenados con SHA-256, cifrado de sobre AES-256-GCM/KMS y un **Workbench React 19 y plano de control RBAC (`/#/admin`, `<100 KiB` precomprimido con Brotli)**, **100 % Apache 2.0 y sin muros de pago**.
 
 ![Workbench web de Ogem: un prompt, tres modelos en paralelo con latencia, tokens y coste](../images/workbench-chat.jpg)
 
@@ -36,7 +36,7 @@ Ogem es un gateway empresarial de IA de alto rendimiento escrito en **Go 1.26+**
 
 ---
 
-## Inicio rápido — Arranque y cambio en 1 clic
+## Inicio rápido: Arranque y cambio en 1 clic
 
 ### 1. Instalación en 1 línea e inicio sin `config.yaml`
 

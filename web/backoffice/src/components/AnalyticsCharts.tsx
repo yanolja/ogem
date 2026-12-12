@@ -143,7 +143,7 @@ export function VolumeTimelineChart({ records, t }: VolumeTimelineChartProps) {
             </div>
           ) : (
             <div className="analytics-card__sub mono">
-              {buckets[0].fullLabel} — {buckets[buckets.length - 1].fullLabel}
+              {buckets[0].fullLabel} to {buckets[buckets.length - 1].fullLabel}
             </div>
           )}
         </div>

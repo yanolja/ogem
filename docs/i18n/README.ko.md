@@ -6,7 +6,7 @@
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](../../LICENSE)
 
-Ogem은 **Go 1.26+**으로 작성된 초경량 단일 정적 바이너리 엔터프라이즈 AI 게이트웨이입니다(~25 MB RAM, <20 ms 콜드 스타트, Python/Prisma 오버헤드 제로). **3방향 통합 인바운드 프로토콜**(OpenAI + OpenRouter `/api/v1/*` + WebSocket `/v1/responses`·`/backend-api/codex/responses`, Anthropic Messages + Vertex AI 배치, Google Gemini `v1beta`), **MCP 게이트웨이**, **137개 기본 프로바이더**(네이티브·엔터프라이즈 17 + 선언형 프리셋 120 + 커스텀 + 계정별 HTTP/SOCKS5 프록시 격리 `provider_credentials` + 옵트인 OAuth 풀), **내장 SQLite(WAL)·PostgreSQL(`pgx/v5`)** 컨트롤 플레인 영속화, **5-역할 RBAC**·OIDC SSO·SHA-256 해시 체인 감사 로그·AES-256-GCM/KMS 봉투 암호화, 그리고 Brotli 사전 압축(`<100 KiB`) **React 19 워크벤치 & RBAC 관리자 컨트롤 플레인(`/#/admin`)**을 하나의 바이너리에 담았습니다—**100% Apache 2.0, 페이월 없음**.
+Ogem은 **Go 1.26+**으로 작성된 초경량 단일 정적 바이너리 엔터프라이즈 AI 게이트웨이입니다(~25 MB RAM, <20 ms 콜드 스타트, Python/Prisma 오버헤드 제로). **3방향 통합 인바운드 프로토콜**(OpenAI + OpenRouter `/api/v1/*` + WebSocket `/v1/responses`·`/backend-api/codex/responses`, Anthropic Messages + Vertex AI 배치, Google Gemini `v1beta`), **MCP 게이트웨이**, **137개 기본 프로바이더**(네이티브·엔터프라이즈 17 + 선언형 프리셋 120 + 커스텀 + 계정별 HTTP/SOCKS5 프록시 격리 `provider_credentials` + 옵트인 OAuth 풀), **내장 SQLite(WAL)·PostgreSQL(`pgx/v5`)** 컨트롤 플레인 영속화, **5-역할 RBAC**·OIDC SSO·SHA-256 해시 체인 감사 로그·AES-256-GCM/KMS 봉투 암호화, 그리고 Brotli 사전 압축(`<100 KiB`) **React 19 워크벤치 & RBAC 관리자 컨트롤 플레인(`/#/admin`)**을 하나의 바이너리에 담았습니다 (**100% Apache 2.0, 페이월 없음**).
 
 ![Ogem 웹 워크벤치: 하나의 프롬프트로 세 모델의 응답·지연 시간·토큰·비용을 나란히 비교](../images/workbench-chat.jpg)
 
@@ -36,7 +36,7 @@ Ogem은 **Go 1.26+**으로 작성된 초경량 단일 정적 바이너리 엔터
 
 ---
 
-## 빠른 시작 — 원클릭 시작 및 전환
+## 빠른 시작: 원클릭 시작 및 전환
 
 ### 1. 한 줄 설치 & 무설정 즉시 실행 (`config.yaml` 불필요)
 

@@ -25,7 +25,7 @@ body {
   flex-direction: column;
 }
 
-/* Display & headings — strictly roman, never italic (Gate 38a), safe long-word wrap (Gate 51) */
+/* Display & headings: strictly roman, never italic (Gate 38a), safe long-word wrap (Gate 51) */
 h1,
 h2,
 h3,
@@ -121,7 +121,7 @@ textarea:disabled {
   border: 0;
 }
 
-/* Shared button primitives — single-line text, 6px Cobalt radius, explicit property transitions */
+/* Shared button primitives: single-line text, 6px Cobalt radius, explicit property transitions */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -248,7 +248,7 @@ textarea:disabled {
   border-color: var(--color-accent);
 }
 
-/* Flat technical tags — visually distinct from interactive buttons */
+/* Flat technical tags: visually distinct from interactive buttons */
 .tag {
   display: inline-flex;
   align-items: center;
@@ -314,7 +314,7 @@ textarea:disabled {
   min-width: 0;
 }
 
-/* Bespoke provider geometric marks — purely token-driven */
+/* Bespoke provider geometric marks: purely token-driven */
 .provider-icon {
   flex-shrink: 0;
   display: inline-block;

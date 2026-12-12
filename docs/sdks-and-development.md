@@ -70,7 +70,7 @@ print(response.choices[0].message.content)
 
 ### JavaScript / TypeScript SDK ([`sdk/javascript/`](../sdk/javascript/))
 
-Targets Node.js `>=18.0.0` (and modern browsers/edge runtimes) with zero polyfills—using native `fetch`, composed `AbortSignal` timeouts, full TypeScript types, and `OGEM_BASE_URL` / `OGEM_API_KEY` / `OGEM_TENANT_ID` auto-configuration:
+Targets Node.js `>=18.0.0` (and modern browsers/edge runtimes) with zero polyfills, using native `fetch`, composed `AbortSignal` timeouts, full TypeScript types, and `OGEM_BASE_URL` / `OGEM_API_KEY` / `OGEM_TENANT_ID` auto-configuration:
 
 ```bash
 npm install @ogem/sdk
@@ -99,7 +99,7 @@ for await (const chunk of stream) {
 
 ## 2. Drop-In Official Third-Party SDKs & Coding Agents
 
-Point any official SDK or CLI directly at Ogem—no wrapper libraries required:
+Point any official SDK or CLI directly at Ogem, with no wrapper libraries required:
 
 ### OpenAI Python / TypeScript SDKs
 
@@ -193,8 +193,8 @@ Ogem is licensed under the [Apache 2.0 License](../LICENSE). Before contributing
 
 ## Related Guides
 
-- [Protocols & APIs](protocols-and-apis.md) — OpenAI, Anthropic, Gemini, MCP, and Realtime wire reference
-- [Providers & KeyPool](providers.md) — Native providers, presets, and multi-account `KeyPool`
-- [Routing & Reliability](routing-and-reliability.md) — Auto-router, preferences, hedging, and circuit breakers
-- [Security & Operations](security-and-operations.md) — Auth gate, guardrails, caching, and operations
-- [Configuration & Deployment](configuration.md) — Full `config.yaml`, env vars, and Docker deployment
+- [Protocols & APIs](protocols-and-apis.md): OpenAI, Anthropic, Gemini, MCP, and Realtime wire reference
+- [Providers & KeyPool](providers.md): Native providers, presets, and multi-account `KeyPool`
+- [Routing & Reliability](routing-and-reliability.md): Auto-router, preferences, hedging, and circuit breakers
+- [Security & Operations](security-and-operations.md): Auth gate, guardrails, caching, and operations
+- [Configuration & Deployment](configuration.md): Full `config.yaml`, env vars, and Docker deployment

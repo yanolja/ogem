@@ -2,7 +2,7 @@
 
 # Configuration & Deployment
 
-Ogem supports **zero-config startup** via `auto_discover` (`AUTO_DISCOVER=true`) when no `config.yaml` is present—automatically scanning environment variables across all **137 built-in providers** (17 native/enterprise + 120 declarative presets), honoring universal `<PROVIDER>_API_KEYS` multi-account pools, and optionally probing local inference engines (`--detect-local` / `DETECT_LOCAL=true`) for Ollama, LM Studio, vLLM, and SGLang within a bounded `250ms` timeout. When a YAML file is supplied, Ogem loads `CONFIG_SOURCE` (local file path or HTTPS URL up to `10 MiB` with optional `CONFIG_TOKEN` bearer auth; default [`../config.yaml`](../config.yaml)) and overlays environment variables so env values always take precedence over YAML. Startup logs automatically pass through `Config.Redacted()`, masking all API keys, webhook headers, MCP headers, and Realtime headers.
+Ogem supports **zero-config startup** via `auto_discover` (`AUTO_DISCOVER=true`) when no `config.yaml` is present. It automatically scans environment variables across all **137 built-in providers** (17 native/enterprise + 120 declarative presets), honoring universal `<PROVIDER>_API_KEYS` multi-account pools, and optionally probing local inference engines (`--detect-local` / `DETECT_LOCAL=true`) for Ollama, LM Studio, vLLM, and SGLang within a bounded `250ms` timeout. When a YAML file is supplied, Ogem loads `CONFIG_SOURCE` (local file path or HTTPS URL up to `10 MiB` with optional `CONFIG_TOKEN` bearer auth; default [`../config.yaml`](../config.yaml)) and overlays environment variables so env values always take precedence over YAML. Startup logs automatically pass through `Config.Redacted()`, masking all API keys, webhook headers, MCP headers, and Realtime headers.
 
 ---
 
@@ -559,7 +559,7 @@ providers:
         tags: ["eu-residency"]
 ```
 
-> **Note on `default` regions:** The `default` block under `regions` is a template copied into every concrete region (e.g., `us-central1`, `europe-west4`). It is never routable by itself—always declare at least one concrete region. Endpoints tagged `exclusive` or `residency-only` (at either region or model level) are excluded from untagged requests and reachable only via matching `X-Ogem-Tags` / `x-litellm-tags` headers or a declarative `residency_groups` entry.
+> **Note on `default` regions:** The `default` block under `regions` is a template copied into every concrete region (e.g., `us-central1`, `europe-west4`). It is never routable by itself; always declare at least one concrete region. Endpoints tagged `exclusive` or `residency-only` (at either region or model level) are excluded from untagged requests and reachable only via matching `X-Ogem-Tags` / `x-litellm-tags` headers or a declarative `residency_groups` entry.
 
 ---
 
@@ -575,10 +575,10 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 | `AUTO_DISCOVER` | `false` (`true` when `config.yaml` missing) | Zero-config auto-discovery across all 137 built-in providers from env vars |
 | `DETECT_LOCAL` | `false` | Concurrently probe local Ollama (`:11434`), LM Studio (`:1234`), vLLM (`:8000`), and SGLang (`:30000`) within `250ms` (same as `--detect-local`) |
 | `CONFIG_SOURCE` | `config.yaml` | Local YAML path or remote HTTP(S) URL (10 MiB max) |
-| `CONFIG_TOKEN` | — | Optional Bearer token for remote `CONFIG_SOURCE` fetches |
+| `CONFIG_TOKEN` | - | Optional Bearer token for remote `CONFIG_SOURCE` fetches |
 | `OGEM_WATCH_CONFIG` | `false` | Enable `fsnotify` automatic hot-reload on config file changes (same as `ogem serve --watch`) |
 | `OGEM_WATCH_DEBOUNCE` | `300ms` | Debounce window coalescing rapid write/rename bursts before hot-reloading |
-| `OGEM_UI_DIR` | — | Path to built React 19 Workbench & RBAC Admin UI directory (`index.html`, served with build-time Brotli/Gzip pre-compression) |
+| `OGEM_UI_DIR` | - | Path to built React 19 Workbench & RBAC Admin UI directory (`index.html`, served with build-time Brotli/Gzip pre-compression) |
 | `OGEM_PUBLIC_CATALOG` | `false` | Permit unauthenticated read-only `GET` on `/v1/models`, `/v1/providers`, and `/v1/gateway/health` |
 | `OGEM_CREDENTIAL_STRATEGY` | `fill_first` | Selection strategy for `provider_credentials` pools: `fill_first`, `weighted`, or `round_robin` |
 | `RETRY_INTERVAL` | `1m` | Retry interval when all endpoints are temporarily unavailable |
@@ -593,28 +593,28 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OPEN_GEMINI_API_KEY` | — | Static master API key for data-plane & control-plane auth |
+| `OPEN_GEMINI_API_KEY` | - | Static master API key for data-plane & control-plane auth |
 | `ALLOW_UNAUTHENTICATED` | `false` | Fail-closed by default; set `true` only for local dev |
 | `ENABLE_VIRTUAL_KEYS` | `false` | Enables `/v1/keys` virtual-key management & validation |
-| `MASTER_API_KEY` | — | Dedicated master key for virtual-key & admin control APIs |
-| `KEY_STORE_PATH` | — | Single-binary atomic JSON persistence path (e.g., `./data/keys.json`) |
+| `MASTER_API_KEY` | - | Dedicated master key for virtual-key & admin control APIs |
+| `KEY_STORE_PATH` | - | Single-binary atomic JSON persistence path (e.g., `./data/keys.json`) |
 | `OGEM_DATABASE_DRIVER` | `sqlite` (if DSN set) | SQL persistence driver: `sqlite` (pure-Go `CGO_ENABLED=0` WAL) or `postgres` (`pgx/v5`) |
-| `OGEM_DATABASE_DSN` | — | SQLite path / `:memory:` or PostgreSQL URL (`postgres://...`) for Orgs/Teams/Users/Keys, SpendLogs & hash-chained AuditLogs |
-| `VALKEY_ENDPOINT` | — | Valkey `host:port` for multi-replica HA state, keys, quotas, responses & cache |
+| `OGEM_DATABASE_DSN` | - | SQLite path / `:memory:` or PostgreSQL URL (`postgres://...`) for Orgs/Teams/Users/Keys, SpendLogs & hash-chained AuditLogs |
+| `VALKEY_ENDPOINT` | - | Valkey `host:port` for multi-replica HA state, keys, quotas, responses & cache |
 | `OGEM_OIDC_ENABLED` | `false` | Enable OIDC Authorization Code + PKCE S256 browser SSO (auto-enabled when issuer, client ID, redirect URL & session secret are set) |
-| `OGEM_OIDC_ISSUER` / `OGEM_OIDC_DISCOVERY_URL` | — | OIDC provider issuer URL (and optional `.well-known/openid-configuration` override) |
-| `OGEM_OIDC_CLIENT_ID` / `OGEM_OIDC_CLIENT_SECRET` | — | OIDC client credentials (secret never logged or serialized) |
-| `OGEM_OIDC_REDIRECT_URL` | — | Registered callback URL (e.g. `https://ogem.example.com/auth/callback`) |
+| `OGEM_OIDC_ISSUER` / `OGEM_OIDC_DISCOVERY_URL` | - | OIDC provider issuer URL (and optional `.well-known/openid-configuration` override) |
+| `OGEM_OIDC_CLIENT_ID` / `OGEM_OIDC_CLIENT_SECRET` | - | OIDC client credentials (secret never logged or serialized) |
+| `OGEM_OIDC_REDIRECT_URL` | - | Registered callback URL (e.g. `https://ogem.example.com/auth/callback`) |
 | `OGEM_OIDC_SCOPES` | `openid,email,profile` | Comma- or space-separated OIDC scopes |
-| `OGEM_OIDC_ALLOWED_ORGS` / `OGEM_OIDC_ALLOWED_DOMAINS` | — | Comma-separated IdP organization / email-domain allowlists |
-| `OGEM_OIDC_ADMIN_EMAILS` | — | Comma-separated emails automatically granted the `platform_admin` RBAC role |
+| `OGEM_OIDC_ALLOWED_ORGS` / `OGEM_OIDC_ALLOWED_DOMAINS` | - | Comma-separated IdP organization / email-domain allowlists |
+| `OGEM_OIDC_ADMIN_EMAILS` | - | Comma-separated emails automatically granted the `platform_admin` RBAC role |
 | `OGEM_OIDC_PROVIDER_NAME` | `SSO` | Display label shown on the login UI button |
-| `OGEM_SESSION_SECRET` / `OGEM_SESSION_TTL` | — / `8h` | HMAC cookie signing secret and browser session lifetime |
-| `OGEM_ENCRYPTION_KEY` | — | 32-byte AES-256-GCM key (base64 or 64-char hex) for field encryption at rest (`enc:v1:`) |
-| `OGEM_KMS_KEY` | — | 32-byte master KEK (base64 or 64-char hex) for `LocalEnvelopeKMS` (`kms:v1:`) |
-| `VAULT_TOKEN` | — | HashiCorp Vault token for `VaultTransitKMS` envelope encryption (`kms.provider: "vault"`) |
-| `CORS_ALLOWED_ORIGINS` | — | Comma-separated explicit origins for data-plane CORS |
-| `PRICING_FILE` | — | Path to JSON pricing override catalog (Ogem or LiteLLM format) |
+| `OGEM_SESSION_SECRET` / `OGEM_SESSION_TTL` | - / `8h` | HMAC cookie signing secret and browser session lifetime |
+| `OGEM_ENCRYPTION_KEY` | - | 32-byte AES-256-GCM key (base64 or 64-char hex) for field encryption at rest (`enc:v1:`) |
+| `OGEM_KMS_KEY` | - | 32-byte master KEK (base64 or 64-char hex) for `LocalEnvelopeKMS` (`kms:v1:`) |
+| `VAULT_TOKEN` | - | HashiCorp Vault token for `VaultTransitKMS` envelope encryption (`kms.provider: "vault"`) |
+| `CORS_ALLOWED_ORIGINS` | - | Comma-separated explicit origins for data-plane CORS |
+| `PRICING_FILE` | - | Path to JSON pricing override catalog (Ogem or LiteLLM format) |
 
 > **Accepted Data-Plane Auth Headers:** Requests authenticate via `Authorization: Bearer <key>`, falling back to `x-api-key: <key>` when `Authorization` is omitted, to LiteLLM's **`x-litellm-api-key: <key>`** when both are absent, and to an **`API-KEY: <key>`** header (as API gateways that inject a service key send it) when all three are absent. (Gemini routes also accept `x-goog-api-key` and `?key=`; browser Realtime WebSockets also accept `Sec-WebSocket-Protocol`.)
 
@@ -640,35 +640,35 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 | Variable | Default | Purpose |
 |---|---|---|
 | `ENABLE_OTEL_TRACING` | `false` | Enables OpenTelemetry `gen_ai.*` distributed spans |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | — | OTLP collector endpoint (e.g., `http://localhost:4318`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | - | OTLP collector endpoint (e.g., `http://localhost:4318`) |
 | `OTEL_SERVICE_NAME` | `ogem` | Service name attached to emitted OTel spans |
 | `OTEL_INSECURE` | `false` (`true` in `.env.template`) | Allow plaintext OTLP transport |
 | `ENABLE_REALTIME` | `false` | Enables GA WebSocket proxy at `/v1/realtime` |
 | `REALTIME_UPSTREAM_URL` | `wss://api.openai.com/v1/realtime` | Upstream Realtime WebSocket endpoint |
-| `REALTIME_ALLOWED_ORIGINS` | — | Comma-separated exact browser `Origin` allowlist for `/v1/realtime` |
+| `REALTIME_ALLOWED_ORIGINS` | - | Comma-separated exact browser `Origin` allowlist for `/v1/realtime` |
 | `OGEM_REALTIME_ALLOW_PRIVATE_NETWORKS` | `false` | Permit private/loopback Realtime upstream WS targets (alias: `REALTIME_ALLOW_PRIVATE_NETWORKS`) |
 | `OGEM_ENABLE_RESPONSES_WS` | `false` | Enables WebSocket Responses API on `/v1/responses` (WS upgrade) & `/backend-api/codex/responses` (alias: `ENABLE_RESPONSES_WS`) |
-| `OGEM_RESPONSES_WS_UPSTREAM_URL` | — | Optional direct upstream WS Responses URL (falls back to HTTP/SSE bridge when unset or on failover; alias: `RESPONSES_WS_UPSTREAM_URL`) |
+| `OGEM_RESPONSES_WS_UPSTREAM_URL` | - | Optional direct upstream WS Responses URL (falls back to HTTP/SSE bridge when unset or on failover; alias: `RESPONSES_WS_UPSTREAM_URL`) |
 | `ENABLE_TENANCY_API` | `false` | Mounts master-guarded `/tenants*` control API |
 | `ENABLE_CACHE_API` | `false` | Mounts master-guarded `/cache/*` control API |
-| `OGEM_OAUTH_POOL_ENCRYPTION_KEY` | — | Optional explicit AES-256-GCM key for `oauth_pool` token store (otherwise auto-generated `0600` `.key` file) |
-| `OGEM_OAUTH_{CLAUDE,CODEX,COPILOT,GEMINI}_CLIENT_ID` | — | OAuth2 client IDs for opt-in consumer OAuth pool accounts (`ogem login <provider>`) |
+| `OGEM_OAUTH_POOL_ENCRYPTION_KEY` | - | Optional explicit AES-256-GCM key for `oauth_pool` token store (otherwise auto-generated `0600` `.key` file) |
+| `OGEM_OAUTH_{CLAUDE,CODEX,COPILOT,GEMINI}_CLIENT_ID` | - | OAuth2 client IDs for opt-in consumer OAuth pool accounts (`ogem login <provider>`) |
 
 ### Usage Callback, Alerting, Vertex Batch & Gateway Headers
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OGEM_USAGE_CALLBACK_URL` | — | Async post-response usage callback URL (auto-enables `usage_callback`) |
-| `OGEM_USAGE_CALLBACK_API_KEY` | — | Outbound callback secret sent in `x-internal-api-key` (or `api_key_header`) |
+| `OGEM_USAGE_CALLBACK_URL` | - | Async post-response usage callback URL (auto-enables `usage_callback`) |
+| `OGEM_USAGE_CALLBACK_API_KEY` | - | Outbound callback secret sent in `x-internal-api-key` (or `api_key_header`) |
 | `OGEM_USAGE_CALLBACK_METADATA_HEADER` | `X-Ogem-Usage-Metadata` | Inbound header(s) carrying the gateway's JSON callback metadata (comma separated, first match wins) |
-| `OGEM_ALERT_WEBHOOK_URL` | — | Proactive operational alert webhook URL (auto-enables `alerting` with default `burst_4xx` + `credit_exhaustion`; alias/fallback: `SLACK_WEBHOOK_URL`) |
-| `SLACK_WEBHOOK_URL` | — | Slack webhook URL fallback when `OGEM_ALERT_WEBHOOK_URL` is unset |
-| `OGEM_VERTEX_BATCH_BUCKET` | — | GCS bucket for Vertex AI Batch Prediction on `/v1/messages/batches` (auto-enables `vertex_batch`) |
+| `OGEM_ALERT_WEBHOOK_URL` | - | Proactive operational alert webhook URL (auto-enables `alerting` with default `burst_4xx` + `credit_exhaustion`; alias/fallback: `SLACK_WEBHOOK_URL`) |
+| `SLACK_WEBHOOK_URL` | - | Slack webhook URL fallback when `OGEM_ALERT_WEBHOOK_URL` is unset |
+| `OGEM_VERTEX_BATCH_BUCKET` | - | GCS bucket for Vertex AI Batch Prediction on `/v1/messages/batches` (auto-enables `vertex_batch`) |
 | `OGEM_VERTEX_BATCH_REGION` | `us-east5` | Vertex AI location for Claude batch prediction jobs |
 | `OGEM_VERTEX_BATCH_GEMINI_REGION` | `global` | Vertex AI location for Gemini batch prediction jobs (Gemini 3+ global batch endpoint) |
-| `OGEM_CALLER_ID_HEADERS` | — | Request headers naming the calling project (`caller_id_headers`), for Activity scoping and burst alerts |
-| `OGEM_COST_RESPONSE_HEADERS` | — | Extra response headers carrying the request cost in USD (`cost_response_headers`), besides `X-Ogem-Cost-USD` |
-| `OGEM_CORS_EXTRA_HEADERS` | — | Extra request headers browsers may send cross-origin (`cors_extra_headers`) |
+| `OGEM_CALLER_ID_HEADERS` | - | Request headers naming the calling project (`caller_id_headers`), for Activity scoping and burst alerts |
+| `OGEM_COST_RESPONSE_HEADERS` | - | Extra response headers carrying the request cost in USD (`cost_response_headers`), besides `X-Ogem-Cost-USD` |
+| `OGEM_CORS_EXTRA_HEADERS` | - | Extra request headers browsers may send cross-origin (`cors_extra_headers`) |
 
 ### Provider Credentials & Universal Multi-Account KeyPools
 
@@ -702,7 +702,7 @@ Every API-key-authenticated provider across all **137 built-in providers** (both
 | **`login`** | `ogem login <claude\|codex\|copilot\|gemini> [flags]` | Manages opt-in consumer OAuth pool accounts (PKCE S256 or RFC 8628 Device Code flow). Flags: `--config`, `--enable`, `--store-dir`, `--list`, `--status`, `--remove <id>`, `--label`, `--proxy <url>`, `--flow auto\|pkce\|device`, `--no-loopback`, `--code <code-or-url>`, `--json`. |
 | **`version`** | `ogem version` | Prints the compiled release tag, Git commit hash, and Go runtime version. |
 
-> **Embedding Ogem in Go:** You can also embed the full gateway runtime directly inside any Go application—with zero-socket direct calls (`ChatCompletion`, `ChatCompletionStream`), zero-socket in-process HTTP (`Handler()`, `RoundTripper()`, `HTTPClient()`), or an embedded server (`Start(ctx)`, `Run(ctx)`)—via **`github.com/yanolja/ogem/gateway`**. See [In-Process Proxy: Ephemeral CLI (`ogem run`) & Embeddable Go SDK (`gateway`)](migration.md#5-in-process-proxy-ephemeral-cli-ogem-run--embeddable-go-sdk-gateway).
+> **Embedding Ogem in Go:** You can also embed the full gateway runtime directly inside any Go application, with zero-socket direct calls (`ChatCompletion`, `ChatCompletionStream`), zero-socket in-process HTTP (`Handler()`, `RoundTripper()`, `HTTPClient()`), or an embedded server (`Start(ctx)`, `Run(ctx)`), via **`github.com/yanolja/ogem/gateway`**. See [In-Process Proxy: Ephemeral CLI (`ogem run`) & Embeddable Go SDK (`gateway`)](migration.md#5-in-process-proxy-ephemeral-cli-ogem-run--embeddable-go-sdk-gateway).
 
 ---
 
@@ -752,7 +752,7 @@ open http://localhost:9090
 
 ### Single Container (`docker run`)
 
-The official [`../Dockerfile`](../Dockerfile) builds a static `CGO_ENABLED=0` Go binary on `alpine:3.22` and executes under an explicit numeric **`USER 10001`** (`ogem`) with a built-in `/healthz` `HEALTHCHECK`—satisfying strict Kubernetes `runAsNonRoot: true` and GCP Cloud Run non-root admission policies out of the box:
+The official [`../Dockerfile`](../Dockerfile) builds a static `CGO_ENABLED=0` Go binary on `alpine:3.22` and executes under an explicit numeric **`USER 10001`** (`ogem`) with a built-in `/healthz` `HEALTHCHECK`, satisfying strict Kubernetes `runAsNonRoot: true` and GCP Cloud Run non-root admission policies out of the box:
 
 ```bash
 docker pull ynext/ogem:latest
@@ -800,9 +800,9 @@ docker buildx build \
 
 ## Related Guides
 
-- [1-Click Switch & Migration](migration.md) — Zero-config start, ephemeral `ogem run`, embeddable Go `gateway`, 1-click migration from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and 4-tab `/admin` console
-- [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*`, Anthropic (+ Vertex AI batches), Gemini, MCP, generic HTTP `passthrough_routes`, `/v1/alerts/status`, `/v1/credits`, `/admin`, and Realtime endpoints
-- [Providers & KeyPool](providers.md) — All 137 built-in providers (17 native/enterprise + 120 presets), `GET /v1/providers`, and custom OpenAI-compat definitions
-- [Routing & Reliability](routing-and-reliability.md) — Auto-router (`ogem/auto`, `openrouter/free`), `:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto`/`:fast` variants, `@preset/<name>`, `model_aliases`, tags & strict `residency_groups`, HRW `session_affinity`, cross-pod `shared_metrics`, cold-leg `warmup`, `provider` preferences, hedging, and circuit breakers
-- [Security & Operations](security-and-operations.md) — Auth gate (`Bearer`/`x-api-key`/`x-litellm-api-key`/`API-KEY`), guardrails, async `usage_callback`, proactive `alerting` (`/v1/alerts/status`), `/readyz`, hot-reload, and graceful shutdown
-- [SDKs & Development](sdks-and-development.md) — Official SDKs and local Go 1.26+ build & test workflow
+- [1-Click Switch & Migration](migration.md): Zero-config start, ephemeral `ogem run`, embeddable Go `gateway`, 1-click migration from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and 4-tab `/admin` console
+- [Protocols & APIs](protocols-and-apis.md): OpenAI, `/api/v1/*`, Anthropic (+ Vertex AI batches), Gemini, MCP, generic HTTP `passthrough_routes`, `/v1/alerts/status`, `/v1/credits`, `/admin`, and Realtime endpoints
+- [Providers & KeyPool](providers.md): All 137 built-in providers (17 native/enterprise + 120 presets), `GET /v1/providers`, and custom OpenAI-compat definitions
+- [Routing & Reliability](routing-and-reliability.md): Auto-router (`ogem/auto`, `openrouter/free`), `:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto`/`:fast` variants, `@preset/<name>`, `model_aliases`, tags & strict `residency_groups`, HRW `session_affinity`, cross-pod `shared_metrics`, cold-leg `warmup`, `provider` preferences, hedging, and circuit breakers
+- [Security & Operations](security-and-operations.md): Auth gate (`Bearer`/`x-api-key`/`x-litellm-api-key`/`API-KEY`), guardrails, async `usage_callback`, proactive `alerting` (`/v1/alerts/status`), `/readyz`, hot-reload, and graceful shutdown
+- [SDKs & Development](sdks-and-development.md): Official SDKs and local Go 1.26+ build & test workflow

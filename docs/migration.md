@@ -2,7 +2,7 @@
 
 # 1-Click Switch, Migration & Deployment Guide
 
-Switch to Ogem in under a minute—with **zero `config.yaml` required** for instant startup, zero-daemon ephemeral CLI sessions (`ogem run`), an embeddable in-process Go proxy (`github.com/yanolja/ogem/gateway`), automated 1-command migration from **OpenRouter**, **LiteLLM**, and **CLIProxyAPI**, 1-click cloud & Kubernetes deployments, and a built-in 4-tab **`/admin`** console.
+Switch to Ogem in under a minute, with **zero `config.yaml` required** for instant startup, zero-daemon ephemeral CLI sessions (`ogem run`), an embeddable in-process Go proxy (`github.com/yanolja/ogem/gateway`), automated 1-command migration from **OpenRouter**, **LiteLLM**, and **CLIProxyAPI**, 1-click cloud & Kubernetes deployments, and a built-in 4-tab **`/admin`** console.
 
 ---
 
@@ -20,7 +20,7 @@ Optional installer overrides: `OGEM_VERSION=v1.0.0`, `OGEM_INSTALL_DIR=/usr/loca
 
 ### Instant Start with Environment Variables Only
 
-No `config.yaml` is needed. Export your gateway key and any provider key(s)—Ogem automatically scans all **17 native/enterprise providers** and **120 declarative presets** (137 total), honors multi-account `<PROVIDER>_API_KEYS` pools, and synthesizes December 2026 flagship catalogs, `auto_router` tiers, and cross-provider `fallback_models`:
+No `config.yaml` is needed. Export your gateway key and any provider key(s), and Ogem automatically scans all **17 native/enterprise providers** and **120 declarative presets** (137 total), honors multi-account `<PROVIDER>_API_KEYS` pools, and synthesizes December 2026 flagship catalogs, `auto_router` tiers, and cross-provider `fallback_models`:
 
 ```bash
 OPEN_GEMINI_API_KEY="ogem_secret" \
@@ -67,7 +67,7 @@ To move an existing OpenRouter app, SDK, or coding agent onto Ogem, **change onl
 https://openrouter.ai/api/v1  →  http://localhost:8080/api/v1
 ```
 
-Every OpenAI & OpenRouter endpoint under `/v1/*` is natively aliased at **`/api/v1/*`**—so existing clients keep working without changing paths. Or switch your shell in one command:
+Every OpenAI & OpenRouter endpoint under `/v1/*` is natively aliased at **`/api/v1/*`**, so existing clients keep working without changing paths. Or switch your shell in one command:
 
 ```bash
 eval "$(ogem env --target openrouter)"
@@ -81,7 +81,7 @@ eval "$(ogem env --target openrouter)"
 | **Auto & Free Meta-Routers** | `"model": "ogem/auto"` or `"openrouter/auto"` (or `"auto"`) routes across `fast`, `balanced`, and `frontier` complexity tiers; `"model": "openrouter/free"` or `"ogem/free"` routes strictly across `$0` free and local endpoints. |
 | **Model Variant Suffixes** | `:nitro` (highest throughput), `:floor` (lowest USD/1M price), `:free` (`$0/$0` free/local only), `:thinking` (`reasoning_effort: "high"`), `:online` (web-search models like `sonar-pro`), `:exacto` (`require_parameters: true` for high-reliability tool/structured-output routing). Ollama tags (`qwen3.8:27b`, `llama4:scout`), Bedrock tags (`:0`), and `@batch` qualifiers are preserved verbatim. |
 | **Named Presets** | `"model": "@preset/<name>"` (or inside `models[]`) resolves reusable `presets:` blocks in `config.yaml` (`model`, `models`, `system_prompt`, `temperature`, `max_tokens`, `reasoning_effort`, `provider`, `transforms`). |
-| **Fallback Array, `provider` Routing, `reasoning` & `plugins`** | Per-request `models: [...]` fallback list (with per-candidate variant suffixes and `@preset/<name>` support), unified `reasoning` & `plugins` extensions, plus full `provider` preferences (`order`, `only`, `ignore`, `allow_fallbacks`, `sort` string or `{"by", "partition"}`, `require_parameters`, `quantizations`, `preferred_min_throughput`, `preferred_max_latency`, `zdr`, `data_collection`, `max_price`)—failing closed when no endpoint matches. |
+| **Fallback Array, `provider` Routing, `reasoning` & `plugins`** | Per-request `models: [...]` fallback list (with per-candidate variant suffixes and `@preset/<name>` support), unified `reasoning` & `plugins` extensions, plus full `provider` preferences (`order`, `only`, `ignore`, `allow_fallbacks`, `sort` string or `{"by", "partition"}`, `require_parameters`, `quantizations`, `preferred_min_throughput`, `preferred_max_latency`, `zdr`, `data_collection`, `max_price`), failing closed when no endpoint matches. |
 | **Context Compression** | `transforms: ["middle-out"]` preserves system instructions, first user turn, and recent atomic tool-call turns. |
 | **Attribution, Usage Cost & Credits** | `GET /api/v1/key`, `GET /v1/generation?id=...`, `GET /v1/auth/key`, `GET /v1/credits`, `usage.cost` on responses, plus `HTTP-Referer`, `X-Title`, `X-OpenRouter-Title`, and `X-OpenRouter-Categories` attribution headers. |
 
@@ -240,11 +240,11 @@ When migrating a CLIProxyAPI config that references `oauth-model-alias` or `auth
 
 ## 5. In-Process Proxy: Ephemeral CLI (`ogem run`) & Embeddable Go SDK (`gateway`)
 
-Need Ogem without managing a long-running background daemon—either around a single coding agent session or embedded directly inside your own Go binary? Ogem ships both a one-shot CLI wrapper (`ogem run`) and a first-class embeddable Go package (`github.com/yanolja/ogem/gateway`).
+Need Ogem without managing a long-running background daemon, either around a single coding agent session or embedded directly inside your own Go binary? Ogem ships both a one-shot CLI wrapper (`ogem run`) and a first-class embeddable Go package (`github.com/yanolja/ogem/gateway`).
 
 ### One-Shot Ephemeral CLI Proxy (`ogem run`)
 
-Wrap Claude Code, Codex, Gemini CLI, or any other tool in a single command—**zero background daemon, zero `eval`, and zero port conflicts**:
+Wrap Claude Code, Codex, Gemini CLI, or any other tool in a single command with **zero background daemon, zero `eval`, and zero port conflicts**:
 
 ```bash
 # Run Claude Code through an ephemeral per-session Ogem proxy
@@ -268,7 +268,7 @@ ogem run --target gemini-cli -- gemini
 **Why `ogem run` beats managing a background daemon for local coding agents:**
 
 - **Zero background daemon & zero port conflicts**: Binds `127.0.0.1:0` for the exact lifetime of `<cmd>` and shuts down cleanly on exit, so you can run unlimited concurrent agent terminals side-by-side.
-- **Automatic 256-bit ephemeral per-session token & key isolation**: Generates a random 256-bit session token and injects `OGEM_BASE_URL`, `OGEM_API_KEY`, and target client env vars (`ANTHROPIC_*`, `OPENAI_*`, `GOOGLE_GEMINI_*`, `OPENROUTER_*`) into the child process—keeping your real upstream provider API keys isolated inside `ogem` and never exposed to the child CLI.
+- **Automatic 256-bit ephemeral per-session token & key isolation**: Generates a random 256-bit session token and injects `OGEM_BASE_URL`, `OGEM_API_KEY`, and target client env vars (`ANTHROPIC_*`, `OPENAI_*`, `GOOGLE_GEMINI_*`, `OPENROUTER_*`) into the child process, keeping your real upstream provider API keys isolated inside `ogem` and never exposed to the child CLI.
 - **TUI-safe quiet output**: Suppresses noisy gateway logs on stdout/stderr so interactive terminal UIs (Claude Code, Codex, Gemini CLI) render cleanly.
 - **Clean signal forwarding & exit-code propagation**: Forwards OS signals cleanly to the child process and exits with the child's exact status code.
 
@@ -282,7 +282,7 @@ Construct an embeddable `*gateway.Service` with the immutable fluent `gateway.Ne
 
 Once built, `*gateway.Service` supports **3 in-process modes**, plus atomic `svc.Reload(ctx)` and idempotent `svc.Close(ctx)` (safe to call across all 3 modes):
 
-#### Mode A — Zero-Socket Direct Go Calls (0 TCP sockets, 0 JSON framing)
+#### Mode A: Zero-Socket Direct Go Calls (0 TCP sockets, 0 JSON framing)
 
 Call `svc.ChatCompletion(ctx, req)` or `svc.ChatCompletionStream(ctx, req)` directly through the full routing, alias/preset, failover, circuit-breaker, hedging, guardrails, and caching pipeline. Register custom in-process `provider.AiEndpoint` implementations via `WithEndpoint` or dynamically via `svc.RegisterEndpoint(ep, models...)` (preserved across `Reload(ctx)`):
 
@@ -324,7 +324,7 @@ if err := <-errCh; err != nil {
 }
 ```
 
-#### Mode B — Zero-Socket In-Process HTTP (0 TCP sockets, full SSE streaming)
+#### Mode B: Zero-Socket In-Process HTTP (0 TCP sockets, full SSE streaming)
 
 Access the full OpenAI (`/v1/*`), OpenRouter (`/api/v1/*`), Anthropic (`/v1/messages`), Gemini (`/v1beta/*`), MCP (`/v1/mcp`), and control-plane HTTP surface in memory with **zero TCP ports**:
 
@@ -369,9 +369,9 @@ if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
 fmt.Println(resp.StatusCode, *parsed.Choices[0].Message.Content.String)
 ```
 
-#### Mode C — Embedded Loopback / Network Server (`Start` & `Run`)
+#### Mode C: Embedded Loopback / Network Server (`Start` & `Run`)
 
-Bind a hardened `net/http.Server` on an ephemeral loopback port (`127.0.0.1:0`) or explicit network address—either non-blocking with `svc.Start(ctx)` (returns `baseURL`, also readable via `svc.URL()` / `svc.Addr()`) or blocking CLIProxyAPI-style with `svc.Run(ctx)`:
+Bind a hardened `net/http.Server` on an ephemeral loopback port (`127.0.0.1:0`) or explicit network address, either non-blocking with `svc.Start(ctx)` (returns `baseURL`, also readable via `svc.URL()` / `svc.Addr()`) or blocking CLIProxyAPI-style with `svc.Run(ctx)`:
 
 ```go
 svc, err := gateway.NewBuilder().
@@ -409,8 +409,8 @@ fmt.Println(resp.StatusCode)
 | Capability | **Ogem (`github.com/yanolja/ogem/gateway`)** | CLIProxyAPI (`sdk/cliproxy`) |
 |---|---|---|
 | **Builder & Blocking Server** | Immutable `gateway.NewBuilder()...Build(ctx)` + `Start(ctx)` (`127.0.0.1:0` → `URL()`) & blocking `Run(ctx)` + `Reload(ctx)` / idempotent `Close(ctx)` | `cliproxy.NewBuilder()...Build()` + blocking `Run(ctx)` |
-| **Zero-Socket Direct Go Calls** | **Native** — `ChatCompletion` & `ChatCompletionStream` (0 TCP sockets, 0 JSON framing) | Not available (requires TCP listener) |
-| **Zero-Socket In-Process HTTP** | **Native** — `Handler()`, `RoundTripper()`, & `HTTPClient()` with live SSE streaming for Go SDK injection & router mounting | Not available (requires TCP listener) |
+| **Zero-Socket Direct Go Calls** | **Native**: `ChatCompletion` & `ChatCompletionStream` (0 TCP sockets, 0 JSON framing) | Not available (requires TCP listener) |
+| **Zero-Socket In-Process HTTP** | **Native**: `Handler()`, `RoundTripper()`, & `HTTPClient()` with live SSE streaming for Go SDK injection & router mounting | Not available (requires TCP listener) |
 | **Custom In-Process Providers & Middleware** | `WithEndpoint(ep, models...)` / `RegisterEndpoint` (preserved across `Reload`) + `WithMiddleware` | Custom translator / server hooks |
 | **One-Shot Ephemeral CLI Proxy** | **`ogem run -- <cmd>`** (`127.0.0.1:0`, isolated 256-bit session token, TUI-safe quiet logs, exit-code propagation) | Background server + manual env setup |
 | **Protocols & Enterprise Controls** | 137 providers + 3-way OpenAI (`/api/v1/*`) / Anthropic / Gemini v1beta + MCP + guardrails + Valkey HA | Consumer CLI / OAuth pools + OpenAI / Claude / Gemini CLI |
@@ -476,12 +476,12 @@ curl -fsS http://localhost:8080/healthz
 
 ## 7. Built-In 4-Tab Admin Console (`/admin`)
 
-Open **`http://localhost:8080/admin`** directly from the single Ogem binary—zero external Node/React frontend or database required. The UI enforces strict CSP headers and keeps your Master Key **strictly in browser memory** (never in URLs, cookies, or `localStorage`).
+Open **`http://localhost:8080/admin`** directly from the single Ogem binary, with zero external Node/React frontend or database required. The UI enforces strict CSP headers and keeps your Master Key **strictly in browser memory** (never in URLs, cookies, or `localStorage`).
 
 | Tab | Capabilities & Backing Endpoints |
 |---|---|
 | **1. Overview** | Real-time KPI cards (requests, active requests, tokens, USD cost, active keys, endpoints, uptime, memory, goroutines), 1-click **Reload Config** (`POST /admin/api/reload`), optional 10s auto-refresh, and **Account Pool Health** (`GET /admin/api/accounts` showing healthy vs. cooling keys per provider/region). |
-| **2. Virtual Keys & Quick Connect** | Issue and revoke scoped virtual keys (`GET /admin/api/keys`, `POST /admin/api/keys/create`, `DELETE /admin/api/keys/delete`) with USD budgets, request caps, and model allowlists—plus 1-click copy-paste **Quick Connect** snippets for **Claude Code**, **Codex / OpenAI / Cursor**, **Gemini CLI**, **OpenRouter Drop-In** (`/api/v1`), and **MCP Client** (`/v1/mcp`). |
+| **2. Virtual Keys & Quick Connect** | Issue and revoke scoped virtual keys (`GET /admin/api/keys`, `POST /admin/api/keys/create`, `DELETE /admin/api/keys/delete`) with USD budgets, request caps, and model allowlists, plus 1-click copy-paste **Quick Connect** snippets for **Claude Code**, **Codex / OpenAI / Cursor**, **Gemini CLI**, **OpenRouter Drop-In** (`/api/v1`), and **MCP Client** (`/v1/mcp`). |
 | **3. 137 Providers Explorer** | Searchable, filterable catalog (`GET /admin/api/providers`) across all 137 built-in providers with **Configured / Available** status toggle, category filter, **ZDR Only** filter, and live multi-account counts. |
 | **4. API Playground** | Send live prompts across **OpenAI** (`/v1/chat/completions`), **Anthropic** (`/v1/messages`), and **Gemini** (`/v1beta/models/{model}:generateContent`) and inspect `X-Ogem-Provider`, `X-Ogem-Model`, `X-Ogem-Latency-Ms`, `X-Ogem-Cost-USD`, `X-Ogem-Cache`, and `X-Ogem-Hedged` headers alongside raw JSON responses. |
 
@@ -489,9 +489,9 @@ Open **`http://localhost:8080/admin`** directly from the single Ogem binary—ze
 
 ## Related Guides
 
-- [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*` OpenRouter aliases, Anthropic `/v1/messages`, Gemini `/v1beta/*`, MCP Gateway, and `/v1/credits`
-- [Providers & KeyPool](providers.md) — All 17 native/enterprise providers, 120 declarative presets, `GET /v1/providers`, and `KeyPool` rotation
-- [Routing & Reliability](routing-and-reliability.md) — `ogem/auto`, `openrouter/free`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto` variants, `@preset/<name>`, `model_aliases`, hedging, and circuit breakers
-- [Security & Operations](security-and-operations.md) — Fail-closed `auth.Gate`, guardrails, streaming PII redaction, caching, and observability
-- [Configuration & Deployment](configuration.md) — Complete `config.yaml`, environment variables, and deployment reference
-- [SDKs & Development](sdks-and-development.md) — Official Go, Python, and JS/TS SDKs and local build/test workflows
+- [Protocols & APIs](protocols-and-apis.md): OpenAI, `/api/v1/*` OpenRouter aliases, Anthropic `/v1/messages`, Gemini `/v1beta/*`, MCP Gateway, and `/v1/credits`
+- [Providers & KeyPool](providers.md): All 17 native/enterprise providers, 120 declarative presets, `GET /v1/providers`, and `KeyPool` rotation
+- [Routing & Reliability](routing-and-reliability.md): `ogem/auto`, `openrouter/free`, `:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto` variants, `@preset/<name>`, `model_aliases`, hedging, and circuit breakers
+- [Security & Operations](security-and-operations.md): Fail-closed `auth.Gate`, guardrails, streaming PII redaction, caching, and observability
+- [Configuration & Deployment](configuration.md): Complete `config.yaml`, environment variables, and deployment reference
+- [SDKs & Development](sdks-and-development.md): Official Go, Python, and JS/TS SDKs and local build/test workflows

@@ -591,7 +591,7 @@ export function KeysPanel({ apiCtx, authUser, t }: KeysPanelProps) {
                     </td>
                     <td>
                       <div className="model-cell">
-                        <code className="mono">{k.key || k.virtual_key || k.key_prefix || '—'}</code>
+                        <code className="mono">{k.key || k.virtual_key || k.key_prefix || '-'}</code>
                         <span className="model-cell__id">{k.id}</span>
                       </div>
                     </td>
@@ -607,7 +607,7 @@ export function KeysPanel({ apiCtx, authUser, t }: KeysPanelProps) {
                             {teamNameById.get(k.team_id) || k.team_id}
                           </span>
                         )}
-                        {!k.org_id && !k.team_id && <span className="params-hint">—</span>}
+                        {!k.org_id && !k.team_id && <span className="params-hint">-</span>}
                       </div>
                     </td>
                     <td>

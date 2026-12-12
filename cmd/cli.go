@@ -71,7 +71,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprint(w, `ogem — One-Click Enterprise AI Gateway (137+ providers, OpenAI/Anthropic/Gemini/OpenRouter parity)
+	_, _ = fmt.Fprint(w, `ogem: One-Click Enterprise AI Gateway (137+ providers, OpenAI/Anthropic/Gemini/OpenRouter parity)
 
 Usage:
   ogem [flags]                                Start the gateway server (alias for 'ogem serve')
@@ -292,7 +292,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	if len(providerNames) > 0 {
 		_, _ = fmt.Fprintf(stdout, "  Detected providers (%d): %s\n", len(providerNames), strings.Join(providerNames, ", "))
 	} else {
-		_, _ = fmt.Fprintf(stdout, "  Providers: starter defaults (claude, openai, studio) — add your API keys to %s\n", envOut)
+		_, _ = fmt.Fprintf(stdout, "  Providers: starter defaults (claude, openai, studio); add your API keys to %s\n", envOut)
 	}
 	_, _ = fmt.Fprintf(stdout, "\nQuick start:\n  set -a && source %s && set +a\n  ogem --config %s\n\n", envOut, cfgOut)
 	_, _ = fmt.Fprintf(stdout, "Client exports (Claude Code, Codex, Gemini CLI, OpenRouter):\n%s", clientExports)

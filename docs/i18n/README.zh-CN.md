@@ -6,7 +6,7 @@
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](../../LICENSE)
 
-Ogem 是一款使用 **Go 1.26+** 编写的高性能单静态二进制企业级 AI 网关（内存约 25 MB，冷启动 <20 ms，零 Python/Prisma 开销）。它将**三向入站协议**（OpenAI + OpenRouter `/api/v1/*` + WebSocket `/v1/responses` 与 `/backend-api/codex/responses`、Anthropic Messages + Vertex AI 批处理、Google Gemini `v1beta`）、**MCP 网关**、**137 家内置供应商**（17 原生/企业 + 120 预设 + 自定义 + 支持 HTTP/SOCKS5 代理隔离的单账号 `provider_credentials` + 可选 OAuth 池）、**嵌入式 SQLite（WAL）与 PostgreSQL（`pgx/v5`）**控制面持久化、**5 角色 RBAC**、OIDC SSO、SHA-256 哈希链防篡改审计日志、AES-256-GCM/KMS 信封加密，以及经 Brotli 预压缩（`<100 KiB`）的 **OpenRouter 级 React 19 工作台与 RBAC 管理控制面（`/#/admin`）**集于一身——**100% Apache 2.0，永久零付费墙**。
+Ogem 是一款使用 **Go 1.26+** 编写的高性能单静态二进制企业级 AI 网关（内存约 25 MB，冷启动 <20 ms，零 Python/Prisma 开销）。它将**三向入站协议**（OpenAI + OpenRouter `/api/v1/*` + WebSocket `/v1/responses` 与 `/backend-api/codex/responses`、Anthropic Messages + Vertex AI 批处理、Google Gemini `v1beta`）、**MCP 网关**、**137 家内置供应商**（17 原生/企业 + 120 预设 + 自定义 + 支持 HTTP/SOCKS5 代理隔离的单账号 `provider_credentials` + 可选 OAuth 池）、**嵌入式 SQLite（WAL）与 PostgreSQL（`pgx/v5`）**控制面持久化、**5 角色 RBAC**、OIDC SSO、SHA-256 哈希链防篡改审计日志、AES-256-GCM/KMS 信封加密，以及经 Brotli 预压缩（`<100 KiB`）的 **OpenRouter 级 React 19 工作台与 RBAC 管理控制面（`/#/admin`）**集于一身，**100% Apache 2.0，永久零付费墙**。
 
 ![Ogem Web 工作台：单条提示词并排对比三个模型的响应、延迟、Token 与成本](../images/workbench-chat.jpg)
 
@@ -36,7 +36,7 @@ Ogem 是一款使用 **Go 1.26+** 编写的高性能单静态二进制企业级 
 
 ---
 
-## 快速开始 — 一键启动与切换
+## 快速开始：一键启动与切换
 
 ### 1. 一行安装与零配置即启（无需 `config.yaml`）
 

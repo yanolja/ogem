@@ -36,7 +36,7 @@ func runOgemCLI(t testing.TB, sandbox *SandboxProxy, workDir string, extraEnv []
 }
 
 // =============================================================================
-// Gap 4 — Special Compat Presets (writer, assemblyai, voyage) & --detect-local
+// Gap 4: Special Compat Presets (writer, assemblyai, voyage) & --detect-local
 // =============================================================================
 
 func TestSandboxE2E_SpecialCompatPresetsAndDetectLocal(t *testing.T) {
@@ -150,7 +150,7 @@ providers:
 }
 
 // =============================================================================
-// Gap 5 (Part 1) — All CLI Subcommands on Real Compiled Binary
+// Gap 5 (Part 1): All CLI Subcommands on Real Compiled Binary
 // =============================================================================
 
 func TestSandboxE2E_CLISubcommands(t *testing.T) {
@@ -324,7 +324,7 @@ openai-api-key:
 }
 
 // =============================================================================
-// Gap 5 (Part 2) — Embeddable In-Process Go SDK (gateway.NewBuilder())
+// Gap 5 (Part 2): Embeddable In-Process Go SDK (gateway.NewBuilder())
 // Mode A (Zero-socket Go), Mode B (Zero-socket HTTP), Mode C (Embedded TCP)
 // =============================================================================
 

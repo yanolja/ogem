@@ -1257,7 +1257,7 @@ func TestFilterAndRankQuantizationsCapabilitiesAndSoftPreferences(t *testing.T) 
 		}
 
 		// PreferredMinThroughput=100 + SortPrice: meeting candidates (1, 2) come first sorted by price,
-		// followed by non-meeting candidates (3, 0, 4) sorted by price — none dropped!
+		// followed by non-meeting candidates (3, 0, 4) sorted by price (none dropped)
 		gotTPS, err := FilterAndRankCandidates(candidates, ProviderPreferences{
 			Sort:                   SortPrice,
 			PreferredMinThroughput: &PercentileThreshold{Flat: floatPtr(100)},
@@ -1299,7 +1299,7 @@ func TestFilterAndRankQuantizationsCapabilitiesAndSoftPreferences(t *testing.T) 
 			t.Fatalf("Combined soft preferences = %v, want [2 4 1 3 0]", candidateIndices(gotBoth))
 		}
 
-		// Unreachable soft threshold does NOT fail closed — all candidates survive.
+		// Unreachable soft threshold does NOT fail closed; all candidates survive.
 		gotUnreachable, err := FilterAndRankCandidates(candidates, ProviderPreferences{
 			PreferredMinThroughput: &PercentileThreshold{Flat: floatPtr(10000)},
 			PreferredMaxLatency:    &PercentileThreshold{Flat: floatPtr(0.001)},

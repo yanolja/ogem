@@ -734,7 +734,7 @@
 }
 
 /* ============================================================================
-   View 1 — OpenRouter Chat Room + Left Room Sidebar + Launchpad
+   View 1: OpenRouter Chat Room + Left Room Sidebar + Launchpad
    ============================================================================ */
 .chat-shell {
   flex: 1 0 auto;
@@ -1942,7 +1942,7 @@
 }
 
 /* ============================================================================
-   View 2 — OpenRouter 2-Column Models Explorer + Sticky Compare Tray
+   View 2: OpenRouter 2-Column Models Explorer + Sticky Compare Tray
    ============================================================================ */
 .explorer-layout {
   display: grid;
@@ -2703,7 +2703,7 @@
 }
 
 /* ============================================================================
-   View 3 — Active Configured Providers Grid
+   View 3: Active Configured Providers Grid
    ============================================================================ */
 .active-providers-grid {
   display: grid;
@@ -2761,7 +2761,7 @@
 }
 
 /* ============================================================================
-   View 4 — Interactive SVG Analytics & Request Trace Table
+   View 4: Interactive SVG Analytics & Request Trace Table
    ============================================================================ */
 .subsection {
   margin-bottom: var(--space-lg);
@@ -3120,7 +3120,7 @@
 }
 
 /* ============================================================================
-   View 5 — Docs & Cobalt High-Contrast Quickstart Band
+   View 5: Docs & Cobalt High-Contrast Quickstart Band
    ============================================================================ */
 .graphite-band {
   width: 100%;
@@ -3756,7 +3756,7 @@
 }
 
 /* ============================================================================
-   View 6 — Enterprise RBAC Admin Control Plane
+   View 6: Enterprise RBAC Admin Control Plane
    ============================================================================ */
 .topnav__identity {
   display: inline-flex;

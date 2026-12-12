@@ -129,7 +129,7 @@ func TestOIDCHandlers_FullLifecycleAndSecurity(t *testing.T) {
 	require.NoError(t, err)
 	defer proxy.Shutdown()
 
-	// 1. GET /auth/config exposes only oidc_enabled & provider_name — ZERO secrets!
+	// 1. GET /auth/config exposes only oidc_enabled & provider_name (ZERO secrets)
 	recCfg := httptest.NewRecorder()
 	proxy.HandleAuthConfig(recCfg, httptest.NewRequest(http.MethodGet, "/auth/config", nil))
 	require.Equal(t, http.StatusOK, recCfg.Code)

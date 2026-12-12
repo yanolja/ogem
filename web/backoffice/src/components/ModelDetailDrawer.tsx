@@ -229,7 +229,7 @@ export function ModelDetailDrawer({
               <div className="drawer-spec-cell">
                 <div className="metric-pair__label">{t.models.drawerLiveEndpoints}</div>
                 <div className="metric-pair__value">
-                  {loadingEndpoints ? '…' : endpoints.length > 0 ? endpoints.length : '—'}
+                  {loadingEndpoints ? '…' : endpoints.length > 0 ? endpoints.length : '-'}
                 </div>
               </div>
               <div className="drawer-spec-cell">
@@ -249,7 +249,7 @@ export function ModelDetailDrawer({
                 <div className="metric-pair__value">
                   {model.cachedReadPer1M > 0
                     ? formatPricePer1M(model.cachedReadPer1M, t.models.freeLabel, true)
-                    : '—'}
+                    : '-'}
                 </div>
               </div>
             </div>
@@ -410,14 +410,14 @@ export function ModelDetailDrawer({
                         <td className="num-col">
                           {ep.hasPricing
                             ? `${formatPricePer1M(ep.inputPricePer1M, t.models.freeLabel, true)} / ${formatPricePer1M(ep.outputPricePer1M, t.models.freeLabel, true)}`
-                            : '—'}
+                            : '-'}
                         </td>
                         <td>
                           <div className="cap-list">
                             {ep.rpmLimit ? <span className="tag">{ep.rpmLimit} RPM</span> : null}
                             {ep.tpmLimit ? <span className="tag">{ep.tpmLimit} TPM</span> : null}
                             {ep.zdr ? <span className="tag tag--accent">{t.models.epZdr}</span> : null}
-                            {!ep.rpmLimit && !ep.tpmLimit && !ep.zdr ? '—' : null}
+                            {!ep.rpmLimit && !ep.tpmLimit && !ep.zdr ? '-' : null}
                           </div>
                         </td>
                       </tr>

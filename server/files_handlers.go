@@ -1189,7 +1189,7 @@ func (s *ModelProxy) HandleFineTuningJobResume(w http.ResponseWriter, r *http.Re
 	})
 }
 
-// Helper methods for fine-tuning operations — always snapshot endpoints BEFORE making remote HTTP calls.
+// Helper methods for fine-tuning operations; always snapshot endpoints BEFORE making remote HTTP calls.
 
 func (s *ModelProxy) selectFineTuningEndpoint(_ context.Context, model string) (provider.AiEndpoint, error) {
 	endpoints := s.snapshotEndpoints()

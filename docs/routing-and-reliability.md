@@ -2,7 +2,7 @@
 
 # Routing & Reliability
 
-Ogem combines OpenRouter-grade per-request routing controls—including model variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`, `:fast`), inline thinking suffixes `model(high|16384|none)` with cross-provider thinking sanitization, free-tier meta-routing (`openrouter/free` / `ogem/free`), per-candidate `models[]` variants/presets, reusable `@preset/<name>` presets, glob-capable `model_aliases`, and `reasoning`/`plugins` extensions—with `fill_first` / `usage_based` routing, error-class-aware `fallbacks`, model-scoped cooldowns, tag & strict data-residency pinning (`residency_groups`), compaction-resilient coding-agent session affinity, declarative JSON-path `payload_rules`, per-account `provider_credentials` pools, SSE/non-stream `keepalive`, HTTP-200 `stream_bootstrap` overload failover, speculative hedging, 3-state circuit breakers, strict context compression, and deduplicated/Vertex AI batch processing.
+Ogem combines OpenRouter-grade per-request routing controls (model variant suffixes `:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`, `:fast`; inline thinking suffixes `model(high|16384|none)` with cross-provider thinking sanitization; free-tier meta-routing `openrouter/free` / `ogem/free`; per-candidate `models[]` variants/presets; reusable `@preset/<name>` presets; glob-capable `model_aliases`; and `reasoning`/`plugins` extensions) with `fill_first` / `usage_based` routing, error-class-aware `fallbacks`, model-scoped cooldowns, tag & strict data-residency pinning (`residency_groups`), compaction-resilient coding-agent session affinity, declarative JSON-path `payload_rules`, per-account `provider_credentials` pools, SSE/non-stream `keepalive`, HTTP-200 `stream_bootstrap` overload failover, speculative hedging, 3-state circuit breakers, strict context compression, and deduplicated/Vertex AI batch processing.
 
 ---
 
@@ -22,7 +22,7 @@ Ogem resolves the `model` identifier verbatim against your configured catalog **
    `{"model": "vertex/us-central1/gemini-4-carbon"}`
 5. **Comma-separated or array fallback chains (with per-candidate variants & presets)**:
    `{"model": "gpt-6.2-astra,claude-sonnet-5-5,gemini-4-carbon"}`
-   or OpenRouter-style `{"models": ["claude-sonnet-5-5:exacto", "gpt-6.2-sol:floor", "@preset/code-review"]}` — each entry in `models[]` independently resolves its own variant suffix (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`, `:fast`) or `@preset/<slug>` overrides when attempted.
+   or OpenRouter-style `{"models": ["claude-sonnet-5-5:exacto", "gpt-6.2-sol:floor", "@preset/code-review"]}`. Each entry in `models[]` independently resolves its own variant suffix (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`, `:fast`) or `@preset/<slug>` overrides when attempted.
 6. **Static fallback chains** in `config.yaml` via `fallback_models` (automatically engaged when the primary model is unavailable or rate-limited).
 7. **Dynamic complexity & free-tier auto-routers**:
    `{"model": "ogem/auto"}` (aliases: `openrouter/auto`, `auto`) for full 3-tier complexity routing, or `{"model": "openrouter/free"}` (alias: `ogem/free`) to route strictly across available `$0` free and local endpoints.
@@ -37,20 +37,20 @@ Ogem resolves the `model` identifier verbatim against your configured catalog **
 
 Ogem supports ten pluggable routing strategies configurable via `routing.strategy` in `config.yaml` and manageable at runtime through RBAC/master-key protected endpoints:
 
-- **`latency`** *(default)* — routes to the healthy endpoint with the lowest observed latency (optionally blended across pods via `shared_metrics`).
-- **`cost`** — routes to the lowest-cost endpoint for the requested model.
-- **`fill_first`** — sticks to the highest-priority healthy, non-cooled-down endpoint until it hits quota, rate-limit, or cooldown, maximizing upstream prompt-cache hit rates across coding agents and multi-turn chats.
-- **`usage_based`** — routes to the endpoint with the lowest current RPM/TPM utilization ratio using sliding-window local counters and optional shared state, balancing load proportionally to each endpoint's declared `rpm` / `tpm` ceilings.
-- **`round_robin`**, **`weighted_round_robin`**, **`least_connections`**, **`random_weighted`**, **`performance_based`**, and **`adaptive`** — load-balanced and multi-signal composite strategies.
+- **`latency`** *(default)*: routes to the healthy endpoint with the lowest observed latency (optionally blended across pods via `shared_metrics`).
+- **`cost`**: routes to the lowest-cost endpoint for the requested model.
+- **`fill_first`**: sticks to the highest-priority healthy, non-cooled-down endpoint until it hits quota, rate-limit, or cooldown, maximizing upstream prompt-cache hit rates across coding agents and multi-turn chats.
+- **`usage_based`**: routes to the endpoint with the lowest current RPM/TPM utilization ratio using sliding-window local counters and optional shared state, balancing load proportionally to each endpoint's declared `rpm` / `tpm` ceilings.
+- **`round_robin`**, **`weighted_round_robin`**, **`least_connections`**, **`random_weighted`**, **`performance_based`**, and **`adaptive`**: load-balanced and multi-signal composite strategies.
 
 Control APIs:
 
-- `GET /v1/routing/stats` — aggregate routing statistics
-- `GET /v1/routing/health` — router status, active strategy, adaptive state, and open circuit count
-- `PATCH /v1/routing/config` — hot-update routing configuration (bounded to 64 KiB)
-- `GET /v1/routing/endpoints/{provider}/{region}` — per-endpoint latency, throughput, and circuit metrics
-- `GET /admin/api/routing/cooldowns` & `POST /admin/api/routing/cooldowns/clear` — inspect and clear model-scoped / account-level cooldowns
-- `GET /admin/api/routing/credentials` — inspect masked per-account `provider_credentials` pool status
+- `GET /v1/routing/stats`: aggregate routing statistics
+- `GET /v1/routing/health`: router status, active strategy, adaptive state, and open circuit count
+- `PATCH /v1/routing/config`: hot-update routing configuration (bounded to 64 KiB)
+- `GET /v1/routing/endpoints/{provider}/{region}`: per-endpoint latency, throughput, and circuit metrics
+- `GET /admin/api/routing/cooldowns` & `POST /admin/api/routing/cooldowns/clear`: inspect and clear model-scoped / account-level cooldowns
+- `GET /admin/api/routing/credentials`: inspect masked per-account `provider_credentials` pool status
 
 ### Error-Class-Aware Fallbacks (`fallbacks`) & Model-Scoped Cooldowns
 
@@ -131,7 +131,7 @@ Append any of the seven canonical variant suffixes to a model name (or to indivi
 
 ### Inline Thinking Suffixes `model(...)` & Cross-Provider Thinking Sanitizer (`routing/thinking.go`)
 
-CLI and coding-agent callers can control reasoning effort or explicit thinking token budgets directly inside the `model` string—without changing SDK payload schemas:
+CLI and coding-agent callers can control reasoning effort or explicit thinking token budgets directly inside the `model` string, without changing SDK payload schemas:
 
 - **Supported Inline Forms (`ParseThinkingSuffix`)**:
   - Named effort levels: `claude-sonnet-4-6(minimal)`, `claude-sonnet-4-6(low)`, `gpt-5.4-mini(medium)`, `claude-sonnet-4-6(high)`, `claude-opus-4-6(max)`, `gemini-3.7-flash(auto)`, or `claude-sonnet-4-6(none)` (disables thinking).
@@ -284,9 +284,9 @@ routing:
   5. Request `user` field (only when `fallback_to_user: true`)
   6. **Compaction-Resilient Message Prefix Hash (`enable_prefix_hash`)**: Computes progressively shorter leading message prefix hashes (first 4 messages → first 2 → leading `system`/`developer` block → first message). Normal turns match their longest common prefix while coding-agent compaction events still match their stable system/anchor prefix. Raw session IDs and prompt contents are SHA-256 hashed (`ogem:affinity:<sha256>`) and never logged.
 - **Rebind Policy (`rebind_on`)**:
-  - `error` *(default)* — rebinds to the next healthy HRW candidate on endpoint-health failures while preserving stickiness across `request_scoped`, `context_window`, and `content_policy` errors.
-  - `quota` — rebinds only on rate-limit, quota exhaustion, or overload errors.
-  - `never` — strictly pinned; refuses automatic rebinding.
+  - `error` *(default)*: rebinds to the next healthy HRW candidate on endpoint-health failures while preserving stickiness across `request_scoped`, `context_window`, and `content_policy` errors.
+  - `quota`: rebinds only on rate-limit, quota exhaustion, or overload errors.
+  - `never`: strictly pinned; refuses automatic rebinding.
 - **Subagent Parent Pinning (`PinSubagent` / `ResolveAffinityKey`)**: Subagent sessions can be pinned to their parent coding-agent's affinity key (recursively resolved up to 8 hops, cycle-safe, synced via Valkey `ogem:affinity:subagent:*`) so spawned subagents share the parent's warm prompt cache on the same backend endpoint.
 - **HRW + Valkey Failover**: Computes order-independent Highest Random Weight (Rendezvous) hashing (`sha256(sessionID + "\x00" + provider + "/" + region)`) and persists cross-pod bindings in Valkey/Redis for `ttl`. Open circuit breakers and cooled-down endpoints are filtered out first so unhealthy pinned endpoints fail over cleanly.
 
@@ -317,7 +317,7 @@ routing:
 Include `"transforms": ["middle-out"]` to automatically compress over-budget conversations before upstream dispatch without mutating the caller's request:
 
 - **Anchoring**: Preserves leading `system` / `developer` instructions, the first `user` message (original task intent), and the largest contiguous suffix of recent turns that fits within `contextWindow - reserveOutputTokens`.
-- **Atomic Tool-Call Pairs**: Conversational turns are grouped into atomic turn units so an assistant `tool_calls` message and its corresponding `tool` result messages are always kept or omitted together—preventing invalid tool-call histories.
+- **Atomic Tool-Call Pairs**: Conversational turns are grouped into atomic turn units so an assistant `tool_calls` message and its corresponding `tool` result messages are always kept or omitted together, preventing invalid tool-call histories.
 - **Fail-Closed Output Reservation (`ApplyMiddleOutTransformStrict`)**: Honors explicit `max_tokens` / `max_completion_tokens` reservations and fails closed with `ErrContextWindowExceeded` whenever the reserved output alone meets/exceeds the context window or non-droppable fixed content (tool schemas, images, framing) plus reserved output still overflows after compression.
 
 ---
@@ -355,18 +355,18 @@ circuit_breaker:
 ```
 
 - **State Machine**: `closed` → `open` (fast-fails traffic until `open_timeout`) → `half_open` (admits bounded probes; closes after `success_threshold` consecutive successes, or immediately re-trips to `open` on any probe failure).
-- **Leak-Free Probe Release (`ReleaseProbe`)**: If an admitted `half_open` attempt is rejected locally or canceled prior to upstream dispatch, Ogem calls `ReleaseProbe` to return the probe slot without recording a spurious success or failure—preventing endpoints from wedging in `half_open`.
+- **Leak-Free Probe Release (`ReleaseProbe`)**: If an admitted `half_open` attempt is rejected locally or canceled prior to upstream dispatch, Ogem calls `ReleaseProbe` to return the probe slot without recording a spurious success or failure, preventing endpoints from wedging in `half_open`.
 - **Shared Inspection & Manual Reset API** (master-key protected, wired directly to the live dispatch registry):
-  - `GET /v1/routing/circuit-breakers/` — snapshot of all endpoint breakers
-  - `GET /v1/routing/circuit-breakers/{provider}/{region}` (or `{provider}:{region}`) — single endpoint breaker status
-  - `POST /v1/routing/circuit-breakers/{provider}/{region}/reset` — manually close and clear counters
+  - `GET /v1/routing/circuit-breakers/`: snapshot of all endpoint breakers
+  - `GET /v1/routing/circuit-breakers/{provider}/{region}` (or `{provider}:{region}`): single endpoint breaker status
+  - `POST /v1/routing/circuit-breakers/{provider}/{region}/reset`: manually close and clear counters
 
 ---
 
 ## 9. Batch Processing (`@batch`, `/v1/batches` & Vertex AI `/v1/messages/batches`)
 
 - **Inline `@batch` Routing**: Append `@batch` to supported OpenAI models (e.g., `"model": "gpt-5.4@batch"`) for transparent batch queueing (up to 50% cost reduction) with payload-based deduplication via deterministic `request_id`.
-- **Complete Dual-File Settlement**: Batch polling reads **both** `output_file_id` and `error_file_id`, settling every queued waiter once by matching `custom_id`—cleanly handling partial outputs, per-row errors, expired batches, and missing rows without leaking waiter maps.
+- **Complete Dual-File Settlement**: Batch polling reads **both** `output_file_id` and `error_file_id`, settling every queued waiter once by matching `custom_id`, cleanly handling partial outputs, per-row errors, expired batches, and missing rows without leaking waiter maps.
 - **Direct OpenAI Batch API (`/v1/batches`)**: Create, list, inspect, and cancel batch jobs natively. Completed `output_file_id` and `error_file_id` artifacts are durably staged into the caller's tenant-scoped `/v1/files` namespace.
 - **Vertex AI Batch Prediction for Anthropic `/v1/messages/batches` (`vertex_batch`)**: Enable via `vertex_batch` YAML or `OGEM_VERTEX_BATCH_BUCKET` to back Anthropic Message Batches with pure-Go GCS JSONL + Vertex AI `batchPredictionJobs` (`msgbatch_vtx_` IDs):
   - Supports **both Claude-on-Vertex** (default region `us-east5`, normalizing model IDs to `@YYYYMMDD` and injecting `anthropic_version: "vertex-2023-10-16"`) and **Gemini-on-Vertex** (default `gemini_region: "global"`, translating Anthropic Messages rows to Gemini `generateContent` and back to Anthropic Messages JSONL on `/results`).
@@ -488,9 +488,9 @@ provider_credentials:
 
 ## Related Guides
 
-- [1-Click Switch & Migration](migration.md) — Zero-config start, OpenRouter/LiteLLM/CLIProxyAPI migration, and client `ogem env` setup
-- [Protocols & APIs](protocols-and-apis.md) — OpenAI, `/api/v1/*`, Anthropic, Gemini, MCP, and OpenRouter attribution & credits
-- [Providers & KeyPool](providers.md) — All 17 native/enterprise providers, 120 presets, `GET /v1/providers`, and universal `KeyPool` rotation
-- [Security & Operations](security-and-operations.md) — Zero-trust auth, guardrails, `/readyz`, hot-reload, and observability
-- [Configuration & Deployment](configuration.md) — Complete `config.yaml` and environment variable reference
-- [SDKs & Development](sdks-and-development.md) — Official Go, Python, and JS/TS SDKs
+- [1-Click Switch & Migration](migration.md): Zero-config start, OpenRouter/LiteLLM/CLIProxyAPI migration, and client `ogem env` setup
+- [Protocols & APIs](protocols-and-apis.md): OpenAI, `/api/v1/*`, Anthropic, Gemini, MCP, and OpenRouter attribution & credits
+- [Providers & KeyPool](providers.md): All 17 native/enterprise providers, 120 presets, `GET /v1/providers`, and universal `KeyPool` rotation
+- [Security & Operations](security-and-operations.md): Zero-trust auth, guardrails, `/readyz`, hot-reload, and observability
+- [Configuration & Deployment](configuration.md): Complete `config.yaml` and environment variable reference
+- [SDKs & Development](sdks-and-development.md): Official Go, Python, and JS/TS SDKs

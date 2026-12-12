@@ -297,11 +297,11 @@ export function ActivityView({
                           </td>
                           <td className="num-col">{formatNumber(rank.requests)}</td>
                           <td className="num-col">
-                            {rank.totalTokens > 0 ? formatCompactNumber(rank.totalTokens) : '—'}
+                            {rank.totalTokens > 0 ? formatCompactNumber(rank.totalTokens) : '-'}
                           </td>
                           <td className="num-col">{formatCostUsd(rank.costUsd)}</td>
                           <td className="num-col">
-                            {rank.avgLatencyMs > 0 ? formatLatencyMs(rank.avgLatencyMs) : '—'}
+                            {rank.avgLatencyMs > 0 ? formatLatencyMs(rank.avgLatencyMs) : '-'}
                           </td>
                         </tr>
                       );
@@ -446,7 +446,7 @@ export function ActivityView({
                           <td className="num-col">
                             {rec.totalTokens > 0
                               ? `${formatNumber(rec.promptTokens)} / ${formatNumber(rec.completionTokens)}`
-                              : '—'}
+                              : '-'}
                           </td>
                           <td className="num-col">
                             {formatLatencyMs(rec.latencyMs)}
@@ -476,7 +476,7 @@ export function ActivityView({
                                     {t.activity.traceGatewayOverhead}
                                   </div>
                                   <div className="metric-pair__value mono">
-                                    {overheadText || '—'}
+                                    {overheadText || '-'}
                                   </div>
                                 </div>
                                 <div>

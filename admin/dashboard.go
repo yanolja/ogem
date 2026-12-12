@@ -928,7 +928,7 @@ const dashboardTemplate = `<!DOCTYPE html>
 
                 <div id="created-key-banner" class="secret-reveal" role="region" aria-label="Newly created virtual key">
                     <div class="secret-reveal-head">
-                        <span class="secret-reveal-title">Virtual Key Created — Copy Once Now (Not Shown Again)</span>
+                        <span class="secret-reveal-title">Virtual Key Created: Copy Once Now (Not Shown Again)</span>
                         <button type="button" class="btn btn-sm btn-ghost" id="btn-dismiss-created">Dismiss &amp; Clear</button>
                     </div>
                     <div id="created-key-value" class="secret-box"></div>
@@ -1057,15 +1057,15 @@ const dashboardTemplate = `<!DOCTYPE html>
                         <div class="field">
                             <label for="pg-protocol">Endpoint Protocol</label>
                             <select id="pg-protocol">
-                                <option value="openai">OpenAI Chat Completions — POST /v1/chat/completions</option>
-                                <option value="anthropic">Anthropic Messages — POST /v1/messages</option>
-                                <option value="gemini">Gemini GenerateContent — POST /v1beta/models/{model}:generateContent</option>
+                                <option value="openai">OpenAI Chat Completions (POST /v1/chat/completions)</option>
+                                <option value="anthropic">Anthropic Messages (POST /v1/messages)</option>
+                                <option value="gemini">Gemini GenerateContent (POST /v1beta/models/{model}:generateContent)</option>
                             </select>
                             <div class="status-text mono" id="pg-target-url" style="margin-top:4px;"></div>
                         </div>
 
                         <div class="field">
-                            <label for="pg-api-key">API / Virtual Key (sessionStorage only — never localStorage or cookies)</label>
+                            <label for="pg-api-key">API / Virtual Key (sessionStorage only, never localStorage or cookies)</label>
                             <div style="display:flex;gap:8px;">
                                 <input id="pg-api-key" type="password" placeholder="Paste virtual key or master key" autocomplete="off" spellcheck="false" style="flex:1;">
                                 <button type="button" class="btn btn-sm" id="btn-pg-clear-key">Clear Key</button>
@@ -1116,12 +1116,12 @@ const dashboardTemplate = `<!DOCTYPE html>
                     </div>
 
                     <div class="attr-grid" id="pg-attr-grid">
-                        <div class="attr-card"><div class="attr-key">X-Ogem-Provider</div><div class="attr-val" data-attr="X-Ogem-Provider">—</div></div>
-                        <div class="attr-card"><div class="attr-key">X-Ogem-Model</div><div class="attr-val" data-attr="X-Ogem-Model">—</div></div>
-                        <div class="attr-card"><div class="attr-key">X-Ogem-Latency-Ms</div><div class="attr-val" data-attr="X-Ogem-Latency-Ms">—</div></div>
-                        <div class="attr-card"><div class="attr-key">X-Ogem-Cost-USD</div><div class="attr-val" data-attr="X-Ogem-Cost-USD">—</div></div>
-                        <div class="attr-card"><div class="attr-key">X-Ogem-Cache</div><div class="attr-val" data-attr="X-Ogem-Cache">—</div></div>
-                        <div class="attr-card"><div class="attr-key">X-Ogem-Hedged</div><div class="attr-val" data-attr="X-Ogem-Hedged">—</div></div>
+                        <div class="attr-card"><div class="attr-key">X-Ogem-Provider</div><div class="attr-val" data-attr="X-Ogem-Provider">-</div></div>
+                        <div class="attr-card"><div class="attr-key">X-Ogem-Model</div><div class="attr-val" data-attr="X-Ogem-Model">-</div></div>
+                        <div class="attr-card"><div class="attr-key">X-Ogem-Latency-Ms</div><div class="attr-val" data-attr="X-Ogem-Latency-Ms">-</div></div>
+                        <div class="attr-card"><div class="attr-key">X-Ogem-Cost-USD</div><div class="attr-val" data-attr="X-Ogem-Cost-USD">-</div></div>
+                        <div class="attr-card"><div class="attr-key">X-Ogem-Cache</div><div class="attr-val" data-attr="X-Ogem-Cache">-</div></div>
+                        <div class="attr-card"><div class="attr-key">X-Ogem-Hedged</div><div class="attr-val" data-attr="X-Ogem-Hedged">-</div></div>
                     </div>
 
                     <div style="margin-bottom:6px;font-size:0.75rem;font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.04em;">Assistant Output</div>
@@ -1277,11 +1277,11 @@ const dashboardTemplate = `<!DOCTYPE html>
 
         function formatTime(iso) {
             if (!iso) {
-                return '—';
+                return '-';
             }
             var d = new Date(iso);
             if (isNaN(d.getTime())) {
-                return '—';
+                return '-';
             }
             return d.toLocaleString();
         }
@@ -1442,7 +1442,7 @@ const dashboardTemplate = `<!DOCTYPE html>
                 fill.style.width = pct + '%';
 
                 tbody.appendChild(el('tr', null, [
-                    el('td', { className: 'mono', text: a.provider || '—' }),
+                    el('td', { className: 'mono', text: a.provider || '-' }),
                     el('td', { className: 'mono', text: a.region || 'default' }),
                     el('td', { text: String(healthy) }),
                     el('td', { text: String(cooling) }),
@@ -1591,7 +1591,7 @@ const dashboardTemplate = `<!DOCTYPE html>
 
                 tbody.appendChild(el('tr', null, [
                     nameCell,
-                    el('td', { className: 'mono', text: k.virtual_key || '—' }),
+                    el('td', { className: 'mono', text: k.virtual_key || '-' }),
                     el('td', null, [modelsNode]),
                     el('td', { className: 'mono', text: budgetText }),
                     el('td', { className: 'mono', text: reqText }),
@@ -1888,14 +1888,14 @@ const dashboardTemplate = `<!DOCTYPE html>
                     : el('span', { className: 'badge badge-neutral', text: 'Available' });
                 var zdrBadge = p.zdr
                     ? el('span', { className: 'badge badge-purple', text: 'ZDR' })
-                    : el('span', { className: 'status-text', text: '—' });
+                    : el('span', { className: 'status-text', text: '-' });
                 var acctNode = p.accounts > 0
                     ? el('span', { className: 'badge badge-blue', text: String(p.accounts) + (p.accounts === 1 ? ' account' : ' accounts') })
-                    : el('span', { className: 'status-text', text: '—' });
+                    : el('span', { className: 'status-text', text: '-' });
 
                 tbody.appendChild(el('tr', null, [
-                    el('td', { style: 'font-weight:600;', text: p.name || '—' }),
-                    el('td', { className: 'mono', text: p.type || '—' }),
+                    el('td', { style: 'font-weight:600;', text: p.name || '-' }),
+                    el('td', { className: 'mono', text: p.type || '-' }),
                     el('td', null, [el('span', { className: 'badge badge-neutral', text: p.category || 'general' })]),
                     el('td', null, [statusBadge]),
                     el('td', null, [zdrBadge]),
@@ -2055,7 +2055,7 @@ const dashboardTemplate = `<!DOCTYPE html>
                         var cell = document.querySelector('[data-attr="' + hName + '"]');
                         if (cell) {
                             var val = resp.headers.get(hName);
-                            cell.textContent = val !== null && val !== '' ? val : '—';
+                            cell.textContent = val !== null && val !== '' ? val : '-';
                         }
                     });
 
@@ -2070,7 +2070,7 @@ const dashboardTemplate = `<!DOCTYPE html>
                         var extracted = parsed ? extractAssistantText(proto, parsed) : raw;
                         var replyBox = $('pg-reply-text');
                         replyBox.style.color = 'var(--text)';
-                        replyBox.textContent = extracted || '(No text output extracted — inspect raw response below)';
+                        replyBox.textContent = extracted || '(No text output extracted; inspect raw response below)';
                         $('pg-run-status').textContent = resp.ok ? 'Completed' : ('Request returned HTTP ' + resp.status);
                     });
                 })

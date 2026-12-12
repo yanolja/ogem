@@ -564,7 +564,7 @@ export function ModelsView({
                             </span>
                           </>
                         ) : (
-                          <span className="spec-cluster__item">—</span>
+                          <span className="spec-cluster__item">-</span>
                         )}
                       </div>
 

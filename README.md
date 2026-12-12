@@ -6,7 +6,7 @@ English | [한국어](docs/i18n/README.ko.md) | [日本語](docs/i18n/README.ja.
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Ogem is a high-performance, single-binary enterprise AI gateway written in **Go 1.26+** (~25 MB RAM, <20 ms cold start, zero Python/Prisma overhead). It unifies **3-way inbound protocols** (OpenAI + `/api/v1/*` OpenRouter aliases + WebSocket `/v1/responses` & `/backend-api/codex/responses`, Anthropic Messages + Vertex AI Batch Prediction, and Google Gemini `v1beta`), a Streamable-HTTP **MCP Gateway**, **137 built-in providers** (17 native/enterprise + 120 presets + custom + per-account `provider_credentials` with HTTP/SOCKS5 proxy isolation + opt-in consumer OAuth pool), **embedded SQLite (WAL) & PostgreSQL** control-plane persistence with **5-role RBAC**, OIDC SSO, tamper-evident SHA-256 hash-chained audit logs, AES-256-GCM/KMS envelope encryption, and an **OpenRouter-grade React 19 Workbench & RBAC Admin Control Plane** (`/#/admin`, `<100 KiB` Brotli-precompressed)—**100% Apache 2.0 and never paywalled**.
+Ogem is a high-performance, single-binary enterprise AI gateway written in **Go 1.26+** (~25 MB RAM, <20 ms cold start, zero Python/Prisma overhead). It unifies **3-way inbound protocols** (OpenAI + `/api/v1/*` OpenRouter aliases + WebSocket `/v1/responses` & `/backend-api/codex/responses`, Anthropic Messages + Vertex AI Batch Prediction, and Google Gemini `v1beta`), a Streamable-HTTP **MCP Gateway**, **137 built-in providers** (17 native/enterprise + 120 presets + custom + per-account `provider_credentials` with HTTP/SOCKS5 proxy isolation + opt-in consumer OAuth pool), **embedded SQLite (WAL) & PostgreSQL** control-plane persistence with **5-role RBAC**, OIDC SSO, tamper-evident SHA-256 hash-chained audit logs, AES-256-GCM/KMS envelope encryption, and an **OpenRouter-grade React 19 Workbench & RBAC Admin Control Plane** (`/#/admin`, `<100 KiB` Brotli-precompressed), **100% Apache 2.0 and never paywalled**.
 
 ![The Ogem web workbench: one prompt, three models side by side, with latency, tokens and cost per answer](docs/images/workbench-chat.jpg)
 
@@ -36,7 +36,7 @@ Ogem is a high-performance, single-binary enterprise AI gateway written in **Go 
 
 ---
 
-## Quick Start — One-Click Start & Switch
+## Quick Start: One-Click Start & Switch
 
 ### 1. One-Line Install & Zero-Config Start (No `config.yaml` Needed)
 
@@ -104,4 +104,4 @@ Open **`http://localhost:8080/#/admin`** (when `ui_dir` / `OGEM_UI_DIR` is confi
 
 ## License & Contributing
 
-Licensed under the Apache 2.0 License—see [LICENSE](LICENSE). Before contributing, please review the [Contributor License Agreement](CLA.md) and [Code of Conduct](CODE_OF_CONDUCT.md).
+Licensed under the Apache 2.0 License. See [LICENSE](LICENSE). Before contributing, please review the [Contributor License Agreement](CLA.md) and [Code of Conduct](CODE_OF_CONDUCT.md).

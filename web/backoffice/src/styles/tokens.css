@@ -4,7 +4,7 @@
 :root {
   color-scheme: light;
 
-  /* Crisp Architectural Paper — Light Surfaces */
+  /* Crisp Architectural Paper: Light Surfaces */
   --color-canvas: oklch(97.5% 0.005 256);
   --color-paper: oklch(99.4% 0.002 256);
   --color-paper-2: oklch(96.2% 0.007 256);
@@ -132,7 +132,7 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  /* OpenRouter-Inspired Deep Obsidian Ink — Dark Surfaces */
+  /* OpenRouter-Inspired Deep Obsidian Ink: Dark Surfaces */
   --color-canvas: oklch(13.5% 0.012 260);
   --color-paper: oklch(16.5% 0.014 260);
   --color-paper-2: oklch(20.5% 0.015 260);

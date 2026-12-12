@@ -49,7 +49,7 @@ function prettyJson(raw?: string): string {
 }
 
 function shortHash(hash?: string): string {
-  if (!hash) return '—';
+  if (!hash) return '-';
   if (hash.length <= 16) return hash;
   return `${hash.slice(0, 10)}…${hash.slice(-6)}`;
 }
@@ -366,7 +366,7 @@ export function GovernancePanel({ apiCtx, authUser, t }: GovernancePanelProps) {
                             <span className="tag">{row.key_name || row.key_id}</span>
                           ) : null}
                           {!row.org_id && !row.team_id && !row.key_name && !row.key_id && (
-                            <span className="params-hint">—</span>
+                            <span className="params-hint">-</span>
                           )}
                         </div>
                       </td>
@@ -575,7 +575,7 @@ export function GovernancePanel({ apiCtx, authUser, t }: GovernancePanelProps) {
                           </td>
                           <td>
                             <div className="model-cell">
-                              <span>{entry.actor_email || entry.actor_id || '—'}</span>
+                              <span>{entry.actor_email || entry.actor_id || '-'}</span>
                               {entry.actor_role && (
                                 <span className="model-cell__id">{entry.actor_role}</span>
                               )}
@@ -584,7 +584,7 @@ export function GovernancePanel({ apiCtx, authUser, t }: GovernancePanelProps) {
                           <td className="mono">
                             {entry.resource_type
                               ? `${entry.resource_type}${entry.resource_id ? `:${entry.resource_id}` : ''}`
-                              : '—'}
+                              : '-'}
                           </td>
                           <td>
                             <span
@@ -615,7 +615,7 @@ export function GovernancePanel({ apiCtx, authUser, t }: GovernancePanelProps) {
                                   </span>
                                   <span>
                                     <strong>{t.admin.governance.entryHash}:</strong>{' '}
-                                    {entry.entry_hash || '—'}
+                                    {entry.entry_hash || '-'}
                                   </span>
                                 </div>
                                 <div className="audit-json-grid">

@@ -2,7 +2,7 @@ import type { ChatPane, NormalizedModel } from '../types';
 import { applyModelVariant } from './api';
 
 export function formatContext(tokens: number): string {
-  if (!tokens || tokens <= 0) return '—';
+  if (!tokens || tokens <= 0) return '-';
   if (tokens >= 1_000_000) {
     const val = tokens / 1_000_000;
     return `${Number.isInteger(val) ? val : val.toFixed(1)}M`;
@@ -19,7 +19,7 @@ export function formatPricePer1M(
   freeLabel = 'Free',
   hasPricing = true,
 ): string {
-  if (!hasPricing || !Number.isFinite(usdPer1M) || usdPer1M < 0) return '—';
+  if (!hasPricing || !Number.isFinite(usdPer1M) || usdPer1M < 0) return '-';
   if (usdPer1M === 0) return freeLabel;
   if (usdPer1M < 0.01) return `$${usdPer1M.toFixed(4)}`;
   if (usdPer1M < 1) return `$${usdPer1M.toFixed(3)}`;
@@ -27,13 +27,13 @@ export function formatPricePer1M(
 }
 
 export function formatCompactPricePair(model: NormalizedModel, freeLabel = 'Free'): string {
-  if (!model.hasPricing) return '—';
+  if (!model.hasPricing) return '-';
   if (model.isFree) return freeLabel;
   return `${formatPricePer1M(model.inputPricePer1M, freeLabel, true)} / ${formatPricePer1M(model.outputPricePer1M, freeLabel, true)}`;
 }
 
 export function formatCostUsd(cost: number | null | undefined): string {
-  if (cost === null || cost === undefined || !Number.isFinite(cost)) return '—';
+  if (cost === null || cost === undefined || !Number.isFinite(cost)) return '-';
   if (cost === 0) return '$0.00';
   if (cost < 0.0001) return `$${cost.toFixed(6)}`;
   if (cost < 0.01) return `$${cost.toFixed(4)}`;
@@ -42,7 +42,7 @@ export function formatCostUsd(cost: number | null | undefined): string {
 }
 
 export function formatDollarSummary(cost: number): string {
-  if (!Number.isFinite(cost) || cost < 0) return '—';
+  if (!Number.isFinite(cost) || cost < 0) return '-';
   if (cost === 0) return '$0.00';
   if (cost < 0.01) return `$${cost.toFixed(4)}`;
   if (cost < 100) return `$${cost.toFixed(2)}`;
@@ -50,12 +50,12 @@ export function formatDollarSummary(cost: number): string {
 }
 
 export function formatNumber(n: number | null | undefined): string {
-  if (n === null || n === undefined || !Number.isFinite(n)) return '—';
+  if (n === null || n === undefined || !Number.isFinite(n)) return '-';
   return new Intl.NumberFormat('en-US').format(Math.round(n));
 }
 
 export function formatCompactNumber(n: number | null | undefined): string {
-  if (n === null || n === undefined || !Number.isFinite(n)) return '—';
+  if (n === null || n === undefined || !Number.isFinite(n)) return '-';
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
@@ -63,7 +63,7 @@ export function formatCompactNumber(n: number | null | undefined): string {
 }
 
 export function formatLatencyMs(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '-';
   if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`;
   return `${Math.round(ms)}ms`;
 }
@@ -76,7 +76,7 @@ export function formatOverheadUs(us: number | null | undefined): string {
 
 export function formatUptime(seconds: number | null, text: string | null): string {
   if (text && text.trim()) return text.trim();
-  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return '—';
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return '-';
   const days = Math.floor(seconds / 86400);
   const hours = Math.floor((seconds % 86400) / 3600);
   const mins = Math.floor((seconds % 3600) / 60);

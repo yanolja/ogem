@@ -2,7 +2,7 @@
 
 # Protocols & APIs
 
-Ogem exposes a **3-way universal inbound API**—OpenAI (plus native `/api/v1/*` OpenRouter drop-in routes, LiteLLM Proxy drop-in endpoints, and WebSocket Responses `/v1/responses` + `/backend-api/codex/responses`), native Anthropic Messages, and native Google Gemini `v1beta`/`v1`—alongside a Streamable-HTTP **MCP Gateway** (`2025-06-18` & `2025-11-25`), **OpenRouter-compatible discovery, attribution & credits** (`GET /api/v1/key`, `GET /v1/generation`, `GET /v1/auth/key`, `GET /v1/credits`), a full RBAC-protected **`/admin/api/*` Enterprise Control Plane**, an OpenRouter-grade React 19 Workbench & Admin UI (`/#/admin`), and an embedded zero-dep **`/admin`** console. Any client, SDK, or coding agent can call Ogem in its native protocol and route transparently to any configured backend provider.
+Ogem exposes a **3-way universal inbound API**: OpenAI (plus native `/api/v1/*` OpenRouter drop-in routes, LiteLLM Proxy drop-in endpoints, and WebSocket Responses `/v1/responses` + `/backend-api/codex/responses`), native Anthropic Messages, and native Google Gemini `v1beta`/`v1`. It also provides a Streamable-HTTP **MCP Gateway** (`2025-06-18` & `2025-11-25`), **OpenRouter-compatible discovery, attribution & credits** (`GET /api/v1/key`, `GET /v1/generation`, `GET /v1/auth/key`, `GET /v1/credits`), a full RBAC-protected **`/admin/api/*` Enterprise Control Plane**, an OpenRouter-grade React 19 Workbench & Admin UI (`/#/admin`), and an embedded zero-dep **`/admin`** console. Any client, SDK, or coding agent can call Ogem in its native protocol and route transparently to any configured backend provider.
 
 ---
 
@@ -58,7 +58,7 @@ Enable WebSocket Responses sessions for Codex CLI and stateful low-latency agent
 
 - **Dual Execution Modes (`direct` + `http_bridge`)**:
   - When `responses_ws_upstream_url` (`OGEM_RESPONSES_WS_UPSTREAM_URL`) is configured, Ogem first dials the upstream WebSocket (`direct` mode) with SSRF-safe socket dial control (`utils/safenet`) and streams JSON frames bidirectionally.
-  - When no upstream WS URL is set—or when the direct upstream fails to dial or emits a retryable initial overload error during `StreamBootstrapBuffering`—Ogem transparently fails over to `http_bridge` mode, executing each `response.create` turn through the full HTTP/SSE routing pipeline and translating canonical stream chunks into Responses API WebSocket events (`response.created`, `response.output_text.delta`, `response.completed`).
+  - When no upstream WS URL is set, or when the direct upstream fails to dial or emits a retryable initial overload error during `StreamBootstrapBuffering`, Ogem transparently fails over to `http_bridge` mode, executing each `response.create` turn through the full HTTP/SSE routing pipeline and translating canonical stream chunks into Responses API WebSocket events (`response.created`, `response.output_text.delta`, `response.completed`).
 - **Auto-Chained Turns & Multi-Turn Persistence**: Automatically propagates the session's previous completed response ID across consecutive `response.create` events when `previous_response_id` is omitted (preserving explicit IDs when provided) and loads conversation history from the tenant-isolated `ResponseStore`.
 - **Auth, Bounds & Settlement**: Fails closed without credentials (accepts `Authorization: Bearer`, `x-api-key`, `x-litellm-api-key`, `API-KEY`, or `Sec-WebSocket-Protocol` `openai-insecure-api-key.<token>`), validates browser `Origin` against `allowed_origins`/`realtime_allowed_origins` (same-origin fail-closed default), bounds frames at `4 MiB` with `30s` ping/pong keepalives, and settles usage asynchronously from `response.completed` / `response.incomplete` events.
 
@@ -114,11 +114,11 @@ curl "http://localhost:8080/v1/providers?configured=true" \
 
 Ogem natively speaks the Anthropic Messages protocol as a drop-in replacement for **Claude Code** and official Anthropic SDKs via `ANTHROPIC_BASE_URL`:
 
-- **`POST /v1/messages`** — Sync and SSE streaming (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`) with full extended thinking, system prompts, and tool calling.
-- **`POST /v1/messages/count_tokens`** — Native Anthropic upstream token counting (`provider.AnthropicTokenCounter` on `claude` and `vertex` — including legacy alias `vclaude` — forwarding `anthropic-beta`) with deterministic local BPE fallback across other providers.
-- **`/v1/messages/batches*`** — Full Anthropic Message Batches CRUD and streaming results: `POST /v1/messages/batches`, `GET /v1/messages/batches`, `GET /v1/messages/batches/{id}`, `POST /v1/messages/batches/{id}/cancel`, `DELETE /v1/messages/batches/{id}`, and `GET /v1/messages/batches/{id}/results` (JSONL stream).
+- **`POST /v1/messages`**: Sync and SSE streaming (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`) with full extended thinking, system prompts, and tool calling.
+- **`POST /v1/messages/count_tokens`**: Native Anthropic upstream token counting (`provider.AnthropicTokenCounter` on `claude` and `vertex`, including legacy alias `vclaude`, forwarding `anthropic-beta`) with deterministic local BPE fallback across other providers.
+- **`/v1/messages/batches*`**: Full Anthropic Message Batches CRUD and streaming results: `POST /v1/messages/batches`, `GET /v1/messages/batches`, `GET /v1/messages/batches/{id}`, `POST /v1/messages/batches/{id}/cancel`, `DELETE /v1/messages/batches/{id}`, and `GET /v1/messages/batches/{id}/results` (JSONL stream).
   - **Vertex AI Batch Prediction Backend (`vertex_batch`)**: When `vertex_batch.enabled: true` (or `OGEM_VERTEX_BATCH_BUCKET` is set), batches targeting Claude-on-Vertex (`region`, default `us-east5`) or Gemini-on-Vertex (`gemini_region`, default `global`) execute over pure-Go GCS JSONL + Vertex AI `batchPredictionJobs` with `msgbatch_vtx_`-prefixed batch IDs and atomic GCS `ifGenerationMatch=0` single-billing (`batches/{batchID}/billed`) at Vertex's 50% batch discount rate. Native Anthropic and Vertex-backed batches coexist transparently in `GET /v1/messages/batches`.
-- **Anthropic-Native `GET /v1/models` & `GET /v1/models/{id}`** — When the `anthropic-version` header is present, Ogem serves Anthropic's native model listing/object format (`type: "model"`, `display_name`, `created_at`, `first_id`/`last_id`/`has_more`).
+- **Anthropic-Native `GET /v1/models` & `GET /v1/models/{id}`**: When the `anthropic-version` header is present, Ogem serves Anthropic's native model listing/object format (`type: "model"`, `display_name`, `created_at`, `first_id`/`last_id`/`has_more`).
 - **Headers & Authentication**: Accepts `x-api-key`, `Authorization: Bearer`, `x-litellm-api-key`, or `API-KEY`. Forwards client `anthropic-beta` and `anthropic-version` headers to upstream Claude/Vertex AI Claude endpoints and returns Anthropic's `request-id` response header.
 - **Extended Thinking, Structured Output & Content Blocks**:
   - Supports `thinking.type: "adaptive"` (with optional `display`) alongside `"enabled"` (`budget_tokens`) and `"disabled"`, preserving `thinking` `signature` and `redacted_thinking` (`data`) blocks faithfully across multi-turn conversations.
@@ -155,17 +155,17 @@ curl http://localhost:8080/v1/messages \
 Ogem natively implements the Google Generative Language `v1beta` and `v1` protocols as a drop-in replacement for **Gemini CLI** and Google GenAI SDKs via `GOOGLE_GEMINI_BASE_URL`:
 
 - `POST /v1beta/models/{model}:generateContent` (and `POST /v1/models/{model}:generateContent`)
-- `POST /v1beta/models/{model}:streamGenerateContent` (and `POST /v1/models/{model}:streamGenerateContent`) — emits SSE `data:` frames when `?alt=sse` is set, or Gemini's default streaming JSON array (`[ {...}, {...} ]`) when `?alt=sse` is omitted
+- `POST /v1beta/models/{model}:streamGenerateContent` (and `POST /v1/models/{model}:streamGenerateContent`): emits SSE `data:` frames when `?alt=sse` is set, or Gemini's default streaming JSON array (`[ {...}, {...} ]`) when `?alt=sse` is omitted
 - `POST /v1beta/models/{model}:countTokens` (and `POST /v1/models/{model}:countTokens`)
 - `POST /v1beta/models/{model}:embedContent` & `POST /v1beta/models/{model}:batchEmbedContents` (and `/v1/models/{model}:{action}`)
-- `POST /v1beta/models/{model}:predict` (and `POST /v1/models/{model}:predict`) — Imagen image generation returning `predictions[].bytesBase64Encoded`
+- `POST /v1beta/models/{model}:predict` (and `POST /v1/models/{model}:predict`): Imagen image generation returning `predictions[].bytesBase64Encoded`
 - `GET /v1beta/models` (tenant-filtered catalog with `pageSize` / `pageToken` / `nextPageToken` pagination) and `GET /v1beta/models/{model}` (single-model metadata)
 
 **Protocol Fidelity & Auth**:
 - Accepts `x-goog-api-key`, `?key=<api_key>` query parameter, `Authorization: Bearer`, or `x-litellm-api-key`.
 - **ProtoJSON Dual-Case Parsing**: Accepts both `camelCase` and `snake_case` keys (`systemInstruction`/`system_instruction`, `generationConfig`/`generation_config`, `thinkingConfig`/`thinking_config`, `responseJsonSchema`/`response_json_schema`, etc.) without mutating nested user payloads (`functionCall.args`, `functionResponse.response`, or JSON Schemas).
 - **Thinking, Structured Output & Built-In Tools**: Preserves native `contents`, `systemInstruction`, `generationConfig`, `thinkingConfig` (`thinkingBudget`, `thinkingLevel`, `includeThoughts`), `responseJsonSchema` alongside `responseSchema`/`responseMimeType`, built-in `googleSearch` / `codeExecution` / `urlContext` tools alongside `functionDeclarations` (`parameters` & `parametersJsonSchema`), explicit `safetySettings` forwarding (never silently overridden to `BLOCK_NONE`), and base64 `thoughtSignature` preservation across both sync and streaming turns.
-- Supports cross-provider routing—for example, `/v1beta/models/claude-sonnet-5-5:generateContent` routes a Gemini client directly to Claude through the full guardrails, circuit-breaker, and hedging pipeline.
+- Supports cross-provider routing; for example, `/v1beta/models/claude-sonnet-5-5:generateContent` routes a Gemini client directly to Claude through the full guardrails, circuit-breaker, and hedging pipeline.
 
 ```bash
 export GOOGLE_GEMINI_BASE_URL="http://localhost:8080"
@@ -203,9 +203,9 @@ curl -N "http://localhost:8080/v1beta/models/gemini-4-carbon:streamGenerateConte
 Ogem aggregates upstream Streamable-HTTP Model Context Protocol (MCP) servers behind a single authenticated gateway compliant with the **`2025-06-18`** and **`2025-11-25`** Streamable HTTP specifications (plus backwards-compatible `2025-03-26`), with `<server>.<name>` namespacing for tools and prompts:
 
 - **Streamable HTTP Transport (`/v1/mcp`)**:
-  - `POST /v1/mcp` — JSON-RPC 2.0 requests, notifications, and client responses. Enforces `Content-Type: application/json` (**`415 Unsupported Media Type`** otherwise) and `Accept` header compatibility with `application/json` or `text/event-stream` (**`406 Not Acceptable`** otherwise). Returns **`202 Accepted`** (empty body) for JSON-RPC notifications (no `id`) and client responses.
-  - `GET /v1/mcp` — Server-initiated SSE stream requiring `Accept: text/event-stream` (**`406 Not Acceptable`** otherwise), sending periodic keepalives and closing automatically on session termination or shutdown.
-  - `DELETE /v1/mcp` — Explicit inbound session termination using `Mcp-Session-Id` (`204 No Content`, or `400`/`404` for missing/unknown sessions).
+  - `POST /v1/mcp`: JSON-RPC 2.0 requests, notifications, and client responses. Enforces `Content-Type: application/json` (**`415 Unsupported Media Type`** otherwise) and `Accept` header compatibility with `application/json` or `text/event-stream` (**`406 Not Acceptable`** otherwise). Returns **`202 Accepted`** (empty body) for JSON-RPC notifications (no `id`) and client responses.
+  - `GET /v1/mcp`: Server-initiated SSE stream requiring `Accept: text/event-stream` (**`406 Not Acceptable`** otherwise), sending periodic keepalives and closing automatically on session termination or shutdown.
+  - `DELETE /v1/mcp`: Explicit inbound session termination using `Mcp-Session-Id` (`204 No Content`, or `400`/`404` for missing/unknown sessions).
   - **Protocol & Origin Validation**: Validates `Origin` headers against configured allowed origins (or same-host/loopback equivalence when unset), returning **`403 Forbidden`** to prevent DNS rebinding. Negotiates `MCP-Protocol-Version` on `initialize` (defaulting to `2025-11-25`) and rejects unsupported or duplicate `MCP-Protocol-Version` headers with **`400 Bad Request`**. Issues per-caller isolated **`Mcp-Session-Id`** tokens (LRU + TTL bounded; `404` on unknown/expired/foreign sessions, with automatic `404` re-initialization on upstream clients).
 - **Full MCP Primitives**:
   - **`tools/*`**: `tools/list` and `tools/call` (`<server>.<tool>` namespacing, preserving `title`, `outputSchema`, and `annotations`).
@@ -399,7 +399,7 @@ curl "http://localhost:8080/admin/api/spend/aggregate?start=2026-12-01&end=2026-
 
 ## 10. In-Process Go Embedding (`github.com/yanolja/ogem/gateway`)
 
-Every protocol surface above—and Ogem's full routing, failover, circuit-breaker, hedging, guardrails, and caching pipeline—can also be consumed **in-process inside any Go binary** via `github.com/yanolja/ogem/gateway` (`gateway.NewBuilder()...Build(ctx)`), with no separate daemon required:
+Every protocol surface above, along with Ogem's full routing, failover, circuit-breaker, hedging, guardrails, and caching pipeline, can also be consumed **in-process inside any Go binary** via `github.com/yanolja/ogem/gateway` (`gateway.NewBuilder()...Build(ctx)`), with no separate daemon required:
 
 | Mode | Entry Points | Characteristics |
 |---|---|---|
@@ -413,9 +413,9 @@ See [In-Process Proxy: Ephemeral CLI (`ogem run`) & Embeddable Go SDK (`gateway`
 
 ## Related Guides
 
-- [1-Click Switch & Migration](migration.md) — Zero-config start, ephemeral `ogem run`, embeddable Go `gateway`, 1-click switch from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and `/admin` walkthrough
-- [Providers & KeyPool](providers.md) — All 17 native/enterprise providers, 120 presets across 5 categories, `GET /v1/providers`, and `KeyPool` rotation
-- [Routing & Reliability](routing-and-reliability.md) — `ogem/auto`, variants & `@preset/<name>`, `model_aliases`, `provider` preferences, `middle-out`, hedging, and circuit breakers
-- [Security & Operations](security-and-operations.md) — Auth gate, guardrails, streaming PII redaction, caching, and control-plane endpoints
-- [Configuration & Deployment](configuration.md) — Complete `config.yaml` and environment variable reference
-- [SDKs & Development](sdks-and-development.md) — Official Go, Python, and JS/TS SDKs
+- [1-Click Switch & Migration](migration.md): Zero-config start, ephemeral `ogem run`, embeddable Go `gateway`, 1-click switch from OpenRouter / LiteLLM / CLIProxyAPI, cloud/K8s deploy, and `/admin` walkthrough
+- [Providers & KeyPool](providers.md): All 17 native/enterprise providers, 120 presets across 5 categories, `GET /v1/providers`, and `KeyPool` rotation
+- [Routing & Reliability](routing-and-reliability.md): `ogem/auto`, variants & `@preset/<name>`, `model_aliases`, `provider` preferences, `middle-out`, hedging, and circuit breakers
+- [Security & Operations](security-and-operations.md): Auth gate, guardrails, streaming PII redaction, caching, and control-plane endpoints
+- [Configuration & Deployment](configuration.md): Complete `config.yaml` and environment variable reference
+- [SDKs & Development](sdks-and-development.md): Official Go, Python, and JS/TS SDKs

@@ -6,7 +6,7 @@
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](../../LICENSE)
 
-Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリのエンタープライズ AI ゲートウェイです（RAM 約 25 MB、コールドスタート 20 ms 未満、Python/Prisma 不要）。**3系統の統合インバウンドプロトコル**（OpenAI + OpenRouter `/api/v1/*` + WebSocket `/v1/responses`・`/backend-api/codex/responses`、Anthropic Messages + Vertex AI バッチ、Google Gemini `v1beta`）、**MCP ゲートウェイ**、**137 の組み込みプロバイダー**（ネイティブ 17 + プリセット 120 + カスタム + アカウント別 HTTP/SOCKS5 プロキシ隔離 `provider_credentials` + オプトイン OAuth プール）、**組込み SQLite（WAL）＆ PostgreSQL（`pgx/v5`）**永続化、**5 ロール RBAC**・OIDC SSO・SHA-256 ハッシュチェーン監査ログ・AES-256-GCM/KMS エンベロープ暗号化、そして Brotli 事前圧縮（`<100 KiB`）**React 19 ワークベンチ＆ RBAC 管理コントロールプレーン（`/#/admin`）**を 1 バイナリに統合—**100% Apache 2.0・ペイウォールなし**です。
+Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリのエンタープライズ AI ゲートウェイです（RAM 約 25 MB、コールドスタート 20 ms 未満、Python/Prisma 不要）。**3系統の統合インバウンドプロトコル**（OpenAI + OpenRouter `/api/v1/*` + WebSocket `/v1/responses`・`/backend-api/codex/responses`、Anthropic Messages + Vertex AI バッチ、Google Gemini `v1beta`）、**MCP ゲートウェイ**、**137 の組み込みプロバイダー**（ネイティブ 17 + プリセット 120 + カスタム + アカウント別 HTTP/SOCKS5 プロキシ隔離 `provider_credentials` + オプトイン OAuth プール）、**組込み SQLite（WAL）＆ PostgreSQL（`pgx/v5`）**永続化、**5 ロール RBAC**・OIDC SSO・SHA-256 ハッシュチェーン監査ログ・AES-256-GCM/KMS エンベロープ暗号化、そして Brotli 事前圧縮（`<100 KiB`）**React 19 ワークベンチ＆ RBAC 管理コントロールプレーン（`/#/admin`）**を 1 バイナリに統合しています（**100% Apache 2.0・ペイウォールなし**）。
 
 ![Ogem Web ワークベンチ: 1 つのプロンプトで 3 モデルの応答・レイテンシ・トークン・コストを並列比較](../images/workbench-chat.jpg)
 
@@ -36,7 +36,7 @@ Ogem は **Go 1.26+** で実装された高性能・単一静的バイナリの�
 
 ---
 
-## クイックスタート — ワンクリック起動＆切り替え
+## クイックスタート: ワンクリック起動＆切り替え
 
 ### 1. 1 行インストール & ゼロ設定即起動（`config.yaml` 不要）
 

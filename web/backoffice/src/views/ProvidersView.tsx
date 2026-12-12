@@ -64,10 +64,10 @@ export function ProvidersView({
       ? String(health.activeProviders)
       : providers.length > 0
         ? String(activeProviders.length)
-        : '—';
+        : '-';
 
   const routableEndpointsStat =
-    health.routableEndpoints !== null ? String(health.routableEndpoints) : '—';
+    health.routableEndpoints !== null ? String(health.routableEndpoints) : '-';
 
   const trimmed = search.trim().toLowerCase();
   const catalogFiltered = providers.filter((p) => {
@@ -109,7 +109,7 @@ export function ProvidersView({
     if (p.capabilities.images) labels.push('Image');
     if (p.capabilities.audio) labels.push('Audio');
     if (p.capabilities.rerank) labels.push('Rerank');
-    if (labels.length === 0) return '—';
+    if (labels.length === 0) return '-';
     return (
       <span className="cap-list">
         {labels.map((cap) => (
@@ -150,7 +150,7 @@ export function ProvidersView({
         <div className="stat-cell">
           <div className="stat-cell__label">{t.providers.statStrategy}</div>
           <div className="stat-cell__value stat-cell__value--mono mono">
-            {health.routingStrategy || '—'}
+            {health.routingStrategy || '-'}
           </div>
         </div>
         <div className="stat-cell">
@@ -214,14 +214,14 @@ export function ProvidersView({
                     </div>
                     <div>
                       <div className="metric-pair__label">{t.providers.colModels}</div>
-                      <div className="metric-pair__value">{modelCount > 0 ? modelCount : '—'}</div>
+                      <div className="metric-pair__value">{modelCount > 0 ? modelCount : '-'}</div>
                     </div>
                     <div>
                       <div className="metric-pair__label">{t.providers.colRegions}</div>
                       <div className="metric-pair__value">
                         {regionsList.length > 0
                           ? regionsList.length
-                          : p.endpointCount || hDetail?.endpoints || '—'}
+                          : p.endpointCount || hDetail?.endpoints || '-'}
                       </div>
                     </div>
                   </div>
@@ -353,10 +353,10 @@ export function ProvidersView({
                           ? regionsList.join(', ')
                           : endpointCount > 0
                             ? `${endpointCount} ep`
-                            : '—'}
+                            : '-'}
                       </td>
                       <td>{renderCaps(p)}</td>
-                      <td className="num-col">{modelCount > 0 ? modelCount : '—'}</td>
+                      <td className="num-col">{modelCount > 0 ? modelCount : '-'}</td>
                     </tr>
                   );
                 })}
