@@ -24,11 +24,35 @@ file_storage_dir: "./data/files"
 # Authentication, persistence & pricing (fail-closed by default)
 allow_unauthenticated: false
 enable_virtual_keys: false
-key_store_path: "./data/keys.json" # Single-binary atomic persistence
+key_store_path: "./data/keys.json" # Single-binary atomic JSON persistence
 # valkey_endpoint: "localhost:6379" # Multi-replica HA state, keys, rate limits & cache
 # pricing_file: "./pricing.json"    # Optional JSON override catalog (ogem or LiteLLM format)
 # allowed_origins:                  # Explicit CORS origins for data-plane routes only
 #   - "https://app.example.com"
+# ui_dir: "./web/backoffice/dist"   # Optional React 19 Workbench & RBAC Admin UI (served pre-compressed br/gzip)
+# public_catalog: false             # Optional unauthenticated GET on /v1/models, /v1/providers, /v1/gateway/health
+
+# Automatic config file hot-reload watcher (fsnotify; handles atomic editor renames & K8s ConfigMap swaps)
+watch_config: false                 # Or pass `ogem serve --watch` / OGEM_WATCH_CONFIG=true
+watch_debounce: "300ms"             # Coalesce rapid write bursts (env: OGEM_WATCH_DEBOUNCE)
+
+# Durable SQL control-plane persistence (Organizations -> Teams -> Users -> Virtual Keys, batched SpendLogs, hash-chained AuditLogs)
+database:
+  driver: "sqlite"                  # "sqlite" (pure-Go CGO_ENABLED=0 WAL) or "postgres" (pgx/v5)
+  dsn: "./data/ogem.db"             # File path, ":memory:", or postgres://user:pass@host:5432/ogem
+  max_open_conns: 25                # PostgreSQL pool limit (SQLite uses 1 writer + concurrent read-only pool)
+  max_idle_conns: 5
+
+# Scheduled SSRF-safe remote LiteLLM pricing catalog sync (conditional GET via ETag / Last-Modified)
+remote_pricing:
+  enabled: false
+  url: "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+  interval: 6h
+  timeout: 30s
+  min_models: 100                   # Anti-shrinkage floor
+  max_shrink_ratio: 0.50            # Reject updates dropping >50% of models
+  allow_private_networks: false
+  cache_path: "./data/remote_pricing_cache.json"
 
 # Multimodal image downloader bounds (SSRF dial-control is always active)
 image_timeout: 30s
@@ -58,6 +82,24 @@ realtime_allowed_origins:
   - "https://app.example.com"
 realtime_headers:
   X-Custom-Realtime-Header: "value" # Masked in startup logs
+realtime_allow_private_networks: false # SSRF-safe default; set true only for internal/loopback upstreams
+
+# WebSocket Responses API proxy (/v1/responses upgrade & /backend-api/codex/responses)
+# Direct upstream WS relay + automatic WS-to-HTTP/SSE bridge failover
+enable_responses_ws: false
+responses_ws_upstream_url: "wss://api.openai.com/v1/responses"
+
+# Configurable SSE comment & non-streaming chunked whitespace keepalives
+keepalive:
+  interval: 15s                     # Idle interval before emitting SSE comment keepalives (0 disables)
+  non_stream_interval: 15s          # Idle interval before flushing leading RFC 8259 whitespace on chunked JSON
+  comment: ": ogem-keepalive"
+
+# HTTP-200 in-stream overload error detection & failover before committing bytes
+stream_bootstrap:
+  max_frames: 48                    # Max non-substantive SSE frames buffered before committing (default 48)
+  max_bytes: 1048576                # Max raw bytes buffered before committing (default 1 MiB)
+  overload_patterns: []             # Extra case-insensitive tokens classified as retryable overload errors
 
 # Optional master-key protected management APIs
 enable_tenancy_api: false
@@ -120,16 +162,18 @@ presets:
 
 # Advanced routing: strategy, session affinity, cross-pod shared metrics & cold-leg warmup
 routing:
-  strategy: latency            # latency | cost | round_robin | weighted_round_robin | least_connections | random_weighted | performance_based | adaptive
+  strategy: latency            # latency | cost | round_robin | weighted_round_robin | least_connections | random_weighted | performance_based | adaptive | fill_first | usage_based
   fallback_strategy: round_robin
   enable_metrics: true
-  # Sticky session routing (HRW hashing + optional Valkey TTL binding for Gemini cachedContent & Anthropic cache_control locality)
+  # Sticky session routing (HRW hashing + optional Valkey TTL binding for Gemini cachedContent, Anthropic cache_control & coding-agent locality)
   session_affinity:
     enabled: false
     ttl: 30m                   # Cross-pod binding TTL in Valkey/Redis (default 30m)
-    header: ""                 # Optional custom highest-priority header (falls back to X-Session-ID -> X-Ogem-Session-ID -> metadata.session_id)
+    header: ""                 # Optional custom highest-priority header (falls back to X-Session-ID -> X-Ogem-Session-ID -> X-Claude-Session-ID -> Anthropic-Session-ID -> prompt_cache_key -> metadata.session_id)
     fallback_to_user: false    # Optionally fall back to request "user" field
     models: []                 # Optional glob allowlist (empty = all models)
+    rebind_on: error           # "error" (default, rebinds on endpoint failures), "quota" (429/overload only), or "never"
+    enable_prefix_hash: false  # Compaction-resilient longest-common-prefix message hashing
   # Compact cross-pod EWMA/P50/P95 latency sync via Valkey/Redis (zero hot-path Redis blocking)
   shared_metrics:
     enabled: false
@@ -140,6 +184,185 @@ routing:
     enabled: false
     stale_after: 5m            # Mark healthy legs stale after this idle period (default 5m)
     exploration_rate: 0.05     # Deterministic 1/rate probe cadence (0.05 = 1 in 20 requests)
+
+# Error-class-aware fallback policy & pre-call context window filtering
+fallbacks:
+  enable_pre_call_checks: false
+  context_window_fallbacks:
+    gpt-5.4-mini: ["gemini-3.7-flash", "claude-sonnet-4-6"]
+  content_policy_fallbacks:
+    claude-sonnet-4-6: ["gpt-5.4-mini"]
+  default_fallbacks: {}
+  request_scoped_errors: []    # Regexes classified as request_scoped (never trip cooldowns or breakers)
+
+# Declarative JSON-path payload transformation rules (phase order: default -> override -> replace -> filter)
+payload_rules:
+  enabled: false
+  default:
+    - name: "default-temp"
+      models: ["gpt-5.4-*"]
+      protocols: ["openai"]
+      direction: request       # "request" (default) or "response"
+      params:
+        temperature: 0.2
+  override: []
+  replace: []
+  filter:
+    - name: "strip-metadata"
+      providers: ["groq"]
+      paths: ["metadata"]
+
+# Deferred error-only redacted diagnostics wire spool (atomic 0600 JSON files on disk)
+diagnostics:
+  enabled: false
+  dir: "./data/diagnostics"
+  max_entries: 500
+  max_body_bytes: 262144       # 256 KiB per body
+  max_disk_bytes: 104857600    # 100 MiB total spool cap
+  retention: 24h
+  capture_all: false           # Default false (captures only status >= 400 or transport errors)
+
+# OIDC Authorization Code + PKCE S256 SSO & RBAC mapping (secrets via OGEM_OIDC_CLIENT_SECRET & OGEM_SESSION_SECRET)
+oidc:
+  enabled: false
+  issuer: "https://idp.example.com"
+  client_id: "ogem-client"
+  redirect_url: "https://ogem.example.com/auth/callback"
+  scopes: ["openid", "email", "profile"]
+  allowed_orgs: []
+  allowed_domains: []
+  group_role_mapping:
+    platform-admins: "platform_admin"
+    org-admins: "org_admin"
+    team-leads: "team_admin"
+  admin_emails: ["admin@example.com"]
+  session_ttl: "8h"
+  provider_name: "SSO"
+  discovery_url: ""            # Optional override for .well-known/openid-configuration
+
+# External JWT bearer token authentication (HS256 or RS256)
+jwt:
+  algorithm: "RS256"           # "RS256" or "HS256"
+  public_key: "/etc/ogem/jwt-public.pem" # PEM string or file path
+  issuer: "https://auth.example.com"
+  audience: "ogem"
+  token_expiration: 1h
+  refresh_expiration: 24h
+
+# Encryption at rest (AES-256-GCM field cipher or KMS envelope encryption)
+encryption:
+  enabled: false
+  algorithm: "AES-256-GCM"
+  key_env_var: "OGEM_ENCRYPTION_KEY"
+  kms:
+    provider: "local"          # "local" (OGEM_KMS_KEY), "vault" (VAULT_TOKEN), "http", "aws", "gcp", "azure"
+    endpoint: ""               # e.g. "https://vault.example.com:8200"
+    mount: "transit"           # HashiCorp Vault Transit mount (default "transit")
+    key_id: "ogem-master"
+    allow_private_networks: false
+
+# Tamper-evident audit logging (SQL audit_logs + external sinks: file, webhook, syslog, elasticsearch)
+audit_log:
+  enabled: false
+  log_file: "./data/audit.ndjson"
+  min_severity: "info"         # info | warning | error | critical
+  include_client_info: true
+  include_bodies: false
+  buffer_size: 1000
+  flush_interval: 5s
+  destinations:
+    - name: "siem-es"
+      type: "elasticsearch"    # file | webhook | syslog | elasticsearch
+      endpoint: "https://es.example.com:9200"
+      format: "ocsf"           # json | ocsf
+      options:
+        index: "ogem-audit"
+      allow_private_networks: false
+
+# Content filter (unified directly into the guardrails pipeline)
+content_filter:
+  enabled: false
+  block_inappropriate: true
+  block_harmful: true
+  block_spam: false
+  custom_keywords: []
+  custom_rules:
+    - name: "redact-internal-code"
+      pattern: "PROJ-[0-9]{4}"
+      is_regex: true
+      action: "redact"         # block | redact | log | warn | flag
+      replacement: "[REDACTED]"
+
+# Comprehensive enterprise security manager (incl. server-side SessionManager for instant revocation)
+security:
+  enabled: false
+  trust_proxy_headers: false
+  session_management:
+    enabled: false
+    timeout: 8h
+    max_age: 24h
+    inactivity_timeout: 2h
+    max_concurrent_sessions: 5
+    storage_type: "memory"
+    token_config:
+      length: 32
+      validate_ip: false
+      validate_user_agent: false
+
+# Advanced Valkey/Redis semantic, SSE stream replay & embeddings cache
+cache:
+  enabled: false
+  strategy: "hybrid"           # none | exact | semantic | token | hybrid | adaptive
+  backend: "redis"             # memory | redis | multi_tier
+  default_ttl: 5m
+  max_ttl: 1h
+  semantic_ttl: 1h
+  compression_enabled: true
+  redis_config:
+    address: "localhost:6379"
+    database: 0
+    key_prefix: "ogem:cache:"
+    tls: false
+  semantic_config:
+    similarity_threshold: 0.92
+    embedding_provider: "openai"
+    embedding_model: "text-embedding-3-small"
+    similarity_algorithm: "cosine"
+    cache_embeddings: true
+    max_candidates: 1024
+
+# Comprehensive monitoring & batched async telemetry exporters
+monitoring:
+  enabled: false
+  detailed_metrics: true
+  datadog:
+    enabled: false
+    site: "datadoghq.com"
+    service: "ogem"
+    env: "prod"
+  opentelemetry:
+    enabled: false
+    endpoint: "http://localhost:4318"
+    service_name: "ogem"
+    insecure: true
+  langfuse:
+    enabled: false
+    endpoint: "https://cloud.langfuse.com"
+    mode: "ingestion"          # "ingestion" or "otlp"
+    batch_size: 100
+    flush_interval: 5s
+  clickhouse:
+    enabled: false
+    endpoint: "http://clickhouse:8123"
+    database: "default"
+    table: "ogem_spend_logs"
+    allow_private_networks: true
+  s3_jsonl:
+    enabled: false
+    endpoint: "https://s3.us-east-1.amazonaws.com"
+    bucket: "ogem-telemetry"
+    prefix: "spend-logs"
+    region: "us-east-1"
 
 # Declarative strict data-residency / compliance groups (hot-reloadable; allow_fallbacks defaults to false)
 residency_groups:
@@ -256,6 +479,34 @@ provider_api_keys:
 provider_base_urls:
   ollama: "http://localhost:11434/v1"
 
+# Per-account credentials with HTTP/HTTPS/SOCKS5 outbound proxy isolation, custom headers, prefix & routing metadata
+credential_strategy: "fill_first" # "fill_first" (default), "weighted", or "round_robin"
+provider_credentials:
+  openai:
+    - id: "acct-us-primary"
+      api_key: "sk-..."
+      proxy_url: "socks5://proxy-us.example.com:1080"
+      priority: 1
+      weight: 10
+      prefix: ""               # Optional required model prefix (stripped before upstream dispatch)
+      excluded_models: ["gpt-image-*"]
+      headers:
+        X-Account-Tier: "primary"
+      rpm_limit: 5000
+      tpm_limit: 20000000
+      enabled: true
+
+# Opt-in consumer subscription OAuth pool (strictly disabled by default; manage via `ogem login`)
+oauth_pool:
+  enabled: false
+  store_dir: "~/.ogem/oauthpool"
+  encryption_key_env: "OGEM_OAUTH_POOL_ENCRYPTION_KEY"
+  selection_strategy: "fill_first" # "fill_first" or "round_robin"
+  refresh_ahead: 10m
+  cooldown_default: 5m
+  min_refresh_backoff: 5s
+  max_refresh_backoff: 15m
+
 # Native enterprise provider endpoint metadata (credentials come from env vars)
 # openai_organization: "org-..."         # Optional OpenAI-Organization header (env: OPENAI_ORG_ID)
 # openai_project: "proj_..."             # Optional OpenAI-Project header (env: OPENAI_PROJECT_ID)
@@ -325,6 +576,11 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 | `DETECT_LOCAL` | `false` | Concurrently probe local Ollama (`:11434`), LM Studio (`:1234`), vLLM (`:8000`), and SGLang (`:30000`) within `250ms` (same as `--detect-local`) |
 | `CONFIG_SOURCE` | `config.yaml` | Local YAML path or remote HTTP(S) URL (10 MiB max) |
 | `CONFIG_TOKEN` | — | Optional Bearer token for remote `CONFIG_SOURCE` fetches |
+| `OGEM_WATCH_CONFIG` | `false` | Enable `fsnotify` automatic hot-reload on config file changes (same as `ogem serve --watch`) |
+| `OGEM_WATCH_DEBOUNCE` | `300ms` | Debounce window coalescing rapid write/rename bursts before hot-reloading |
+| `OGEM_UI_DIR` | — | Path to built React 19 Workbench & RBAC Admin UI directory (`index.html`, served with build-time Brotli/Gzip pre-compression) |
+| `OGEM_PUBLIC_CATALOG` | `false` | Permit unauthenticated read-only `GET` on `/v1/models`, `/v1/providers`, and `/v1/gateway/health` |
+| `OGEM_CREDENTIAL_STRATEGY` | `fill_first` | Selection strategy for `provider_credentials` pools: `fill_first`, `weighted`, or `round_robin` |
 | `RETRY_INTERVAL` | `1m` | Retry interval when all endpoints are temporarily unavailable |
 | `PING_INTERVAL` | `1h` (`0` in default `config.yaml`) | Periodic endpoint health-ping interval (`0` disables) |
 | `SHUTDOWN_TIMEOUT` | `30s` | Graceful HTTP-first shutdown drain timeout |
@@ -342,7 +598,21 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 | `ENABLE_VIRTUAL_KEYS` | `false` | Enables `/v1/keys` virtual-key management & validation |
 | `MASTER_API_KEY` | — | Dedicated master key for virtual-key & admin control APIs |
 | `KEY_STORE_PATH` | — | Single-binary atomic JSON persistence path (e.g., `./data/keys.json`) |
+| `OGEM_DATABASE_DRIVER` | `sqlite` (if DSN set) | SQL persistence driver: `sqlite` (pure-Go `CGO_ENABLED=0` WAL) or `postgres` (`pgx/v5`) |
+| `OGEM_DATABASE_DSN` | — | SQLite path / `:memory:` or PostgreSQL URL (`postgres://...`) for Orgs/Teams/Users/Keys, SpendLogs & hash-chained AuditLogs |
 | `VALKEY_ENDPOINT` | — | Valkey `host:port` for multi-replica HA state, keys, quotas, responses & cache |
+| `OGEM_OIDC_ENABLED` | `false` | Enable OIDC Authorization Code + PKCE S256 browser SSO (auto-enabled when issuer, client ID, redirect URL & session secret are set) |
+| `OGEM_OIDC_ISSUER` / `OGEM_OIDC_DISCOVERY_URL` | — | OIDC provider issuer URL (and optional `.well-known/openid-configuration` override) |
+| `OGEM_OIDC_CLIENT_ID` / `OGEM_OIDC_CLIENT_SECRET` | — | OIDC client credentials (secret never logged or serialized) |
+| `OGEM_OIDC_REDIRECT_URL` | — | Registered callback URL (e.g. `https://ogem.example.com/auth/callback`) |
+| `OGEM_OIDC_SCOPES` | `openid,email,profile` | Comma- or space-separated OIDC scopes |
+| `OGEM_OIDC_ALLOWED_ORGS` / `OGEM_OIDC_ALLOWED_DOMAINS` | — | Comma-separated IdP organization / email-domain allowlists |
+| `OGEM_OIDC_ADMIN_EMAILS` | — | Comma-separated emails automatically granted the `platform_admin` RBAC role |
+| `OGEM_OIDC_PROVIDER_NAME` | `SSO` | Display label shown on the login UI button |
+| `OGEM_SESSION_SECRET` / `OGEM_SESSION_TTL` | — / `8h` | HMAC cookie signing secret and browser session lifetime |
+| `OGEM_ENCRYPTION_KEY` | — | 32-byte AES-256-GCM key (base64 or 64-char hex) for field encryption at rest (`enc:v1:`) |
+| `OGEM_KMS_KEY` | — | 32-byte master KEK (base64 or 64-char hex) for `LocalEnvelopeKMS` (`kms:v1:`) |
+| `VAULT_TOKEN` | — | HashiCorp Vault token for `VaultTransitKMS` envelope encryption (`kms.provider: "vault"`) |
 | `CORS_ALLOWED_ORIGINS` | — | Comma-separated explicit origins for data-plane CORS |
 | `PRICING_FILE` | — | Path to JSON pricing override catalog (Ogem or LiteLLM format) |
 
@@ -376,8 +646,13 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 | `ENABLE_REALTIME` | `false` | Enables GA WebSocket proxy at `/v1/realtime` |
 | `REALTIME_UPSTREAM_URL` | `wss://api.openai.com/v1/realtime` | Upstream Realtime WebSocket endpoint |
 | `REALTIME_ALLOWED_ORIGINS` | — | Comma-separated exact browser `Origin` allowlist for `/v1/realtime` |
+| `OGEM_REALTIME_ALLOW_PRIVATE_NETWORKS` | `false` | Permit private/loopback Realtime upstream WS targets (alias: `REALTIME_ALLOW_PRIVATE_NETWORKS`) |
+| `OGEM_ENABLE_RESPONSES_WS` | `false` | Enables WebSocket Responses API on `/v1/responses` (WS upgrade) & `/backend-api/codex/responses` (alias: `ENABLE_RESPONSES_WS`) |
+| `OGEM_RESPONSES_WS_UPSTREAM_URL` | — | Optional direct upstream WS Responses URL (falls back to HTTP/SSE bridge when unset or on failover; alias: `RESPONSES_WS_UPSTREAM_URL`) |
 | `ENABLE_TENANCY_API` | `false` | Mounts master-guarded `/tenants*` control API |
 | `ENABLE_CACHE_API` | `false` | Mounts master-guarded `/cache/*` control API |
+| `OGEM_OAUTH_POOL_ENCRYPTION_KEY` | — | Optional explicit AES-256-GCM key for `oauth_pool` token store (otherwise auto-generated `0600` `.key` file) |
+| `OGEM_OAUTH_{CLAUDE,CODEX,COPILOT,GEMINI}_CLIENT_ID` | — | OAuth2 client IDs for opt-in consumer OAuth pool accounts (`ogem login <provider>`) |
 
 ### Usage Callback, Alerting, Vertex Batch & Gateway Headers
 
@@ -400,7 +675,7 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 Every API-key-authenticated provider across all **137 built-in providers** (both the 17 native/enterprise adapters and all 120 `provider/compat` presets) supports **universal comma-separated `<PROVIDER>_API_KEYS`** multi-account `KeyPool` rotation with automatic per-key `429`/`401`/`403` exponential cooldown failover:
 
 - **17 Native & Enterprise Providers**:
-  - Core & Cloud LLMs: `OPENAI_API_KEY` / `OPENAI_API_KEYS`, optional **`OPENAI_ORG_ID`** (or `OPENAI_ORGANIZATION` → `openai_organization`, sends `OpenAI-Organization` header) and **`OPENAI_PROJECT_ID`** (or `OPENAI_PROJECT` → `openai_project`, sends `OpenAI-Project` header), `CLAUDE_API_KEY` / `CLAUDE_API_KEYS`, `GENAI_STUDIO_API_KEY` / `GENAI_STUDIO_API_KEYS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_REGION` (default `"us-central1"`), **`VERTEX_CLAUDE_REGION`** (legacy alias `VCLAUDE_REGION`, default `"us-east5"` for Claude-on-Vertex auto-discovery under unified `vertex`), `GOOGLE_APPLICATION_CREDENTIALS`, `MODEL_GARDEN_PROJECT`, `MODEL_GARDEN_REGION`, **`MODELGARDEN_API_VERSION`** (`modelgarden_api_version`, default `"v1"`, supports `"v1beta1"` for preview MaaS models), `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_API_KEYS` (prefix with `"Bearer "` for Entra ID tokens), `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION` (`"v1"` for Azure OpenAI v1 API), `AZURE_OPENAI_DEPLOYMENTS`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `HUGGINGFACE_API_KEY` / `HUGGINGFACE_API_KEYS`, `HUGGINGFACE_BASE_URL` (default `https://router.huggingface.co/v1`), `COHERE_API_KEY` / `COHERE_API_KEYS`, `GROQ_API_KEY` / `GROQ_API_KEYS`, `MISTRAL_API_KEY` / `MISTRAL_API_KEYS`, `OPENROUTER_API_KEY` / `OPENROUTER_API_KEYS`, `XAI_API_KEY` / `XAI_API_KEYS`.
+  - Core & Cloud LLMs: `OPENAI_API_KEY` / `OPENAI_API_KEYS`, optional **`OPENAI_ORG_ID`** (or `OPENAI_ORGANIZATION` → `openai_organization`, sends `OpenAI-Organization` header) and **`OPENAI_PROJECT_ID`** (or `OPENAI_PROJECT` → `openai_project`, sends `OpenAI-Project` header), `CLAUDE_API_KEY` / `CLAUDE_API_KEYS`, `GENAI_STUDIO_API_KEY` / `GENAI_STUDIO_API_KEYS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_REGION` (default `"us-central1"`), **`VERTEX_CLAUDE_REGION`** (legacy alias `VCLAUDE_REGION`, default `"us-east5"` for Claude-on-Vertex auto-discovery under unified `vertex`), `GOOGLE_APPLICATION_CREDENTIALS`, `MODEL_GARDEN_PROJECT`, `MODEL_GARDEN_REGION`, **`MODELGARDEN_API_VERSION`** (`modelgarden_api_version`, default `"v1"`, supports `"v1beta1"` for preview MaaS models), `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_API_KEYS` (prefix with `"Bearer "` for Entra ID tokens), `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION` (`"v1"` for Azure OpenAI v1 API), `AZURE_OPENAI_DEPLOYMENTS`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, optional **`BEDROCK_GUARDRAIL_ID`** & **`BEDROCK_GUARDRAIL_VERSION`** (default `"DRAFT"`, used by native Bedrock `ApplyGuardrail` on `/v1/moderations`), `HUGGINGFACE_API_KEY` / `HUGGINGFACE_API_KEYS`, `HUGGINGFACE_BASE_URL` (default `https://router.huggingface.co/v1`), `COHERE_API_KEY` / `COHERE_API_KEYS`, `GROQ_API_KEY` / `GROQ_API_KEYS`, `MISTRAL_API_KEY` / `MISTRAL_API_KEYS`, `OPENROUTER_API_KEY` / `OPENROUTER_API_KEYS`, `XAI_API_KEY` / `XAI_API_KEYS`.
   - Native Media & IBM Enterprise:
     - **ElevenLabs** (`elevenlabs`): `ELEVENLABS_API_KEY` / `ELEVENLABS_API_KEYS`, optional `ELEVENLABS_BASE_URL` (default `https://api.elevenlabs.io/v1`).
     - **Deepgram** (`deepgram`): `DEEPGRAM_API_KEY` / `DEEPGRAM_API_KEYS`, optional `DEEPGRAM_BASE_URL` (default `https://api.deepgram.com/v1`).
@@ -417,14 +692,15 @@ Every API-key-authenticated provider across all **137 built-in providers** (both
 
 | Subcommand | Example | Description |
 |---|---|---|
-| *(default / serve)* | `ogem [--config path] [--detect-local]` | Starts the gateway; falls back to zero-config auto-discovery when `config.yaml` is missing or `AUTO_DISCOVER=true`. |
+| *(default / `serve`)* | `ogem serve [--config path] [--auto] [--detect-local] [--watch] [--port N]` | Starts the gateway; falls back to zero-config auto-discovery when `config.yaml` is missing or `AUTO_DISCOVER=true`. Pass `--watch` to enable `fsnotify` hot-reload on config edits, atomic renames, and K8s ConfigMap swaps. |
 | **`run`** | `ogem run [--detect-local] [--target claude-code] [--listen 127.0.0.1:0] -- claude` | Starts an ephemeral in-process proxy (default `127.0.0.1:0`) with an automatic 256-bit per-session auth token (isolating upstream keys), injects target client env vars, runs `<cmd>` quietly for TUI safety, forwards signals, and propagates the exit code (`--config`, `--auto`, `--detect-local`, `--target`, `--listen`). |
 | **`init`** | `ogem init` | Generates a secret-free starter `config.yaml` and companion `.env` with random 256-bit `ogem_` / `ogem_master_` tokens. |
 | **`migrate`** | `ogem migrate --from litellm litellm_config.yaml --output config.yaml --env .env` | Converts LiteLLM or CLIProxyAPI (`--from cliproxyapi`) YAML into Ogem YAML + secret-isolated `.env`. |
 | **`env`** | `eval "$(ogem env --target claude-code)"` | Emits strictly shell-escaped exports (`--shell sh\|fish\|powershell`) for `claude-code`, `codex`, `gemini-cli`, `openrouter`, `cursor`, `openai`, or `all`. |
-| **`doctor`** | `ogem doctor` | Runs self-checks on config syntax, fail-closed auth posture, detected providers/pools, and endpoint reachability. |
+| **`doctor`** | `ogem doctor` | Runs self-checks on config syntax, fail-closed auth posture, detected providers/pools, and storage writability. |
 | **`providers`** | `ogem providers` | Lists all 137 built-in providers with category, auth env vars, ZDR flag, and configured state. |
-| **`version`** | `ogem version` | Prints the compiled release tag and Git commit hash. |
+| **`login`** | `ogem login <claude\|codex\|copilot\|gemini> [flags]` | Manages opt-in consumer OAuth pool accounts (PKCE S256 or RFC 8628 Device Code flow). Flags: `--config`, `--enable`, `--store-dir`, `--list`, `--status`, `--remove <id>`, `--label`, `--proxy <url>`, `--flow auto\|pkce\|device`, `--no-loopback`, `--code <code-or-url>`, `--json`. |
+| **`version`** | `ogem version` | Prints the compiled release tag, Git commit hash, and Go runtime version. |
 
 > **Embedding Ogem in Go:** You can also embed the full gateway runtime directly inside any Go application—with zero-socket direct calls (`ChatCompletion`, `ChatCompletionStream`), zero-socket in-process HTTP (`Handler()`, `RoundTripper()`, `HTTPClient()`), or an embedded server (`Start(ctx)`, `Run(ctx)`)—via **`github.com/yanolja/ogem/gateway`**. See [In-Process Proxy: Ephemeral CLI (`ogem run`) & Embeddable Go SDK (`gateway`)](migration.md#5-in-process-proxy-ephemeral-cli-ogem-run--embeddable-go-sdk-gateway).
 
@@ -434,8 +710,10 @@ Every API-key-authenticated provider across all **137 built-in providers** (both
 
 | Mode | Configuration | Best For |
 |---|---|---|
-| **Single-Binary Durable Disk Store** | `KEY_STORE_PATH=./data/keys.json` (leave `VALKEY_ENDPOINT` empty) | Single-node deployments needing zero external databases. Virtual keys, budgets, and metadata flush atomically to disk; rate-limit state uses a bounded in-memory store (2 GiB cap). |
-| **Multi-Replica HA with Valkey** | `VALKEY_ENDPOINT=valkey:6379` | Horizontally scaled clusters. Uses **Valkey** (OSI-licensed open-source Redis fork) to share `ValkeyKeyManager` (with deletion tombstones), atomic `QuotaReserver`, rate limits, `StateResponseStore`, and distributed exact/semantic caches across all replicas. |
+| **Embedded SQLite (Pure-Go WAL)** | `database.driver: sqlite`, `database.dsn: ./data/ogem.db` (or `OGEM_DATABASE_DRIVER=sqlite`, `OGEM_DATABASE_DSN=./data/ogem.db`) | Single-binary enterprise deployments with zero external DB (`CGO_ENABLED=0` via `modernc.org/sqlite`, WAL mode, 1 pinned writer + concurrent read-only pool). Persists `Organizations → Teams → Users → Virtual Keys`, batched `SpendLogs`, and tamper-evident SHA-256 hash-chained `AuditLogs`. |
+| **PostgreSQL (`pgx/v5`)** | `database.driver: postgres`, `database.dsn: postgres://...` (or `OGEM_DATABASE_DRIVER=postgres`, `OGEM_DATABASE_DSN=...`) | Multi-replica production control planes needing shared durable SQL storage for organizations, teams, users, virtual keys, spend analytics, and verifiable audit chains (combine with `VALKEY_ENDPOINT` for low-latency distributed rate limits and semantic/stream caching). |
+| **Single-Binary JSON Disk Store** | `KEY_STORE_PATH=./data/keys.json` (leave `database` and `VALKEY_ENDPOINT` empty) | Lightweight single-node deployments needing only virtual-key persistence. Virtual keys, budgets, and metadata flush atomically to disk; rate-limit state uses a bounded in-memory store. |
+| **Multi-Replica HA with Valkey** | `VALKEY_ENDPOINT=valkey:6379` | Horizontally scaled clusters. Uses **Valkey** (OSI-licensed open-source Redis fork) to share `ValkeyKeyManager` (with deletion tombstones), atomic `QuotaReserver`, rate limits, `StateResponseStore`, model cooldowns, session affinity, shared latency metrics, and distributed exact/semantic/stream/embeddings caches across all replicas. |
 
 ---
 

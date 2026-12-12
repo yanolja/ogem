@@ -2,7 +2,7 @@
 
 # Providers & Multi-Account KeyPool
 
-Ogem ships with **137 built-in first-class providers**—**17 native & enterprise adapters** plus **120 declarative OpenAI-compatible presets** across 5 categories (surpassing LiteLLM's ~110 distinct real providers)—powered by multi-account `KeyPool` rotation, and also supports arbitrary custom OpenAI-compatible endpoints via `config.yaml`.
+Ogem ships with **137 built-in first-class providers**—**17 native & enterprise adapters** plus **120 declarative OpenAI-compatible presets** across 5 categories (surpassing LiteLLM's ~110 distinct real providers)—powered by universal multi-account `KeyPool` rotation and rich per-account `provider_credentials` pools (with HTTP/HTTPS/SOCKS5 outbound proxy isolation, custom headers, prefixes, priorities, and weights), plus optional opt-in consumer OAuth pool endpoints (`oauth-claude`, `oauth-codex`, `oauth-copilot`, `oauth-gemini`) and arbitrary custom OpenAI-compatible endpoints via `config.yaml`.
 
 Inspect all built-in and active providers at runtime via [`GET /v1/providers`](#3-runtime-provider-discovery-get-v1providers).
 
@@ -45,7 +45,7 @@ Inspect all built-in and active providers at runtime via [`GET /v1/providers`](#
   - Accounts for uncached, `cache_read`, and `cache_creation` (`5m` & `1h`) prompt tokens across both sync and streaming responses (with provider-aware prompt-cache read/write billing using a 1.25× default cache-creation multiplier).
   - Strictly respects explicit `max_tokens` / `max_completion_tokens` caps when extended thinking or `reasoning_effort` is enabled—clamping thinking budgets rather than silently inflating caller output limits—enforces a shared per-request `image.Budget`, and implements native `POST /v1/messages/count_tokens` and `/v1/messages/batches*` (CRUD, cancel, results).
 - **Google AI Studio (`studio`) & Google Vertex AI (`vertex`)**:
-  - Unified `vertex` automatically routes `claude-*` models to Claude-on-Vertex alongside Gemini, Imagen, and embeddings under a single GCP ADC configuration (`vclaude` remains supported as a deprecated legacy alias).
+  - **Unified Vertex AI Architecture**: `vertex` natively routes both **Gemini / Imagen / embeddings** and **`claude-*` models** on Vertex AI under a single GCP ADC configuration. The legacy `provider/vclaude` package (`vclaude`) is retained solely as a **deprecated backwards-compatibility shim** delegating to `provider/claude`'s Vertex AI backend—new deployments should declare all Gemini and Claude models under `providers.vertex`.
   - Supports native embeddings (`gemini-embedding-2`) and image generation across both Imagen 4 (`imagen-4.0-generate-001`) and multimodal Gemini image models (`gemini-nano-banana-2.1`).
   - Uses cycle-safe recursive `$ref`/`$defs` schema expansion (bounded to max depth `32` and max `2048` nodes while preserving shared DAG definitions).
   - Forwards explicit `safetySettings` without overriding to `BLOCK_NONE`, preserves base64 `thoughtSignature` tokens across sync and streaming turns, and enforces the shared per-request `image.Budget`.
@@ -53,7 +53,7 @@ Inspect all built-in and active providers at runtime via [`GET /v1/providers`](#
   - Routes MaaS open-weight models (`meta/llama-4-scout-17b-16e-instruct-maas`, `deepseek-ai/deepseek-v3.2-maas`, `qwen/qwen3.8-27b-maas`) to Google's OpenAI-compatible global (`aiplatform.googleapis.com`) or regional (`<region>-aiplatform.googleapis.com`) endpoints using Application Default Credentials (`MODEL_GARDEN_PROJECT`, `MODEL_GARDEN_REGION` default `global`, and `MODELGARDEN_API_VERSION` default `v1` or `v1beta1` for preview MaaS models).
 - **AWS Bedrock (`bedrock`)**:
   - Automatically applies **region-aware cross-region inference profile prefixes** (`us.` for `us-*`, `eu.` for `eu-*`, `apac.` for `ap-*`, and `global.` fallback) while preserving explicit Bedrock model IDs and ARNs.
-  - Implements native synchronous and streaming invocation with **Claude tool calling & vision** (plus thinking constraints and `message_start` prompt token accounting), Amazon Nova (`nova-pro`, `nova-lite`, `nova-micro`), Meta Llama 3/4 prompt formatting, native Mistral/Cohere InvokeModel chat, **Cohere (`cohere.embed-*`) & Amazon Titan v1/v2 embeddings** (with `base64` encoding), and **Amazon Nova Canvas & Stability SD3.5** (`stability.sd3*` / `stability.stable-image*`) image generation.
+  - Implements native synchronous and streaming invocation with **Claude tool calling & vision** (plus thinking constraints and `message_start` prompt token accounting), Amazon Nova (`nova-pro`, `nova-lite`, `nova-micro`), Meta Llama 3/4 prompt formatting, native Mistral/Cohere InvokeModel chat, **Cohere (`cohere.embed-*`) & Amazon Titan v1/v2 embeddings** (with `base64` encoding), **Amazon Nova Canvas & Stability SD3.5** (`stability.sd3*` / `stability.stable-image*`) image generation, and native **`/v1/moderations` via Bedrock `ApplyGuardrail`** (configured via `BEDROCK_GUARDRAIL_ID` / `BEDROCK_GUARDRAIL_VERSION` default `"DRAFT"`, or per-request `model: "guardrail:<id>:<version>"`).
 - **Cohere (`cohere`)**:
   - Supports Cohere v2 Chat (`thinking`, `tool_choice`, `json_schema`, vision, `X-Client-Name: ogem`), `embed-v4.0` embeddings (with `base64` encoding), and `rerank-v4.0-pro` / `rerank-v4.0-fast` reranking (correctly mapping `max_tokens_per_doc` and `search_units` usage).
 - **Groq (`groq`)**:
@@ -65,7 +65,7 @@ Inspect all built-in and active providers at runtime via [`GET /v1/providers`](#
 - **OpenRouter (`openrouter`)**:
   - Implements Chat, SSE Streaming, **Embeddings** (`/embeddings`), **Image Generation** (`/images/generations`), **Audio Transcriptions** (`/audio/transcriptions` with `text`/`srt`/`vtt`/`verbose_json`), and **Speech** (`/audio/speech`), with per-request and default **attribution header forwarding** (`HTTP-Referer`, `X-Title`, `X-OpenRouter-Title`, and `X-OpenRouter-Categories`).
 - **HuggingFace (`huggingface`)**:
-  - Defaults to the **Inference Providers Router** (`https://router.huggingface.co/v1`, automatically mapping legacy `/hf-inference` URLs) for Chat, SSE Streaming, Embeddings (with `float`/`base64` encoding), Audio Transcriptions & Translations (`json`, `text`, `srt`, `vtt`), and `GET /models` health pings, while routing binary image generation and TTS tasks to `/hf-inference/models/{model}`.
+  - Defaults to the **Inference Providers Router** (`https://router.huggingface.co/v1`, automatically mapping legacy `/hf-inference` URLs) for Chat, SSE Streaming, Embeddings (with `float`/`base64` encoding), Audio Transcriptions & Translations (`json`, `text`, `srt`, `vtt`), **Content Moderation (`ModerateContent` on `/v1/moderations`)**, and `GET /models` health pings, while routing binary image generation and TTS tasks to `/hf-inference/models/{model}`.
 - **ElevenLabs (`elevenlabs`)**:
   - Native TTS (`POST /text-to-speech/{voice_id}` via `/v1/audio/speech`) and STT (`POST /speech-to-text` via `/v1/audio/transcriptions`) using `xi-api-key` auth (default `https://api.elevenlabs.io/v1`).
   - Maps OpenAI voice aliases (`alloy`/`rachel`, `onyx`/`adam`, `nova`/`aria`, `shimmer`/`domi`, `fable`/`bella`/`sarah`, `echo`/`antoni`, `josh`, or validated raw voice IDs), model aliases (`tts-1` → `eleven_flash_v2_5`, `tts-1-hd` → `eleven_multilingual_v2`, default STT `scribe_v2` with OpenAI Whisper/Transcribe aliases), and audio formats (`mp3`, `pcm`, `opus`, `wav` via `wav_24000`, or native ElevenLabs format strings—failing closed with HTTP 400 on unsupported `flac`/`aac` codecs or `speed` outside `[0.7, 1.2]`).
@@ -237,17 +237,18 @@ All 13 local/self-hosted engines default to keyless operation (`RequiresAPIKey =
 | `oobabooga` | Optional (`OOBABOOGA_API_KEY`) | `http://localhost:5000/v1` | Yes | Chat, Stream, Completions |
 | `lemonade` | Optional (`LEMONADE_API_KEY`) | `http://localhost:13305/api/v1` | Yes | Chat, Stream, Embeddings |
 
-### Multi-Account `KeyPool` Rotation
+### Multi-Account `KeyPool` Rotation & Per-Account `provider_credentials`
 
-Inspired by CLIProxyAPI, Ogem's `compat.KeyPool` pools multiple upstream accounts per provider without manual router duplication:
+Inspired by CLIProxyAPI, Ogem supports two tiers of multi-account credential pooling without manual router duplication:
 
-- **Configuration**: Pass comma-separated keys via `<PROVIDER>_API_KEYS` (e.g., `DEEPSEEK_API_KEYS="sk-acct1,sk-acct2"`), a single key via the preset's `Auth Env` (default `<PROVIDER>_API_KEY`), or a YAML list under `provider_api_keys` in `config.yaml`. Blank and duplicate entries are stripped automatically.
-- **Selection**: Rotates healthy credentials round-robin with least-consecutive-errors tiebreaking.
-- **Per-Key Cooldown & Failover**:
-  - **HTTP 429 (Rate Limit)**: Sidelines only the rate-limited key—honoring upstream `Retry-After` headers (capped at `30m` in compat requests / `24h` in the pool) or exponential backoff (`15s` base doubling up to `5m`)—and retries immediately on the next healthy key (up to 3 attempts).
-  - **HTTP 401/403 (Auth Failure)**: Sidelines only the failing/revoked key for `10m` while healthy keys continue serving traffic.
-  - **All Keys Cooling Down**: Fails closed immediately and reports the earliest cooldown expiry instead of hammering upstream.
-  - **Sanitized Snapshots**: Status inspection (`KeyPoolSnapshot`) masks all raw credentials (e.g., `sk-...a1b2`).
+1. **Flat Multi-Account `KeyPool` (`<PROVIDER>_API_KEYS` / `provider_api_keys`)**:
+   - **Configuration**: Pass comma-separated keys via `<PROVIDER>_API_KEYS` (e.g., `DEEPSEEK_API_KEYS="sk-acct1,sk-acct2"`), a single key via the preset's `Auth Env` (default `<PROVIDER>_API_KEY`), or a YAML list under `provider_api_keys` in `config.yaml`. Blank and duplicate entries are stripped automatically.
+   - **Selection**: Rotates healthy credentials round-robin with least-consecutive-errors tiebreaking.
+   - **Per-Key Cooldown & Failover**: Sidelines only the rate-limited key on HTTP 429 (honoring `Retry-After` or `15s` → `5m` exponential backoff) and retries immediately on the next healthy key; sidelines 401/403 keys for `10m`; fails closed when all keys are cooling down.
+   - **Sanitized Snapshots**: Masks all raw credentials (e.g., `sk-...a1b2`).
+2. **Per-Account `provider_credentials` (`credential_strategy`)**:
+   - Declare structured per-account credentials under `provider_credentials.<provider>[]` with independent outbound **HTTP/HTTPS/SOCKS5 `proxy_url`** transport isolation, custom upstream **`headers`**, model **`prefix`** matching/stripping, **`excluded_models`** globs, **`priority`**, **`weight`**, **`rpm_limit`**, **`tpm_limit`**, and **`enabled`** toggles.
+   - Select accounts via `credential_strategy` (`OGEM_CREDENTIAL_STRATEGY`): **`fill_first`** *(default, sticks to lowest `priority` for prompt-cache locality)*, **`weighted`** *(smooth weighted round-robin)*, or **`round_robin`**. Inspect masked snapshots via `GET /admin/api/routing/credentials`. See [Routing & Reliability](routing-and-reliability.md#12-per-account-provider_credentials-pools).
 
 ### Origin-Bound ZDR Attestation
 
@@ -298,6 +299,23 @@ providers:
             rpm: 5_000
             tpm: 20_000_000
 ```
+
+---
+
+## 5. Opt-In Consumer OAuth Pool Endpoints (`oauth-*`)
+
+> **Disabled by default (`oauth_pool.enabled: false`).** Ogem never activates consumer OAuth pooling unless explicitly opted in. Ensure your usage complies with each provider's Terms of Service.
+
+When `oauth_pool.enabled: true` is configured, Ogem registers dedicated pooled endpoints for authenticated accounts managed via `ogem login <provider>` or `/admin/api/oauth-pool/*`:
+
+| Endpoint Name | Provider | Default OAuth Flow | Client ID Env Var |
+|---|---|---|---|
+| `oauth-claude` | Claude (`claude`) | PKCE S256 | `OGEM_OAUTH_CLAUDE_CLIENT_ID` |
+| `oauth-codex` | OpenAI Codex (`codex`) | PKCE S256 or Device Code | `OGEM_OAUTH_CODEX_CLIENT_ID` |
+| `oauth-copilot` | GitHub Copilot (`copilot`) | RFC 8628 Device Code | `OGEM_OAUTH_COPILOT_CLIENT_ID` |
+| `oauth-gemini` | Google Gemini (`gemini`) | PKCE S256 | `OGEM_OAUTH_GEMINI_CLIENT_ID` |
+
+- Supports `fill_first` (default) and `round_robin` selection, per-account HTTP/SOCKS5 `proxy_url`, model-scoped `429`/`529` cooldowns (`cooldown_default: 5m`), AES-256-GCM + HKDF encrypted `accounts.enc` token storage, crash-safe refresh journaling (`journal.json`), and min-heap proactive token refresh (`refresh_ahead: 10m`). See [Security & Operations](security-and-operations.md#opt-in-consumer-oauth-pool-oauth_pool) and [Configuration & Deployment](configuration.md#3-cli-subcommands).
 
 ---
 

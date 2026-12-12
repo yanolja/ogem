@@ -11,8 +11,35 @@ enable_virtual_keys: false
 # Optional disk persistence path for virtual keys (or set KEY_STORE_PATH)
 # key_store_path: "./data/keys.json"
 
+# Optional SQL persistence for virtual keys, orgs/teams/users, tenants, spend logs, and hash-chained audit logs
+# (or set OGEM_DATABASE_DRIVER / OGEM_DATABASE_DSN; pure-Go SQLite with WAL or PostgreSQL pgx/v5)
+# database:
+#   driver: "sqlite"               # "sqlite" (default, CGO_ENABLED=0 WAL) or "postgres"
+#   dsn: "./data/ogem.db"          # SQLite file path / ":memory:" or postgres://... URL
+#   max_open_conns: 25
+#   max_idle_conns: 5
+
+# Optional React 19 Workbench & RBAC Admin Control Plane static UI directory (or set OGEM_UI_DIR)
+# ui_dir: "./web/backoffice/dist"
+# public_catalog: false            # Optional read-only GET on /v1/models, /v1/providers, /v1/gateway/health
+
+# Automatic config file hot-reload watcher (fsnotify; supports atomic renames & K8s ConfigMap swaps)
+# watch_config: false              # Or pass `ogem serve --watch` / OGEM_WATCH_CONFIG=true
+# watch_debounce: "300ms"          # Or set OGEM_WATCH_DEBOUNCE
+
 # Optional JSON pricing override catalog (ogem or LiteLLM format; or set PRICING_FILE)
 # pricing_file: "./pricing.json"
+
+# Optional scheduled SSRF-safe remote LiteLLM pricing catalog synchronization
+# remote_pricing:
+#   enabled: false
+#   url: "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+#   interval: 6h
+#   timeout: 30s
+#   min_models: 100
+#   max_shrink_ratio: 0.50
+#   allow_private_networks: false
+#   cache_path: "./data/remote_pricing_cache.json"
 
 # Multimodal image download policy bounds (SSRF dial-control is always active)
 image_timeout: 30s
@@ -39,6 +66,167 @@ enable_realtime: false
 # realtime_upstream_url: "wss://api.openai.com/v1/realtime"
 # realtime_allowed_origins:
 #   - "https://app.example.com"
+# realtime_allow_private_networks: false
+
+# WebSocket Responses API proxy (/v1/responses upgrade + /backend-api/codex/responses)
+# Direct upstream WS relay + automatic WS-to-HTTP/SSE bridge failover
+# enable_responses_ws: false
+# responses_ws_upstream_url: "wss://api.openai.com/v1/responses"
+
+# Configurable SSE comment & non-streaming chunked whitespace keepalives
+# keepalive:
+#   interval: 15s                  # SSE comment keepalive interval (0 disables)
+#   non_stream_interval: 15s       # Leading RFC 8259 whitespace keepalive for slow non-stream JSON
+#   comment: ": ogem-keepalive"
+
+# HTTP-200 in-stream overload detection and transparent failover before committing bytes
+# stream_bootstrap:
+#   max_frames: 48
+#   max_bytes: 1048576
+#   overload_patterns: []
+
+# Error-class-aware fallback policy & pre-call context window checks
+# fallbacks:
+#   enable_pre_call_checks: false
+#   context_window_fallbacks:
+#     gpt-5.4-mini: ["gemini-3.7-flash"]
+#   content_policy_fallbacks:
+#     claude-sonnet-4-6: ["gpt-5.4-mini"]
+#   default_fallbacks: {}
+#   request_scoped_errors: []      # Regex patterns that never trip endpoint cooldowns/breakers
+
+# Declarative JSON-path request/response payload transformation rules (default -> override -> replace -> filter)
+# payload_rules:
+#   enabled: false
+#   default:
+#     - name: "default-temperature"
+#       models: ["gpt-5.4-*"]
+#       params:
+#         temperature: 0.2
+#   override: []
+#   replace: []
+#   filter: []
+
+# Deferred error-only redacted diagnostics wire spool (0600 files on disk)
+# diagnostics:
+#   enabled: false
+#   dir: "./data/diagnostics"
+#   max_entries: 500
+#   max_body_bytes: 262144
+#   max_disk_bytes: 104857600
+#   retention: 24h
+#   capture_all: false             # Default false: records only errors (status >= 400 or transport error)
+
+# Optional OIDC Authorization Code + PKCE S256 SSO & RBAC mapping
+# (supply secrets strictly via OGEM_OIDC_CLIENT_SECRET and OGEM_SESSION_SECRET)
+# oidc:
+#   enabled: false
+#   issuer: "https://idp.example.com"
+#   client_id: "ogem-client"
+#   redirect_url: "https://ogem.example.com/auth/callback"
+#   scopes: ["openid", "email", "profile"]
+#   allowed_orgs: []
+#   allowed_domains: []
+#   group_role_mapping:
+#     platform-admins: "platform_admin"
+#     org-admins: "org_admin"
+#     team-leads: "team_admin"
+#   admin_emails: []
+#   session_ttl: "8h"
+#   provider_name: "SSO"
+
+# Optional external JWT bearer authentication (HS256 or RS256)
+# jwt:
+#   algorithm: "RS256"
+#   public_key: "/etc/ogem/jwt-public.pem"
+#   issuer: "https://auth.example.com"
+#   audience: "ogem"
+#   token_expiration: 1h
+#   refresh_expiration: 24h
+
+# Optional enterprise encryption at rest (AES-256-GCM or KMS envelope: local / vault / http)
+# encryption:
+#   enabled: false
+#   algorithm: "AES-256-GCM"
+#   key_env_var: "OGEM_ENCRYPTION_KEY"
+#   # kms:
+#   #   provider: "vault"          # "local" (OGEM_KMS_KEY), "vault" (VAULT_TOKEN), "http", "aws", "gcp", "azure"
+#   #   endpoint: "https://vault.example.com:8200"
+#   #   mount: "transit"
+#   #   key_id: "ogem-master"
+#   #   allow_private_networks: false
+
+# Optional tamper-evident audit logging sinks (SQL audit_logs + file/webhook/syslog/elasticsearch)
+# audit_log:
+#   enabled: false
+#   log_file: "./data/audit.ndjson"
+#   min_severity: "info"
+#   include_client_info: true
+#   buffer_size: 1000
+#   flush_interval: 5s
+#   destinations: []
+
+# Optional content filter unified into the guardrails pipeline
+# content_filter:
+#   enabled: false
+#   block_inappropriate: true
+#   block_harmful: true
+#   block_spam: false
+#   custom_keywords: []
+#   custom_rules: []
+
+# Optional enterprise security manager (incl. server-side SessionManager instant revocation)
+# security:
+#   enabled: false
+#   trust_proxy_headers: false
+#   session_management:
+#     enabled: false
+#     timeout: 8h
+#     max_age: 24h
+#     inactivity_timeout: 2h
+#     max_concurrent_sessions: 5
+#     storage_type: "memory"
+
+# Optional advanced Valkey/Redis semantic, SSE stream replay & embeddings cache
+# cache:
+#   enabled: false
+#   strategy: "hybrid"             # none | exact | semantic | token | hybrid | adaptive
+#   backend: "redis"               # memory | redis | multi_tier
+#   default_ttl: 5m
+#   semantic_ttl: 1h
+#   redis_config:
+#     address: "localhost:6379"
+#     key_prefix: "ogem:cache:"
+#   semantic_config:
+#     similarity_threshold: 0.92
+#     embedding_provider: "openai"
+#     embedding_model: "text-embedding-3-small"
+#     similarity_algorithm: "cosine"
+#     cache_embeddings: true
+
+# Optional comprehensive monitoring & async batched telemetry exporters
+# monitoring:
+#   enabled: false
+#   detailed_metrics: true
+#   # datadog:
+#   #   enabled: false
+#   #   site: "datadoghq.com"
+#   #   service: "ogem"
+#   # langfuse:
+#   #   enabled: false
+#   #   endpoint: "https://cloud.langfuse.com"
+#   #   mode: "ingestion"          # "ingestion" or "otlp"
+#   # clickhouse:
+#   #   enabled: false
+#   #   endpoint: "http://clickhouse:8123"
+#   #   database: "default"
+#   #   table: "ogem_spend_logs"
+#   # s3_jsonl:
+#   #   enabled: false
+#   #   endpoint: "https://s3.us-east-1.amazonaws.com"
+#   #   bucket: "ogem-telemetry"
+#   #   prefix: "spend-logs"
+#   #   region: "us-east-1"
 
 # Optional control-plane management APIs (master-key protected)
 enable_tenancy_api: false
@@ -145,6 +333,30 @@ fallback_models:
 #     - "pplx-account-2"
 # provider_base_urls:
 #   ollama: "http://localhost:11434/v1"
+
+# Optional per-account provider credentials with outbound HTTP/SOCKS5 proxy isolation & routing metadata
+# credential_strategy: "fill_first" # "fill_first" (default), "weighted", or "round_robin"
+# provider_credentials:
+#   openai:
+#     - id: "primary-us"
+#       api_key: "sk-..."
+#       proxy_url: "socks5://proxy-us.example.com:1080"
+#       priority: 1
+#       weight: 10
+#       headers:
+#         X-Account-Tier: "primary"
+#       excluded_models: ["gpt-image-*"]
+#       rpm_limit: 5000
+#       tpm_limit: 20000000
+
+# Opt-in consumer subscription OAuth pool (STRICTLY DISABLED BY DEFAULT; manage via `ogem login`)
+# oauth_pool:
+#   enabled: false
+#   store_dir: "~/.ogem/oauthpool"
+#   encryption_key_env: "OGEM_OAUTH_POOL_ENCRYPTION_KEY"
+#   selection_strategy: "fill_first" # "fill_first" or "round_robin"
+#   refresh_ahead: 10m
+#   cooldown_default: 5m
 
 providers:
   openai:

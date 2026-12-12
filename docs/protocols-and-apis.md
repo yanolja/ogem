@@ -2,7 +2,7 @@
 
 # Protocols & APIs
 
-Ogem exposes a **3-way universal inbound API**—OpenAI (plus native `/api/v1/*` OpenRouter drop-in routes and LiteLLM Proxy drop-in endpoints), native Anthropic Messages, and native Google Gemini `v1beta`/`v1`—alongside a Streamable-HTTP **MCP Gateway** (`2025-06-18` & `2025-11-25`), **OpenRouter-compatible discovery, attribution & credits** (`GET /api/v1/key`, `GET /v1/generation`, `GET /v1/auth/key`, `GET /v1/credits`), and an embedded 4-tab **`/admin`** console. Any client, SDK, or coding agent can call Ogem in its native protocol and route transparently to any configured backend provider.
+Ogem exposes a **3-way universal inbound API**—OpenAI (plus native `/api/v1/*` OpenRouter drop-in routes, LiteLLM Proxy drop-in endpoints, and WebSocket Responses `/v1/responses` + `/backend-api/codex/responses`), native Anthropic Messages, and native Google Gemini `v1beta`/`v1`—alongside a Streamable-HTTP **MCP Gateway** (`2025-06-18` & `2025-11-25`), **OpenRouter-compatible discovery, attribution & credits** (`GET /api/v1/key`, `GET /v1/generation`, `GET /v1/auth/key`, `GET /v1/credits`), a full RBAC-protected **`/admin/api/*` Enterprise Control Plane**, an OpenRouter-grade React 19 Workbench & Admin UI (`/#/admin`), and an embedded zero-dep **`/admin`** console. Any client, SDK, or coding agent can call Ogem in its native protocol and route transparently to any configured backend provider.
 
 ---
 
@@ -17,7 +17,7 @@ All data-plane OpenAI endpoints accept `Authorization: Bearer <key>`, falling ba
 | Endpoint | Methods | Capabilities & Notes |
 |---|---|---|
 | `/v1/chat/completions` | `POST` | Sync & real SSE streaming, multimodal `image_url` (with shared `image.Budget` & SSRF dial-control), extended thinking/reasoning, prompt caching (`cached_tokens`, `cache_creation_tokens`, `5m`/`1h` TTLs), tool/function calling, glob `model_aliases`, declarative `residency_groups`, model variant suffixes (`:nitro`, `:floor`, `:fast`, `:free`, `:thinking`, `:online`, `:exacto`), `openrouter/free` / `ogem/free` free meta-router, `@preset/<name>` presets, `HTTP-Referer` / `X-Title` / `X-OpenRouter-Title` / `X-OpenRouter-Categories` attribution headers, OpenRouter `reasoning`, `plugins`, `models` / `provider` / `transforms` extensions (automatically stripped before upstream dispatch via `StripGatewayExtensions`), and `usage.cost` / `usage.cost_details` reporting. Also served at `/api/v1/chat/completions` and root alias `/chat/completions`. |
-| `/v1/responses` | `POST` | Stateful OpenAI Responses API supporting polymorphic `input` (`string` or item array), `instructions` kept separate from durable history, `text.format` (`text`, `json_object`, `json_schema`), flat & nested `tool_choice`, reasoning config, `response.incomplete` SSE emission with `incomplete_details`, native OpenAI passthrough, and O(N) delta `previous_response_id` chaining. Also served at root alias `/responses`. |
+| `/v1/responses` & `/backend-api/codex/responses` | `POST`, `GET` (WebSocket) | Stateful OpenAI Responses API supporting polymorphic `input` (`string` or item array), `instructions` kept separate from durable history, `text.format` (`text`, `json_object`, `json_schema`), flat & nested `tool_choice`, reasoning config, `response.incomplete` SSE emission with `incomplete_details`, native OpenAI passthrough, O(N) delta `previous_response_id` chaining, and **WebSocket upgrade** (`enable_responses_ws: true`) on both `/v1/responses` and `/backend-api/codex/responses` (direct upstream WS relay + automatic WS-to-HTTP/SSE bridge failover). Also served at root alias `/responses`. |
 | `/v1/responses/{id}` | `GET`, `DELETE` | Retrieve or delete stored responses from the bounded, tenant-isolated `ResponseStore` (in-memory FIFO + TTL with per-owner/global byte memory caps, or multi-replica Valkey `StateResponseStore` with cycle/depth/tenant enforcement). |
 | `/v1/responses/{id}/cancel` | `POST` | Cancel an in-progress or background Responses API execution (tenant-scoped). |
 | `/v1/responses/{id}/input_items` | `GET` | List stored input items for a previous response (`limit`, `order`, `after`, `before` pagination; tenant-scoped). |
@@ -30,7 +30,7 @@ All data-plane OpenAI endpoints accept `Authorization: Bearer <key>`, falling ba
 | `/v1/audio/transcriptions` | `POST` | Speech-to-text transcription (`gpt-4o-transcribe`, Azure OpenAI, Deepgram `nova-3`, ElevenLabs `scribe_v2`, Mistral Voxtral `voxtral-mini-latest`, Groq `whisper-large-v3-turbo`, OpenRouter, HuggingFace) supporting `json`, `verbose_json`, `diarized_json`, and plain-text `text` / `srt` / `vtt` response formats, plus `timestamp_granularities[]`, `include[]`, and `chunking_strategy`. |
 | `/v1/audio/translations` | `POST` | Audio translation to English text (`json`, `verbose_json`, `text`, `srt`, `vtt`). |
 | `/v1/audio/speech` | `POST` | Text-to-speech synthesis across OpenAI (`gpt-4o-mini-tts` with `instructions` and `stream_format`), Azure OpenAI, ElevenLabs (`eleven_multilingual_v2` / `eleven_flash_v2_5`), Deepgram (`aura-2-thalia-en`), Groq Orpheus (`canopylabs/orpheus-v1-english`), OpenRouter, and HuggingFace. |
-| `/v1/moderations` | `POST` | Content safety moderation supporting text and multimodal inputs (`omni-moderation-latest` text + `image_url` parts) on OpenAI, Azure OpenAI v1, and Mistral (`mistral-moderation-latest`). |
+| `/v1/moderations` | `POST` | Content safety moderation supporting text and multimodal inputs (`omni-moderation-latest` text + `image_url` parts) on OpenAI, Azure OpenAI v1, Mistral (`mistral-moderation-latest`), **AWS Bedrock** (`ApplyGuardrail` via `BEDROCK_GUARDRAIL_ID` or `guardrail:<id>:<version>`), and **HuggingFace** (`ModerateContent`). |
 | `/v1/files` & `/v1/files/{id}[/content]` | `POST`, `GET`, `DELETE` | Tenant-isolated file upload, listing with query parameters (`purpose`, `limit`, `order`, `after` cursor pagination), metadata retrieval, content download, and deletion enforced by `files.Scope`. Accepted purposes: `fine-tune`, `assistants`, `batch`, `vision`, `user_data`, `evals`, `assistants_output`, `fine-tune-results`. |
 | `/v1/fine_tuning/jobs` & `/v1/fine_tuning/jobs/{id}[/{cancel,events,checkpoints,pause,resume}]` | `POST`, `GET` | Tenant-scoped fine-tuning job creation, listing, retrieval, cancellation (`POST .../cancel`), event listing (`GET .../events`), checkpoint listing (`GET .../checkpoints`), and job pausing/resuming (`POST .../pause`, `POST .../resume`). |
 | `/v1/batches` & `/v1/batches/{id}[/cancel]` | `POST`, `GET` | Async batch lifecycle with durable upstream file staging (`output_file_id` and `error_file_id` staged back into the caller's tenant-scoped local file namespace) on OpenAI and Azure OpenAI. Also see inline `@batch` routing in [Routing & Reliability](routing-and-reliability.md). |
@@ -51,6 +51,16 @@ Ogem's `RealtimeProxy` implements the GA Realtime WebSocket handshake by default
 - **Origin & Header Hardening**: Browser origins are checked against `realtime_allowed_origins` (`REALTIME_ALLOWED_ORIGINS`); custom upstream headers can be injected via `realtime_headers` in `config.yaml` (redacted from startup logs).
 - **Frame Bounds & Keepalives**: Enforces bounded frame sizes (default 4 MiB) and periodic ping/pong keepalives, clearing HTTP read/write deadlines before hijacking the connection.
 - **Usage Settlement (`UsageHook`)**: Inspects `response.done` events and fires a non-blocking `UsageHook` to settle real input/output/cached/audio tokens, USD cost, and tenant/key quotas asynchronously.
+
+### WebSocket Responses API (`/v1/responses` & `/backend-api/codex/responses`)
+
+Enable WebSocket Responses sessions for Codex CLI and stateful low-latency agents via `enable_responses_ws: true` (`OGEM_ENABLE_RESPONSES_WS=true`):
+
+- **Dual Execution Modes (`direct` + `http_bridge`)**:
+  - When `responses_ws_upstream_url` (`OGEM_RESPONSES_WS_UPSTREAM_URL`) is configured, Ogem first dials the upstream WebSocket (`direct` mode) with SSRF-safe socket dial control (`utils/safenet`) and streams JSON frames bidirectionally.
+  - When no upstream WS URL is set—or when the direct upstream fails to dial or emits a retryable initial overload error during `StreamBootstrapBuffering`—Ogem transparently fails over to `http_bridge` mode, executing each `response.create` turn through the full HTTP/SSE routing pipeline and translating canonical stream chunks into Responses API WebSocket events (`response.created`, `response.output_text.delta`, `response.completed`).
+- **Auto-Chained Turns & Multi-Turn Persistence**: Automatically propagates the session's previous completed response ID across consecutive `response.create` events when `previous_response_id` is omitted (preserving explicit IDs when provided) and loads conversation history from the tenant-isolated `ResponseStore`.
+- **Auth, Bounds & Settlement**: Fails closed without credentials (accepts `Authorization: Bearer`, `x-api-key`, `x-litellm-api-key`, `API-KEY`, or `Sec-WebSocket-Protocol` `openai-insecure-api-key.<token>`), validates browser `Origin` against `allowed_origins`/`realtime_allowed_origins` (same-origin fail-closed default), bounds frames at `4 MiB` with `30s` ping/pong keepalives, and settles usage asynchronously from `response.completed` / `response.incomplete` events.
 
 ### OpenAI Chat Completions & Stateful Responses Examples
 
@@ -320,18 +330,70 @@ curl http://localhost:8080/v1/alerts/status \
 
 ---
 
-## 9. Built-In 4-Tab Admin Console (`/admin`)
+## 9. Virtual Key Lifecycle, RBAC Admin Control Plane (`/admin/api/*`) & Workbench UI
 
-Ogem embeds a zero-dependency 4-tab Admin Console at **`GET /admin`** (strict CSP, master-key held strictly in browser memory and never stored in URLs, cookies, or `localStorage`), backed by master-key guarded JSON endpoints (zero CORS):
+Ogem ships with two complementary administrative UIs backed by a unified **RBAC-protected Enterprise Control Plane** (zero CORS headers, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`):
 
-| Endpoint | Method | Purpose |
-|---|---|---|
-| `/admin` | `GET` | Embedded 4-tab UI: **Overview** (KPIs, reload, Account Pool Health), **Virtual Keys & Quick Connect** (key CRUD + copy-paste snippets for Claude Code, Codex/OpenAI/Cursor, Gemini CLI, OpenRouter `/api/v1`, MCP), **137 Providers Explorer**, and **API Playground** (live OpenAI/Anthropic/Gemini requests with `X-Ogem-*` headers). |
-| `/admin/api/stats` | `GET` | Live runtime KPIs (requests, active requests, tokens, USD cost, active keys, endpoint count, uptime, memory, goroutines). |
-| `/admin/api/keys`, `/admin/api/keys/create`, `/admin/api/keys/delete` | `GET`, `POST`, `DELETE` | List masked virtual keys, issue scoped keys (models, budget, max requests), or revoke keys immediately. |
-| `/admin/api/providers` | `GET` | Non-sensitive catalog of all 137 built-in providers with category, configured state, ZDR flag, and multi-account counts. |
-| `/admin/api/accounts` | `GET` | Live healthy vs. cooling key counts per provider region (`KeyPool` health). |
-| `/admin/api/reload` | `POST` | Trigger atomic zero-downtime configuration hot-reload. |
+- **React 19 Workbench & RBAC Admin Control Plane (`ui_dir` / `OGEM_UI_DIR`, `/#/admin`)**: OpenRouter-grade multi-model Workbench and permission-scoped Admin UI (Virtual Keys CRUD + grace-period rotation/block/reset, Organizations/Teams/Users + forced session revocation, Durable Spend & Tamper-Evident Audit Hash-Chain Verifier, Operations: Pricing Sync, Routing Cooldowns, Credential Pools, Payload Rules, Wire Diagnostics Spool, and Consumer OAuth Pool). Served directly by Ogem with build-time **Brotli (`.br`) / Gzip (`.gz`) pre-compression** (`<100 KiB` initial transfer) and strict SPA prefix isolation.
+- **Zero-Dependency Embedded Console (`GET /admin`)**: Always available in the standalone binary (strict CSP, master key held strictly in browser memory) for quick Overview, Keys, 137 Providers Explorer, and API Playground workflows.
+
+### Authentication & RBAC Enforcement on Control-Plane Routes
+
+Control-plane endpoints authorize callers strictly in order: (1) **Master API key** (`OPEN_GEMINI_API_KEY` / `MASTER_API_KEY`) → `platform_admin`, (2) **Active Virtual Key** → evaluated against its RBAC role (`service_account` by default, denying admin writes), or (3) **Verified OIDC Browser Session Cookie** (`/auth/login` → `/auth/callback`, mapped via `group_role_mapping` / `admin_emails`, with strict same-origin / `Sec-Fetch-Site` CSRF enforcement on all `POST`/`PUT`/`PATCH`/`DELETE` requests). See [Security & Operations](security-and-operations.md) for the full 5-role × 15-permission RBAC matrix.
+
+### Virtual Key Lifecycle (`/v1/keys/*` & `/admin/api/keys/*`)
+
+All key lifecycle operations are exposed identically under both `/v1/keys` (when `enable_virtual_keys: true`) and `/admin/api/keys`:
+
+| Endpoint | Method | Permission | Behavior |
+|---|---|---|---|
+| `/v1/keys` · `/admin/api/keys` | `GET` | `keys:read` | List masked virtual keys (supports `?org_id=`, `?team_id=`, `?user_id=` filters). |
+| `/v1/keys` · `/admin/api/keys` | `POST` | `keys:write` | Issue a scoped virtual key (models, `max_rpm`, `max_tpm`, `budget`, `budget_duration`, `soft_budget_pct`, `org_id`, `team_id`, `user_id`, `expires_at`, `metadata`). Returns the raw key secret once. |
+| `/v1/keys/{id}` · `/admin/api/keys/{id}` | `GET` | `keys:read` (or self) | Fetch masked key details and usage stats (a key may inspect itself). |
+| `/v1/keys/{id}` · `/admin/api/keys/{id}` | `PUT`, `PATCH` | `keys:write` | Update mutable key limits, allowed models, active state, or metadata. |
+| `/v1/keys/{id}` · `/admin/api/keys/{id}` | `DELETE` | `keys:write` | Permanently revoke/delete a virtual key (`204 No Content`). |
+| `/v1/keys/{id}/rotate` · `/admin/api/keys/{id}/rotate` | `POST` | `keys:write` | Mint a new secret for `{id}` with an optional overlap window (`{"grace_period": "1h"}` or `{"grace_period_seconds": 3600}`). Returns the new raw key secret once. |
+| `/v1/keys/{id}/block` · `/admin/api/keys/{id}/block` | `POST` | `keys:write` | Immediately suspend `{id}` with an optional `{"reason": "..."}`. |
+| `/v1/keys/{id}/unblock` · `/admin/api/keys/{id}/unblock` | `POST` | `keys:write` | Re-enable a blocked key. |
+| `/v1/keys/{id}/reset-budget` · `/admin/api/keys/{id}/reset-budget` | `POST` | `keys:write` | Reset accumulated budget spend for `{id}` immediately. |
+
+### Enterprise Control-Plane Endpoints (`/admin/api/*` & `/auth/*`)
+
+| Endpoint | Methods | Permission | Purpose |
+|---|---|---|---|
+| `/admin/api/stats`, `/admin/api/providers`, `/admin/api/accounts` | `GET` | `providers:read` / Admin | Runtime KPIs, 137-provider catalog, and live `KeyPool` healthy/cooling counts. |
+| `/admin/api/reload` | `POST` | `config:reload` | Trigger atomic zero-downtime configuration hot-reload. |
+| `/admin/api/orgs` · `/admin/api/orgs/{id}` | `GET`, `POST`, `PUT`, `PATCH`, `DELETE` | `orgs:read` / `orgs:write` | Organizations CRUD with budget, allowed models, status, and metadata (supports `?status=`, `?q=`, `?limit=`, `?offset=`). |
+| `/admin/api/teams` · `/admin/api/teams/{id}` | `GET`, `POST`, `PUT`, `PATCH`, `DELETE` | `teams:read` / `teams:write` | Teams CRUD scoped to organizations with `budget_usd`, `max_rpm`, `max_tpm`, and `allowed_models` (`?org_id=`, `?status=`, `?q=`). |
+| `/admin/api/users` · `/admin/api/users/{id}` | `GET`, `POST`, `PUT`, `PATCH`, `DELETE` | `users:read` / `users:write` | Users CRUD with RBAC `role`, `sso_sub`, org/team assignment, and per-user budgets (`?org_id=`, `?team_id=`, `?role=`, `?status=`, `?q=`). |
+| `/admin/api/users/{id}/sessions` | `DELETE` | `users:write` | Force-revoke all active server-side sessions for user `{id}` (and linked `sso_sub`) via `SessionManager`. |
+| `/admin/api/spend/logs` | `GET` | `spend:read` | Query durable SQL `SpendLogs` (or gracefully fall back to the in-memory activity ring when SQL DB is off). Filters: `start`, `end` (RFC3339 or `YYYY-MM-DD`), `org_id`, `team_id`, `user_id`, `key_id`, `provider`, `model`, `status_code`, `cache_hit`, `limit`, `offset`. |
+| `/admin/api/spend/aggregate` | `GET` | `spend:read` | Aggregate requests, errors, cache hits, tokens, average latency, and USD cost with `?group_by=day\|model\|provider\|key\|org\|team\|user`. |
+| `/admin/api/audit/logs` | `GET` | `audit:read` | Query durable tamper-evident SQL `AuditLogs` (`start`, `end`, `event_type`, `category`, `severity`, `actor_id`, `actor_email`, `action`, `resource_type`, `resource_id`, `org_id`, `team_id`, `request_id`, `result`). |
+| `/admin/api/audit/verify` | `GET` | `audit:read` | Walk the entire SQL `audit_logs` table and verify every SHA-256 `prev_hash` → `entry_hash` link for cryptographic tamper evidence. |
+| `/admin/api/diagnostics/spool` · `/admin/api/diagnostics/spool/{request_id}` | `GET`, `DELETE` | `diagnostics:read` (`DELETE`: `config:reload`) | List (`?limit=`, `?status=`), inspect full redacted wire capture by `{request_id}`, delete one capture, or purge the spool. |
+| `/admin/api/pricing/status` · `/admin/api/pricing/sync` | `GET` · `POST` | `providers:read` · `config:reload` | Inspect scheduled remote LiteLLM pricing sync state (`etag`, `model_count`, `last_sync_time`) or trigger an immediate on-demand sync. |
+| `/admin/api/routing/cooldowns` · `/admin/api/routing/cooldowns/clear` | `GET` · `POST` | `providers:read` · `config:reload` | Inspect active model-scoped and account-level cooldown snapshots or clear all/filtered cooldowns (`{"provider": "...", "region": "...", "model": "..."}`). |
+| `/admin/api/routing/credentials` | `GET` | `providers:read` | Inspect masked `provider_credentials` pool snapshots (masked API keys, proxy URLs, weights, priorities, active cooldowns, selection counters). |
+| `/admin/api/payload-rules` | `GET` | `providers:read` | Inspect active declarative `payload_rules` engine status, rule count, and loaded configuration. |
+| `/admin/api/oauth-pool/*` · `/v1/oauth-pool/*` | `GET`, `POST`, `PATCH`, `DELETE` | `oauth:manage` | Manage opt-in consumer OAuth pool: `GET .../status`, `GET/POST .../accounts` (`?provider=`), `POST .../accounts/import`, `PATCH/DELETE .../accounts/{id}`, `POST .../accounts/{id}/refresh`, `POST .../login/start` (`pkce`\|`device`), and `POST .../login/complete`. |
+| `/auth/{config,login,callback,me,logout}` | `GET`, `POST` | Public / Session | Browser OIDC SSO discovery (`config`), PKCE S256 login initiation (`login`), callback exchange (`callback`), active principal + RBAC permissions (`me`), and instant server-side session revocation (`logout`). |
+
+```bash
+# Rotate a virtual key with a 1-hour grace period for zero-downtime rollout
+curl -X POST http://localhost:8080/v1/keys/vk_123/rotate \
+  -H "Authorization: Bearer $MASTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"grace_period": "1h"}'
+
+# Verify SHA-256 tamper-evident audit hash chain integrity
+curl http://localhost:8080/admin/api/audit/verify \
+  -H "Authorization: Bearer $MASTER_API_KEY"
+
+# Aggregate spend by model over a date range
+curl "http://localhost:8080/admin/api/spend/aggregate?start=2026-12-01&end=2026-12-12&group_by=model" \
+  -H "Authorization: Bearer $MASTER_API_KEY"
+```
 
 ---
 

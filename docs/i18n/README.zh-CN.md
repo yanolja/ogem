@@ -2,10 +2,13 @@
 
 # Ogem
 
+[![CI](https://github.com/yanolja/ogem/actions/workflows/ci.yml/badge.svg)](https://github.com/yanolja/ogem/actions/workflows/ci.yml)
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](../../LICENSE)
 
-Ogem 是一款使用 **Go 1.26+** 编写的高性能单静态二进制 AI 网关（内存占用约 25 MB，冷启动 <20 ms）。它在单个二进制中集成**三向入站协议**（OpenAI + OpenRouter `/api/v1/*` 别名、Anthropic Messages、Google Gemini v1beta）、内置 **MCP 网关**、**137 家内置供应商**（17 原生/企业 + 120 声明式预设 + 自定义）、全供应商通用的多账号 **`<PROVIDER>_API_KEYS` `KeyPool`**、OpenRouter 级智能路由（`:nitro`/`:floor`/`:free`/`:thinking`/`:online`、`@preset/<name>`、`model_aliases`）及零依赖 4 标签 **`/admin`** 控制台——**100% Apache 2.0，永久零付费墙**。
+Ogem 是一款使用 **Go 1.26+** 编写的高性能单静态二进制企业级 AI 网关（内存约 25 MB，冷启动 <20 ms，零 Python/Prisma 开销）。它将**三向入站协议**（OpenAI + OpenRouter `/api/v1/*` + WebSocket `/v1/responses` 与 `/backend-api/codex/responses`、Anthropic Messages + Vertex AI 批处理、Google Gemini `v1beta`）、**MCP 网关**、**137 家内置供应商**（17 原生/企业 + 120 预设 + 自定义 + 支持 HTTP/SOCKS5 代理隔离的单账号 `provider_credentials` + 可选 OAuth 池）、**嵌入式 SQLite（WAL）与 PostgreSQL（`pgx/v5`）**控制面持久化、**5 角色 RBAC**、OIDC SSO、SHA-256 哈希链防篡改审计日志、AES-256-GCM/KMS 信封加密，以及经 Brotli 预压缩（`<100 KiB`）的 **OpenRouter 级 React 19 工作台与 RBAC 管理控制面（`/#/admin`）**集于一身——**100% Apache 2.0，永久零付费墙**。
+
+![Ogem Web 工作台：单条提示词并排对比三个模型的响应、延迟、Token 与成本](../images/workbench-chat.jpg)
 
 ---
 
@@ -13,23 +16,23 @@ Ogem 是一款使用 **Go 1.26+** 编写的高性能单静态二进制 AI 网关
 
 | 能力维度 | **Ogem (Go 1.26+)** | LiteLLM Proxy | OpenRouter | CLIProxyAPI |
 |---|---|---|---|---|
-| **部署与资源占用** | 单静态二进制（约 25 MB 内存、<20 ms 启动）+ 零配置即启 + `ogem run` + 可嵌入 Go `gateway` | Python + Postgres + Prisma | 托管 SaaS 专用 | 轻量 Go 二进制 + `sdk/cliproxy` |
-| **三向入站协议** | **OpenAI**（`/v1/*`、`/api/v1/*`、`/v1/responses`、`/v1/realtime` WS）+ **Anthropic** `/v1/messages` + **Gemini** `/v1beta/models/*` | OpenAI + 部分适配 | OpenAI + Anthropic Beta | OpenAI + Claude/Gemini CLI |
-| **供应商覆盖与 `KeyPool`** | **137 家内置**（17 原生 + 120 预设 + 自定义）+ 全供应商 `<PROVIDER>_API_KEYS` 429 冷却切换 + `GET /v1/providers` | 约 110 家 Python SDK 封装 / 手动配置 | 托管目录 | 消费级 CLI / OAuth 池 |
-| **智能路由与对冲** | `ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online`、`@preset/*`、`model_aliases`、`provider`、`middle-out`、对冲、三态熔断器 | 基础回退与标签 | 原生（`openrouter/auto`、后缀变体、`provider`） | 账号故障转移 + 别名 |
-| **MCP、护栏与管理控制台** | 内置 **MCP**（`/v1/mcp`）、护栏、SSE PII 脱敏、零依赖 4 标签 `/admin` 控制台 | 护栏/MCP/UI 多为企业付费 | 托管面板 + 基础审核 | 不支持 |
-| **缓存、观测与热重载** | 策略版本语义缓存 + Valkey HA + OTel `gen_ai.*`、Prometheus `/metrics`、`/v1/generation`、`/v1/credits` + `SIGHUP` 热重载 | 外部 Redis；审计日志付费 | 托管面板 + `/v1/generation`、`/v1/credits` | 基础日志 |
-| **安全与开源协议** | **100% Apache 2.0，零付费墙**（Fail-Closed `auth.Gate`、虚拟密钥、JWT/OAuth2、套接字级 SSRF 防护） | SSO/RBAC/审计日志付费 | 托管 SaaS 抽成与加价 | 开源 |
+| **运行时与持久化** | 单静态二进制（~25 MB RAM、<20 ms 启动）、纯 Go **SQLite（WAL）** + **PostgreSQL（`pgx/v5`）**、`ogem run`、`ogem serve --watch` 与可嵌入 Go `gateway` | Python + Postgres + Prisma | 托管 SaaS 专用 | 轻量 Go 二进制 + `sdk/cliproxy` |
+| **三向入站协议** | **OpenAI**（`/v1/*`、`/api/v1/*`、HTTP & WS `/v1/responses` + `/backend-api/codex/responses`、`/v1/realtime` WS）+ **Anthropic** `/v1/messages` + **Gemini** `/v1beta/models/*` | OpenAI + 部分适配 | OpenAI + Anthropic Beta | OpenAI + Claude/Gemini CLI |
+| **供应商与凭证池** | **137 家内置**（17 原生 + 120 预设 + 自定义）、`<PROVIDER>_API_KEYS` `KeyPool`、单账号 `provider_credentials`（HTTP/SOCKS5 `proxy_url`、`headers`、`prefix`、`priority`、`weight`）与可选 `oauth_pool`（`ogem login`） | 约 110 家 Python SDK 封装 / 手动配置 | 托管目录 | 消费级 CLI / OAuth 池 |
+| **智能路由与代理可靠性** | `ogem/auto`、`fill_first` 与 `usage_based`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online`/`:exacto`/`:fast`、内联 `model(high\|16384\|none)` + 思考块清洗、`context_window`/`content_policy` 回退、模型级冷却、`prompt_cache_key` 与抗压缩会话亲和、`payload_rules`、`keepalive`、HTTP-200 `stream_bootstrap` 故障转移、`residency_groups`、对冲、三态熔断 | 基础回退与标签 | 原生（`openrouter/auto`、后缀变体、`provider`） | 账号故障转移 + 别名 + 负载规则 |
+| **RBAC、管理后台、MCP 与护栏** | **React 19 工作台与 RBAC `/#/admin`**（`<100 KiB` br/gzip）+ 内置 `/admin`、5 角色 RBAC + OIDC SSO + `SessionManager` 即时撤销 + JWT、MCP `2025-11-25`、统一护栏 + `ContentFilter` + Bedrock `ApplyGuardrail` & HF 审核、SSE PII 脱敏 | SSO/RBAC/护栏/MCP/UI 企业付费 | 托管面板 + 基础审核 | 不支持 |
+| **缓存、审计与可观测性** | Valkey/Redis 语义 + SSE 流重放 + 向量缓存、批量 `SpendLogs`、SHA-256 哈希链 `AuditLogs`（`/admin/api/audit/verify`）+ ES/OCSF/Webhook/syslog、仅错脱敏 `diagnostics` 线抓包、定时 `remote_pricing` 同步、Datadog/OTel/Langfuse/ClickHouse/S3-JSONL、`usage_callback`、主动告警 | 外部 Redis；审计日志付费 | 托管面板 + `/v1/generation`、`/v1/credits` | 基础日志 |
+| **安全与开源协议** | **100% Apache 2.0，零付费墙**（Fail-Closed `auth.Gate`、AES-256-GCM 与 Vault/本地 KMS 加密、统一 `utils/safenet` SSRF 防护含 WS） | SSO/RBAC/KMS/审计日志付费 | 托管 SaaS 抽成与加价 | 开源 |
 
 ---
 
 ## 核心特性一览
 
-- **零配置启动与一键切换**：无需 `config.yaml` 即可凭环境变量直接启动（`--detect-local` 自动探测 Ollama/LM Studio/vLLM/SGLang），使用 `ogem migrate` 一键转换 LiteLLM/CLIProxyAPI 配置，`ogem env` 一条命令接入编码代理，并通过内置 4 标签 `/admin` 控制台完成日常管理。
-- **进程内 Go 代理与一次性 CLI（`ogem run`）**：通过 `github.com/yanolja/ogem/gateway` 直接嵌入 Go 应用（零套接字 `ChatCompletion`/`ChatCompletionStream`、内存 HTTP `Handler()`/`RoundTripper()`/`HTTPClient()` 或内置 `Start(ctx)`/`Run(ctx)`），或用 `ogem run -- claude` 零守护进程一键托管任意编码代理。
-- **三向入站协议统一接入**：无需修改 SDK 代码，将 OpenAI（`/v1/*` 及 OpenRouter 兼容 `/api/v1/*`、`/v1/responses`、`/v1/realtime` WS）、Anthropic（`/v1/messages`）和 Google Gemini（`/v1beta/models/*`）请求透明路由至任意后端。
-- **137 家内置供应商与通用 `KeyPool`**：开箱覆盖 17 家原生/企业级供应商（含 ElevenLabs、Deepgram、BFL FLUX、IBM watsonx.ai）、120 个声明式预设与自定义端点（`GET /v1/providers` 动态发现），全量支持 429/401/403 冷却故障转移与 ZDR 校验。
-- **OpenRouter 级路由与零信任安全**：`ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online`、`@preset/<name>`、通配符 `model_aliases`、`provider` 约束、`middle-out` 压缩、多区域对冲、三态熔断器、`auth.Gate`、护栏、SSE PII 脱敏、SSRF 防护、语义缓存与 `SIGHUP` 热重载全部免费。
+- **零配置启动、自动热重载与进程内 Go 嵌入**：仅凭环境变量即刻启动（`--detect-local` 自动探测 Ollama/LM Studio/vLLM/SGLang），通过 `ogem serve --watch`（`fsnotify`）自动热重载本地编辑与 Kubernetes ConfigMap 切换，`ogem migrate` 转换 LiteLLM/CLIProxyAPI 配置，`ogem env` / `ogem run -- claude` 一键接入编码代理，或 via `github.com/yanolja/ogem/gateway` 直接嵌入 Go 程序。
+- **企业级 SQL 持久化、RBAC 与 React 19 控制面（`/#/admin`）**：嵌入式纯 Go **SQLite（WAL）**（`CGO_ENABLED=0`）或 **PostgreSQL（`pgx/v5`）**持久化 `Organizations → Teams → Users → Virtual Keys`（带宽限期轮换、封禁/解封、预算重置）、单事务批量 `SpendLogs` 及防篡改 SHA-256 哈希链 `AuditLogs`（`/admin/api/audit/verify`）。内置 5 角色 RBAC（`platform_admin`、`org_admin`、`team_admin`、`viewer`、`service_account`）、OIDC `group_role_mapping`/`admin_emails`、`SessionManager` 即时登出与管理员强制吊销、外部 `JWT` 及预压缩（`<100 KiB`）React 19 `/#/admin` 控制面。
+- **三向协议与编码 CLI 高可靠性**：统一支持 OpenAI（`/v1/*`、`/api/v1/*`、`/v1/realtime` WS 以及 **WebSocket `/v1/responses` 与 `/backend-api/codex/responses`** 直连中继 + HTTP/SSE 桥接）、Anthropic `/v1/messages`（含 Vertex AI 批处理）、Gemini `/v1beta/*` 及 Streamable-HTTP MCP（`/v1/mcp`）。提供 HTTP-200 `StreamBootstrapBuffering` 过载故障转移、SSE/非流式 `keepalive`、声明式 JSON 路径 `payload_rules`（`default`/`override`/`replace`/`filter`）、仅错脱敏 `diagnostics` 抓包缓冲及 SSRF 安全定时 `remote_pricing` LiteLLM 价格同步。
+- **137 家供应商、精细凭证池与智能路由**：17 家原生/企业适配器（统一 Vertex AI Gemini+Claude、Bedrock `ApplyGuardrail`、HuggingFace 内容审核、ElevenLabs、Deepgram、BFL FLUX、IBM watsonx.ai）+ 120 预设 + 单账号 `provider_credentials`（HTTP/HTTPS/SOCKS5 `proxy_url`、自定义 `headers`、`prefix`、`excluded_models`、`priority`、`weight`）+ 可选 `oauth_pool`（默认关闭，AES-256-GCM 加密存储、防崩溃刷新日志、最小堆主动续期、`ogem login`）。支持 `ogem/auto`、`fill_first` & `usage_based`、`context_window`/`content_policy` 回退、模型级冷却、`prompt_cache_key` 与抗压缩会话亲和、内联 `model(high|16384|none)` 思考参数与跨供应商思考块清洗、`residency_groups`、对冲与三态熔断。
+- **零信任安全、缓存与可观测性**：AES-256-GCM 与 KMS 信封静态加密（`LocalEnvelopeKMS`、HashiCorp Vault Transit、HTTP KMS）、统一 `utils/safenet` SSRF 防护（含 WS）、统一护栏 + `ContentFilter` + SSE PII 脱敏、Valkey/Redis 语义 + SSE 流重放 + 向量缓存、Elasticsearch/OCSF/Webhook/syslog/SQL 审计输出、Datadog/OTel/Langfuse/ClickHouse/S3-JSONL 异步导出器、异步 `usage_callback` 及 Slack/JSON 主动告警。
 
 ---
 
@@ -41,9 +44,9 @@ Ogem 是一款使用 **Go 1.26+** 编写的高性能单静态二进制 AI 网关
 # 安装经 SHA-256 校验的单静态二进制（Linux/macOS amd64/arm64）
 curl -fsSL https://raw.githubusercontent.com/yanolja/ogem/main/scripts/install.sh | sh
 
-# 仅凭环境变量即刻启动（加 --detect-local 自动发现 Ollama/LM Studio/vLLM/SGLang）
-OPEN_GEMINI_API_KEY="ogem_secret" OPENAI_API_KEY="sk-..." CLAUDE_API_KEY="sk-ant-..." ogem
-# 内置 CLI 助手：ogem init | ogem doctor | ogem providers
+# 仅凭环境变量即刻启动（--detect-local 发现本地引擎，--watch 开启自动热重载）
+OPEN_GEMINI_API_KEY="ogem_secret" OPENAI_API_KEY="sk-..." CLAUDE_API_KEY="sk-ant-..." ogem serve --watch
+# 内置 CLI 助手：ogem init | ogem doctor | ogem providers | ogem login <claude|codex|copilot|gemini>
 ```
 
 ### 2. 一条命令迁移与切换编码代理
@@ -60,16 +63,16 @@ eval "$(ogem env --target claude-code)"   # 同时支持 codex | gemini-cli | op
 OPENAI_API_KEY="sk-..." CLAUDE_API_KEY="sk-ant-..." ogem run -- claude
 ```
 
-### 3. 发送首次请求并打开 `/admin`
+### 3. 发送首次请求并打开工作台 / 管理控制面
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $OPEN_GEMINI_API_KEY" \
-  -d '{"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": "用一句话介绍 Ogem 的多区域推测性对冲。"}]}'
+  -d '{"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "用一句话介绍三态熔断器的作用。"}]}'
 ```
 
-访问 **`http://localhost:8080/admin`** 即可使用内置 4 标签控制台（总览与账号池健康、虚拟密钥与 Quick Connect、137 供应商浏览器、API Playground）。
+配置 `ui_dir` / `OGEM_UI_DIR` 后访问 **`http://localhost:8080/#/admin`** 即可使用 React 19 工作台与 RBAC 管理控制面（密钥、组织/团队/用户、费用与审计哈希链校验、运维中心），单二进制亦内置零依赖 **`http://localhost:8080/admin`** 控制台。
 
 > **仅限本地开发提示：** Ogem 默认采用 **Fail-Closed（未认证即拒绝）**（`ALLOW_UNAUTHENTICATED=false`）。仅在本地免认证调试时显式设置 `ALLOW_UNAUTHENTICATED=true`。
 
@@ -77,6 +80,7 @@ curl http://localhost:8080/v1/chat/completions \
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/yanolja/ogem) [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/github?repo=https://github.com/yanolja/ogem)
 
+- **GCP Cloud Run 与 API 网关**：非 root `USER 10001` 容器、`API-KEY` 鉴权、SQLite/PostgreSQL 控制面与用量回调（[Configuration & Deployment](../configuration.md#5-deployment-options)）。
 - **Render** ([`render.yaml`](../../render.yaml)) & **Railway** ([`railway.toml`](../../railway.toml))：内置 `AUTO_DISCOVER=true` 与 `/healthz` 的一键部署。
 - **Fly.io** ([`fly.toml`](../../fly.toml))：`fly launch --no-deploy && fly secrets set OPEN_GEMINI_API_KEY=... OPENAI_API_KEY=... && fly deploy`。
 - **Kubernetes Helm** ([`deploy/helm/ogem/`](../../deploy/helm/ogem/))：`helm install ogem ./deploy/helm/ogem --set secrets.OPEN_GEMINI_API_KEY=... --set secrets.OPENAI_API_KEY=...`。
@@ -90,12 +94,12 @@ curl http://localhost:8080/v1/chat/completions \
 
 | 参考文档（英文） | 核心内容 |
 |---|---|
-| **[1-Click Switch & Migration](../migration.md)** | 零配置启动（`scripts/install.sh`、`--detect-local`、`ogem init`/`doctor`/`providers`）、一次性 `ogem run`、可嵌入 Go `gateway`、从 OpenRouter（`/api/v1/*`）/LiteLLM/CLIProxyAPI 一键切换（`ogem migrate`、`ogem env`）、云/K8s 部署与 4 标签 `/admin` |
-| [Protocols & APIs](../protocols-and-apis.md) | OpenAI 完整接口（`/v1/*`、`/api/v1/*`、`/v1/responses`、`/v1/realtime`、`/v1/credits`、`GET /v1/providers`）、Anthropic `/v1/messages`、Gemini `/v1beta/*`、MCP `/v1/mcp` 与 `/v1/generation` |
-| [Supported Providers](../providers.md) | 17 家原生/企业级供应商、5 大分类 120 个声明式预设、`GET /v1/providers` 发现接口、通用多账号 `KeyPool` 轮换与自定义端点 |
-| [Routing & Reliability](../routing-and-reliability.md) | `ogem/auto`、`:nitro`/`:floor`/`:free`/`:thinking`/`:online` 变体、`@preset/<name>`、`model_aliases`、`provider` 约束、`middle-out` 压缩、对冲、三态熔断器与 `@batch` |
-| [Security & Operations](../security-and-operations.md) | `auth.Gate` / 虚拟密钥 / JWT 与 OAuth2、护栏与流式 SSE PII 脱敏、SSRF 防护、语义缓存与 Valkey HA、OTel / Prometheus / `SIGHUP` 热重载 |
-| [Configuration Reference](../configuration.md) | 零配置自动发现、CLI 子命令、完整 YAML 配置说明、`<PROVIDER>_API_KEYS` 及 Render/Railway/Fly.io/Helm/Docker 部署指南 |
+| **[1-Click Switch & Migration](../migration.md)** | 零配置启动（`scripts/install.sh`、`--detect-local`、`ogem init`/`doctor`/`providers`）、一次性 `ogem run`、可嵌入 Go `gateway`、从 OpenRouter（`/api/v1/*`）/LiteLLM/CLIProxyAPI 一键切换、云/K8s 部署与管理控制台 |
+| [Protocols & APIs](../protocols-and-apis.md) | OpenAI（HTTP & WS `/v1/responses` + `/backend-api/codex/responses`、`/v1/realtime` WS、`/v1/moderations`、`GET /v1/providers`）、`/api/v1/*`、Anthropic `/v1/messages`、Gemini `/v1beta/*`、MCP、虚拟密钥生命周期（`/v1/keys/{id}`）与完整 RBAC `/admin/api/*` 控制面 |
+| [Providers & KeyPool](../providers.md) | 17 家原生/企业级供应商（统一 Vertex AI Gemini+Claude、Bedrock `ApplyGuardrail`、HF 审核）、120 预设、`KeyPool`、单账号 `provider_credentials`（HTTP/SOCKS5 代理/请求头/前缀/优先级/权重）与可选 `oauth-*` 池 |
+| [Routing & Reliability](../routing-and-reliability.md) | `fill_first` & `usage_based`、`ogem/auto`、变体与内联思考 `model(high\|16384\|none)` + 清洗器、按错误分类 `fallbacks`、模型级冷却、`prompt_cache_key` 与抗压缩会话亲和、`payload_rules`、`keepalive`、HTTP-200 `stream_bootstrap`、`residency_groups`、对冲与三态熔断 |
+| [Security & Operations](../security-and-operations.md) | SQLite（WAL）& PostgreSQL `database` + 批量 `SpendLogs`、5 角色 RBAC + OIDC SSO + `SessionManager` + `jwt`、AES-256-GCM & Vault/本地 KMS 加密、`utils/safenet` SSRF 防护、统一护栏与 `ContentFilter`、SHA-256 审计链与 SIEM、错误抓包 `diagnostics`、`remote_pricing`、`watch_config`、Valkey 语义/流/向量缓存、Datadog/OTel/Langfuse/ClickHouse/S3-JSONL 与 `oauth_pool` |
+| [Configuration & Deployment](../configuration.md) | 零配置自动发现、CLI 子命令（`ogem serve --watch`、`ogem login`）、完整 YAML 配置参考、环境变量、SQLite/PostgreSQL/Valkey 持久化及 Cloud Run/Render/Railway/Fly.io/Helm/Docker 部署 |
 | [SDKs & Development](../sdks-and-development.md) | 官方 Go、Python 与 JS/TS SDK、`go test -race ./...` 测试、静态检查、安全扫描及多架构 Docker 构建 |
 
 ---

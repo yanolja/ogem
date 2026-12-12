@@ -2,7 +2,7 @@
 
 # Routing & Reliability
 
-Ogem combines OpenRouter-grade per-request routing controls—including model variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`, `:fast`), free-tier meta-routing (`openrouter/free` / `ogem/free`), per-candidate `models[]` variants/presets, reusable `@preset/<name>` presets, glob-capable `model_aliases`, and `reasoning`/`plugins` extensions—with tag & strict data-residency pinning (`residency_groups`), HRW session-affinity sticky routing, cross-pod shared latency metrics, cold-leg warmup exploration, enterprise tail-latency hedging, 3-state circuit breakers, strict context compression, and deduplicated/Vertex AI batch processing.
+Ogem combines OpenRouter-grade per-request routing controls—including model variant suffixes (`:nitro`, `:floor`, `:free`, `:thinking`, `:online`, `:exacto`, `:fast`), inline thinking suffixes `model(high|16384|none)` with cross-provider thinking sanitization, free-tier meta-routing (`openrouter/free` / `ogem/free`), per-candidate `models[]` variants/presets, reusable `@preset/<name>` presets, glob-capable `model_aliases`, and `reasoning`/`plugins` extensions—with `fill_first` / `usage_based` routing, error-class-aware `fallbacks`, model-scoped cooldowns, tag & strict data-residency pinning (`residency_groups`), compaction-resilient coding-agent session affinity, declarative JSON-path `payload_rules`, per-account `provider_credentials` pools, SSE/non-stream `keepalive`, HTTP-200 `stream_bootstrap` overload failover, speculative hedging, 3-state circuit breakers, strict context compression, and deduplicated/Vertex AI batch processing.
 
 ---
 
@@ -35,12 +35,44 @@ Ogem resolves the `model` identifier verbatim against your configured catalog **
 
 ### Router Strategies & Control API
 
-Ogem supports pluggable routing strategies (`latency`, `cost`, `round_robin`, `least_connections`, `performance_based`, and `adaptive`) configurable via `routing` in `config.yaml` and manageable at runtime through master-key protected endpoints:
+Ogem supports ten pluggable routing strategies configurable via `routing.strategy` in `config.yaml` and manageable at runtime through RBAC/master-key protected endpoints:
+
+- **`latency`** *(default)* — routes to the healthy endpoint with the lowest observed latency (optionally blended across pods via `shared_metrics`).
+- **`cost`** — routes to the lowest-cost endpoint for the requested model.
+- **`fill_first`** — sticks to the highest-priority healthy, non-cooled-down endpoint until it hits quota, rate-limit, or cooldown, maximizing upstream prompt-cache hit rates across coding agents and multi-turn chats.
+- **`usage_based`** — routes to the endpoint with the lowest current RPM/TPM utilization ratio using sliding-window local counters and optional shared state, balancing load proportionally to each endpoint's declared `rpm` / `tpm` ceilings.
+- **`round_robin`**, **`weighted_round_robin`**, **`least_connections`**, **`random_weighted`**, **`performance_based`**, and **`adaptive`** — load-balanced and multi-signal composite strategies.
+
+Control APIs:
 
 - `GET /v1/routing/stats` — aggregate routing statistics
 - `GET /v1/routing/health` — router status, active strategy, adaptive state, and open circuit count
 - `PATCH /v1/routing/config` — hot-update routing configuration (bounded to 64 KiB)
 - `GET /v1/routing/endpoints/{provider}/{region}` — per-endpoint latency, throughput, and circuit metrics
+- `GET /admin/api/routing/cooldowns` & `POST /admin/api/routing/cooldowns/clear` — inspect and clear model-scoped / account-level cooldowns
+- `GET /admin/api/routing/credentials` — inspect masked per-account `provider_credentials` pool status
+
+### Error-Class-Aware Fallbacks (`fallbacks`) & Model-Scoped Cooldowns
+
+Configure error-class-aware model fallback chains and pre-call context window checks under `fallbacks:` in `config.yaml`:
+
+```yaml
+fallbacks:
+  enable_pre_call_checks: true   # Skip models whose context window is smaller than estimated prompt tokens
+  context_window_fallbacks:
+    gpt-5.4-mini: ["gemini-3.7-flash", "claude-sonnet-4-6"]
+  content_policy_fallbacks:
+    claude-sonnet-4-6: ["gpt-5.4-mini"]
+  default_fallbacks:
+    gpt-5.4-mini: ["claude-sonnet-4-6"]
+  request_scoped_errors:
+    - "invalid_tool_schema"      # Custom regexes classified as request_scoped (never trip cooldowns/breakers)
+```
+
+- **Error Classification & Health Isolation (`routing.ErrorClassifier`)**: Classifies upstream errors into `context_window`, `content_policy`, `rate_limit`, `quota`, `overload`, `auth`, `request_scoped`, and `unknown`. **`request_scoped`, `context_window`, and `content_policy` errors are properties of the caller's prompt and NEVER trip endpoint cooldowns or circuit breakers.**
+- **Precedence**: Class-specific chains (`context_window_fallbacks`, `content_policy_fallbacks`) take precedence over `default_fallbacks` (and support exact and `*` glob model keys).
+- **Pre-Call Context Checks (`enable_pre_call_checks: true`)**: Estimates input token count before dispatch and automatically promotes a larger-window fallback model when the primary model's context window would be exceeded.
+- **Model-Scoped & Account-Level Cooldowns (`ModelCooldownTracker`)**: Tracks independent cooldowns keyed by `(provider, region, model)` alongside account-level cooldowns keyed by `(provider, region, account_id)`. An HTTP 429 on `claude-opus-4-6` cools down only `claude-opus-4-6` on that endpoint without penalizing `claude-sonnet-4-6` on the same key. Supports exponential backoff (`15s` base → `5m` max, `2.0x` multiplier, `10m` reset), honors upstream `Retry-After` headers, syncs across pods via Valkey/Redis, and can be inspected/cleared via `GET /admin/api/routing/cooldowns` and `POST /admin/api/routing/cooldowns/clear`.
 
 ---
 
@@ -96,6 +128,17 @@ Append any of the seven canonical variant suffixes to a model name (or to indivi
 | **`:exacto`** | Sets `provider.require_parameters = true`, routing strictly to high-reliability endpoints supporting the request's required parameters (tools, structured output, vision, reasoning). |
 
 > **Safe tag preservation:** Only the seven canonical suffixes above are stripped. Registered `residency_groups` keys (e.g., `gemini-3.7-flash:us`), Ollama/local parameter tags (e.g., `qwen3.8:27b`, `llama4:scout`, `gpt-oss:20b`), and AWS Bedrock version suffixes (e.g., `anthropic.claude-sonnet-5-5-v1:0`) are always preserved verbatim. `@batch` qualifiers also compose cleanly before or after a variant suffix (e.g., `gpt-6.2-sol:floor@batch`).
+
+### Inline Thinking Suffixes `model(...)` & Cross-Provider Thinking Sanitizer (`routing/thinking.go`)
+
+CLI and coding-agent callers can control reasoning effort or explicit thinking token budgets directly inside the `model` string—without changing SDK payload schemas:
+
+- **Supported Inline Forms (`ParseThinkingSuffix`)**:
+  - Named effort levels: `claude-sonnet-4-6(minimal)`, `claude-sonnet-4-6(low)`, `gpt-5.4-mini(medium)`, `claude-sonnet-4-6(high)`, `claude-opus-4-6(max)`, `gemini-3.7-flash(auto)`, or `claude-sonnet-4-6(none)` (disables thinking).
+  - Explicit integer token budgets: `claude-sonnet-4-6(16384)` or `gemini-3.7-flash(8192)` (`0` maps to `"none"`; upper bound `1,000,000` tokens).
+  - Composes cleanly with `@batch` (e.g., `gpt-5.4-mini(high)@batch`) and remains compatible with OpenRouter's `:thinking` suffix (`effort="high"`). Unrecognized parenthesized strings or Ollama tags (`qwen3.8:27b`) pass through untouched.
+- **Cross-Provider Thinking Sanitizer (`SanitizeThinkingForTarget` & `SanitizeThinkingForFailover`)**:
+  - When a multi-turn conversation fails over across provider families (e.g., Claude ↔ Gemini ↔ OpenAI) or across distinct deployments of the same family (e.g., Anthropic direct `claude` → Vertex AI `vertex` or AWS `bedrock`, or `studio` → `vertex`), Ogem clones the request and strips foreign thought parts, encrypted `redacted_thinking` blocks, and deployment-bound cryptographic thinking `signature` fields so upstream providers never reject mid-conversation failover with HTTP 400 signature validation errors. Original request objects are never mutated, keeping retries across multiple candidates isolated and idempotent.
 
 ### Reusable Named Presets (`@preset/<name>`)
 
@@ -219,7 +262,7 @@ residency_groups:
 
 ### Session-Affinity Sticky Routing (`routing.session_affinity`)
 
-Maximize upstream prompt/prefix cache hit rates for **Gemini `cachedContent`** and **Anthropic `cache_control`** across multi-turn conversations by pinning a `(model, session_id)` pair to the same healthy backend:
+Maximize upstream prompt/prefix cache hit rates for **Gemini `cachedContent`**, **Anthropic `cache_control`**, **OpenAI `prompt_cache_key`**, and long-running coding agents across multi-turn conversations and compaction cycles by pinning a `(model, affinity_key)` pair to the same healthy backend:
 
 ```yaml
 routing:
@@ -228,11 +271,24 @@ routing:
     ttl: 30m                  # Cross-pod sticky TTL in Valkey/Redis (default 30m)
     header: ""                # Optional custom highest-priority header
     fallback_to_user: false   # Optionally fall back to request "user" field
-    models: ["claude-*", "gemini-*"] # Optional glob allowlist (empty = all models)
+    models: ["claude-*", "gemini-*", "gpt-5.4-*"] # Optional glob allowlist (empty = all models)
+    rebind_on: error          # "error" (default), "quota" (429/overload only), or "never"
+    enable_prefix_hash: true  # Compaction-resilient longest-common-prefix message hashing
 ```
 
-- **Session ID Precedence (`ExtractSessionID`)**: (1) `routing.session_affinity.header` (if set) → (2) `X-Session-ID` → (3) `X-Ogem-Session-ID` → (4) JSON body `metadata.session_id` → (5) request `user` field (only when `fallback_to_user: true`). Raw session IDs are hashed with SHA-256 (`ogem:affinity:<sha256>`) and never logged.
-- **HRW + Valkey Failover**: Computes order-independent Highest Random Weight (Rendezvous) hashing (`sha256(sessionID + "\x00" + provider + "/" + region)`) and persists cross-pod bindings in Valkey/Redis for `ttl`. Open circuit breakers are filtered out first, so an unhealthy pinned endpoint automatically fails over cleanly to the next HRW candidate.
+- **Affinity Key Precedence (`ExtractAffinityKey`)**:
+  1. `routing.session_affinity.header` (if configured)
+  2. `X-Session-ID` → `X-Ogem-Session-ID` → `X-Claude-Session-ID` → `Anthropic-Session-ID`
+  3. OpenAI `prompt_cache_key` (in request body or `metadata.prompt_cache_key`, prefixed `pck:`)
+  4. `metadata.session_id`
+  5. Request `user` field (only when `fallback_to_user: true`)
+  6. **Compaction-Resilient Message Prefix Hash (`enable_prefix_hash`)**: Computes progressively shorter leading message prefix hashes (first 4 messages → first 2 → leading `system`/`developer` block → first message). Normal turns match their longest common prefix while coding-agent compaction events still match their stable system/anchor prefix. Raw session IDs and prompt contents are SHA-256 hashed (`ogem:affinity:<sha256>`) and never logged.
+- **Rebind Policy (`rebind_on`)**:
+  - `error` *(default)* — rebinds to the next healthy HRW candidate on endpoint-health failures while preserving stickiness across `request_scoped`, `context_window`, and `content_policy` errors.
+  - `quota` — rebinds only on rate-limit, quota exhaustion, or overload errors.
+  - `never` — strictly pinned; refuses automatic rebinding.
+- **Subagent Parent Pinning (`PinSubagent` / `ResolveAffinityKey`)**: Subagent sessions can be pinned to their parent coding-agent's affinity key (recursively resolved up to 8 hops, cycle-safe, synced via Valkey `ogem:affinity:subagent:*`) so spawned subagents share the parent's warm prompt cache on the same backend endpoint.
+- **HRW + Valkey Failover**: Computes order-independent Highest Random Weight (Rendezvous) hashing (`sha256(sessionID + "\x00" + provider + "/" + region)`) and persists cross-pod bindings in Valkey/Redis for `ttl`. Open circuit breakers and cooled-down endpoints are filtered out first so unhealthy pinned endpoints fail over cleanly.
 
 ### Cross-Pod Shared Latency Metrics (`routing.shared_metrics`) & Cold-Leg Warmup (`routing.warmup`)
 
@@ -315,6 +371,118 @@ circuit_breaker:
 - **Vertex AI Batch Prediction for Anthropic `/v1/messages/batches` (`vertex_batch`)**: Enable via `vertex_batch` YAML or `OGEM_VERTEX_BATCH_BUCKET` to back Anthropic Message Batches with pure-Go GCS JSONL + Vertex AI `batchPredictionJobs` (`msgbatch_vtx_` IDs):
   - Supports **both Claude-on-Vertex** (default region `us-east5`, normalizing model IDs to `@YYYYMMDD` and injecting `anthropic_version: "vertex-2023-10-16"`) and **Gemini-on-Vertex** (default `gemini_region: "global"`, translating Anthropic Messages rows to Gemini `generateContent` and back to Anthropic Messages JSONL on `/results`).
   - **Atomic Single-Billing (`ifGenerationMatch=0`)**: Writes a GCS marker `batches/{batchID}/billed` with `ifGenerationMatch=0` (412 Precondition Failed fails closed on competing pods) so multi-pod fleets bill each completed batch **at most once** into `usage_callback` at Vertex's 50% batch discount rate.
+
+---
+
+## 10. Declarative Payload Rules (`payload_rules`)
+
+Apply CLIProxyAPI-compatible JSON-path transformations (`gjson`/`sjson`) to request or response bodies without writing custom middleware. Rules always execute in deterministic phase order: **`default` → `override` → `replace` → `filter`**:
+
+```yaml
+payload_rules:
+  enabled: true
+  default:
+    - name: "set-default-temperature"
+      models: ["gpt-5.4-*", "claude-sonnet-4-6"]
+      protocols: ["openai", "anthropic"]
+      direction: request           # "request" (default) or "response"
+      when:
+        - path: "stream"
+          equals: true
+      params:
+        temperature: 0.2
+  override:
+    - name: "force-reasoning-effort"
+      models: ["gpt-5.4-mini"]
+      headers:
+        X-Mode: "deep*"
+      params:
+        reasoning_effort: "high"
+  replace:
+    - name: "rewrite-system-tag"
+      models: ["*"]
+      path: "messages.0.content"
+      pattern: "\\[LEGACY\\]"
+      value: "[MODERN]"
+  filter:
+    - name: "strip-unsupported-fields"
+      providers: ["groq"]
+      paths: ["metadata", "store"]
+```
+
+- **`default`**: Sets a JSON path only if it is absent or `null`.
+- **`override`**: Unconditionally sets a JSON path to the configured value.
+- **`replace`**: Replaces an existing JSON path's value (or applies a compiled regex `pattern` replacement when `pattern` is set).
+- **`filter`**: Deletes one or more JSON `paths` (or keys in `params`) from the payload.
+- **Predicates**: Match on glob `models`, `protocols`, `providers`, request `headers`, and `when` JSON-path conditions (`exists`, `equals`, `contains`, `regex`). Inspect active rules via `GET /admin/api/payload-rules`.
+
+---
+
+## 11. Stream Reliability: Keepalives (`keepalive`) & HTTP-200 Overload Failover (`stream_bootstrap`)
+
+### Configurable Keepalives (`keepalive`)
+
+Prevent intermediate load balancers, CDNs, and coding-agent HTTP clients from terminating connections during long extended-thinking stalls:
+
+```yaml
+keepalive:
+  interval: 15s                # SSE comment frames emitted when stream is idle (0 disables)
+  non_stream_interval: 15s     # Leading RFC 8259 whitespace ("\n") on chunked non-stream JSON responses
+  comment: ": ogem-keepalive"  # Custom SSE comment line (ignored by all standard EventSource/SDK parsers)
+```
+
+- Activity timestamps are tracked lock-free via `atomic.Int64` so active token streaming incurs zero contention, while writes/flushes are serialized under a single mutex so keepalive frames are never interleaved mid-event.
+
+### HTTP-200 `StreamBootstrapBuffering` (`stream_bootstrap`)
+
+Some upstream LLM providers return HTTP `200 OK` on streaming endpoints and then emit an in-stream error event (such as `overloaded_error`, `server_is_overloaded`, `insufficient_quota`, `rate_limit_exceeded`, `resource_exhausted`, or `capacity_exceeded`) before producing any tokens. Normally, once HTTP 200 headers are flushed to the client, failover is impossible.
+
+```yaml
+stream_bootstrap:
+  max_frames: 48               # Max non-substantive SSE frames buffered before committing (default 48)
+  max_bytes: 1048576           # Max raw bytes buffered before committing (default 1 MiB)
+  overload_patterns: []        # Extra case-insensitive tokens classified as retryable overload errors
+```
+
+- Ogem buffers initial non-substantive frames (up to `max_frames` / `max_bytes`) until the first real content/tool/thinking delta arrives.
+- If a retryable overload or empty-EOF condition is detected during bootstrap, Ogem discards the failed stream and **transparently fails over to the next healthy endpoint or fallback model** before committing any bytes to the client. Once substantive output arrives, all buffered frames replay seamlessly with zero token loss. Also guards WebSocket `/v1/responses` & `/backend-api/codex/responses` sessions.
+
+---
+
+## 12. Per-Account `provider_credentials` Pools
+
+Beyond flat `<PROVIDER>_API_KEYS` rotation, `provider_credentials` configures rich per-account pools with independent outbound network proxies, custom headers, model prefix/exclusion routing, priority tiers, and weighted load balancing:
+
+```yaml
+credential_strategy: "fill_first" # "fill_first" (default), "weighted", or "round_robin"
+
+provider_credentials:
+  openai:
+    - id: "us-tier5"
+      api_key: "sk-..."
+      proxy_url: "socks5://egress-us.example.com:1080" # HTTP, HTTPS, or SOCKS5 outbound proxy isolation
+      base_url: ""                 # Optional per-account base URL override
+      priority: 1                  # Lower value = higher priority in fill_first
+      weight: 10                   # Proportional weight for smooth weighted round-robin
+      prefix: ""                   # Optional model prefix required & stripped (e.g. "us/")
+      excluded_models: ["gpt-image-*"]
+      headers:
+        X-Account-Region: "us"
+      rpm_limit: 5000
+      tpm_limit: 20000000
+      enabled: true
+    - id: "eu-backup"
+      api_key: "sk-..."
+      proxy_url: "http://egress-eu.example.com:8080"
+      priority: 2
+      weight: 5
+```
+
+- **Strategies (`credential_strategy` / `OGEM_CREDENTIAL_STRATEGY`)**:
+  - `fill_first` *(default)*: Sticks to the lowest-`priority` healthy account until it enters cooldown, maximizing upstream prompt-cache hit rates.
+  - `weighted`: Smooth weighted round-robin proportional to each account's `weight`.
+  - `round_robin`: Even rotation across eligible accounts.
+- **Isolation & Inspection**: Each account builds isolated HTTP/streaming transports (honoring HTTP/HTTPS/SOCKS5 `proxy_url`), enforces independent account- and model-scoped cooldowns, and exposes secret-free masked snapshots via `GET /admin/api/routing/credentials`.
 
 ---
 
