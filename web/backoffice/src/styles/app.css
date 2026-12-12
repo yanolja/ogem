@@ -1857,10 +1857,10 @@
 }
 
 .code-block {
-  border: 1px solid var(--color-graphite-rule);
+  border: 1px solid var(--color-code-rule);
   border-radius: var(--radius-md);
-  background-color: var(--color-graphite);
-  color: var(--color-graphite-ink);
+  background-color: var(--color-code-bg);
+  color: var(--color-code-ink);
   overflow: hidden;
   min-width: 0;
 }
@@ -1870,14 +1870,14 @@
   align-items: center;
   justify-content: space-between;
   padding: 6px 10px;
-  border-bottom: 1px solid var(--color-graphite-rule);
-  background-color: var(--color-graphite-2);
+  border-bottom: 1px solid var(--color-code-rule);
+  background-color: var(--color-code-bg-2);
 }
 
 .code-block__lang {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--color-graphite-muted);
+  color: var(--color-code-muted);
 }
 
 .code-block__copy {
@@ -1886,10 +1886,10 @@
   gap: 5px;
   height: 24px;
   padding: 0 8px;
-  border: 1px solid var(--color-graphite-rule);
+  border: 1px solid var(--color-code-rule);
   border-radius: var(--radius-xs);
   background-color: transparent;
-  color: var(--color-graphite-ink);
+  color: var(--color-code-ink);
   font-family: var(--font-mono);
   font-size: 11px;
   white-space: nowrap;
@@ -1899,8 +1899,8 @@
 }
 
 .code-block__copy:hover {
-  border-color: var(--color-graphite-accent);
-  background-color: var(--color-graphite-3);
+  border-color: var(--color-code-accent);
+  background-color: var(--color-code-bg-3);
 }
 
 .code-block__pre {
@@ -1909,7 +1909,7 @@
   overflow-x: auto;
   font-size: 12.5px;
   line-height: 1.58;
-  color: var(--color-graphite-ink);
+  color: var(--color-code-ink);
 }
 
 /* Syntax Highlighting Token Classes */
@@ -3120,14 +3120,14 @@
 }
 
 /* ============================================================================
-   View 5: Docs & Cobalt High-Contrast Quickstart Band
+   View 5: Docs & Theme-Adaptive Quickstart Band
    ============================================================================ */
 .graphite-band {
   width: 100%;
-  background-color: var(--color-graphite);
-  color: var(--color-graphite-ink);
-  border-top: 1px solid var(--color-graphite-rule);
-  border-bottom: 1px solid var(--color-graphite-rule);
+  background-color: var(--color-paper);
+  color: var(--color-ink);
+  border-top: 1px solid var(--color-rule);
+  border-bottom: 1px solid var(--color-rule);
   padding: var(--space-lg) 0;
   margin-bottom: var(--space-lg);
 }
@@ -3147,14 +3147,14 @@
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.08em;
-  color: var(--color-graphite-accent);
+  color: var(--color-accent);
   margin-bottom: var(--space-2xs);
 }
 
 .graphite-band__title {
   font-size: 26px;
   font-weight: 600;
-  color: var(--color-graphite-ink);
+  color: var(--color-ink);
   letter-spacing: -0.03em;
   line-height: 1.2;
   margin-bottom: var(--space-xs);
@@ -3162,16 +3162,16 @@
 
 .graphite-band__desc {
   font-size: 14px;
-  color: var(--color-graphite-muted);
+  color: var(--color-muted);
   line-height: 1.55;
   margin-bottom: var(--space-md);
 }
 
 .graphite-endpoint-switch {
   display: inline-flex;
-  border: 1px solid var(--color-graphite-rule);
+  border: 1px solid var(--color-rule);
   border-radius: var(--radius-sm);
-  background-color: var(--color-graphite-2);
+  background-color: var(--color-paper-2);
   padding: 3px;
   margin-bottom: var(--space-xs);
 }
@@ -3182,11 +3182,15 @@
   border: 0;
   border-radius: var(--radius-xs);
   background: transparent;
-  color: var(--color-graphite-muted);
+  color: var(--color-muted);
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
+}
+
+.graphite-endpoint-btn:hover {
+  color: var(--color-ink);
 }
 
 .graphite-endpoint-btn--active {
@@ -3194,22 +3198,26 @@
   color: var(--color-accent-ink);
 }
 
+.graphite-endpoint-btn--active:hover {
+  color: var(--color-accent-ink);
+}
+
 .graphite-url-box {
   padding: var(--space-2xs) var(--space-xs);
-  border: 1px solid var(--color-graphite-rule);
+  border: 1px solid var(--color-rule);
   border-radius: var(--radius-sm);
-  background-color: var(--color-graphite-2);
+  background-color: var(--color-paper-2);
   font-family: var(--font-mono);
   font-size: 12px;
-  color: var(--color-graphite-ink);
+  color: var(--color-ink);
   overflow-x: auto;
   white-space: nowrap;
 }
 
 .graphite-code-panel {
-  border: 1px solid var(--color-graphite-rule);
+  border: 1px solid var(--color-code-rule);
   border-radius: var(--radius-lg);
-  background-color: var(--color-graphite-2);
+  background-color: var(--color-code-bg-2);
   overflow: hidden;
   min-width: 0;
 }
@@ -3220,7 +3228,7 @@
   justify-content: space-between;
   gap: var(--space-2xs);
   padding: var(--space-2xs) var(--space-xs);
-  border-bottom: 1px solid var(--color-graphite-rule);
+  border-bottom: 1px solid var(--color-code-rule);
   overflow-x: auto;
 }
 
@@ -3236,7 +3244,7 @@
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
   background: transparent;
-  color: var(--color-graphite-muted);
+  color: var(--color-code-muted);
   font-family: var(--font-mono);
   font-size: 12px;
   white-space: nowrap;
@@ -3244,13 +3252,13 @@
 }
 
 .graphite-tab:hover {
-  color: var(--color-graphite-ink);
+  color: var(--color-code-ink);
 }
 
 .graphite-tab--active {
-  border-color: var(--color-graphite-rule);
-  background-color: var(--color-graphite);
-  color: var(--color-graphite-accent);
+  border-color: var(--color-code-rule);
+  background-color: var(--color-code-bg);
+  color: var(--color-code-accent);
 }
 
 .graphite-pre {
@@ -3259,8 +3267,8 @@
   overflow-x: auto;
   font-size: 12.5px;
   line-height: 1.6;
-  color: var(--color-graphite-ink);
-  background-color: var(--color-graphite);
+  color: var(--color-code-ink);
+  background-color: var(--color-code-bg);
 }
 
 .docs-tables-grid {

@@ -23,23 +23,23 @@
   --color-accent-ink: oklch(99% 0.004 256);
   --color-focus: oklch(52% 0.205 258);
 
-  /* Dark graphite code & quickstart showcase surface */
-  --color-graphite: oklch(16.5% 0.014 260);
-  --color-graphite-2: oklch(20.5% 0.015 260);
-  --color-graphite-3: oklch(25% 0.016 260);
-  --color-graphite-ink: oklch(94% 0.008 256);
-  --color-graphite-muted: oklch(70% 0.013 256);
-  --color-graphite-rule: oklch(29% 0.016 260);
-  --color-graphite-accent: oklch(74% 0.16 258);
+  /* Adaptive code surface (crisp light surface in Light mode, obsidian in Dark mode) */
+  --color-code-bg: oklch(97.6% 0.004 256);
+  --color-code-bg-2: oklch(95.4% 0.007 256);
+  --color-code-bg-3: oklch(91.8% 0.011 256);
+  --color-code-ink: oklch(18% 0.018 258);
+  --color-code-muted: oklch(45% 0.014 256);
+  --color-code-rule: oklch(87.5% 0.011 256);
+  --color-code-accent: oklch(49% 0.205 258);
 
-  /* Syntax highlighting tokens (for code blocks on dark graphite/obsidian surfaces) */
-  --color-code-kw: oklch(74% 0.165 262);
-  --color-code-str: oklch(80% 0.125 154);
-  --color-code-num: oklch(82% 0.135 68);
-  --color-code-cmt: oklch(61% 0.015 258);
-  --color-code-fn: oklch(78% 0.135 215);
-  --color-code-type: oklch(82% 0.11 312);
-  --color-code-punct: oklch(72% 0.014 258);
+  /* Syntax highlighting tokens (WCAG AA >= 4.5:1 on light code surface) */
+  --color-code-kw: oklch(44% 0.195 262);
+  --color-code-str: oklch(40% 0.14 154);
+  --color-code-num: oklch(45% 0.145 58);
+  --color-code-cmt: oklch(47% 0.014 258);
+  --color-code-fn: oklch(42% 0.135 225);
+  --color-code-type: oklch(44% 0.155 308);
+  --color-code-punct: oklch(42% 0.015 258);
 
   /* Semantic status (all verified >= 4.5:1 contrast) */
   --color-ok: oklch(42% 0.145 152);
@@ -152,13 +152,22 @@
   --color-focus: oklch(68% 0.19 258);
 
   /* Deeper obsidian code surface so code blocks stand out clearly in Dark mode */
-  --color-graphite: oklch(11.5% 0.011 260);
-  --color-graphite-2: oklch(15.5% 0.013 260);
-  --color-graphite-3: oklch(20.5% 0.015 260);
-  --color-graphite-ink: oklch(94% 0.008 256);
-  --color-graphite-muted: oklch(68% 0.014 256);
-  --color-graphite-rule: oklch(25% 0.016 260);
-  --color-graphite-accent: oklch(74% 0.175 258);
+  --color-code-bg: oklch(11.5% 0.011 260);
+  --color-code-bg-2: oklch(15.5% 0.013 260);
+  --color-code-bg-3: oklch(20.5% 0.015 260);
+  --color-code-ink: oklch(94% 0.008 256);
+  --color-code-muted: oklch(68% 0.014 256);
+  --color-code-rule: oklch(25% 0.016 260);
+  --color-code-accent: oklch(74% 0.175 258);
+
+  /* Syntax highlighting tokens (WCAG AA >= 4.5:1 on obsidian code surface) */
+  --color-code-kw: oklch(74% 0.165 262);
+  --color-code-str: oklch(80% 0.125 154);
+  --color-code-num: oklch(82% 0.135 68);
+  --color-code-cmt: oklch(61% 0.015 258);
+  --color-code-fn: oklch(78% 0.135 215);
+  --color-code-type: oklch(82% 0.11 312);
+  --color-code-punct: oklch(72% 0.014 258);
 
   /* Semantic dark status (verified >= 4.5:1 on obsidian) */
   --color-ok: oklch(76% 0.145 152);
@@ -207,13 +216,4 @@
   --shadow-sm: 0 6px 16px oklch(5% 0.008 260 / 0.42);
   --shadow-md: 0 14px 36px oklch(5% 0.008 260 / 0.55);
   --shadow-lg: 0 24px 64px oklch(5% 0.008 260 / 0.72);
-}
-
-[data-surface='dark'] {
-  --surface-bg: var(--color-graphite);
-  --surface-bg-2: var(--color-graphite-2);
-  --surface-ink: var(--color-graphite-ink);
-  --surface-muted: var(--color-graphite-muted);
-  --surface-rule: var(--color-graphite-rule);
-  --surface-accent: var(--color-graphite-accent);
 }

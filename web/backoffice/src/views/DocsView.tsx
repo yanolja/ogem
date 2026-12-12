@@ -322,8 +322,8 @@ export function DocsView({ activeBaseUrl, models, params, locale, t }: DocsViewP
         </div>
       </div>
 
-      {/* Cobalt Signature High-Contrast Showcase Band */}
-      <section className="graphite-band" data-surface="dark" aria-label={t.docs.bandEyebrow}>
+      {/* Theme-Adaptive Quickstart Showcase Band */}
+      <section className="graphite-band" aria-label={t.docs.bandEyebrow}>
         <div className="graphite-band__inner">
           <div>
             <div className="graphite-band__eyebrow">{t.docs.bandEyebrow}</div>
