@@ -25,7 +25,7 @@ func TestConfigWatcherInPlaceAtomicRenameAndDebounce(t *testing.T) {
 
 	w, err := NewConfigWatcher(WatcherConfig{
 		ConfigPath: cfgPath,
-		Debounce:   40 * time.Millisecond,
+		Debounce:   120 * time.Millisecond,
 		OnReload: func(_ context.Context) error {
 			// #nosec G304 -- reading test temp config file
 			b, readErr := os.ReadFile(cfgPath)
