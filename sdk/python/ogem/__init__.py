@@ -27,7 +27,7 @@ Example:
     ```
 """
 
-__version__ = "1.5.1"
+__version__ = "1.6.0"
 __author__ = "Ogem Team"
 __email__ = "support@ogem.ai"
 

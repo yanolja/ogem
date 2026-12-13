@@ -1,16 +1,24 @@
 import type { AuthConfig, AuthUser } from '../types';
 
+export type { AuthConfig };
+
 const DEFAULT_AUTH_CONFIG: AuthConfig = {
   oidcEnabled: false,
   providerName: 'SSO',
   loginUrl: '/auth/login',
   logoutUrl: '/auth/logout',
   apiKeyFallbackEnabled: true,
+  samlEnabled: false,
+  samlProviderName: 'SAML SSO',
+  samlLoginUrl: '/auth/saml/login',
+  samlMetadataUrl: '/auth/saml/metadata',
 };
 
-export async function fetchAuthConfig(): Promise<AuthConfig> {
+export async function fetchAuthConfig(baseUrl?: string): Promise<AuthConfig> {
   try {
-    const res = await fetch('/auth/config', {
+    const cleanBase = baseUrl?.trim().replace(/\/+$/, '') || '';
+    const url = cleanBase ? `${cleanBase}/auth/config` : '/auth/config';
+    const res = await fetch(url, {
       method: 'GET',
       credentials: 'same-origin',
       headers: { Accept: 'application/json' },
@@ -47,6 +55,25 @@ export async function fetchAuthConfig(): Promise<AuthConfig> {
           : '/auth/logout';
     const apiKeyFallbackEnabled =
       body.api_key_fallback === false || body.allow_api_key === false ? false : true;
+    const samlEnabled = Boolean(body.saml_enabled ?? body.samlEnabled ?? false);
+    const samlProviderName =
+      typeof body.saml_provider_name === 'string' && body.saml_provider_name.trim()
+        ? body.saml_provider_name.trim()
+        : typeof body.samlProviderName === 'string' && body.samlProviderName.trim()
+          ? body.samlProviderName.trim()
+          : 'SAML SSO';
+    const samlLoginUrl =
+      typeof body.saml_login_url === 'string' && body.saml_login_url.trim()
+        ? body.saml_login_url.trim()
+        : typeof body.samlLoginUrl === 'string' && body.samlLoginUrl.trim()
+          ? body.samlLoginUrl.trim()
+          : '/auth/saml/login';
+    const samlMetadataUrl =
+      typeof body.saml_metadata_url === 'string' && body.saml_metadata_url.trim()
+        ? body.saml_metadata_url.trim()
+        : typeof body.samlMetadataUrl === 'string' && body.samlMetadataUrl.trim()
+          ? body.samlMetadataUrl.trim()
+          : '/auth/saml/metadata';
 
     return {
       oidcEnabled,
@@ -54,6 +81,10 @@ export async function fetchAuthConfig(): Promise<AuthConfig> {
       loginUrl,
       logoutUrl,
       apiKeyFallbackEnabled,
+      samlEnabled,
+      samlProviderName,
+      samlLoginUrl,
+      samlMetadataUrl,
     };
   } catch {
     return DEFAULT_AUTH_CONFIG;
@@ -69,6 +100,7 @@ const ADMIN_ACCESS_PERMISSIONS = [
   'audit:read',
   'diagnostics:read',
   'oauth:manage',
+  'config:read',
   'config:reload',
 ] as const;
 

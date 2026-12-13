@@ -2,7 +2,7 @@
 
 # Protocols & APIs
 
-Ogem exposes a **3-way universal inbound API**: OpenAI (plus native `/api/v1/*` OpenRouter drop-in routes, LiteLLM Proxy drop-in endpoints, and WebSocket Responses `/v1/responses` + `/backend-api/codex/responses`), native Anthropic Messages, and native Google Gemini `v1beta`/`v1`. It also provides a Streamable-HTTP **MCP Gateway** (`2025-06-18` & `2025-11-25`), **OpenRouter-compatible discovery, attribution & credits** (`GET /api/v1/key`, `GET /v1/generation`, `GET /v1/auth/key`, `GET /v1/credits`), a full RBAC-protected **`/admin/api/*` Enterprise Control Plane**, an OpenRouter-grade React 19 Workbench & Admin UI (`/#/admin`), and an embedded zero-dep **`/admin`** console. Any client, SDK, or coding agent can call Ogem in its native protocol and route transparently to any configured backend provider.
+Ogem exposes a **3-way universal inbound API** (OpenAI + `/api/v1/*` OpenRouter drop-in routes + LiteLLM Proxy drop-in routes + WebSocket Responses `/v1/responses` & `/backend-api/codex/responses`, native Anthropic Messages, and native Google Gemini `v1beta`/`v1`), an **Enterprise MCP Gateway** (`2025-06-18` & `2025-11-25`, OAuth 2.1, legacy HTTP+SSE, `stdio`, toolsets, BM25 tool search), an **A2A Agent-to-Agent Proxy & Registry** (`/.well-known/agent.json`, `/a2a/{id}/*`, `/v1/agents*`, 5 cloud/agent bridges), **Native Cloud SDK Passthroughs** (`/bedrock/*`, `/vertex_ai/*`, `/vertex_ai/live`, `/v1beta/live`), **Specialized Data-Plane APIs** (Vector Stores & RAG, Videos, OCR, Search, Versioned Prompts, Evals), **Enterprise Identity** (SCIM v2 `/scim/v2/*` & SAML 2.0 SP `/auth/saml/*`), **OpenRouter-compatible discovery, attribution & credits** (`GET /api/v1/key`, `GET /v1/generation`, `GET /v1/auth/key`, `GET /v1/credits`), a full RBAC-protected **`/admin/api/*` Enterprise Control Plane**, an OpenRouter-grade React 19 Workbench & Admin UI (`/#/admin` with SAML SSO + lazy-loaded **Enterprise** tab), and an embedded zero-dep **`/admin`** console. Any client, SDK, or coding agent can call Ogem in its native protocol and route transparently to any configured backend provider.
 
 ---
 
@@ -16,7 +16,7 @@ All data-plane OpenAI endpoints accept `Authorization: Bearer <key>`, falling ba
 
 | Endpoint | Methods | Capabilities & Notes |
 |---|---|---|
-| `/v1/chat/completions` | `POST` | Sync & real SSE streaming, multimodal `image_url` (with shared `image.Budget` & SSRF dial-control), extended thinking/reasoning, prompt caching (`cached_tokens`, `cache_creation_tokens`, `5m`/`1h` TTLs), tool/function calling, glob `model_aliases`, declarative `residency_groups`, model variant suffixes (`:nitro`, `:floor`, `:fast`, `:free`, `:thinking`, `:online`, `:exacto`), `openrouter/free` / `ogem/free` free meta-router, `@preset/<name>` presets, `HTTP-Referer` / `X-Title` / `X-OpenRouter-Title` / `X-OpenRouter-Categories` attribution headers, OpenRouter `reasoning`, `plugins`, `models` / `provider` / `transforms` extensions (automatically stripped before upstream dispatch via `StripGatewayExtensions`), and `usage.cost` / `usage.cost_details` reporting. Also served at `/api/v1/chat/completions` and root alias `/chat/completions`. |
+| `/v1/chat/completions` | `POST` | Sync & real SSE streaming, multimodal `image_url` (with shared `image.Budget` & SSRF dial-control), extended thinking/reasoning, prompt caching (`cached_tokens`, `cache_creation_tokens`, `5m`/`1h` TTLs), tool/function calling, versioned prompt resolution (`prompt_id`, `prompt_version`, `prompt_variables` against `/v1/prompts`), glob `model_aliases`, declarative `residency_groups`, model variant suffixes (`:nitro`, `:floor`, `:fast`, `:free`, `:thinking`, `:online`, `:exacto`), `openrouter/free` / `ogem/free` free meta-router, `@preset/<name>` presets, `HTTP-Referer` / `X-Title` / `X-OpenRouter-Title` / `X-OpenRouter-Categories` attribution headers, OpenRouter `reasoning`, `plugins`, `models` / `provider` / `transforms` extensions (automatically stripped before upstream dispatch via `StripGatewayExtensions`), and `usage.cost` / `usage.cost_details` reporting. Also served at `/api/v1/chat/completions` and root alias `/chat/completions`. |
 | `/v1/responses` & `/backend-api/codex/responses` | `POST`, `GET` (WebSocket) | Stateful OpenAI Responses API supporting polymorphic `input` (`string` or item array), `instructions` kept separate from durable history, `text.format` (`text`, `json_object`, `json_schema`), flat & nested `tool_choice`, reasoning config, `response.incomplete` SSE emission with `incomplete_details`, native OpenAI passthrough, O(N) delta `previous_response_id` chaining, and **WebSocket upgrade** (`enable_responses_ws: true`) on both `/v1/responses` and `/backend-api/codex/responses` (direct upstream WS relay + automatic WS-to-HTTP/SSE bridge failover). Also served at root alias `/responses`. |
 | `/v1/responses/{id}` | `GET`, `DELETE` | Retrieve or delete stored responses from the bounded, tenant-isolated `ResponseStore` (in-memory FIFO + TTL with per-owner/global byte memory caps, or multi-replica Valkey `StateResponseStore` with cycle/depth/tenant enforcement). |
 | `/v1/responses/{id}/cancel` | `POST` | Cancel an in-progress or background Responses API execution (tenant-scoped). |
@@ -198,22 +198,35 @@ curl -N "http://localhost:8080/v1beta/models/gemini-4-carbon:streamGenerateConte
 
 ---
 
-## 4. MCP Gateway (`/v1/mcp` & `/v1/mcp/tools`)
+## 4. Enterprise MCP Gateway (`/v1/mcp*` & OAuth 2.1)
 
-Ogem aggregates upstream Streamable-HTTP Model Context Protocol (MCP) servers behind a single authenticated gateway compliant with the **`2025-06-18`** and **`2025-11-25`** Streamable HTTP specifications (plus backwards-compatible `2025-03-26`), with `<server>.<name>` namespacing for tools and prompts:
+Ogem aggregates upstream Streamable-HTTP and local subprocess `stdio` Model Context Protocol (MCP) servers behind a single authenticated gateway compliant with the **`2025-06-18`** and **`2025-11-25`** Streamable HTTP specifications (plus backwards-compatible `2025-03-26` and legacy HTTP+SSE), with `<server>.<name>` namespacing for tools and prompts:
 
 - **Streamable HTTP Transport (`/v1/mcp`)**:
   - `POST /v1/mcp`: JSON-RPC 2.0 requests, notifications, and client responses. Enforces `Content-Type: application/json` (**`415 Unsupported Media Type`** otherwise) and `Accept` header compatibility with `application/json` or `text/event-stream` (**`406 Not Acceptable`** otherwise). Returns **`202 Accepted`** (empty body) for JSON-RPC notifications (no `id`) and client responses.
   - `GET /v1/mcp`: Server-initiated SSE stream requiring `Accept: text/event-stream` (**`406 Not Acceptable`** otherwise), sending periodic keepalives and closing automatically on session termination or shutdown.
   - `DELETE /v1/mcp`: Explicit inbound session termination using `Mcp-Session-Id` (`204 No Content`, or `400`/`404` for missing/unknown sessions).
   - **Protocol & Origin Validation**: Validates `Origin` headers against configured allowed origins (or same-host/loopback equivalence when unset), returning **`403 Forbidden`** to prevent DNS rebinding. Negotiates `MCP-Protocol-Version` on `initialize` (defaulting to `2025-11-25`) and rejects unsupported or duplicate `MCP-Protocol-Version` headers with **`400 Bad Request`**. Issues per-caller isolated **`Mcp-Session-Id`** tokens (LRU + TTL bounded; `404` on unknown/expired/foreign sessions, with automatic `404` re-initialization on upstream clients).
+- **Legacy HTTP+SSE & Local Subprocess `stdio` Transports**:
+  - **Legacy HTTP+SSE**: `GET /v1/mcp/sse` opens an SSE stream emitting the initial `event: endpoint` frame targeting `POST /v1/mcp/messages?sessionId=...` for older MCP clients.
+  - **Subprocess `stdio` (`transport: "stdio"`)**: Launches local newline-delimited JSON-RPC MCP servers (`command`, `args`, `env`) managed cleanly with bounded shutdown timeouts alongside Streamable-HTTP servers (`transport: "http"`, default).
+- **MCP OAuth 2.1 Authorization Server (`mcp_oauth`)**:
+  - Discovery & Registration: `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-protected-resource/v1/mcp` (RFC 9728), `GET /.well-known/oauth-authorization-server` (RFC 8414), and `POST /v1/mcp/oauth/register` (RFC 7591 Dynamic Client Registration; disableable via `disable_dynamic_registration: true`).
+  - Token Flow: `GET /v1/mcp/oauth/authorize` (PKCE S256) and `POST /v1/mcp/oauth/token` (`authorization_code` with PKCE S256 verification, `refresh_token` rotation, and `client_credentials` grant). `/v1/mcp*` routes authenticate either standard Ogem API keys or signed MCP OAuth 2.1 Bearer tokens (`ogem_at_...`), emitting RFC 9728 `WWW-Authenticate` challenges on unauthorized calls.
+- **Two-Legged Upstream Authentication (`mcp_servers[].auth`)**:
+  - Supports 5 per-server modes: `static` (custom `headers`), `bearer` (static `token`), `oauth2_client_credentials` (SSRF-hardened cached token exchange via `token_url`, `client_id`, `client_secret`, `scopes`, `audience`), `caller_passthrough` (forwards caller Bearer token), and `byok` (reads per-server caller header `X-MCP-Server-Auth-{serverName}`).
+- **Enterprise MCP Extensions (`mcp_enterprise`) & Dynamic Admin CRUD**:
+  - **Named Toolsets (`X-MCP-Toolset`)**: Restrict exposed and callable tools per request by passing `X-MCP-Toolset: <name>` (or comma-separated toolsets configured under `mcp_enterprise.toolsets`; inspect via `GET /admin/api/mcp/toolsets`).
+  - **Per-Tool Cost Metering**: Configure `mcp_enterprise.tool_costs` (USD per invocation) to emit durable `SpendLogs` (`provider: "mcp:<server>"`, `model: "<tool>"`), async telemetry exports, and `usage_callback` billing events on every `tools/call`.
+  - **MCP Guardrails**: Evaluates `pre_mcp_call` guardrails on tool arguments before dispatch and `post_mcp_call` guardrails on tool outputs before returning to the caller.
+  - **BM25 Virtual Tool Search**: Enable `mcp_enterprise.enable_tool_search: true` to register the built-in `ogem_search_tools` virtual tool, allowing agents to query large tool catalogs with BM25 ranking without blowing up context windows.
+  - **Dynamic Server Registry**: Add, list, and remove upstream MCP servers at runtime via `GET`/`POST /admin/api/mcp/servers` and `DELETE /admin/api/mcp/servers/{name}` (persisted in SQL storage when configured).
 - **Full MCP Primitives**:
   - **`tools/*`**: `tools/list` and `tools/call` (`<server>.<tool>` namespacing, preserving `title`, `outputSchema`, and `annotations`).
   - **`resources/*`**: `resources/list`, `resources/templates/list`, and `resources/read` (with linear-time RFC 6570 URI-template resolution).
   - **`prompts/*`**: `prompts/list` and `prompts/get` (`<server>.<prompt>` namespacing).
-  - **`GET /v1/mcp/tools`**: REST convenience catalog filtered by caller identity.
-- **Fail-Closed Access Control**: All tools, resources, and prompts are enforced by `mcp.ToolPolicy`. Master keys have access to configured servers; virtual keys are denied by default unless `metadata.allowed_tools` explicitly permits the tool, resource, prompt, or server pattern.
-- **SSRF & Payload Hardening**: Socket-level SSRF dial-control blocks private, loopback, link-local, and cloud metadata IPs unless `allow_private_networks: true` is explicitly set per server. Strict same-origin redirects and bounded payloads (2 MiB inbound / 8 MiB upstream) apply to all upstream calls.
+  - **`GET /v1/mcp/tools`**: REST convenience catalog filtered by caller identity and active `X-MCP-Toolset`.
+- **Fail-Closed Access Control & SSRF Hardening**: All tools, resources, and prompts are enforced by `mcp.ToolPolicy`. Virtual keys are denied by default unless `metadata.allowed_tools` explicitly permits the tool, resource, prompt, or server pattern. Socket-level SSRF dial-control blocks private, loopback, link-local, and cloud metadata IPs unless `allow_private_networks: true` is explicitly set per server. Strict same-origin redirects and bounded payloads (2 MiB inbound / 8 MiB upstream) apply to all upstream calls.
 
 ```bash
 # List authorized namespaced tools (REST)
@@ -334,12 +347,12 @@ curl http://localhost:8080/v1/alerts/status \
 
 Ogem ships with two complementary administrative UIs backed by a unified **RBAC-protected Enterprise Control Plane** (zero CORS headers, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`):
 
-- **React 19 Workbench & RBAC Admin Control Plane (`ui_dir` / `OGEM_UI_DIR`, `/#/admin`)**: OpenRouter-grade multi-model Workbench and permission-scoped Admin UI (Virtual Keys CRUD + grace-period rotation/block/reset, Organizations/Teams/Users + forced session revocation, Durable Spend & Tamper-Evident Audit Hash-Chain Verifier, Operations: Pricing Sync, Routing Cooldowns, Credential Pools, Payload Rules, Wire Diagnostics Spool, and Consumer OAuth Pool). Served directly by Ogem with build-time **Brotli (`.br`) / Gzip (`.gz`) pre-compression** (`<100 KiB` initial transfer) and strict SPA prefix isolation.
+- **React 19 Workbench & RBAC Admin Control Plane (`ui_dir` / `OGEM_UI_DIR`, `/#/admin`)**: OpenRouter-grade multi-model Workbench and permission-scoped Admin UI with both OIDC and **SAML 2.0 SSO** buttons on `LoginGate` (driven by `GET /auth/config`), Virtual Keys CRUD + grace-period rotation/block/reset, Organizations/Teams/Users + forced session revocation, Durable Spend & Tamper-Evident Audit Hash-Chain Verifier, Operations (Pricing Sync, Routing Cooldowns, Credential Pools, Payload Rules, Wire Diagnostics Spool, Consumer OAuth Pool), and a lazy-loaded **Enterprise** tab (SCIM v2 tokens, SAML & Secret Manager status, Guardrails CRUD, MCP Servers/Toolsets CRUD, and A2A Agents Registry & 1-click Kill-Switch). Served directly by Ogem with build-time **Brotli (`.br`) / Gzip (`.gz`) pre-compression** (`<100 KiB` initial transfer) and strict SPA prefix isolation.
 - **Zero-Dependency Embedded Console (`GET /admin`)**: Always available in the standalone binary (strict CSP, master key held strictly in browser memory) for quick Overview, Keys, 137 Providers Explorer, and API Playground workflows.
 
 ### Authentication & RBAC Enforcement on Control-Plane Routes
 
-Control-plane endpoints authorize callers strictly in order: (1) **Master API key** (`OPEN_GEMINI_API_KEY` / `MASTER_API_KEY`) → `platform_admin`, (2) **Active Virtual Key** → evaluated against its RBAC role (`service_account` by default, denying admin writes), or (3) **Verified OIDC Browser Session Cookie** (`/auth/login` → `/auth/callback`, mapped via `group_role_mapping` / `admin_emails`, with strict same-origin / `Sec-Fetch-Site` CSRF enforcement on all `POST`/`PUT`/`PATCH`/`DELETE` requests). See [Security & Operations](security-and-operations.md) for the full 5-role × 15-permission RBAC matrix.
+Control-plane endpoints authorize callers strictly in order: (1) **Master API key** (`OPEN_GEMINI_API_KEY` / `MASTER_API_KEY`) -> `platform_admin`, (2) **Active Virtual Key** -> evaluated against its RBAC role (`service_account` by default, denying admin writes), or (3) **Verified OIDC or SAML 2.0 Browser Session Cookie** (`/auth/login` or `/auth/saml/login`, mapped via `group_role_mapping` / `admin_emails`, with strict same-origin / `Sec-Fetch-Site` CSRF enforcement on all `POST`/`PUT`/`PATCH`/`DELETE` requests). See [Security & Operations](security-and-operations.md) for the full 5-role x 15-permission RBAC matrix.
 
 ### Virtual Key Lifecycle (`/v1/keys/*` & `/admin/api/keys/*`)
 
@@ -377,7 +390,15 @@ All key lifecycle operations are exposed identically under both `/v1/keys` (when
 | `/admin/api/routing/credentials` | `GET` | `providers:read` | Inspect masked `provider_credentials` pool snapshots (masked API keys, proxy URLs, weights, priorities, active cooldowns, selection counters). |
 | `/admin/api/payload-rules` | `GET` | `providers:read` | Inspect active declarative `payload_rules` engine status, rule count, and loaded configuration. |
 | `/admin/api/oauth-pool/*` · `/v1/oauth-pool/*` | `GET`, `POST`, `PATCH`, `DELETE` | `oauth:manage` | Manage opt-in consumer OAuth pool: `GET .../status`, `GET/POST .../accounts` (`?provider=`), `POST .../accounts/import`, `PATCH/DELETE .../accounts/{id}`, `POST .../accounts/{id}/refresh`, `POST .../login/start` (`pkce`\|`device`), and `POST .../login/complete`. |
-| `/auth/{config,login,callback,me,logout}` | `GET`, `POST` | Public / Session | Browser OIDC SSO discovery (`config`), PKCE S256 login initiation (`login`), callback exchange (`callback`), active principal + RBAC permissions (`me`), and instant server-side session revocation (`logout`). |
+| `/admin/api/secrets/status` | `GET` | `keys:read` | Inspect active cloud/external Secret Manager status (`enabled`, `provider`, `read_only`, `store_virtual_keys`, `prefix`). |
+| `/admin/api/scim/tokens` · `/admin/api/scim/tokens/{id}` | `GET`, `POST`, `DELETE` | `users:read` / `users:write` | List, mint (returns raw bearer token once), and revoke SCIM v2 provisioning tokens (`org_id`, `allowed_domains`). |
+| `/admin/api/guardrails` · `/admin/api/guardrails/{id}` | `GET`, `POST`, `DELETE` | `providers:read` / `config:reload` | List static + SQL scoped guardrail policies (with secrets redacted), upsert dynamic policies, and delete policies with live `PolicyRouter` reload. |
+| `/admin/api/mcp/servers` · `/admin/api/mcp/servers/{name}` · `/admin/api/mcp/toolsets` | `GET`, `POST`, `DELETE` | `providers:read` / `config:reload` | List runtime MCP server health, dynamically register/persist HTTP or `stdio` MCP servers, remove servers, and inspect named toolsets. |
+| `/admin/api/agents` · `/admin/api/agents/{id}[/{kill,resume}]` | `GET`, `POST`, `PUT`, `DELETE` | `providers:read` / `config:reload` | RBAC control-plane aliases for the A2A agent registry and 1-click emergency kill-switch (`POST .../kill` & `POST .../resume`). |
+| `/admin/api/{prompts,evals,vector_stores}*` | `GET`, `POST`, `PUT`, `DELETE` | `providers:read` / `config:reload` | RBAC control-plane aliases for managing versioned prompts, evaluations, and vector stores from the Admin UI. |
+| `/auth/{config,login,callback,me,logout}` | `GET`, `POST` | Public / Session | Browser OIDC & SAML SSO discovery (`config` returns `oidc_enabled`, `provider_name`, `saml_enabled`, `saml_provider_name`), OIDC PKCE S256 login (`login`/`callback`), active principal + RBAC permissions (`me`), and instant server-side session revocation (`logout`). |
+| `/auth/saml/{metadata,login,acs}` | `GET`, `POST` | Public / IdP | SAML 2.0 SP Metadata XML (`GET /metadata`), HTTP-Redirect AuthnRequest initiation (`GET /login`), and Assertion Consumer Service (`POST /acs`). |
+| `/scim/v2/*` | `GET`, `POST`, `PUT`, `PATCH`, `DELETE` | SCIM Bearer | RFC 7643/7644 SCIM v2 directory provisioning (`ServiceProviderConfig`, `ResourceTypes`, `Schemas`, `Users`, `Groups`). |
 
 ```bash
 # Rotate a virtual key with a 1-hour grace period for zero-downtime rollout
@@ -408,6 +429,64 @@ Every protocol surface above, along with Ogem's full routing, failover, circuit-
 | **Embedded Server** | `svc.Start(ctx)` (`svc.URL()`), `svc.Run(ctx)`, `svc.Reload(ctx)`, `svc.Close(ctx)` | Binds an ephemeral loopback (`127.0.0.1:0`) or network `http.Server` with graceful draining and idempotent shutdown (also powers the one-shot `ogem run -- <cmd>` CLI wrapper). |
 
 See [In-Process Proxy: Ephemeral CLI (`ogem run`) & Embeddable Go SDK (`gateway`)](migration.md#5-in-process-proxy-ephemeral-cli-ogem-run--embeddable-go-sdk-gateway) for full builder options and copy-paste Go examples.
+
+---
+
+## 11. A2A Agent-to-Agent Protocol Proxy & Registry (`a2a/`)
+
+Ogem acts as a governed **Agent-to-Agent (A2A v0.2.5)** JSON-RPC 2.0 proxy, discovery registry, and multi-cloud bridge across 5 agent runtimes (`a2a`, `vertex_agent`, `bedrock_agentcore`, `langgraph`, `azure_foundry`):
+
+| Endpoint | Methods | Auth | Behavior |
+|---|---|---|---|
+| `/.well-known/agent.json` & `/.well-known/agent-card.json` | `GET` | Public / Optional Auth | Serves the gateway catalog `AgentCard` advertising enabled, non-killed agents visible to the caller. |
+| `/a2a/{id}/.well-known/agent.json` & `/.well-known/agent-card.json` | `GET` | Data-plane | Serves the individual `AgentCard` for registered agent `{id}` (enforcing RBAC and kill-switch state). |
+| `/a2a/{id}`, `/a2a/{id}/message/send`, `/a2a/{id}/message/stream` | `POST` | Data-plane | Proxies JSON-RPC 2.0 (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`) and SSE streaming (`TaskStatusUpdateEvent`, `TaskArtifactUpdateEvent`) to the target agent bridge. |
+| `/v1/agents` & `/v1/agents/{id}` (and `/admin/api/agents*`) | `GET`, `POST`, `PUT`, `DELETE` | Data-plane / RBAC Admin | Register, list (sanitized secrets), retrieve, update, and delete agents persisted in SQL storage or static YAML (`a2a.agents`). |
+| `/v1/agents/{id}/kill` & `/v1/agents/{id}/resume` (and `/admin/api/agents/{id}/{kill,resume}`) | `POST` | Data-plane / RBAC Admin | **1-click emergency kill-switch**: immediately halts all calls to `{id}` with **HTTP `423 Locked`** (JSON-RPC error `-32004`, `agent_killed`) and optional `{"reason": "..."}`; `/resume` restores traffic. |
+
+- **5 Upstream Agent Bridges**:
+  - `a2a`: Native A2A JSON-RPC 2.0 HTTP & SSE proxy.
+  - `vertex_agent`: Google Cloud Vertex AI Agent Engine (`project_id`, `location`, `reasoning_engine_id`, `class_method`).
+  - `bedrock_agentcore`: AWS Bedrock AgentCore / Agent Runtime (`aws_region`, `aws_service`, SigV4 credentials, `agent_runtime_arn`, `qualifier`).
+  - `langgraph`: LangGraph Server (`assistant_id`, `thread_id`).
+  - `azure_foundry`: Azure AI Foundry Agents API (`agent_id`, `api_version`).
+- **Security, Guardrails & Metering**: Enforces fail-closed org/team/key RBAC (`allowed_orgs`, `allowed_teams`, `allowed_keys`), injects verified caller identity headers (`X-A2A-User-ID`, `X-A2A-Org-ID`, `X-A2A-Team-ID`, `X-A2A-Key-ID`) upstream, runs pre-call/post-call guardrails on agent message text, applies SSRF dial-control (`allow_private_networks: false` default), and records durable `SpendLogs` (`provider: "a2a:<adapter>"`, `cost_per_call_usd`).
+
+---
+
+## 12. Native Cloud SDK Passthroughs (Bedrock, Vertex AI & Live WebSockets)
+
+Point official **AWS SDK (`boto3` / AWS SDK v2)**, **Google Cloud Vertex AI SDK**, and **Gemini Live WebSocket** clients directly at Ogem to gain centralized auth, SSRF enforcement, and real token/USD cost metering without changing client SDK code:
+
+| Route | Methods | Upstream Auth & Metering |
+|---|---|---|
+| `/bedrock/model/{modelId}/converse` & `/converse-stream` | `POST` | Re-signs outbound requests to `bedrock-runtime.{region}.amazonaws.com` with **AWS SigV4**; parses JSON and binary **`application/vnd.amazon.eventstream`** frames to settle real input/output/cached tokens and USD cost into `SpendLogs`. |
+| `/bedrock/model/{modelId}/invoke` & `/invoke-with-response-stream` | `POST` | Native Bedrock `InvokeModel` & streaming EventStream passthrough with SigV4 signing and token/cost extraction. |
+| `/bedrock/agents/{agentId}/agentAliases/{aliasId}/sessions/{sessionId}/text` | `POST` | Native Bedrock Agent Runtime streaming passthrough (configurable `agent_endpoint_override` and `agent_signing_service`). |
+| `/vertex_ai/models/{model}:{action}` & `/vertex_ai/{v1\|v1beta1}/projects/{project}/locations/{location}/publishers/{publisher}/models/{model}:{action}` | `POST` | Injects GCP ADC OAuth2 Bearer tokens; supports `generateContent`, `streamGenerateContent`, `predict`, `rawPredict`, `streamRawPredict`, and `countTokens` with JSON & SSE usage/cost extraction. |
+| `/vertex_ai/live` & `/v1beta/live` | `GET` (WebSocket) | Bidirectional WebSocket proxy for **Vertex AI Live** (GCP ADC auth) and **Gemini Studio Live** (`studio_api_key`). Accepts `Authorization: Bearer`, `x-api-key`, `x-litellm-api-key`, `x-goog-api-key`, `?key=`, or browser `Sec-WebSocket-Protocol` tokens; enforces `allowed_origins`, 4 MiB frame bounds, keepalive pings, and session usage settlement. |
+
+---
+
+## 13. Specialized Enterprise Data-Plane APIs
+
+All specialized data-plane endpoints authenticate via `auth.Gate`, enforce tenant isolation, and emit `SpendLogs` (Vector Stores/RAG, Videos, Prompts, and Evals require SQL storage `database`; OCR and Search work with or without SQL):
+
+| Domain | Endpoints | Capabilities |
+|---|---|---|
+| **Vector Stores & RAG** | `POST`/`GET /v1/vector_stores`, `GET`/`POST`/`DELETE /v1/vector_stores/{id}`, `POST`/`GET /v1/vector_stores/{id}/files`, `DELETE /v1/vector_stores/{id}/files/{file_id}`, `POST /v1/vector_stores/{id}/search`, `POST /v1/rag/ingest`, `POST /v1/rag/query` (Admin alias: `/admin/api/vector_stores*`) | OpenAI-compatible Vector Stores + turnkey RAG ingest (chunking + embedding via Ogem's embedding router or uploaded `/v1/files`) and hybrid similarity retrieval + grounded synthesis (`/v1/rag/query`). |
+| **Videos** | `POST`/`GET /v1/videos`, `POST /v1/videos/generations`, `GET`/`DELETE /v1/videos/{id}`, `GET /v1/videos/{id}/content` | Unified async video generation across **OpenAI Sora** (`openai`), **Vertex AI Veo** (`vertex`), **Runway** (`runway`), and **fal** (`fal`) with durable job persistence, content streaming, and tenant isolation. |
+| **OCR** | `POST /v1/ocr` | Mistral-compatible document OCR routing natively to **Mistral OCR** (`mistral_api_key`) with automatic universal **Vision-LLM fallback** (`default_vision_model`, default `gpt-4o`) over Ogem's chat router. |
+| **Web Search** | `POST /v1/search` | Normalized web search (`title`, `url`, `snippet`, `score`, `published_date`) across **Perplexity**, **Tavily**, **Exa**, **Brave**, and **Gemini Google Search grounding** (`search.default_provider`). |
+| **Versioned Prompts** | `POST`/`GET /v1/prompts`, `GET`/`PUT`/`DELETE /v1/prompts/{id}`, `GET /v1/prompts/{id}/versions`, `POST /v1/prompts/{id}/render` (Admin alias: `/admin/api/prompts*`) | Versioned prompt templates with `{{variable}}` extraction/rendering and immutable version history. Reference any stored prompt directly inside `POST /v1/chat/completions` via `prompt_id`, optional `prompt_version`, and `prompt_variables`. |
+| **Evals** | `POST`/`GET /v1/evals`, `GET`/`DELETE /v1/evals/{id}`, `POST`/`GET /v1/evals/{id}/runs`, `GET /v1/evals/{id}/runs/{run_id}` (Admin alias: `/admin/api/evals*`) | Automated evaluation suites supporting deterministic graders (`exact_match`, `contains`/`string_check`, `regex`, `json_valid`, `json_keys`) and **LLM-as-a-Judge** graders (`llm_judge`, `score_model`, `label_model`) with metered inference. |
+
+---
+
+## 14. Enterprise Identity Routes (SCIM v2 & SAML 2.0 SP)
+
+- **SCIM v2 Directory Provisioning (`/scim/v2/*`)**: Implements RFC 7643/7644 endpoints (`GET /scim/v2/ServiceProviderConfig`, `GET /scim/v2/ResourceTypes[/{id}]`, `GET /scim/v2/Schemas[/{id}]`, CRUD+PATCH on `/scim/v2/Users[/{id}]`, and CRUD+PATCH on `/scim/v2/Groups[/{id}]` mapped directly to `store.Team`). Authenticates via constant-time SCIM Bearer tokens (`OGEM_SCIM_TOKEN` static tokens or SQL-stored tokens minted via `/admin/api/scim/tokens`). Deactivating (`active: false`) or deleting a user immediately revokes active server-side sessions and blocks/invalidates their virtual keys.
+- **SAML 2.0 Service Provider (`/auth/saml/*`)**: Serves SP Metadata XML at `GET /auth/saml/metadata`, initiates HTTP-Redirect AuthnRequests at `GET /auth/saml/login` (with validated relative `relay_state`), and verifies XMLDSig-signed `SAMLResponse` POST payloads at `POST /auth/saml/acs` (pure-Go exc-c14n canonicalization, XSW & assertion replay protection, RBAC group mapping, SQL user upsert, and signed HttpOnly `ogem_session` cookie issuance). `GET /auth/config` advertises `saml_enabled` and `saml_provider_name` so `LoginGate` renders the SAML SSO button automatically.
 
 ---
 

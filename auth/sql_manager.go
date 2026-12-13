@@ -256,6 +256,35 @@ func (m *SQLKeyManager) cacheInvalidateByKeyID(keyID string) {
 	m.cacheMu.Unlock()
 }
 
+// InvalidateUserCache evicts all cached virtual keys belonging to userID and bumps writeGen
+// so concurrent lookups cannot repopulate stale active keys after external deprovisioning (e.g. SCIM).
+func (m *SQLKeyManager) InvalidateUserCache(userID string) {
+	if m == nil {
+		return
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return
+	}
+	m.writeGen.Add(1)
+	m.cacheMu.Lock()
+	for h, entry := range m.keyCache {
+		if entry.vk != nil && entry.vk.UserID == userID {
+			keyID := entry.vk.ID
+			delete(m.keyCache, h)
+			if keyID != "" {
+				if hashes, ok := m.keyIDToHashes[keyID]; ok {
+					delete(hashes, h)
+					if len(hashes) == 0 {
+						delete(m.keyIDToHashes, keyID)
+					}
+				}
+			}
+		}
+	}
+	m.cacheMu.Unlock()
+}
+
 func (m *SQLKeyManager) cacheUpdateUsageByKeyID(
 	keyID string,
 	tokens, requests int64,

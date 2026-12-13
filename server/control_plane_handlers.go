@@ -148,6 +148,34 @@ func (s *ModelProxy) RegisterControlPlaneRoutes(m *http.ServeMux) {
 	m.HandleFunc("/admin/api/oauth-pool/", s.HandleOAuthPool)
 	m.HandleFunc("/v1/oauth-pool", s.HandleOAuthPool)
 	m.HandleFunc("/v1/oauth-pool/", s.HandleOAuthPool)
+
+	// External Secret Manager status
+	m.HandleFunc("/admin/api/secrets/status", s.HandleAdminSecretsStatus)
+
+	// SCIM v2 Provisioning Token CRUD
+	m.HandleFunc("/admin/api/scim/tokens", s.HandleAdminSCIMTokens)
+	m.HandleFunc("/admin/api/scim/tokens/", s.HandleAdminSCIMTokenByID)
+
+	// Dynamic MCP Server Registry & Toolsets
+	m.HandleFunc("/admin/api/mcp/servers", s.HandleAdminMCPServers)
+	m.HandleFunc("/admin/api/mcp/servers/", s.HandleAdminMCPServerByName)
+	m.HandleFunc("/admin/api/mcp/toolsets", s.HandleAdminMCPToolsets)
+
+	// Dynamic Scoped Guardrail Policies
+	m.HandleFunc("/admin/api/guardrails", s.HandleAdminGuardrails)
+	m.HandleFunc("/admin/api/guardrails/", s.HandleAdminGuardrailByID)
+
+	// A2A Agents Registry & Emergency Kill-Switch aliases
+	m.HandleFunc("/admin/api/agents", s.HandleAdminA2AAgents)
+	m.HandleFunc("/admin/api/agents/", s.HandleAdminA2AAgents)
+
+	// Specialized Enterprise API Admin UI aliases
+	m.HandleFunc("/admin/api/prompts", s.HandleAdminPrompts)
+	m.HandleFunc("/admin/api/prompts/", s.HandleAdminPrompts)
+	m.HandleFunc("/admin/api/evals", s.HandleAdminEvals)
+	m.HandleFunc("/admin/api/evals/", s.HandleAdminEvals)
+	m.HandleFunc("/admin/api/vector_stores", s.HandleAdminVectorStores)
+	m.HandleFunc("/admin/api/vector_stores/", s.HandleAdminVectorStores)
 }
 
 // adminKeyItem is a backwards-compatible superset of both admin.KeyInfo and auth.KeyResponse.

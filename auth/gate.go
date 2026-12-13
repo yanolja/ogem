@@ -187,6 +187,9 @@ type GateConfig struct {
 	EnableVirtualKeys    bool
 	AllowUnauthenticated bool
 	OIDCAuthenticator    *OIDCAuthenticator
+	// CookieAuthenticator optionally validates browser session cookies (e.g. SAML 2.0 SSO)
+	// when no Bearer/API-key header is present and OIDC did not authenticate the request.
+	CookieAuthenticator func(r *http.Request) (Identity, Decision)
 	// External verifies bearer tokens that are neither a virtual key nor a
 	// master key, such as a host console's signed JWT. Nil turns it off.
 	External ExternalAuthenticator
@@ -223,6 +226,7 @@ type Gate struct {
 	allowUnauthenticated bool
 	external             ExternalAuthenticator
 	oidcAuthenticator    *OIDCAuthenticator
+	cookieAuthenticator  func(r *http.Request) (Identity, Decision)
 }
 
 // NewGate creates a new authentication Gate.
@@ -235,6 +239,7 @@ func NewGate(cfg GateConfig) *Gate {
 		allowUnauthenticated: cfg.AllowUnauthenticated,
 		external:             cfg.External,
 		oidcAuthenticator:    cfg.OIDCAuthenticator,
+		cookieAuthenticator:  cfg.CookieAuthenticator,
 	}
 }
 
@@ -323,10 +328,18 @@ func (g *Gate) Authenticate(r *http.Request) (Identity, Decision) {
 	case bearerMissing:
 		if g.oidcAuthenticator != nil {
 			if c, err := r.Cookie(OIDCSessionCookieName); err == nil && c != nil && strings.TrimSpace(c.Value) != "" {
-				return g.oidcAuthenticator.AuthenticateCookieRequest(r)
+				id, dec := g.oidcAuthenticator.AuthenticateCookieRequest(r)
+				if dec == DecisionAllow || g.cookieAuthenticator == nil {
+					return id, dec
+				}
 			}
 		}
-		if !g.apiKey.IsSet() && !g.enableVirtualKeys && g.external == nil && g.oidcAuthenticator == nil {
+		if g.cookieAuthenticator != nil {
+			if c, err := r.Cookie(OIDCSessionCookieName); err == nil && c != nil && strings.TrimSpace(c.Value) != "" {
+				return g.cookieAuthenticator(r)
+			}
+		}
+		if !g.apiKey.IsSet() && !g.enableVirtualKeys && g.external == nil && g.oidcAuthenticator == nil && g.cookieAuthenticator == nil {
 			if g.allowUnauthenticated {
 				return AnonymousIdentity(), DecisionAllow
 			}

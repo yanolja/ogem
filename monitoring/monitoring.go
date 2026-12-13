@@ -38,9 +38,16 @@ type MonitoringConfig struct {
 	CustomEndpoint *CustomEndpointConfig `yaml:"custom_endpoint,omitempty"`
 
 	// Batched async telemetry exporters
-	Langfuse   *LangfuseExporterConfig   `yaml:"langfuse,omitempty"`
-	ClickHouse *ClickHouseExporterConfig `yaml:"clickhouse,omitempty"`
-	S3JSONL    *S3JSONLExporterConfig    `yaml:"s3_jsonl,omitempty"`
+	Langfuse      *LangfuseExporterConfig   `yaml:"langfuse,omitempty" json:"langfuse,omitempty"`
+	ClickHouse    *ClickHouseExporterConfig `yaml:"clickhouse,omitempty" json:"clickhouse,omitempty"`
+	S3JSONL       *S3JSONLExporterConfig    `yaml:"s3_jsonl,omitempty" json:"s3_jsonl,omitempty"`
+	GCS           *GCSExporterConfig        `yaml:"gcs,omitempty" json:"gcs,omitempty"`
+	FOCUS         *FOCUSExporterConfig      `yaml:"focus,omitempty" json:"focus,omitempty"`
+	WebhookFanout *WebhookFanoutConfig      `yaml:"webhook_fanout,omitempty" json:"webhook_fanout,omitempty"`
+	Braintrust    *BraintrustConfig         `yaml:"braintrust,omitempty" json:"braintrust,omitempty"`
+	Helicone      *HeliconeConfig           `yaml:"helicone,omitempty" json:"helicone,omitempty"`
+	PostHog       *PostHogConfig            `yaml:"posthog,omitempty" json:"posthog,omitempty"`
+	ArizePhoenix  *ArizePhoenixConfig       `yaml:"arize_phoenix,omitempty" json:"arize_phoenix,omitempty"`
 
 	// Sampling rate for traces (0.0 to 1.0)
 	TracingSampleRate float64 `yaml:"tracing_sample_rate"`
@@ -212,6 +219,62 @@ func NewMonitoringManager(config *MonitoringConfig, logger *zap.SugaredLogger) (
 		if err != nil {
 			_ = manager.Close()
 			return nil, fmt.Errorf("failed to initialize S3 JSONL exporter: %w", err)
+		}
+		manager.exporters = append(manager.exporters, exp)
+	}
+	if config.GCS != nil && config.GCS.Enabled {
+		exp, err := NewGCSExporter(*config.GCS, logger)
+		if err != nil {
+			_ = manager.Close()
+			return nil, fmt.Errorf("failed to initialize GCS exporter: %w", err)
+		}
+		manager.exporters = append(manager.exporters, exp)
+	}
+	if config.FOCUS != nil && config.FOCUS.Enabled {
+		exp, err := NewFOCUSExporter(*config.FOCUS, logger)
+		if err != nil {
+			_ = manager.Close()
+			return nil, fmt.Errorf("failed to initialize FOCUS exporter: %w", err)
+		}
+		manager.exporters = append(manager.exporters, exp)
+	}
+	if config.WebhookFanout != nil && config.WebhookFanout.Enabled {
+		exp, err := NewWebhookFanout(*config.WebhookFanout, logger)
+		if err != nil {
+			_ = manager.Close()
+			return nil, fmt.Errorf("failed to initialize webhook fanout exporter: %w", err)
+		}
+		manager.exporters = append(manager.exporters, exp)
+	}
+	if config.Braintrust != nil && config.Braintrust.Enabled {
+		exp, err := NewBraintrustExporter(*config.Braintrust, logger)
+		if err != nil {
+			_ = manager.Close()
+			return nil, fmt.Errorf("failed to initialize Braintrust exporter: %w", err)
+		}
+		manager.exporters = append(manager.exporters, exp)
+	}
+	if config.Helicone != nil && config.Helicone.Enabled {
+		exp, err := NewHeliconeExporter(*config.Helicone, logger)
+		if err != nil {
+			_ = manager.Close()
+			return nil, fmt.Errorf("failed to initialize Helicone exporter: %w", err)
+		}
+		manager.exporters = append(manager.exporters, exp)
+	}
+	if config.PostHog != nil && config.PostHog.Enabled {
+		exp, err := NewPostHogExporter(*config.PostHog, logger)
+		if err != nil {
+			_ = manager.Close()
+			return nil, fmt.Errorf("failed to initialize PostHog exporter: %w", err)
+		}
+		manager.exporters = append(manager.exporters, exp)
+	}
+	if config.ArizePhoenix != nil && config.ArizePhoenix.Enabled {
+		exp, err := NewArizePhoenixExporter(*config.ArizePhoenix, logger)
+		if err != nil {
+			_ = manager.Close()
+			return nil, fmt.Errorf("failed to initialize Arize Phoenix exporter: %w", err)
 		}
 		manager.exporters = append(manager.exporters, exp)
 	}

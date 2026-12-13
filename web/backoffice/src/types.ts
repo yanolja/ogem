@@ -37,6 +37,10 @@ export interface AuthConfig {
   loginUrl: string;
   logoutUrl: string;
   apiKeyFallbackEnabled: boolean;
+  samlEnabled?: boolean;
+  samlProviderName?: string;
+  samlLoginUrl?: string;
+  samlMetadataUrl?: string;
 }
 
 export type { HostContextInfo } from './integration/types';

@@ -11,9 +11,11 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/secrets"
 	"github.com/yanolja/ogem/server"
 	"github.com/yanolja/ogem/state"
 	deepcopy "github.com/yanolja/ogem/utils/copy"
@@ -211,6 +213,19 @@ func (b *Builder) Build(ctx context.Context) (*Service, error) {
 		return nil, fmt.Errorf("gateway: invalid config port %d: must be in 0..65535", cfg.Port)
 	}
 
+	var secProvider secrets.Provider
+	if cfg.SecretManager != nil && strings.TrimSpace(cfg.SecretManager.Provider) != "" {
+		prov, secErr := secrets.NewProvider(ctx, *cfg.SecretManager)
+		if secErr != nil {
+			return nil, fmt.Errorf("gateway: failed to initialize secret manager: %w", secErr)
+		}
+		if resErr := config.ResolveConfigSecrets(ctx, cfg, prov); resErr != nil {
+			_ = prov.Close()
+			return nil, fmt.Errorf("gateway: failed to resolve config secrets: %w", resErr)
+		}
+		secProvider = prov
+	}
+
 	var (
 		sm          state.Manager
 		memCleanup  func()
@@ -221,11 +236,17 @@ func (b *Builder) Build(ctx context.Context) (*Service, error) {
 	} else {
 		sm, memCleanup, valkeyClose, err = SetupStateManager(cfg.ValkeyEndpoint)
 		if err != nil {
+			if secProvider != nil {
+				_ = secProvider.Close()
+			}
 			return nil, fmt.Errorf("gateway: failed to setup state manager: %w", err)
 		}
 	}
 
 	cleanupState := func() {
+		if secProvider != nil {
+			_ = secProvider.Close()
+		}
 		if memCleanup != nil {
 			memCleanup()
 		}
@@ -236,16 +257,24 @@ func (b *Builder) Build(ctx context.Context) (*Service, error) {
 
 	logger.Infow("Loaded config", "config", cfg.Redacted())
 
-	authManager, err := server.NewAuthManager(cfg, sm, logger)
-	if err != nil {
-		cleanupState()
-		return nil, fmt.Errorf("gateway: failed to setup auth manager: %w", err)
+	useSQLKeyMgr := cfg.EnableVirtualKeys &&
+		cfg.Database != nil &&
+		(strings.TrimSpace(cfg.Database.Driver) != "" || strings.TrimSpace(cfg.Database.DSN) != "") &&
+		strings.TrimSpace(cfg.KeyStorePath) == ""
+
+	var authManager auth.Manager
+	if !useSQLKeyMgr {
+		authManager, err = server.NewAuthManager(cfg, sm, logger)
+		if err != nil {
+			cleanupState()
+			return nil, fmt.Errorf("gateway: failed to setup auth manager: %w", err)
+		}
 	}
 	if cfg.EnableVirtualKeys {
 		logger.Infow("Virtual keys authentication enabled")
 	}
 
-	proxy, err := server.NewProxyServer(sm, memCleanup, cfg, authManager, logger)
+	proxy, err := server.NewProxyServerWithSecrets(sm, memCleanup, cfg, authManager, secProvider, logger)
 	if err != nil {
 		cleanupState()
 		return nil, fmt.Errorf("gateway: failed to create proxy server: %w", err)
@@ -402,6 +431,112 @@ func cloneConfig(cfg *config.Config) *config.Config {
 		if i < len(cloned.PassthroughRoutes) {
 			cloned.PassthroughRoutes[i].APIKey = cfg.PassthroughRoutes[i].APIKey
 		}
+	}
+	if cfg.OIDC != nil && cloned.OIDC != nil {
+		cloned.OIDC.ClientSecret = cfg.OIDC.ClientSecret
+		cloned.OIDC.SessionSecret = cfg.OIDC.SessionSecret
+	}
+	if cfg.SCIM != nil && cloned.SCIM != nil {
+		cloned.SCIM.StaticTokens = append([]string(nil), cfg.SCIM.StaticTokens...)
+	}
+	if cfg.SAML != nil && cloned.SAML != nil {
+		cloned.SAML.IdPCertPEM = cfg.SAML.IdPCertPEM
+		cloned.SAML.SessionSecret = cfg.SAML.SessionSecret
+		cloned.SAML.Now = cfg.SAML.Now
+	}
+	if cfg.SecretManager != nil && cloned.SecretManager != nil {
+		cloned.SecretManager.Vault.Token = cfg.SecretManager.Vault.Token
+		cloned.SecretManager.Vault.SecretID = cfg.SecretManager.Vault.SecretID
+		cloned.SecretManager.AWS.SecretAccessKey = cfg.SecretManager.AWS.SecretAccessKey
+		cloned.SecretManager.AWS.SessionToken = cfg.SecretManager.AWS.SessionToken
+		cloned.SecretManager.GCP.BearerToken = cfg.SecretManager.GCP.BearerToken
+		cloned.SecretManager.GCP.TokenSource = cfg.SecretManager.GCP.TokenSource
+		cloned.SecretManager.Azure.ClientSecret = cfg.SecretManager.Azure.ClientSecret
+		cloned.SecretManager.Azure.BearerToken = cfg.SecretManager.Azure.BearerToken
+		cloned.SecretManager.Conjur.APIKey = cfg.SecretManager.Conjur.APIKey
+	}
+	if cfg.MCPOAuth != nil && cloned.MCPOAuth != nil {
+		if len(cfg.MCPOAuth.SigningKey) > 0 {
+			cloned.MCPOAuth.SigningKey = append([]byte(nil), cfg.MCPOAuth.SigningKey...)
+		}
+		cloned.MCPOAuth.SigningKeySecret = cfg.MCPOAuth.SigningKeySecret
+		cloned.MCPOAuth.AuthorizeHook = cfg.MCPOAuth.AuthorizeHook
+		cloned.MCPOAuth.Now = cfg.MCPOAuth.Now
+	}
+	if cfg.MCPEnterprise != nil && cloned.MCPEnterprise != nil {
+		cloned.MCPEnterprise.MeteringHook = cfg.MCPEnterprise.MeteringHook
+		cloned.MCPEnterprise.PreGuardrails = cfg.MCPEnterprise.PreGuardrails
+		cloned.MCPEnterprise.PostGuardrails = cfg.MCPEnterprise.PostGuardrails
+	}
+	if cfg.Monitoring != nil && cloned.Monitoring != nil {
+		if cfg.Monitoring.GCS != nil && cloned.Monitoring.GCS != nil {
+			cloned.Monitoring.GCS.BearerToken = cfg.Monitoring.GCS.BearerToken
+			cloned.Monitoring.GCS.CredentialsJSON = cfg.Monitoring.GCS.CredentialsJSON
+			cloned.Monitoring.GCS.TokenSource = cfg.Monitoring.GCS.TokenSource
+		}
+		if cfg.Monitoring.FOCUS != nil && cloned.Monitoring.FOCUS != nil {
+			cloned.Monitoring.FOCUS.WebhookSecret = cfg.Monitoring.FOCUS.WebhookSecret
+			cloned.Monitoring.FOCUS.BearerToken = cfg.Monitoring.FOCUS.BearerToken
+			if cfg.Monitoring.FOCUS.S3 != nil && cloned.Monitoring.FOCUS.S3 != nil {
+				cloned.Monitoring.FOCUS.S3.SecretAccessKey = cfg.Monitoring.FOCUS.S3.SecretAccessKey
+				cloned.Monitoring.FOCUS.S3.SessionToken = cfg.Monitoring.FOCUS.S3.SessionToken
+				cloned.Monitoring.FOCUS.S3.BearerToken = cfg.Monitoring.FOCUS.S3.BearerToken
+			}
+			if cfg.Monitoring.FOCUS.GCS != nil && cloned.Monitoring.FOCUS.GCS != nil {
+				cloned.Monitoring.FOCUS.GCS.BearerToken = cfg.Monitoring.FOCUS.GCS.BearerToken
+				cloned.Monitoring.FOCUS.GCS.CredentialsJSON = cfg.Monitoring.FOCUS.GCS.CredentialsJSON
+				cloned.Monitoring.FOCUS.GCS.TokenSource = cfg.Monitoring.FOCUS.GCS.TokenSource
+			}
+		}
+		if cfg.Monitoring.WebhookFanout != nil && cloned.Monitoring.WebhookFanout != nil {
+			for i := range cfg.Monitoring.WebhookFanout.Subscribers {
+				if i < len(cloned.Monitoring.WebhookFanout.Subscribers) {
+					cloned.Monitoring.WebhookFanout.Subscribers[i].Secret = cfg.Monitoring.WebhookFanout.Subscribers[i].Secret
+				}
+			}
+		}
+		if cfg.Monitoring.Braintrust != nil && cloned.Monitoring.Braintrust != nil {
+			cloned.Monitoring.Braintrust.APIKey = cfg.Monitoring.Braintrust.APIKey
+		}
+		if cfg.Monitoring.Helicone != nil && cloned.Monitoring.Helicone != nil {
+			cloned.Monitoring.Helicone.APIKey = cfg.Monitoring.Helicone.APIKey
+		}
+		if cfg.Monitoring.PostHog != nil && cloned.Monitoring.PostHog != nil {
+			cloned.Monitoring.PostHog.APIKey = cfg.Monitoring.PostHog.APIKey
+		}
+		if cfg.Monitoring.ArizePhoenix != nil && cloned.Monitoring.ArizePhoenix != nil {
+			cloned.Monitoring.ArizePhoenix.APIKey = cfg.Monitoring.ArizePhoenix.APIKey
+		}
+	}
+	if cfg.CloudPassthrough != nil && cloned.CloudPassthrough != nil {
+		if cfg.CloudPassthrough.Bedrock != nil && cloned.CloudPassthrough.Bedrock != nil {
+			cloned.CloudPassthrough.Bedrock.SecretAccessKey = cfg.CloudPassthrough.Bedrock.SecretAccessKey
+			cloned.CloudPassthrough.Bedrock.SessionToken = cfg.CloudPassthrough.Bedrock.SessionToken
+			cloned.CloudPassthrough.Bedrock.CredentialsProvider = cfg.CloudPassthrough.Bedrock.CredentialsProvider
+		}
+		if cfg.CloudPassthrough.Vertex != nil && cloned.CloudPassthrough.Vertex != nil {
+			cloned.CloudPassthrough.Vertex.TokenSource = cfg.CloudPassthrough.Vertex.TokenSource
+		}
+		if cfg.CloudPassthrough.LiveWS != nil && cloned.CloudPassthrough.LiveWS != nil {
+			cloned.CloudPassthrough.LiveWS.StudioAPIKey = cfg.CloudPassthrough.LiveWS.StudioAPIKey
+			cloned.CloudPassthrough.LiveWS.TokenSource = cfg.CloudPassthrough.LiveWS.TokenSource
+		}
+	}
+	if cfg.Videos != nil && cloned.Videos != nil {
+		cloned.Videos.OpenAI.APIKey = cfg.Videos.OpenAI.APIKey
+		cloned.Videos.Vertex.TokenSource = cfg.Videos.Vertex.TokenSource
+		cloned.Videos.Runway.APIKey = cfg.Videos.Runway.APIKey
+		cloned.Videos.Fal.APIKey = cfg.Videos.Fal.APIKey
+	}
+	if cfg.OCR != nil && cloned.OCR != nil {
+		cloned.OCR.MistralAPIKey = cfg.OCR.MistralAPIKey
+	}
+	if cfg.Search != nil && cloned.Search != nil {
+		cloned.Search.Perplexity.APIKey = cfg.Search.Perplexity.APIKey
+		cloned.Search.Tavily.APIKey = cfg.Search.Tavily.APIKey
+		cloned.Search.Exa.APIKey = cfg.Search.Exa.APIKey
+		cloned.Search.Brave.APIKey = cfg.Search.Brave.APIKey
+		cloned.Search.Gemini.APIKey = cfg.Search.Gemini.APIKey
 	}
 	return cloned
 }

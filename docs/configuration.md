@@ -135,6 +135,51 @@ guardrails:
   failure_mode: closed  # "closed" (default) or "open"
   allow_private_networks: false
 
+# Hierarchical scoped enterprise guardrail policies (global -> org -> team -> key)
+# Kinds: presidio, lakera, azure_content_safety, openai_moderation, bedrock_guardrail,
+#        prompt_injection, topic_keyword, max_content_length, webhook
+# Modes: pre_call, during_call, post_call, logging_only, pre_mcp_call, post_mcp_call
+guardrail_policies:
+  - name: "presidio-pii"
+    kind: "presidio"
+    mode: "pre_call"
+    scope_org_id: ""
+    scope_team_id: ""
+    scope_key_id: ""
+    enabled: false
+    config:
+      analyzer_url: "https://presidio-analyzer.example.com"
+      anonymizer_url: "https://presidio-anonymizer.example.com"
+      language: "en"
+      score_threshold: 0.5
+      action: "mask"
+      allow_private_networks: false
+  - name: "lakera-parallel"
+    kind: "lakera"
+    mode: "during_call"
+    enabled: false
+    config:
+      api_key: "secret://ogem/lakera-api-key"
+      project_id: "default"
+  - name: "azure-safety-shadow"
+    kind: "azure_content_safety"
+    mode: "logging_only"
+    enabled: false
+    config:
+      endpoint: "https://my-safety.cognitiveservices.azure.com"
+      api_key: "secret://ogem/azure-safety-key"
+      enable_prompt_shield: true
+      severity_threshold: 4
+  - name: "bedrock-guardrail-post"
+    kind: "bedrock_guardrail"
+    mode: "post_call"
+    enabled: false
+    config:
+      guardrail_id: "abc123def456"
+      guardrail_version: "DRAFT"
+      region: "us-east-1"
+      prefer_anonymized: true
+
 # Dynamic complexity routing for "ogem/auto" ("openrouter/auto", "auto")
 auto_router:
   fast_models: ["gpt-6-luna", "gemini-3.5-flash-lite", "claude-haiku-5-5"]
@@ -239,6 +284,70 @@ oidc:
   session_ttl: "8h"
   provider_name: "SSO"
   discovery_url: ""            # Optional override for .well-known/openid-configuration
+
+# SAML 2.0 Service Provider SSO (/auth/saml/metadata, /auth/saml/login, /auth/saml/acs)
+# Pure-Go exc-c14n XMLDSig verification with XSW & assertion replay defense
+saml:
+  enabled: false
+  provider_name: "SAML SSO"
+  entity_id: "https://ogem.example.com/auth/saml/metadata"
+  acs_url: "https://ogem.example.com/auth/saml/acs"
+  idp_sso_url: "https://idp.example.com/sso/saml"
+  idp_entity_id: "https://idp.example.com"
+  idp_cert_pem: ""             # X.509 IdP signing certificate PEM (or env OGEM_SAML_IDP_CERT_PEM)
+  allowed_domains: []
+  allowed_orgs: []
+  group_role_mapping:
+    platform-admins: "platform_admin"
+    org-admins: "org_admin"
+    team-leads: "team_admin"
+  admin_emails: []
+  attr_email: ""               # Optional custom SAML attribute overrides
+  attr_name: ""
+  attr_groups: ""
+  attr_org: ""
+  clock_skew: 2m
+  session_ttl: 8h
+  session_secret: ""           # Prefer env OGEM_SAML_SESSION_SECRET / OGEM_SESSION_SECRET or secret://...
+
+# SCIM v2 directory provisioning (/scim/v2/{ServiceProviderConfig,ResourceTypes,Schemas,Users,Groups})
+# Maps Groups to store.Team; deactivating/deleting users revokes sessions and blocks virtual keys
+scim:
+  enabled: false
+  static_tokens: []            # Prefer env OGEM_SCIM_TOKEN or dynamic SQL tokens via /admin/api/scim/tokens
+  default_org_id: ""
+  allowed_domains: []
+  allow_group_role_sync: false
+  group_role_mapping:
+    platform-admins: "platform_admin"
+
+# Cloud & external secret managers for secret://... / ${secret:...} resolution and virtual key mirroring
+secret_manager:
+  provider: "vault"            # vault | aws | gcp | azure | conjur
+  prefix: "ogem/virtual-keys/"
+  store_virtual_keys: false    # Mirror created/rotated/deleted virtual keys into secret manager
+  read_only: false
+  cache_ttl: 5m
+  timeout: 10s
+  allow_private_networks: false
+  vault:
+    address: "https://vault.example.com:8200"
+    mount: "secret"
+    kv_version: 2              # 1 or 2 (default 2); auth via VAULT_TOKEN or AppRole (role_id / secret_id)
+    key_field: "value"
+    approle_mount: "approle"
+  aws:
+    region: "us-east-1"
+    force_delete_without_recovery: false
+  gcp:
+    project_id: "my-gcp-project"
+  azure:
+    vault_url: "https://my-vault.vault.azure.net"
+    api_version: "7.4"
+  conjur:
+    appliance_url: "https://conjur.example.com"
+    account: "default"
+    token_ttl: 7m
 
 # External JWT bearer token authentication (HS256 or RS256)
 jwt:
@@ -363,6 +472,43 @@ monitoring:
     bucket: "ogem-telemetry"
     prefix: "spend-logs"
     region: "us-east-1"
+  gcs:
+    enabled: false
+    bucket: "ogem-telemetry"
+    prefix: "spend-logs"
+    gzip: true
+  focus:
+    enabled: false
+    format: "jsonl"            # "jsonl" or "csv" (CNCF FinOps FOCUS 1.0)
+    destination: "file"        # "file" | "webhook" | "s3" | "gcs"
+    file_path: "./data/focus.jsonl"
+    # webhook_url: "https://finops.example.com/focus"
+    # webhook_secret: "secret://ogem/focus-hmac-secret"
+  webhook_fanout:
+    enabled: false
+    subscribers:
+      - name: "billing-team"
+        url: "https://hooks.example.com/usage"
+        secret: "secret://ogem/webhook-secret"
+        org_ids: []
+        team_ids: []
+        models: ["gpt-*", "claude-*"]
+  braintrust:
+    enabled: false
+    project_id: "ogem-prod"
+    api_key: "secret://ogem/braintrust-api-key"
+  helicone:
+    enabled: false
+    api_key: "secret://ogem/helicone-api-key"
+  posthog:
+    enabled: false
+    endpoint: "https://us.i.posthog.com"
+    api_key: "secret://ogem/posthog-api-key"
+  arize_phoenix:
+    enabled: false
+    endpoint: "https://app.phoenix.arize.com"
+    project_name: "ogem"
+    api_key: "secret://ogem/phoenix-api-key"
 
 # Declarative strict data-residency / compliance groups (hot-reloadable; allow_fallbacks defaults to false)
 residency_groups:
@@ -461,15 +607,118 @@ fallback_models:
   gpt-6.2-sol: ["claude-sonnet-5-5", "gemini-3.8-flash"]
   claude-sonnet-5-5: ["gpt-6.2-sol", "gemini-4-hydrogen"]
 
-# Upstream Streamable-HTTP MCP servers (/v1/mcp & /v1/mcp/tools)
+# Upstream MCP servers (/v1/mcp, /v1/mcp/tools, legacy /v1/mcp/sse & /v1/mcp/messages)
+# Supports Streamable-HTTP (transport: "http") and local subprocess stdio (transport: "stdio")
 mcp_servers:
   - name: "docs"
+    transport: "http"          # "http" (default) or "stdio"
     url: "https://mcp.example.com/v1/mcp"
     headers:
-      Authorization: "Bearer mcp-token"
+      X-Client: "ogem"
+    auth:
+      mode: "bearer"           # static | bearer | oauth2_client_credentials | caller_passthrough | byok
+      token: "secret://ogem/mcp-docs-token"
     timeout: 30s
     enabled: false
     allow_private_networks: false
+  - name: "local-fs"
+    transport: "stdio"
+    command: "/usr/local/bin/mcp-server-fs"
+    args: ["--root", "/srv/docs"]
+    env: ["LOG_LEVEL=info"]
+    timeout: 30s
+    enabled: false
+
+# MCP OAuth 2.1 authorization server (RFC 9728 / RFC 8414 / RFC 7591 DCR / PKCE S256)
+mcp_oauth:
+  enabled: false
+  issuer: "https://ogem.example.com"
+  resource: "https://ogem.example.com/v1/mcp"
+  signing_key: "secret://ogem/mcp-oauth-signing-key"
+  scopes_supported: ["mcp:tools", "mcp:resources", "mcp:prompts"]
+  auth_code_ttl: 5m
+  access_token_ttl: 1h
+  refresh_token_ttl: 24h
+  disable_dynamic_registration: false
+
+# Enterprise MCP extensions (named toolsets via X-MCP-Toolset, per-tool USD metering, BM25 virtual tool search)
+mcp_enterprise:
+  enable_tool_search: false    # Registers virtual BM25 search tool "ogem_search_tools"
+  toolsets:
+    readonly: ["docs.*"]
+  tool_costs:
+    "docs.search": 0.001
+
+# A2A Agent-to-Agent protocol proxy & registry (/.well-known/agent.json, /a2a/{id}/*, /v1/agents*)
+# Bridges: a2a | vertex_agent | bedrock_agentcore | langgraph | azure_foundry
+a2a:
+  enabled: false
+  base_url: "https://ogem.example.com"
+  allow_private_networks: false
+  agents:
+    - id: "research-agent"
+      name: "Research Agent"
+      adapter: "a2a"
+      endpoint_url: "https://agent.example.com/a2a"
+      allowed_orgs: []
+      allowed_teams: []
+      allowed_keys: []
+      enabled: false
+      adapter_config:
+        bearer_token: "secret://ogem/a2a-research-token"
+        timeout_seconds: 60
+        cost_per_call_usd: 0.01
+
+# Native Cloud SDK passthroughs (/bedrock/*, /vertex_ai/*, /vertex_ai/live, /v1beta/live)
+cloud_passthrough:
+  bedrock:
+    enabled: false
+    region: "us-east-1"
+    # endpoint_override: ""
+    # agent_endpoint_override: ""
+    agent_signing_service: "bedrock"
+    allow_private_networks: false
+  vertex:
+    enabled: false
+    project: "my-gcp-project"
+    default_location: "us-central1"
+    default_publisher: "google"
+    allow_private_networks: false
+  live_ws:
+    enabled: false
+    vertex_project: "my-gcp-project"
+    vertex_location: "us-central1"
+    allowed_origins: ["https://app.example.com"]
+    allow_private_networks: false
+
+# Specialized Enterprise Data-Plane APIs (/v1/videos*, /v1/ocr, /v1/search)
+# (Vector Stores/RAG, Prompts, and Evals auto-enable whenever SQL database is configured)
+videos:
+  default_provider: "openai"   # openai | vertex | runway | fal
+  openai:
+    api_key: "secret://ogem/openai-api-key"
+  vertex:
+    project: "my-gcp-project"
+    location: "us-central1"
+  runway:
+    api_key: "secret://ogem/runway-api-key"
+  fal:
+    api_key: "secret://ogem/fal-api-key"
+ocr:
+  mistral_api_key: "secret://ogem/mistral-api-key"
+  default_vision_model: "gpt-4o"
+search:
+  default_provider: "perplexity" # perplexity | tavily | exa | brave | gemini
+  perplexity:
+    api_key: "secret://ogem/perplexity-api-key"
+  tavily:
+    api_key: "secret://ogem/tavily-api-key"
+  exa:
+    api_key: "secret://ogem/exa-api-key"
+  brave:
+    api_key: "secret://ogem/brave-api-key"
+  gemini:
+    api_key: "secret://ogem/gemini-api-key"
 
 # Optional multi-account KeyPools & base URL overrides across all 137 providers
 # (prefer universal <PROVIDER>_API_KEY / <PROVIDER>_API_KEYS / <PROVIDER>_BASE_URL env vars in production)
@@ -610,9 +859,25 @@ See [`../.env.template`](../.env.template) for a copy-paste template.
 | `OGEM_OIDC_ADMIN_EMAILS` | - | Comma-separated emails automatically granted the `platform_admin` RBAC role |
 | `OGEM_OIDC_PROVIDER_NAME` | `SSO` | Display label shown on the login UI button |
 | `OGEM_SESSION_SECRET` / `OGEM_SESSION_TTL` | - / `8h` | HMAC cookie signing secret and browser session lifetime |
+| `OGEM_SAML_ENABLED` | `false` | Enable SAML 2.0 SP SSO (auto-enabled when `entity_id`, `acs_url`, `idp_sso_url` & `idp_cert_pem` are set) |
+| `OGEM_SAML_PROVIDER_NAME` | `SAML SSO` | Display label shown on the SAML SSO button in `LoginGate` |
+| `OGEM_SAML_ENTITY_ID` / `OGEM_SAML_ACS_URL` | - | SAML 2.0 SP Entity ID and Assertion Consumer Service URL (`/auth/saml/acs`) |
+| `OGEM_SAML_IDP_SSO_URL` / `OGEM_SAML_IDP_ENTITY_ID` | - | IdP HTTP-Redirect SSO URL and optional IdP Entity ID |
+| `OGEM_SAML_IDP_CERT_PEM` | - | IdP X.509 signing certificate PEM (supports escaped `\n` in single-line env vars) |
+| `OGEM_SAML_ALLOWED_DOMAINS` / `OGEM_SAML_ALLOWED_ORGS` | - | Comma-separated email-domain and organization allowlists for SAML logins |
+| `OGEM_SAML_ADMIN_EMAILS` / `OGEM_SAML_SESSION_SECRET` | - | Comma-separated `platform_admin` emails and optional SAML-specific cookie secret (falls back to `OGEM_SESSION_SECRET`) |
+| `OGEM_SCIM_ENABLED` | `false` | Enable RFC 7643/7644 SCIM v2 provisioning (`/scim/v2/*`; auto-enabled when `OGEM_SCIM_TOKEN` is set) |
+| `OGEM_SCIM_TOKEN` | - | Comma-separated static SCIM bearer token(s) (dynamic tokens managed via `/admin/api/scim/tokens`) |
+| `OGEM_SCIM_DEFAULT_ORG_ID` / `OGEM_SCIM_ALLOWED_DOMAINS` | - | Default org ID and comma-separated email-domain allowlist for SCIM provisioning |
+| `OGEM_SECRET_MANAGER_PROVIDER` | - | External secret manager backend: `vault`, `aws`, `gcp`, `azure`, or `conjur` |
+| `OGEM_SECRET_MANAGER_PREFIX` | `ogem/virtual-keys/` | Prefix used when mirroring virtual keys to the secret manager |
+| `OGEM_SECRET_MANAGER_STORE_VIRTUAL_KEYS` | `false` | Mirror created, rotated, and deleted virtual keys to the configured secret manager |
+| `OGEM_SECRET_MANAGER_READ_ONLY` / `OGEM_SECRET_MANAGER_CACHE_TTL` | `false` / `5m` | Enforce read-only secret manager access and TTL cache duration |
+| `VAULT_ADDR` / `VAULT_TOKEN` / `VAULT_KV_MOUNT` / `VAULT_NAMESPACE` / `VAULT_ROLE_ID` / `VAULT_SECRET_ID` | - | HashiCorp Vault KV v1/v2 & AppRole (and `VaultTransitKMS`) connection/auth env vars |
+| `GCP_SECRET_PROJECT` / `AZURE_KEY_VAULT_URL` / `AZURE_KEY_VAULT_NAME` / `AZURE_TENANT_ID` / `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET` | - | GCP Secret Manager and Azure Key Vault (Entra ID / IMDS) env fallbacks |
+| `CONJUR_URL` (`CONJUR_APPLIANCE_URL`) / `CONJUR_ACCOUNT` / `CONJUR_LOGIN` (`CONJUR_AUTHN_LOGIN`) / `CONJUR_API_KEY` (`CONJUR_AUTHN_API_KEY`) | - | CyberArk Conjur REST API env fallbacks |
 | `OGEM_ENCRYPTION_KEY` | - | 32-byte AES-256-GCM key (base64 or 64-char hex) for field encryption at rest (`enc:v1:`) |
 | `OGEM_KMS_KEY` | - | 32-byte master KEK (base64 or 64-char hex) for `LocalEnvelopeKMS` (`kms:v1:`) |
-| `VAULT_TOKEN` | - | HashiCorp Vault token for `VaultTransitKMS` envelope encryption (`kms.provider: "vault"`) |
 | `CORS_ALLOWED_ORIGINS` | - | Comma-separated explicit origins for data-plane CORS |
 | `PRICING_FILE` | - | Path to JSON pricing override catalog (Ogem or LiteLLM format) |
 

@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"github.com/yanolja/ogem/guardrails"
 )
 
 const (
@@ -66,12 +68,13 @@ type inboundJSONRPCMessage struct {
 	Error   *JSONRPCError   `json:"error,omitempty"`
 }
 
-// Gateway aggregates upstream Streamable-HTTP MCP servers behind a single namespaced,
+// Gateway aggregates upstream Streamable-HTTP and stdio MCP servers behind a single namespaced,
 // per-caller authorized JSON-RPC 2.0 endpoint (/v1/mcp) and REST catalog endpoint (/v1/mcp/tools).
 type Gateway struct {
 	mu             sync.RWMutex
 	closed         bool
-	clients        map[string]*Client
+	clients        map[string]UpstreamClient
+	serverConfigs  map[string]ServerConfig
 	serverOrder    []string
 	authz          ToolAuthorizer
 	logger         *zap.SugaredLogger
@@ -87,6 +90,19 @@ type Gateway struct {
 	inboundSessionTTL    time.Duration
 	sseKeepaliveInterval time.Duration
 	nowFn                func() time.Time
+
+	legacyMu           sync.Mutex
+	legacySessions     map[string]*legacySSESession
+	legacySessionOrder *list.List
+	legacyMessagesPath string
+
+	enterpriseMu     sync.RWMutex
+	toolsets         map[string][]string
+	toolCosts        map[string]float64
+	meteringHook     ToolMeteringHook
+	preGuardrails    *guardrails.Pipeline
+	postGuardrails   *guardrails.Pipeline
+	enableToolSearch bool
 
 	resourceMu       sync.RWMutex
 	resourceRegistry map[string]string
@@ -107,7 +123,8 @@ func NewGateway(servers []ServerConfig, authz ToolAuthorizer, logger *zap.Sugare
 		authz = NewToolPolicy(ToolPolicyConfig{})
 	}
 
-	clients := make(map[string]*Client, len(servers))
+	clients := make(map[string]UpstreamClient, len(servers))
+	serverConfigs := make(map[string]ServerConfig, len(servers))
 	order := make([]string, 0, len(servers))
 
 	closeCreated := func() {
@@ -124,23 +141,28 @@ func NewGateway(servers []ServerConfig, authz ToolAuthorizer, logger *zap.Sugare
 			closeCreated()
 			return nil, fmt.Errorf("%w: duplicate MCP server name %q", ErrInvalidServerConfig, cfg.Name)
 		}
-		client, err := NewClient(cfg)
+		client, err := newUpstreamClient(cfg)
 		if err != nil {
 			closeCreated()
 			return nil, err
 		}
 		clients[cfg.Name] = client
+		serverConfigs[cfg.Name] = cloneServerConfig(cfg)
 		order = append(order, cfg.Name)
 	}
 
 	return &Gateway{
 		clients:              clients,
+		serverConfigs:        serverConfigs,
 		serverOrder:          order,
 		authz:                authz,
 		logger:               logger,
 		closeCh:              make(chan struct{}),
 		inboundSessions:      make(map[string]*inboundSession),
 		inboundSessionOrder:  list.New(),
+		legacySessions:       make(map[string]*legacySSESession),
+		legacySessionOrder:   list.New(),
+		legacyMessagesPath:   defaultLegacyMessagesPath,
 		maxInboundSessions:   defaultMaxInboundSessions,
 		inboundSessionTTL:    defaultInboundSessionTTL,
 		sseKeepaliveInterval: defaultSSEKeepalive,
@@ -168,7 +190,7 @@ func (g *Gateway) SetAllowedOrigins(origins []string) {
 	g.mu.Unlock()
 }
 
-func (g *Gateway) snapshotClients() ([]*Client, error) {
+func (g *Gateway) snapshotClients() ([]UpstreamClient, error) {
 	if g == nil {
 		return nil, ErrGatewayClosed
 	}
@@ -177,7 +199,7 @@ func (g *Gateway) snapshotClients() ([]*Client, error) {
 	if g.closed {
 		return nil, ErrGatewayClosed
 	}
-	snapshot := make([]*Client, 0, len(g.serverOrder))
+	snapshot := make([]UpstreamClient, 0, len(g.serverOrder))
 	for _, name := range g.serverOrder {
 		if client, ok := g.clients[name]; ok {
 			snapshot = append(snapshot, client)
@@ -188,8 +210,26 @@ func (g *Gateway) snapshotClients() ([]*Client, error) {
 
 // ListTools aggregates tools across all enabled upstream servers in parallel (bounded concurrency),
 // namespaces them as "<server>.<tool>", preserves 2025-06-18 schema fields, and filters strictly
-// through the caller's ToolAuthorizer.
+// through the caller's ToolAuthorizer and any active named toolset. When EnableToolSearch is true,
+// the built-in virtual tool ogem_search_tools is included.
 func (g *Gateway) ListTools(ctx context.Context) ([]ToolDefinition, error) {
+	filtered, err := g.listUpstreamTools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if g.isToolSearchEnabled() {
+		filtered = append(filtered, virtualToolSearchDefinition())
+		sort.Slice(filtered, func(i, j int) bool {
+			if filtered[i].Server != filtered[j].Server {
+				return filtered[i].Server < filtered[j].Server
+			}
+			return filtered[i].Name < filtered[j].Name
+		})
+	}
+	return filtered, nil
+}
+
+func (g *Gateway) listUpstreamTools(ctx context.Context) ([]ToolDefinition, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -213,7 +253,7 @@ func (g *Gateway) ListTools(ctx context.Context) ([]ToolDefinition, error) {
 
 	for i, client := range snapshot {
 		wg.Add(1)
-		go func(idx int, c *Client) {
+		go func(idx int, c UpstreamClient) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -244,6 +284,9 @@ func (g *Gateway) ListTools(ctx context.Context) ([]ToolDefinition, error) {
 			if g.authz.AuthorizeTool(ctx, namespaced) != ToolAllowed {
 				continue
 			}
+			if !g.isToolAllowedByToolset(ctx, namespaced) {
+				continue
+			}
 			filtered = append(filtered, ToolDefinition{
 				Name:         namespaced,
 				Title:        tool.Title,
@@ -266,8 +309,9 @@ func (g *Gateway) ListTools(ctx context.Context) ([]ToolDefinition, error) {
 	return filtered, nil
 }
 
-// CallTool validates "<server>.<tool>", enforces ToolAuthorizer, and dispatches the unprefixed tool
-// call to the owning upstream MCP server while updating atomic telemetry counters.
+// CallTool validates "<server>.<tool>", enforces ToolAuthorizer, toolsets, and pre/post guardrails,
+// dispatches the unprefixed tool call to the owning upstream MCP server, emits cost/latency metering,
+// and updates atomic telemetry counters.
 func (g *Gateway) CallTool(ctx context.Context, namespacedTool string, args json.RawMessage) (*ToolCallResult, error) {
 	if g == nil {
 		return nil, ErrGatewayClosed
@@ -276,17 +320,77 @@ func (g *Gateway) CallTool(ctx context.Context, namespacedTool string, args json
 		ctx = context.Background()
 	}
 
+	start := time.Now()
 	g.totalCalls.Add(1)
+
+	if strings.TrimSpace(namespacedTool) == VirtualToolSearchName && g.isToolSearchEnabled() {
+		effectiveArgs, err := g.evaluatePreToolGuardrails(ctx, "ogem", VirtualToolSearchName, args)
+		if err != nil {
+			g.deniedCalls.Add(1)
+			g.emitMetering(ctx, ToolInvocationEvent{
+				ToolName: VirtualToolSearchName,
+				Server:   "ogem",
+				Duration: time.Since(start),
+				Blocked:  true,
+				Error:    sanitizeErrorMessage(err.Error()),
+			})
+			return nil, err
+		}
+		res, err := g.executeVirtualToolSearch(ctx, effectiveArgs)
+		if err != nil {
+			g.errorCalls.Add(1)
+			g.emitMetering(ctx, ToolInvocationEvent{
+				ToolName: VirtualToolSearchName,
+				Server:   "ogem",
+				Duration: time.Since(start),
+				Error:    sanitizeErrorMessage(err.Error()),
+			})
+			return nil, err
+		}
+		res, err = g.evaluatePostToolGuardrails(ctx, "ogem", VirtualToolSearchName, res)
+		if err != nil {
+			g.deniedCalls.Add(1)
+			g.emitMetering(ctx, ToolInvocationEvent{
+				ToolName: VirtualToolSearchName,
+				Server:   "ogem",
+				Duration: time.Since(start),
+				Blocked:  true,
+				Error:    sanitizeErrorMessage(err.Error()),
+			})
+			return nil, err
+		}
+		g.emitMetering(ctx, ToolInvocationEvent{
+			ToolName: VirtualToolSearchName,
+			Server:   "ogem",
+			Duration: time.Since(start),
+			Success:  true,
+			CostUSD:  g.ResolveToolCost(VirtualToolSearchName),
+		})
+		return res, nil
+	}
 
 	serverName, toolName, ok := SplitNamespacedTool(namespacedTool)
 	if !ok {
 		g.errorCalls.Add(1)
+		g.emitMetering(ctx, ToolInvocationEvent{
+			ToolName: namespacedTool,
+			Duration: time.Since(start),
+			Error:    "invalid tool name format",
+		})
 		return nil, fmt.Errorf("%w: expected <server>.<tool> format", ErrToolNotFound)
 	}
 
-	// Enforce authorization before server lookup so unauthorized callers cannot probe configured server names.
-	if g.authz.AuthorizeTool(ctx, namespacedTool) != ToolAllowed {
+	// Enforce authorization and toolset filter before server lookup so unauthorized callers
+	// cannot probe configured server names.
+	if g.authz.AuthorizeTool(ctx, namespacedTool) != ToolAllowed || !g.isToolAllowedByToolset(ctx, namespacedTool) {
 		g.deniedCalls.Add(1)
+		g.emitMetering(ctx, ToolInvocationEvent{
+			ToolName: namespacedTool,
+			Server:   serverName,
+			Duration: time.Since(start),
+			Denied:   true,
+			Error:    "tool access denied",
+		})
 		return nil, ErrToolForbidden
 	}
 
@@ -294,6 +398,12 @@ func (g *Gateway) CallTool(ctx context.Context, namespacedTool string, args json
 	if g.closed {
 		g.mu.RUnlock()
 		g.errorCalls.Add(1)
+		g.emitMetering(ctx, ToolInvocationEvent{
+			ToolName: namespacedTool,
+			Server:   serverName,
+			Duration: time.Since(start),
+			Error:    ErrGatewayClosed.Error(),
+		})
 		return nil, ErrGatewayClosed
 	}
 	client, exists := g.clients[serverName]
@@ -301,16 +411,67 @@ func (g *Gateway) CallTool(ctx context.Context, namespacedTool string, args json
 
 	if !exists {
 		g.errorCalls.Add(1)
+		g.emitMetering(ctx, ToolInvocationEvent{
+			ToolName: namespacedTool,
+			Server:   serverName,
+			Duration: time.Since(start),
+			Error:    "unknown server",
+		})
 		return nil, fmt.Errorf("%w: unknown server %q", ErrToolNotFound, serverName)
 	}
 
-	res, err := client.CallTool(ctx, toolName, args)
+	effectiveArgs, err := g.evaluatePreToolGuardrails(ctx, serverName, namespacedTool, args)
+	if err != nil {
+		g.deniedCalls.Add(1)
+		g.emitMetering(ctx, ToolInvocationEvent{
+			ToolName: namespacedTool,
+			Server:   serverName,
+			Duration: time.Since(start),
+			Blocked:  true,
+			Error:    sanitizeErrorMessage(err.Error()),
+		})
+		return nil, err
+	}
+
+	res, err := client.CallTool(ctx, toolName, effectiveArgs)
 	if err != nil {
 		g.errorCalls.Add(1)
 		// Never log raw tool arguments or custom upstream headers.
 		g.logger.Warnw("mcp upstream tools/call failed", "server", serverName, "tool", toolName)
+		g.emitMetering(ctx, ToolInvocationEvent{
+			ToolName: namespacedTool,
+			Server:   serverName,
+			Duration: time.Since(start),
+			Error:    sanitizeErrorMessage(err.Error()),
+		})
 		return nil, err
 	}
+
+	res, err = g.evaluatePostToolGuardrails(ctx, serverName, namespacedTool, res)
+	if err != nil {
+		g.deniedCalls.Add(1)
+		g.emitMetering(ctx, ToolInvocationEvent{
+			ToolName: namespacedTool,
+			Server:   serverName,
+			Duration: time.Since(start),
+			Blocked:  true,
+			Error:    sanitizeErrorMessage(err.Error()),
+		})
+		return nil, err
+	}
+
+	success := res == nil || !res.IsError
+	cost := 0.0
+	if success {
+		cost = g.ResolveToolCost(namespacedTool)
+	}
+	g.emitMetering(ctx, ToolInvocationEvent{
+		ToolName: namespacedTool,
+		Server:   serverName,
+		Duration: time.Since(start),
+		Success:  success,
+		CostUSD:  cost,
+	})
 	return res, nil
 }
 
@@ -452,7 +613,7 @@ func (g *Gateway) ReadResource(ctx context.Context, uri string) (*ResourceReadRe
 	}
 
 	// Restrict discovery strictly to upstream servers the caller is authorized to access for this URI.
-	authorized := make([]*Client, 0, len(snapshot))
+	authorized := make([]UpstreamClient, 0, len(snapshot))
 	for _, c := range snapshot {
 		if g.authz.AuthorizeTool(ctx, NamespaceTool(c.Name(), trimmedURI)) == ToolAllowed {
 			authorized = append(authorized, c)
@@ -547,7 +708,7 @@ func (g *Gateway) ListPrompts(ctx context.Context) ([]PromptDefinition, error) {
 
 	for i, client := range snapshot {
 		wg.Add(1)
-		go func(idx int, c *Client) {
+		go func(idx int, c UpstreamClient) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -656,14 +817,14 @@ type resourceServerResult struct {
 	resources []ResourceDefinition
 }
 
-func (g *Gateway) fetchResourcesFromClients(ctx context.Context, clients []*Client) []resourceServerResult {
+func (g *Gateway) fetchResourcesFromClients(ctx context.Context, clients []UpstreamClient) []resourceServerResult {
 	results := make([]resourceServerResult, len(clients))
 	sem := make(chan struct{}, maxListConcurrency)
 	var wg sync.WaitGroup
 
 	for i, client := range clients {
 		wg.Add(1)
-		go func(idx int, c *Client) {
+		go func(idx int, c UpstreamClient) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -692,14 +853,14 @@ type templateServerResult struct {
 	templates []ResourceTemplate
 }
 
-func (g *Gateway) fetchTemplatesFromClients(ctx context.Context, clients []*Client) []templateServerResult {
+func (g *Gateway) fetchTemplatesFromClients(ctx context.Context, clients []UpstreamClient) []templateServerResult {
 	results := make([]templateServerResult, len(clients))
 	sem := make(chan struct{}, maxListConcurrency)
 	var wg sync.WaitGroup
 
 	for i, client := range clients {
 		wg.Add(1)
-		go func(idx int, c *Client) {
+		go func(idx int, c UpstreamClient) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -896,9 +1057,12 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request, headerVe
 		Params:  msg.Params,
 	}
 
+	reqCtx := enrichRequestContext(r)
+	rWithCtx := r.WithContext(reqCtx)
+
 	switch req.Method {
 	case "initialize":
-		g.handleInitialize(w, r, req, respVersion)
+		g.handleInitialize(w, rWithCtx, req, respVersion)
 	case "notifications/initialized":
 		w.Header().Set(headerMCPProtocolVersion, respVersion)
 		writeJSONRPCResult(w, req.ID, map[string]any{})
@@ -907,7 +1071,7 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request, headerVe
 		writeJSONRPCResult(w, req.ID, map[string]any{})
 	case "tools/list":
 		w.Header().Set(headerMCPProtocolVersion, respVersion)
-		tools, err := g.ListTools(r.Context())
+		tools, err := g.ListTools(reqCtx)
 		if err != nil {
 			writeJSONRPCError(w, http.StatusServiceUnavailable, req.ID, ErrCodeInternalError, "failed to list MCP tools")
 			return
@@ -915,10 +1079,10 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request, headerVe
 		writeJSONRPCResult(w, req.ID, ToolsListResult{Tools: tools})
 	case "tools/call":
 		w.Header().Set(headerMCPProtocolVersion, respVersion)
-		g.handleToolsCall(w, r, req)
+		g.handleToolsCall(w, rWithCtx, req)
 	case "resources/list":
 		w.Header().Set(headerMCPProtocolVersion, respVersion)
-		resources, err := g.ListResources(r.Context())
+		resources, err := g.ListResources(reqCtx)
 		if err != nil {
 			writeJSONRPCError(w, http.StatusServiceUnavailable, req.ID, ErrCodeInternalError, "failed to list MCP resources")
 			return
@@ -926,7 +1090,7 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request, headerVe
 		writeJSONRPCResult(w, req.ID, ResourcesListResult{Resources: resources})
 	case "resources/templates/list":
 		w.Header().Set(headerMCPProtocolVersion, respVersion)
-		templates, err := g.ListResourceTemplates(r.Context())
+		templates, err := g.ListResourceTemplates(reqCtx)
 		if err != nil {
 			writeJSONRPCError(w, http.StatusServiceUnavailable, req.ID, ErrCodeInternalError, "failed to list MCP resource templates")
 			return
@@ -934,10 +1098,10 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request, headerVe
 		writeJSONRPCResult(w, req.ID, ResourceTemplatesListResult{ResourceTemplates: templates})
 	case "resources/read":
 		w.Header().Set(headerMCPProtocolVersion, respVersion)
-		g.handleResourcesRead(w, r, req)
+		g.handleResourcesRead(w, rWithCtx, req)
 	case "prompts/list":
 		w.Header().Set(headerMCPProtocolVersion, respVersion)
-		prompts, err := g.ListPrompts(r.Context())
+		prompts, err := g.ListPrompts(reqCtx)
 		if err != nil {
 			writeJSONRPCError(w, http.StatusServiceUnavailable, req.ID, ErrCodeInternalError, "failed to list MCP prompts")
 			return
@@ -945,7 +1109,7 @@ func (g *Gateway) handleMCPPost(w http.ResponseWriter, r *http.Request, headerVe
 		writeJSONRPCResult(w, req.ID, PromptsListResult{Prompts: prompts})
 	case "prompts/get":
 		w.Header().Set(headerMCPProtocolVersion, respVersion)
-		g.handlePromptsGet(w, r, req)
+		g.handlePromptsGet(w, rWithCtx, req)
 	default:
 		w.Header().Set(headerMCPProtocolVersion, respVersion)
 		writeJSONRPCError(w, http.StatusOK, req.ID, ErrCodeMethodNotFound, "method not found")
@@ -1098,6 +1262,8 @@ func (g *Gateway) handleToolsCall(w http.ResponseWriter, r *http.Request, req JS
 	result, err := g.CallTool(r.Context(), params.Name, params.Arguments)
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrGuardrailBlocked):
+			writeJSONRPCError(w, http.StatusOK, req.ID, ErrCodeForbidden, sanitizeErrorMessage(err.Error()))
 		case errors.Is(err, ErrToolForbidden):
 			writeJSONRPCError(w, http.StatusOK, req.ID, ErrCodeForbidden, "tool access denied")
 		case errors.Is(err, ErrToolNotFound):
@@ -1214,7 +1380,7 @@ func (g *Gateway) HandleListTools(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tools, err := g.ListTools(r.Context())
+	tools, err := g.ListTools(enrichRequestContext(r))
 	if err != nil {
 		writeRESTError(w, http.StatusServiceUnavailable, "service_unavailable", "failed to list MCP tools")
 		return
@@ -1252,7 +1418,7 @@ func (g *Gateway) Close() error {
 		return nil
 	}
 	g.closed = true
-	clients := make([]*Client, 0, len(g.clients))
+	clients := make([]UpstreamClient, 0, len(g.clients))
 	for _, c := range g.clients {
 		clients = append(clients, c)
 	}
@@ -1273,6 +1439,8 @@ func (g *Gateway) Close() error {
 		g.inboundSessionOrder.Init()
 	}
 	g.sessionMu.Unlock()
+
+	g.closeAllLegacySessions()
 
 	var firstErr error
 	for _, c := range clients {

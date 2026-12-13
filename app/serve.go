@@ -22,6 +22,7 @@ import (
 	"github.com/yanolja/ogem/extension"
 	"github.com/yanolja/ogem/gateway"
 	"github.com/yanolja/ogem/monitoring"
+	"github.com/yanolja/ogem/secrets"
 	"github.com/yanolja/ogem/server"
 	"github.com/yanolja/ogem/state"
 )
@@ -274,8 +275,27 @@ func shutdownTracing(traceShutdown func(context.Context) error, timeout time.Dur
 }
 
 func setupProxyRuntime(configPath string, cfg *config.Config, sugar *zap.SugaredLogger) (*server.ModelProxy, func(), error) {
+	var secProvider secrets.Provider
+	if cfg != nil && cfg.SecretManager != nil && strings.TrimSpace(cfg.SecretManager.Provider) != "" {
+		prov, secErr := secrets.NewProvider(context.Background(), *cfg.SecretManager)
+		if secErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize secret manager: %w", secErr)
+		}
+		if resErr := config.ResolveConfigSecrets(context.Background(), cfg, prov); resErr != nil {
+			_ = prov.Close()
+			return nil, nil, fmt.Errorf("failed to resolve config secrets: %w", resErr)
+		}
+		secProvider = prov
+		if sugar != nil {
+			sugar.Infow("External secret manager initialized", "provider", prov.Name(), "read_only", cfg.SecretManager.ReadOnly, "store_virtual_keys", cfg.SecretManager.StoreVirtualKeys)
+		}
+	}
+
 	stateManager, memCleanup, valkeyClose, err := setupStateManager(cfg.ValkeyEndpoint)
 	if err != nil {
+		if secProvider != nil {
+			_ = secProvider.Close()
+		}
 		return nil, nil, fmt.Errorf("failed to setup state manager: %w", err)
 	}
 
@@ -295,6 +315,9 @@ func setupProxyRuntime(configPath string, cfg *config.Config, sugar *zap.Sugared
 	if !useSQLKeyMgr {
 		authManager, err = server.NewAuthManager(cfg, stateManager, sugar)
 		if err != nil {
+			if secProvider != nil {
+				_ = secProvider.Close()
+			}
 			if memCleanup != nil {
 				memCleanup()
 			}
@@ -308,8 +331,11 @@ func setupProxyRuntime(configPath string, cfg *config.Config, sugar *zap.Sugared
 		sugar.Infow("Virtual keys authentication enabled")
 	}
 
-	proxy, err := server.NewProxyServer(stateManager, memCleanup, cfg, authManager, sugar)
+	proxy, err := server.NewProxyServerWithSecrets(stateManager, memCleanup, cfg, authManager, secProvider, sugar)
 	if err != nil {
+		if secProvider != nil {
+			_ = secProvider.Close()
+		}
 		if memCleanup != nil {
 			memCleanup()
 		}

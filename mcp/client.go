@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -54,6 +56,20 @@ type sessionInitFlight struct {
 	err             error
 }
 
+// UpstreamClient is the transport-agnostic client interface implemented by both
+// Streamable-HTTP (*Client) and stdio subprocess (*StdioClient) MCP clients.
+type UpstreamClient interface {
+	Name() string
+	ListTools(ctx context.Context) ([]ToolDefinition, error)
+	CallTool(ctx context.Context, toolName string, args json.RawMessage) (*ToolCallResult, error)
+	ListResources(ctx context.Context) ([]ResourceDefinition, error)
+	ReadResource(ctx context.Context, uri string) (*ResourceReadResult, error)
+	ListResourceTemplates(ctx context.Context) ([]ResourceTemplate, error)
+	ListPrompts(ctx context.Context) ([]PromptDefinition, error)
+	GetPrompt(ctx context.Context, name string, args map[string]string) (*PromptGetResult, error)
+	Close() error
+}
+
 // Client communicates with a single upstream Streamable-HTTP MCP server
 // implementing the MCP 2025-06-18 / 2025-11-25 session lifecycle, per-caller
 // isolated session caching, negotiated protocol version propagation, incremental
@@ -63,6 +79,7 @@ type Client struct {
 	name             string
 	endpoint         string
 	headers          map[string]string
+	authProvider     *UpstreamAuthProvider
 	timeout          time.Duration
 	deleteTimeout    time.Duration
 	allowPrivate     bool
@@ -170,10 +187,26 @@ func NewClient(cfg ServerConfig) (*Client, error) {
 		},
 	}
 
+	var authProvider *UpstreamAuthProvider
+	if cfg.Auth != nil {
+		authCfg := *cfg.Auth
+		if !authCfg.AllowPrivateNetworks && cfg.AllowPrivateNetworks {
+			authCfg.AllowPrivateNetworks = true
+		}
+		if authCfg.Timeout <= 0 {
+			authCfg.Timeout = timeout
+		}
+		authProvider, err = NewUpstreamAuthProvider(cfg.Name, authCfg)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &Client{
 		name:             cfg.Name,
 		endpoint:         parsedURL.String(),
 		headers:          headers,
+		authProvider:     authProvider,
 		timeout:          timeout,
 		deleteTimeout:    upstreamDeleteTimeout,
 		allowPrivate:     allowPrivate,
@@ -355,6 +388,9 @@ func (c *Client) Close() error {
 	if c.transport != nil {
 		c.transport.CloseIdleConnections()
 	}
+	if c.authProvider != nil {
+		c.authProvider.Close()
+	}
 	return nil
 }
 
@@ -409,6 +445,7 @@ func (c *Client) sendUpstreamDeleteWithContext(ctx context.Context, sessionID, p
 	if sessionID == "" || c.httpClient == nil {
 		return
 	}
+	// #nosec G704 -- endpoint validated via ValidateServerURL and SafeTransport enforces dial-time SSRF control
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.endpoint, nil)
 	if err != nil {
 		return
@@ -416,12 +453,20 @@ func (c *Client) sendUpstreamDeleteWithContext(ctx context.Context, sessionID, p
 	for k, v := range c.headers {
 		httpReq.Header.Set(k, v)
 	}
+	if c.authProvider != nil {
+		if authHdrs, authErr := c.authProvider.ResolveHeaders(ctx); authErr == nil {
+			for k, v := range authHdrs {
+				httpReq.Header.Set(k, v)
+			}
+		}
+	}
 	if strings.TrimSpace(protocolVersion) == "" {
 		protocolVersion = ProtocolVersion
 	}
 	httpReq.Header.Set(headerMCPProtocolVersion, protocolVersion)
 	httpReq.Header.Set(headerMCPSessionID, sessionID)
 
+	// #nosec G704 -- endpoint validated via ValidateServerURL and SafeTransport enforces dial-time SSRF control
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		return
@@ -443,6 +488,23 @@ func callerSessionKey(ctx context.Context) string {
 	default:
 		return "anonymous"
 	}
+}
+
+func (c *Client) sessionOwnerKey(ctx context.Context) string {
+	base := callerSessionKey(ctx)
+	if c.authProvider == nil {
+		return base
+	}
+	switch c.authProvider.Mode() {
+	case UpstreamAuthCallerPassthrough, UpstreamAuthBYOK:
+		if hdrs, err := c.authProvider.ResolveHeaders(ctx); err == nil {
+			if authVal := hdrs["Authorization"]; authVal != "" {
+				sum := sha256.Sum256([]byte(authVal))
+				return base + ":auth:" + hex.EncodeToString(sum[:8])
+			}
+		}
+	}
+	return base
 }
 
 func (c *Client) ensureSession(ctx context.Context, ownerKey string) (string, string, error) {
@@ -629,7 +691,7 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	ownerKey := callerSessionKey(callCtx)
+	ownerKey := c.sessionOwnerKey(callCtx)
 	sessionID, protoVersion, err := c.ensureSession(callCtx, ownerKey)
 	if err != nil {
 		return err
@@ -719,12 +781,22 @@ func (c *Client) postJSONRPC(
 		return rpcHTTPResult{}, fmt.Errorf("failed to encode MCP JSON-RPC request: %w", err)
 	}
 
+	// #nosec G704 -- endpoint validated via ValidateServerURL and SafeTransport enforces dial-time SSRF control
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(reqBody))
 	if err != nil {
 		return rpcHTTPResult{}, fmt.Errorf("failed to create MCP HTTP request: %w", err)
 	}
 	for k, v := range c.headers {
 		httpReq.Header.Set(k, v)
+	}
+	if c.authProvider != nil {
+		authHdrs, authErr := c.authProvider.ResolveHeaders(ctx)
+		if authErr != nil {
+			return rpcHTTPResult{}, authErr
+		}
+		for k, v := range authHdrs {
+			httpReq.Header.Set(k, v)
+		}
 	}
 	if strings.TrimSpace(protocolVersion) == "" {
 		protocolVersion = ProtocolVersion
@@ -738,6 +810,7 @@ func (c *Client) postJSONRPC(
 
 	// Endpoint is validated via ValidateServerURL, CheckRedirect enforces same-origin,
 	// and SafeTransport enforces socket-level SSRF dial control.
+	// #nosec G704 -- endpoint validated via ValidateServerURL and SafeTransport enforces dial-time SSRF control
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		return rpcHTTPResult{}, fmt.Errorf("mcp upstream request failed for %q: %w", c.name, err)

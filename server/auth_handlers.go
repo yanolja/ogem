@@ -742,6 +742,8 @@ func (s *ModelProxy) HandleLiteLLMCreateKey(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	s.mirrorVirtualKeyCreate(r.Context(), vk.ID, vk.Key)
+
 	resp := map[string]any{
 		"id":         vk.ID,
 		"token_id":   vk.ID,
@@ -905,17 +907,25 @@ func (s *ModelProxy) authenticateControlPlanePrincipal(r *http.Request) (*auth.R
 			getClone := r.Clone(r.Context())
 			getClone.Method = http.MethodGet
 			id, dec := oidcAuth.AuthenticateCookieRequest(getClone)
-			if dec != auth.DecisionAllow {
+			if dec == auth.DecisionAllow {
+				if isMutatingHTTPMethod(r.Method) && !verifyBrowserCookieCSRF(oidcAuth, r) {
+					return nil, auth.DecisionForbidden
+				}
+				principal := auth.PrincipalFromIdentity(id)
+				if principal == nil {
+					return nil, auth.DecisionForbidden
+				}
+				return principal, auth.DecisionAllow
+			}
+			if _, samlSigner := s.getSAMLServiceProvider(); samlSigner == nil {
 				return nil, dec
 			}
-			if isMutatingHTTPMethod(r.Method) && !verifyBrowserCookieCSRF(oidcAuth, r) {
-				return nil, auth.DecisionForbidden
-			}
-			principal := auth.PrincipalFromIdentity(id)
-			if principal == nil {
-				return nil, auth.DecisionForbidden
-			}
-			return principal, auth.DecisionAllow
+		}
+	}
+
+	if _, samlSigner := s.getSAMLServiceProvider(); samlSigner != nil {
+		if c, err := r.Cookie(auth.OIDCSessionCookieName); err == nil && c != nil && strings.TrimSpace(c.Value) != "" {
+			return s.authenticateSAMLCookiePrincipal(r)
 		}
 	}
 
@@ -1056,6 +1066,7 @@ func (s *ModelProxy) HandleCreateKey(httpResponse http.ResponseWriter, httpReque
 		return
 	}
 
+	s.mirrorVirtualKeyCreate(httpRequest.Context(), virtualKey.ID, virtualKey.Key)
 	s.emitControlPlaneAudit(httpRequest, "create", "virtual_key", virtualKey.ID, "success", map[string]any{
 		"name":    virtualKey.Name,
 		"org_id":  virtualKey.OrgID,
@@ -1285,6 +1296,7 @@ func (s *ModelProxy) HandleRotateKey(httpResponse http.ResponseWriter, httpReque
 		return
 	}
 
+	s.mirrorVirtualKeyRotate(httpRequest.Context(), keyID, rotated.Key)
 	s.emitControlPlaneAudit(httpRequest, "rotate", "virtual_key", keyID, "success", map[string]any{
 		"grace_period_seconds": int64(gracePeriod.Seconds()),
 	})
@@ -1491,6 +1503,7 @@ func (s *ModelProxy) HandleDeleteKey(httpResponse http.ResponseWriter, httpReque
 		return
 	}
 
+	s.mirrorVirtualKeyDelete(httpRequest.Context(), keyID)
 	s.emitControlPlaneAudit(httpRequest, "delete", "virtual_key", keyID, "success", nil)
 	httpResponse.WriteHeader(http.StatusNoContent)
 }

@@ -19,6 +19,11 @@ func schemaMigrations() []migration {
 			name:    "initial_core_schema",
 			stmts:   migrationV1Statements,
 		},
+		{
+			version: 2,
+			name:    "enterprise_platform_schema",
+			stmts:   migrationV2Statements,
+		},
 	}
 }
 
@@ -210,6 +215,203 @@ func migrationV1Statements(d Dialect) []string {
 		`CREATE INDEX IF NOT EXISTS idx_audit_logs_org_timestamp ON audit_logs(org_id, timestamp)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_timestamp ON audit_logs(actor_id, timestamp)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_logs_event_timestamp ON audit_logs(event_type, timestamp)`,
+	}
+}
+
+func migrationV2Statements(d Dialect) []string {
+	ts := timestampColType(d)
+	js := jsonColType(d)
+
+	return []string{
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS scim_tokens (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			org_id TEXT NOT NULL DEFAULT '',
+			allowed_domains %s NOT NULL DEFAULT '[]',
+			active BOOLEAN NOT NULL DEFAULT TRUE,
+			last_used_at %s,
+			created_at %s NOT NULL,
+			updated_at %s NOT NULL
+		)`, js, ts, ts, ts),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS mcp_servers (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			config_json TEXT NOT NULL,
+			enabled BOOLEAN NOT NULL DEFAULT TRUE,
+			created_at %s NOT NULL,
+			updated_at %s NOT NULL
+		)`, ts, ts),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS a2a_agents (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			description TEXT NOT NULL DEFAULT '',
+			adapter TEXT NOT NULL DEFAULT 'a2a',
+			endpoint_url TEXT NOT NULL DEFAULT '',
+			config_json TEXT NOT NULL DEFAULT '{}',
+			card_json %s NOT NULL DEFAULT '{}',
+			allowed_orgs %s NOT NULL DEFAULT '[]',
+			allowed_teams %s NOT NULL DEFAULT '[]',
+			allowed_keys %s NOT NULL DEFAULT '[]',
+			killed BOOLEAN NOT NULL DEFAULT FALSE,
+			killed_reason TEXT NOT NULL DEFAULT '',
+			enabled BOOLEAN NOT NULL DEFAULT TRUE,
+			created_at %s NOT NULL,
+			updated_at %s NOT NULL
+		)`, js, js, js, js, ts, ts),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS guardrail_policies (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			kind TEXT NOT NULL,
+			mode TEXT NOT NULL DEFAULT 'pre_call',
+			config_json TEXT NOT NULL DEFAULT '{}',
+			scope_org_id TEXT NOT NULL DEFAULT '',
+			scope_team_id TEXT NOT NULL DEFAULT '',
+			scope_key_id TEXT NOT NULL DEFAULT '',
+			enabled BOOLEAN NOT NULL DEFAULT TRUE,
+			created_at %s NOT NULL,
+			updated_at %s NOT NULL
+		)`, ts, ts),
+
+		`CREATE INDEX IF NOT EXISTS idx_guardrail_policies_scope ON guardrail_policies(scope_org_id, scope_team_id, scope_key_id)`,
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS vector_stores (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL DEFAULT '',
+			tenant_id TEXT NOT NULL DEFAULT '',
+			org_id TEXT NOT NULL DEFAULT '',
+			team_id TEXT NOT NULL DEFAULT '',
+			embedding_model TEXT NOT NULL DEFAULT '',
+			dimensions INTEGER NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT 'completed',
+			file_count INTEGER NOT NULL DEFAULT 0,
+			usage_bytes BIGINT NOT NULL DEFAULT 0,
+			metadata %s NOT NULL DEFAULT '{}',
+			expires_at %s,
+			created_at %s NOT NULL,
+			updated_at %s NOT NULL
+		)`, js, ts, ts, ts),
+
+		`CREATE INDEX IF NOT EXISTS idx_vector_stores_tenant ON vector_stores(tenant_id)`,
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS vector_store_files (
+			id TEXT PRIMARY KEY,
+			vector_store_id TEXT NOT NULL REFERENCES vector_stores(id) ON DELETE CASCADE,
+			file_id TEXT NOT NULL DEFAULT '',
+			filename TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'completed',
+			chunk_count INTEGER NOT NULL DEFAULT 0,
+			usage_bytes BIGINT NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT '',
+			attributes %s NOT NULL DEFAULT '{}',
+			created_at %s NOT NULL,
+			updated_at %s NOT NULL
+		)`, js, ts, ts),
+
+		`CREATE INDEX IF NOT EXISTS idx_vector_store_files_vs ON vector_store_files(vector_store_id)`,
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS vector_chunks (
+			id TEXT PRIMARY KEY,
+			vector_store_id TEXT NOT NULL REFERENCES vector_stores(id) ON DELETE CASCADE,
+			file_id TEXT NOT NULL DEFAULT '',
+			chunk_index INTEGER NOT NULL DEFAULT 0,
+			content TEXT NOT NULL,
+			embedding_json TEXT NOT NULL DEFAULT '[]',
+			attributes %s NOT NULL DEFAULT '{}',
+			created_at %s NOT NULL
+		)`, js, ts),
+
+		`CREATE INDEX IF NOT EXISTS idx_vector_chunks_vs ON vector_chunks(vector_store_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_vector_chunks_file ON vector_chunks(vector_store_id, file_id)`,
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS prompts (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			tenant_id TEXT NOT NULL DEFAULT '',
+			org_id TEXT NOT NULL DEFAULT '',
+			team_id TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			latest_version INTEGER NOT NULL DEFAULT 1,
+			tags %s NOT NULL DEFAULT '[]',
+			metadata %s NOT NULL DEFAULT '{}',
+			created_at %s NOT NULL,
+			updated_at %s NOT NULL
+		)`, js, js, ts, ts),
+
+		`CREATE INDEX IF NOT EXISTS idx_prompts_tenant_name ON prompts(tenant_id, name)`,
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS prompt_versions (
+			id TEXT PRIMARY KEY,
+			prompt_id TEXT NOT NULL REFERENCES prompts(id) ON DELETE CASCADE,
+			version INTEGER NOT NULL,
+			template TEXT NOT NULL,
+			system_prompt TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '',
+			variables %s NOT NULL DEFAULT '[]',
+			commit_message TEXT NOT NULL DEFAULT '',
+			created_by TEXT NOT NULL DEFAULT '',
+			created_at %s NOT NULL,
+			UNIQUE(prompt_id, version)
+		)`, js, ts),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS evals (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			tenant_id TEXT NOT NULL DEFAULT '',
+			org_id TEXT NOT NULL DEFAULT '',
+			team_id TEXT NOT NULL DEFAULT '',
+			data_source_config %s NOT NULL DEFAULT '{}',
+			testing_criteria %s NOT NULL DEFAULT '[]',
+			metadata %s NOT NULL DEFAULT '{}',
+			created_at %s NOT NULL,
+			updated_at %s NOT NULL
+		)`, js, js, js, ts, ts),
+
+		`CREATE INDEX IF NOT EXISTS idx_evals_tenant ON evals(tenant_id)`,
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS eval_runs (
+			id TEXT PRIMARY KEY,
+			eval_id TEXT NOT NULL REFERENCES evals(id) ON DELETE CASCADE,
+			name TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'queued',
+			model TEXT NOT NULL DEFAULT '',
+			result_counts %s NOT NULL DEFAULT '{}',
+			results_json %s NOT NULL DEFAULT '[]',
+			error_msg TEXT NOT NULL DEFAULT '',
+			created_at %s NOT NULL,
+			completed_at %s
+		)`, js, js, ts, ts),
+
+		`CREATE INDEX IF NOT EXISTS idx_eval_runs_eval ON eval_runs(eval_id)`,
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS video_jobs (
+			id TEXT PRIMARY KEY,
+			tenant_id TEXT NOT NULL DEFAULT '',
+			org_id TEXT NOT NULL DEFAULT '',
+			team_id TEXT NOT NULL DEFAULT '',
+			key_id TEXT NOT NULL DEFAULT '',
+			provider TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '',
+			prompt TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'queued',
+			progress INTEGER NOT NULL DEFAULT 0,
+			upstream_job_id TEXT NOT NULL DEFAULT '',
+			video_url TEXT NOT NULL DEFAULT '',
+			content_type TEXT NOT NULL DEFAULT 'video/mp4',
+			seconds INTEGER NOT NULL DEFAULT 0,
+			size TEXT NOT NULL DEFAULT '',
+			cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+			error_msg TEXT NOT NULL DEFAULT '',
+			metadata %s NOT NULL DEFAULT '{}',
+			created_at %s NOT NULL,
+			updated_at %s NOT NULL,
+			completed_at %s
+		)`, js, ts, ts, ts),
+
+		`CREATE INDEX IF NOT EXISTS idx_video_jobs_tenant ON video_jobs(tenant_id, created_at)`,
 	}
 }
 

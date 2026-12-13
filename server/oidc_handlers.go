@@ -34,8 +34,10 @@ func (a oidcSessionStoreAdapter) RevokeOIDCSession(sessionID string) error {
 }
 
 type authConfigResponse struct {
-	OIDCEnabled  bool   `json:"oidc_enabled"`
-	ProviderName string `json:"provider_name"`
+	OIDCEnabled      bool   `json:"oidc_enabled"`
+	ProviderName     string `json:"provider_name"`
+	SAMLEnabled      bool   `json:"saml_enabled"`
+	SAMLProviderName string `json:"saml_provider_name,omitempty"`
 }
 
 type authMeUser struct {
@@ -119,9 +121,11 @@ func (s *ModelProxy) HandleAuthConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	oidcAuth := s.getOIDCAuthenticator()
+	samlSP, _ := s.getSAMLServiceProvider()
 	resp := authConfigResponse{
 		OIDCEnabled:  oidcAuth != nil,
 		ProviderName: "SSO",
+		SAMLEnabled:  samlSP != nil,
 	}
 	if oidcAuth != nil {
 		resp.ProviderName = oidcAuth.ProviderName()
@@ -129,6 +133,15 @@ func (s *ModelProxy) HandleAuthConfig(w http.ResponseWriter, r *http.Request) {
 		s.mutex.RLock()
 		if s.config != nil && s.config.OIDC != nil && strings.TrimSpace(s.config.OIDC.ProviderName) != "" {
 			resp.ProviderName = strings.TrimSpace(s.config.OIDC.ProviderName)
+		}
+		s.mutex.RUnlock()
+	}
+	if samlSP != nil {
+		resp.SAMLProviderName = samlSP.ProviderName()
+	} else {
+		s.mutex.RLock()
+		if s.config != nil && s.config.SAML != nil && strings.TrimSpace(s.config.SAML.ProviderName) != "" {
+			resp.SAMLProviderName = strings.TrimSpace(s.config.SAML.ProviderName)
 		}
 		s.mutex.RUnlock()
 	}
@@ -337,6 +350,16 @@ func (s *ModelProxy) HandleAuthMe(w http.ResponseWriter, r *http.Request) {
 				if o := vk.Metadata["org_id"]; o != "" {
 					user.OrgID = o
 				}
+			case vk.Metadata["auth_method"] == "saml":
+				user.AuthMethod = "saml"
+				user.Sub = vk.Metadata["saml_sub"]
+				user.Email = vk.Metadata["user_email"]
+				if n := vk.Metadata["user_name"]; n != "" {
+					user.Name = n
+				}
+				if o := vk.Metadata["org_id"]; o != "" {
+					user.OrgID = o
+				}
 			case vk.Metadata[auth.MetaAuthMethod] == auth.ExternalAuthMethod:
 				user.AuthMethod = auth.ExternalAuthMethod
 				user.Sub = vk.Metadata[auth.MetaExternalUser]
@@ -387,6 +410,7 @@ func (s *ModelProxy) HandleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.revokeSAMLCookieIfPresent(r)
 	if oidcAuth != nil {
 		if sm := s.SessionManager(); sm != nil {
 			if c, err := r.Cookie(auth.OIDCSessionCookieName); err == nil && c != nil && strings.TrimSpace(c.Value) != "" {

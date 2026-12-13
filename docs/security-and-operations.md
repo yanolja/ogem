@@ -23,7 +23,9 @@ Every security, guardrail, multi-tenancy, caching, and observability capability 
     - `viewer` *(least-privilege default for unmapped OIDC users)*: read-only access (`keys:read`, `orgs:read`, `teams:read`, `users:read`, `spend:read`, `providers:read`, `diagnostics:read`).
     - `service_account` *(default for virtual keys)*: data-plane inference and provider discovery only (`inference:execute`, `providers:read`).
   - **OIDC Authorization Code + PKCE S256 SSO (`oidc`)**: Verifies RS256 JWKS ID tokens, enforces `allowed_orgs` / `allowed_domains`, maps IdP groups to roles via `group_role_mapping` (highest matching role wins) and `admin_emails` (`platform_admin`), signs HttpOnly cookies with `OGEM_SESSION_SECRET`, and enforces strict same-origin / `Sec-Fetch-Site` CSRF validation on all cookie-authenticated mutations.
-  - **Server-Side `SessionManager` (`security.session_management`)**: Tracks active sessions with idle `inactivity_timeout`, absolute `max_age`, `max_concurrent_sessions`, and optional IP/User-Agent binding (`token_config.validate_ip`, `validate_user_agent`). Enables **instant logout revocation** on `/auth/logout` and **admin force-revocation** of all sessions for a user (including linked `sso_sub`) via `DELETE /admin/api/users/{id}/sessions`.
+  - **SAML 2.0 Service Provider (`saml`)**: Pure-Go stdlib SAML 2.0 SP serving `/auth/saml/metadata`, `/auth/saml/login` (HTTP-Redirect AuthnRequest with open-redirect-safe `relay_state`), and `/auth/saml/acs` (HTTP-POST). Performs strict **exclusive canonicalization (exc-c14n) XMLDSig** verification (RSA/ECDSA SHA-256/384/512) against configured `idp_cert_pem` with **XML Signature Wrapping (XSW)**, XXE, and bounded **assertion replay-cache** defenses. Maps attributes (`attr_email`, `attr_name`, `attr_groups`, `attr_org`) to `group_role_mapping` / `admin_emails`, upserts SQL users, creates `SessionManager` sessions, and issues signed HttpOnly `ogem_session` cookies. Advertises `saml_enabled` / `saml_provider_name` via `GET /auth/config` to enable the SAML SSO button on the React 19 `LoginGate`.
+  - **SCIM v2 Directory Provisioning (`scim`)**: RFC 7643/7644 provisioning server at `/scim/v2/{ServiceProviderConfig,ResourceTypes,Schemas,Users,Groups}` authenticating constant-time static (`OGEM_SCIM_TOKEN`) and SQL-managed (`/admin/api/scim/tokens`) Bearer tokens with optional `default_org_id` and `allowed_domains` scoping. Maps SCIM `Groups` to `store.Team` (with optional `allow_group_role_sync` / `group_role_mapping`). Deactivating (`active: false`) or deleting a SCIM user **automatically revokes all active server-side sessions and blocks/invalidates their virtual keys**, emitting structured audit events.
+  - **Server-Side `SessionManager` (`security.session_management`)**: Tracks active sessions with idle `inactivity_timeout`, absolute `max_age`, `max_concurrent_sessions`, and optional IP/User-Agent binding (`token_config.validate_ip`, `validate_user_agent`). Enables **instant logout revocation** on `/auth/logout`, **SCIM deprovisioning revocation**, and **admin force-revocation** of all sessions for a user (including linked `sso_sub`) via `DELETE /admin/api/users/{id}/sessions`.
   - **External JWT Bearer Auth (`jwt`)**: Validates HS256 or RS256 bearer tokens (`secret_key`, `public_key` PEM string/path, `issuer`, `audience`) with pluggable `UserRoleResolver` mapping.
 
 ### Durable SQL Control-Plane Persistence (`database`) & Multi-Replica Virtual Keys
@@ -32,6 +34,22 @@ Every security, guardrail, multi-tenancy, caching, and observability capability 
 - **PostgreSQL (`pgx/v5`)**: Set `database.driver: postgres` & `database.dsn: postgres://...` with configurable `max_open_conns` (default `25`) and `max_idle_conns` (default `5`).
 - **Control-Plane Hierarchy & Batched `SpendLogs`**: Persists `Organizations → Teams → Users → Virtual Keys` (with grace-period rotation, block/unblock, and budget resets), records inference telemetry in single-transaction batched `SpendLogs` (`ApplySpendBatch`, 1 WAL commit per batch on SQLite updating org/team/user spend deltas atomically), and persists tamper-evident SHA-256 hash-chained `AuditLogs`.
 - **Single-Node JSON (`KEY_STORE_PATH`) & Multi-Replica HA (`ValkeyKeyManager`)**: When SQL is not enabled, virtual keys persist atomically to disk via `KEY_STORE_PATH`, or share authoritative storage across replicas via `VALKEY_ENDPOINT` with deletion tombstones and atomic `QuotaReserver` pre-call reservation + post-call settlement.
+
+### Cloud & External Secret Managers (`secrets/` & `secret_manager`)
+
+Eliminate plaintext credentials in YAML or environment files by resolving secrets at startup from 5 SSRF-hardened secret manager backends (all supporting TTL caching via `cache_ttl`, optional `read_only: true`, and `allow_private_networks: false` by default):
+
+| Provider | Config Value | Authentication & Capabilities |
+|---|---|---|
+| **HashiCorp Vault** | `vault` (aliases `hashicorp`, `hashicorp_vault`) | KV v1 & KV v2 (`kv_version: 1\|2`, default `2`), custom `mount` (default `secret`), `namespace`, `key_field` (default `value`), static `VAULT_TOKEN`, or **AppRole** (`role_id`/`secret_id`, `approle_mount`). |
+| **AWS Secrets Manager** | `aws` (aliases `aws_secrets_manager`, `secretsmanager`) | Native **AWS SigV4** signing with default AWS SDK credential chain or static credentials, optional `endpoint` and `force_delete_without_recovery`. |
+| **GCP Secret Manager** | `gcp` (aliases `gcp_secret_manager`, `google`) | Google Application Default Credentials (**ADC**) or static `bearer_token` against `secretmanager.googleapis.com` (`project_id` / `GCP_SECRET_PROJECT` / `GOOGLE_CLOUD_PROJECT`). |
+| **Azure Key Vault** | `azure` (aliases `azure_key_vault`, `keyvault`) | Entra ID OAuth2 client credentials (`tenant_id`, `client_id`, `client_secret`), **IMDS Managed Identity**, or static `bearer_token` (`vault_url` or `vault_name`, `api_version` default `7.4`). |
+| **CyberArk Conjur** | `conjur` (aliases `cyberark`, `cyberark_conjur`) | REST API token exchange (`appliance_url`, `account`, `login`, `api_key`, `token_ttl`). |
+
+- **Startup Secret Resolution (`secret://...` & `${secret:...}`)**: `config.ResolveConfigSecrets` resolves `secret://<name>` and `${secret:<name>}` references across provider API keys, `provider_credentials`, OIDC/SAML/SCIM secrets, database DSN, encryption keys, JWT keys, MCP server tokens/headers, A2A adapter credentials, guardrail policy configs, monitoring sink keys, cloud passthrough credentials, and video/OCR/search API keys.
+- **Virtual Key Secret Store Mirroring (`store_virtual_keys: true`)**: Automatically mirrors newly created, rotated, and deleted virtual keys to the configured secret manager under `prefix` (default `ogem/virtual-keys/`).
+- **Status Inspection**: Query active secret manager posture via RBAC-protected **`GET /admin/api/secrets/status`** (`keys:read`).
 
 ### Encryption at Rest & KMS Envelope Encryption (`encryption`)
 
@@ -57,17 +75,37 @@ Protect sensitive persisted fields (such as virtual-key metadata and encrypted s
 
 ---
 
-## 2. Pluggable Pre/Post/Streaming Guardrails
+## 2. Pluggable Enterprise Guardrails & Policy Router
 
-`guardrails.Pipeline` evaluates requests and responses across `PreCall`, `PostCall`, and `Stream` phases and defaults to **fail-closed** (`failure_mode: closed`):
+`guardrails.Pipeline` and the hierarchical **`guardrails.PolicyRouter`** (`global -> org -> team -> key`) evaluate LLM requests, responses, streams, and MCP/A2A tool calls and default to **fail-closed** (`failure_mode: closed`). Policies can be declared statically in YAML (`guardrails` & `guardrail_policies`) or managed dynamically at runtime via **`GET`/`POST /admin/api/guardrails`** and **`DELETE /admin/api/guardrails/{id}`** (persisted in SQL storage with live reload and automatic cache `policy_version` invalidation).
 
-| Guardrail | Phases | Behavior |
+### Built-In & Turnkey External Guardrail Adapters (`guardrails/`)
+
+| Kind / Guardrail | Phases | Behavior |
 |---|---|---|
-| **`PromptInjectionGuardrail`** | `PreCall` | Deterministic prompt-injection detection and scoring (`block_prompt_injection: true`). |
-| **`TopicKeywordGuardrail`** | `PreCall`, `PostCall`, `Stream` | Blocks (`keyword_action: block`) or masks (`keyword_action: mask`) configured keywords and regex patterns (`blocked_keywords`). |
-| **`MaxContentLengthGuardrail`** | `PreCall` / `PostCall` | Enforces character limits on prompts (`max_input_chars`) and outputs (`max_output_chars`). |
-| **`WebhookGuardrail`** | `PreCall`, `PostCall`, `Stream` | Calls an external HTTP policy engine or LLM-judge (`webhook_url`, `webhook_headers`, `webhook_timeout` default `5s`). Protected by socket-level SSRF dial-control (`allow_private_networks: false` default) and strict same-origin redirect rejection; webhook headers are redacted from logs. |
-| **`ContentFilter` (Unified)** | `PreCall`, `PostCall` | `content_filter` (or `security.content_filtering`) executes directly inside the guardrails pipeline, evaluating built-in inappropriate/harmful/spam lists, custom keywords, compiled regex `custom_rules` (`block` \| `redact` \| `log`), and an optional SSRF-guarded external OpenAI-compatible `moderation_api` (`fail_closed` supported). Enabling `content_filter` also bumps the cache `policy_version` hash automatically. |
+| **`prompt_injection`** (`PromptInjectionGuardrail`) | `PreCall` | Deterministic prompt-injection detection and scoring (`block_prompt_injection: true`). |
+| **`topic_keyword`** (`TopicKeywordGuardrail`) | `PreCall`, `PostCall`, `Stream` | Blocks (`action: block`) or masks (`action: mask`) configured keywords and regex patterns. |
+| **`max_content_length`** (`MaxContentLengthGuardrail`) | `PreCall` / `PostCall` | Enforces character limits on prompts (`max_input_chars`) and outputs (`max_output_chars`). |
+| **`webhook`** (`WebhookGuardrail`) | `PreCall`, `PostCall`, `Stream` | Calls an external HTTP policy engine or LLM-judge (`webhook_url`, `webhook_headers`, `webhook_timeout` default `5s`) with SSRF dial-control and redacted headers. |
+| **`ContentFilter` (Unified)** | `PreCall`, `PostCall` | `content_filter` (or `security.content_filtering`) executes inside the guardrails pipeline for built-in lists, custom regex `custom_rules` (`block` \| `redact` \| `log`), and optional OpenAI-compatible `moderation_api`. |
+| **`presidio`** (`PresidioGuardrail`) | `PreCall`, `PostCall`, `Stream` | Turnkey **Microsoft Presidio** Analyzer (`/analyze`) & Anonymizer (`/anonymize`) PII detection and masking/blocking with deterministic local span-masking fallback (`analyzer_url`, `anonymizer_url`, `language`, `entities`, `score_threshold`, `action`). |
+| **`lakera`** (`LakeraGuardrail`, alias `lakera_guard`) | `PreCall`, `PostCall`, `Stream` | Turnkey **Lakera Guard v2** (`/v2/guard`) prompt injection, jailbreak, and safety screening with detector breakdown inspection (`api_key`, `project_id`, `endpoint`). |
+| **`azure_content_safety`** (`AzureContentSafetyGuardrail`, alias `azure`) | `PreCall`, `PostCall`, `Stream` | Turnkey **Azure AI Content Safety** Text Analyze (`/contentsafety/text:analyze`) and **Prompt Shields** (`/contentsafety/text:shieldPrompt`) with configurable `severity_threshold` (0..6) and per-category thresholds (`Hate`, `SelfHarm`, `Sexual`, `Violence`). |
+| **`openai_moderation`** (`OpenAIModerationGuardrail`, alias `openai`) | `PreCall`, `PostCall`, `Stream` | Turnkey **OpenAI Moderation** (`/v1/moderations`, default `omni-moderation-latest`) with global `score_threshold` and per-category `category_thresholds`. |
+| **`bedrock_guardrail`** (`BedrockGuardrail`, aliases `bedrock`, `aws_bedrock`) | `PreCall`, `PostCall`, `Stream` | Turnkey **AWS Bedrock Guardrails** (`ApplyGuardrail`) signed with real **AWS SigV4** (`guardrail_id`, `guardrail_version`, `region`, `prefer_anonymized`). |
+
+### Execution Modes (`guardrail_policies[].mode`)
+
+| Mode | Behavior |
+|---|---|
+| **`pre_call`** | Evaluates prompts synchronously before dispatching to the upstream provider (supports `block`, `mask`, and `flag`). |
+| **`during_call`** | Executes guardrails **in parallel** with the upstream provider call (`EvaluateDuringCall`). If blocked/flagged first, immediately cancels the upstream context to save latency and tokens; if upstream finishes first, holds the response until evaluation completes. |
+| **`post_call`** | Evaluates completed model responses synchronously before returning to the caller. |
+| **`logging_only`** | **Shadow mode** (`ShadowGuardrail`): executes the underlying guardrail, logs and records audit events (`guardrail_shadow`) + atomic counters (`WouldBlock`, `WouldMask`, `WouldFlag`), and always allows live traffic through. |
+| **`pre_mcp_call`** | Evaluates MCP tool call arguments before invoking upstream MCP servers. |
+| **`post_mcp_call`** | Evaluates MCP tool outputs before returning results to the caller. |
+
+> **A2A Agent Governance & Emergency Kill-Switch**: A2A agents (`a2a/`) enforce fail-closed `allowed_orgs`/`allowed_teams`/`allowed_keys` RBAC, forward verified `X-A2A-{User,Org,Team,Key}-ID` identity headers, evaluate pre/post guardrails on agent messages, and support a 1-click **emergency kill-switch** (`POST /v1/agents/{id}/kill` or `/admin/api/agents/{id}/kill`) that immediately halts invocations with **HTTP `423 Locked`** (`agent_killed`) until `/resume` is called.
 
 > **Provider-Native Moderation (`/v1/moderations`)**: In addition to OpenAI, Azure OpenAI, and Mistral, Ogem natively supports **AWS Bedrock `ApplyGuardrail`** (configured via `BEDROCK_GUARDRAIL_ID` / `BEDROCK_GUARDRAIL_VERSION` or per-request `model: "guardrail:<id>:<version>"`) and **HuggingFace `ModerateContent`**.
 
@@ -83,7 +121,7 @@ Protect sensitive persisted fields (such as virtual-key metadata and encrypted s
 
 ## 4. Network, Multimodal, Timeout, Body-Size & Rate-Limit Hardening
 
-- **Unified `utils/safenet` Socket-Level SSRF Protection**: Every outbound subsystem shares `utils/safenet` URL validation and socket-level `DialControl`, including multimodal `image.Policy`, `mcp.Client`, `guardrails.WebhookGuardrail`, `ContentFilter` moderation API, `billing.CallbackDispatcher`, `alerting.Monitor` (webhooks & balance checks), `passthrough_routes`, `remote_pricing`, `security.KMSProvider` (Vault/HTTP KMS), `monitoring` exporters (Langfuse/ClickHouse/S3), `audit_log` destinations (webhook/Elasticsearch), and **Realtime & Responses WebSockets** (`realtime_allow_private_networks` / `OGEM_REALTIME_ALLOW_PRIVATE_NETWORKS`, default `false`). It blocks loopback, private RFC 1918/4193, link-local, cloud IMDS (`169.254.169.254`), CGNAT (`100.64.0.0/10`), multicast, and NAT64/reserved ranges at connect time (DNS-rebinding resistant) unless `allow_private_networks: true` is explicitly set. Multimodal image downloads also enforce `IMAGE_TIMEOUT` (`30s`), `IMAGE_CACHE_TTL` (`1h`), and a `20 MiB` per-image cap.
+- **Unified `utils/safenet` Socket-Level SSRF Protection**: Every outbound subsystem shares `utils/safenet` URL validation and socket-level `DialControl`, including multimodal `image.Policy`, `mcp.Client` + MCP OAuth upstream token endpoints, `a2a.Gateway` bridges, `secrets/` providers (Vault/AWS/GCP/Azure/Conjur), `guardrails` adapters (`webhook`, `presidio`, `lakera`, `azure_content_safety`, `openai_moderation`, `bedrock_guardrail`), `ContentFilter` moderation API, `billing.CallbackDispatcher`, `alerting.Monitor` (webhooks & balance checks), `passthrough_routes` + native cloud passthroughs (`bedrock`, `vertex`, `live_ws`), `enterpriseapi` (`videos`, `ocr`, `search`), `remote_pricing`, `security.KMSProvider` (Vault/HTTP KMS), `monitoring` exporters (Langfuse/ClickHouse/S3/GCS/FOCUS/WebhookFanout/Braintrust/Helicone/PostHog/Arize Phoenix), `audit_log` destinations (webhook/Elasticsearch), and **Realtime & Responses WebSockets** (`realtime_allow_private_networks` / `OGEM_REALTIME_ALLOW_PRIVATE_NETWORKS`, default `false`). It blocks loopback, private RFC 1918/4193, link-local, cloud IMDS (`169.254.169.254`), CGNAT (`100.64.0.0/10`), multicast, and NAT64/reserved ranges at connect time (DNS-rebinding resistant) unless `allow_private_networks: true` is explicitly set. Multimodal image downloads also enforce `IMAGE_TIMEOUT` (`30s`), `IMAGE_CACHE_TTL` (`1h`), and a `20 MiB` per-image cap.
 - **Shared Per-Request `image.Budget`**: Enforces cumulative multimodal bounds (default `16` images and `40 MiB` total bytes per request) atomically across data URLs, cache hits, and fresh downloads across Claude, Vertex Claude, AI Studio, and Vertex AI adapters.
 - **Pass-Through Credential Isolation**: Config-defined `passthrough_routes` strip inbound caller credentials (`Authorization`, `x-api-key`, `x-litellm-api-key`, `API-KEY`, `Cookie`) and RFC 9110 hop-by-hop headers before injecting `api_key_env` secrets upstream, preventing client token leakage.
 - **Cross-Origin Redirect Rejection**: All authenticated provider HTTP clients (`provider.RejectCrossOriginRedirects`), MCP clients, guardrail/billing/alert webhooks, and pass-through routes cap redirects and reject any scheme, host, or effective-port change so API keys and POST bodies cannot leak via 307/308 redirects.
@@ -192,10 +230,17 @@ Configure `monitoring:` in `config.yaml` (or env vars for OTel/Prometheus) to st
 - **Prometheus (`/metrics`)**: Request totals, latency histograms, token counters, USD cost totals, error counters, cache hits, provider latency, active connections, and queue depth. `PROMETHEUS_INCLUDE_USER_LABEL` defaults to `false` (`user_id="aggregate"`), dynamic resource IDs collapse to `:id`, and label cardinality defaults to `256` (overflowing to `_other`).
 - **OpenTelemetry (`opentelemetry` / `ENABLE_OTEL_TRACING=true`)**: Emits `gen_ai.*` distributed spans via OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_INSECURE`).
 - **Datadog (`monitoring.datadog`) & Custom Endpoints (`monitoring.custom_endpoint`)**: Pushes metrics to Datadog (`site`, `service`, `env`, `tags`) or custom `json`/`influxdb`/`statsd` endpoints.
-- **Non-Blocking Batched Exporters (`monitoring/exporters.go`)**: Bounded ring-buffer async workers (`buffer_size` default `4096`, `batch_size` `100`, `flush_interval` `5s`, `max_retries` `2`, SSRF-hardened `utils/safenet` transport) for:
+- **Non-Blocking Batched Exporters (`monitoring/exporters.go` & `monitoring/enterprise_sinks.go`)**: Bounded ring-buffer async workers (`buffer_size` default `4096`, `batch_size` `100`, `flush_interval` `5s`, `max_retries` `2`, SSRF-hardened `utils/safenet` transport) for:
   - **Langfuse (`monitoring.langfuse`)**: Exports traces & generations via Langfuse Ingestion API (`/api/public/ingestion`, `mode: ingestion`) or OTLP JSON (`/api/public/otel/v1/traces`, `mode: otlp`).
   - **ClickHouse (`monitoring.clickhouse`)**: Streams spend/request batches via HTTP `INSERT INTO [db.]table FORMAT JSONEachRow` (`application/x-ndjson`).
   - **S3-Compatible JSONL (`monitoring.s3_jsonl`)**: Uploads partitioned `YYYY/MM/DD/<ts>-<seq>.jsonl` objects via HTTP `PUT` with native **AWS SigV4 signing** (Amazon S3, MinIO, Cloudflare R2) or Bearer token auth.
+  - **Google Cloud Storage JSONL / Gzip (`monitoring.gcs`)**: Uploads plain NDJSON or gzip-compressed (`gzip: true`) batches to GCS (`uploadType=media`) via GCP ADC, service-account JSON (`credentials_json`), or `bearer_token`.
+  - **CNCF FinOps FOCUS 1.0 (`monitoring.focus`)**: Transforms spend telemetry into standardized **FOCUS 1.0** billing columns (`BillingPeriodStart`, `BillingPeriodEnd`, `ChargeCategory`, `ProviderName`, `ServiceName`, `ResourceId`, `SubAccountId`, `EffectiveCost`, `BilledCost`, `ConsumedQuantity`, `ConsumedUnit`, `PricingUnit`, `Tags`) exported as `jsonl` or `csv` to `file`, `webhook` (with optional HMAC-SHA256 `X-Ogem-Signature`), `s3`, or `gcs`.
+  - **Multi-Subscriber Webhook Fan-out (`monitoring.webhook_fanout`)**: Independently batches and delivers records to multiple downstream subscribers filtered by `org_ids`, `team_ids`, and `models` (supporting `*` prefix globs), signed with constant-time verifiable HMAC-SHA256 **`X-Ogem-Signature: sha256=<hex>`**.
+  - **Braintrust (`monitoring.braintrust`)**: Batches LLM span/cost events to `POST /v1/project_logs/{project_id}/insert`.
+  - **Helicone (`monitoring.helicone`)**: Async logging to `POST /oai/v1/log` with `Helicone-User-Id` and `Helicone-Property-*` tenant/provider metadata.
+  - **PostHog LLM Analytics (`monitoring.posthog`)**: Emits `$ai_generation` events (`$ai_trace_id`, `$ai_provider`, `$ai_model`, `$ai_input_tokens`, `$ai_output_tokens`, `$ai_total_cost_usd`, `$ai_latency`) to `POST /batch`.
+  - **Arize Phoenix (`monitoring.arize_phoenix`)**: Exports OTLP JSON traces annotated with **OpenInference `llm.*`** attributes to `POST /v1/traces`.
 
 ### Real-Time `X-Ogem-*` Attribution Headers
 
@@ -243,7 +288,7 @@ On `SIGINT` or `SIGTERM`, Ogem executes an ordered drain bounded by `SHUTDOWN_TI
 
 | Prefix | Enable Flag | Key Routes |
 |---|---|---|
-| `/admin`, `/admin/api/*` | Always mounted (RBAC / Master-key guarded) | Embedded console, React 19 `/#/admin` backend: `keys/*`, `orgs/*`, `teams/*`, `users/*` (+ `/sessions`), `spend/{logs,aggregate}`, `audit/{logs,verify}`, `diagnostics/spool*`, `pricing/{status,sync}`, `routing/{cooldowns,cooldowns/clear,credentials}`, `payload-rules`, `oauth-pool/*`, `stats`, `providers`, `accounts`, `POST /reload` |
+| `/admin`, `/admin/api/*` | Always mounted (RBAC / Master-key guarded) | Embedded console, React 19 `/#/admin` backend: `keys/*`, `orgs/*`, `teams/*`, `users/*` (+ `/sessions`), `spend/{logs,aggregate}`, `audit/{logs,verify}`, `diagnostics/spool*`, `pricing/{status,sync}`, `routing/{cooldowns,cooldowns/clear,credentials}`, `payload-rules`, `oauth-pool/*`, `secrets/status`, `scim/tokens*`, `guardrails*`, `mcp/{servers*,toolsets}`, `agents*`, `prompts*`, `evals*`, `vector_stores*`, `stats`, `providers`, `accounts`, `POST /reload` |
 | `/v1/keys`, `/v1/keys/{id}*` | `ENABLE_VIRTUAL_KEYS=true` | `POST`/`GET /v1/keys`, `GET`/`PUT`/`PATCH`/`DELETE /v1/keys/{id}`, `POST /v1/keys/{id}/{rotate,block,unblock,reset-budget}` |
 | `/v1/oauth-pool/*` | `oauth_pool.enabled: true` | `GET /status`, `GET`/`POST /accounts`, `POST /accounts/import`, `PATCH`/`DELETE /accounts/{id}`, `POST /accounts/{id}/refresh`, `POST /login/{start,complete}` |
 | `/v1/routing/*` | Always mounted (Master-key guarded) | `/v1/routing/stats`, `/v1/routing/health`, `PATCH /v1/routing/config`, `/v1/routing/endpoints/{p}/{r}`, `/v1/routing/circuit-breakers/*` |

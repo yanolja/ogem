@@ -58,17 +58,28 @@ var (
 
 	// ErrGatewayClosed indicates the gateway has been closed and no longer accepts calls.
 	ErrGatewayClosed = errors.New("mcp gateway is closed")
+
+	// ErrServerNotFound indicates a requested dynamically managed server does not exist.
+	ErrServerNotFound = errors.New("mcp server not found")
+
+	// ErrGuardrailBlocked indicates a tool call input or output was blocked by guardrails.
+	ErrGuardrailBlocked = errors.New("mcp tool call blocked by guardrail")
 )
 
-// ServerConfig configures a single upstream Streamable-HTTP MCP server.
+// ServerConfig configures a single upstream Streamable-HTTP or stdio MCP server.
 // Zero value is fail-closed: Enabled is false and AllowPrivateNetworks is false.
 type ServerConfig struct {
-	Name                 string            `json:"name" yaml:"name"`
-	URL                  string            `json:"url" yaml:"url"`
-	Headers              map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
-	Timeout              time.Duration     `json:"timeout,omitempty" yaml:"timeout,omitempty"`
-	Enabled              bool              `json:"enabled" yaml:"enabled"`
-	AllowPrivateNetworks bool              `json:"allow_private_networks,omitempty" yaml:"allow_private_networks,omitempty"`
+	Name                 string              `json:"name" yaml:"name"`
+	Transport            string              `json:"transport,omitempty" yaml:"transport,omitempty"`
+	URL                  string              `json:"url,omitempty" yaml:"url,omitempty"`
+	Command              string              `json:"command,omitempty" yaml:"command,omitempty"`
+	Args                 []string            `json:"args,omitempty" yaml:"args,omitempty"`
+	Env                  []string            `json:"env,omitempty" yaml:"env,omitempty"`
+	Headers              map[string]string   `json:"headers,omitempty" yaml:"headers,omitempty"`
+	Auth                 *UpstreamAuthConfig `json:"auth,omitempty" yaml:"auth,omitempty"`
+	Timeout              time.Duration       `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Enabled              bool                `json:"enabled" yaml:"enabled"`
+	AllowPrivateNetworks bool                `json:"allow_private_networks,omitempty" yaml:"allow_private_networks,omitempty"`
 }
 
 // ToolDecision is the closed 2-state tool authorization outcome.

@@ -135,6 +135,67 @@ enable_realtime: false
 #   session_ttl: "8h"
 #   provider_name: "SSO"
 
+# Optional SAML 2.0 Service Provider SSO (/auth/saml/metadata, /auth/saml/login, /auth/saml/acs)
+# Pure-Go exc-c14n XMLDSig verification with XSW & assertion replay defense
+# (or configure via OGEM_SAML_* env vars; session secret via OGEM_SAML_SESSION_SECRET / OGEM_SESSION_SECRET)
+# saml:
+#   enabled: false
+#   provider_name: "SAML SSO"
+#   entity_id: "https://ogem.example.com/auth/saml/metadata"
+#   acs_url: "https://ogem.example.com/auth/saml/acs"
+#   idp_sso_url: "https://idp.example.com/sso/saml"
+#   idp_entity_id: "https://idp.example.com"
+#   idp_cert_pem: |
+#     -----BEGIN CERTIFICATE-----
+#     ...
+#     -----END CERTIFICATE-----
+#   allowed_domains: []
+#   allowed_orgs: []
+#   group_role_mapping:
+#     platform-admins: "platform_admin"
+#     org-admins: "org_admin"
+#     team-leads: "team_admin"
+#   admin_emails: []
+#   clock_skew: 2m
+#   session_ttl: 8h
+
+# Optional SCIM v2 directory provisioning (/scim/v2/{ServiceProviderConfig,ResourceTypes,Schemas,Users,Groups})
+# Maps Groups to store.Team; deactivating/deleting a user revokes sessions and blocks virtual keys
+# (or configure via OGEM_SCIM_* env vars; dynamic tokens managed via /admin/api/scim/tokens)
+# scim:
+#   enabled: false
+#   default_org_id: ""
+#   allowed_domains: []
+#   allow_group_role_sync: false
+#   group_role_mapping:
+#     platform-admins: "platform_admin"
+
+# Optional external/cloud secret manager for secret://... and ${secret:...} config resolution
+# and optional virtual key mirroring (store_virtual_keys: true; inspect via GET /admin/api/secrets/status)
+# Supported providers: vault, aws, gcp, azure, conjur
+# secret_manager:
+#   provider: "vault"              # vault | aws | gcp | azure | conjur
+#   prefix: "ogem/virtual-keys/"
+#   store_virtual_keys: false
+#   read_only: false
+#   cache_ttl: 5m
+#   timeout: 10s
+#   allow_private_networks: false
+#   vault:
+#     address: "https://vault.example.com:8200"
+#     mount: "secret"
+#     kv_version: 2                # 1 or 2 (default 2); auth via VAULT_TOKEN or AppRole (role_id / secret_id)
+#     key_field: "value"
+#   # aws:
+#   #   region: "us-east-1"
+#   # gcp:
+#   #   project_id: "my-gcp-project"
+#   # azure:
+#   #   vault_url: "https://my-vault.vault.azure.net"
+#   # conjur:
+#   #   appliance_url: "https://conjur.example.com"
+#   #   account: "default"
+
 # Optional external JWT bearer authentication (HS256 or RS256)
 # jwt:
 #   algorithm: "RS256"
@@ -227,6 +288,41 @@ enable_realtime: false
 #   #   bucket: "ogem-telemetry"
 #   #   prefix: "spend-logs"
 #   #   region: "us-east-1"
+#   # gcs:
+#   #   enabled: false
+#   #   bucket: "ogem-telemetry"
+#   #   prefix: "spend-logs"
+#   #   gzip: true
+#   # focus:
+#   #   enabled: false
+#   #   format: "jsonl"              # "jsonl" or "csv" (CNCF FinOps FOCUS 1.0)
+#   #   destination: "file"          # "file", "webhook", "s3", or "gcs"
+#   #   file_path: "./data/focus.jsonl"
+#   # webhook_fanout:
+#   #   enabled: false
+#   #   subscribers:
+#   #     - name: "finops-webhook"
+#   #       url: "https://hooks.example.com/ogem-usage"
+#   #       secret: "secret://ogem/finops-webhook-secret"
+#   #       org_ids: []
+#   #       team_ids: []
+#   #       models: ["*"]
+#   # braintrust:
+#   #   enabled: false
+#   #   project_id: "ogem-prod"
+#   #   api_key: "secret://ogem/braintrust-api-key"
+#   # helicone:
+#   #   enabled: false
+#   #   api_key: "secret://ogem/helicone-api-key"
+#   # posthog:
+#   #   enabled: false
+#   #   endpoint: "https://us.i.posthog.com"
+#   #   api_key: "secret://ogem/posthog-api-key"
+#   # arize_phoenix:
+#   #   enabled: false
+#   #   endpoint: "https://app.phoenix.arize.com"
+#   #   project_name: "ogem"
+#   #   api_key: "secret://ogem/phoenix-api-key"
 
 # Optional control-plane management APIs (master-key protected)
 enable_tenancy_api: false
@@ -258,16 +354,132 @@ guardrails:
   webhook_timeout: 5s
   failure_mode: closed
 
-# Upstream Streamable-HTTP MCP servers exposed at /v1/mcp and /v1/mcp/tools
+# Optional hierarchical enterprise guardrail policies (global -> org -> team -> key)
+# Kinds: presidio, lakera, azure_content_safety, openai_moderation, bedrock_guardrail,
+#        prompt_injection, topic_keyword, max_content_length, webhook
+# Modes: pre_call, during_call, post_call, logging_only, pre_mcp_call, post_mcp_call
+# (also dynamically managed via /admin/api/guardrails when SQL persistence is enabled)
+# guardrail_policies:
+#   - name: "pii-presidio"
+#     kind: "presidio"
+#     mode: "pre_call"
+#     enabled: false
+#     scope_org_id: ""
+#     scope_team_id: ""
+#     scope_key_id: ""
+#     config:
+#       analyzer_url: "https://presidio-analyzer.example.com"
+#       anonymizer_url: "https://presidio-anonymizer.example.com"
+#       action: "mask"
+#       score_threshold: 0.5
+#   - name: "lakera-parallel"
+#     kind: "lakera"
+#     mode: "during_call"
+#     enabled: false
+#     config:
+#       api_key: "secret://ogem/lakera-api-key"
+#       project_id: "default"
+
+# Upstream MCP servers exposed at /v1/mcp, /v1/mcp/tools, and legacy /v1/mcp/sse + /v1/mcp/messages
+# Supports Streamable-HTTP (transport: "http") and local subprocess stdio (transport: "stdio")
+# Two-legged upstream auth modes: static, bearer, oauth2_client_credentials, caller_passthrough, byok
 # Fail-closed: enabled and allow_private_networks default to false.
 # mcp_servers:
 #   - name: "docs"
+#     transport: "http"
 #     url: "https://mcp.example.com/v1/mcp"
-#     headers:
-#       Authorization: "Bearer your-mcp-token"
+#     auth:
+#       mode: "bearer"             # static | bearer | oauth2_client_credentials | caller_passthrough | byok
+#       token: "secret://ogem/mcp-docs-token"
 #     timeout: 30s
 #     enabled: false
 #     allow_private_networks: false
+
+# Optional MCP OAuth 2.1 authorization server (RFC 9728 / RFC 8414 / RFC 7591 DCR / PKCE S256)
+# mcp_oauth:
+#   enabled: false
+#   issuer: "https://ogem.example.com"
+#   resource: "https://ogem.example.com/v1/mcp"
+#   scopes_supported: ["mcp:tools", "mcp:resources", "mcp:prompts"]
+#   auth_code_ttl: 5m
+#   access_token_ttl: 1h
+#   refresh_token_ttl: 24h
+#   disable_dynamic_registration: false
+
+# Optional enterprise MCP extensions: named toolsets (X-MCP-Toolset), per-tool cost metering, BM25 tool search
+# mcp_enterprise:
+#   enable_tool_search: false      # Registers built-in BM25 virtual tool "ogem_search_tools"
+#   toolsets:
+#     readonly: ["docs.*"]
+#   tool_costs:
+#     "docs.search": 0.001
+
+# Optional A2A Agent-to-Agent protocol proxy & registry (/.well-known/agent.json, /a2a/{id}/*, /v1/agents*)
+# Bridges: a2a, vertex_agent, bedrock_agentcore, langgraph, azure_foundry
+# a2a:
+#   enabled: false
+#   base_url: "https://ogem.example.com"
+#   allow_private_networks: false
+#   agents:
+#     - id: "research-agent"
+#       name: "Research Agent"
+#       adapter: "a2a"
+#       endpoint_url: "https://agent.example.com/a2a"
+#       allowed_orgs: []
+#       allowed_teams: []
+#       allowed_keys: []
+#       enabled: false
+#       adapter_config:
+#         timeout_seconds: 60
+#         cost_per_call_usd: 0.01
+
+# Optional native Cloud SDK passthroughs (/bedrock/*, /vertex_ai/*, /vertex_ai/live, /v1beta/live)
+# cloud_passthrough:
+#   bedrock:
+#     enabled: false
+#     region: "us-east-1"
+#     allow_private_networks: false
+#   vertex:
+#     enabled: false
+#     project: "my-gcp-project"
+#     default_location: "us-central1"
+#     default_publisher: "google"
+#     allow_private_networks: false
+#   live_ws:
+#     enabled: false
+#     vertex_project: "my-gcp-project"
+#     vertex_location: "us-central1"
+#     allowed_origins: []
+#     allow_private_networks: false
+
+# Optional specialized data-plane APIs (/v1/videos*, /v1/ocr, /v1/search)
+# (Vector Stores/RAG /v1/vector_stores* + /v1/rag/*, Prompts /v1/prompts*, and Evals /v1/evals* auto-enable with SQL database)
+# videos:
+#   default_provider: "openai"     # openai (Sora) | vertex (Veo) | runway | fal
+#   openai:
+#     api_key: "secret://ogem/openai-api-key"
+#   vertex:
+#     project: "my-gcp-project"
+#     location: "us-central1"
+#   runway:
+#     api_key: "secret://ogem/runway-api-key"
+#   fal:
+#     api_key: "secret://ogem/fal-api-key"
+# ocr:
+#   mistral_api_key: "secret://ogem/mistral-api-key"
+#   default_vision_model: "gpt-4o"
+# search:
+#   default_provider: "perplexity" # perplexity | tavily | exa | brave | gemini
+#   perplexity:
+#     api_key: "secret://ogem/perplexity-api-key"
+#   tavily:
+#     api_key: "secret://ogem/tavily-api-key"
+#   exa:
+#     api_key: "secret://ogem/exa-api-key"
+#   brave:
+#     api_key: "secret://ogem/brave-api-key"
+#   gemini:
+#     api_key: "secret://ogem/gemini-api-key"
 
 # Dynamic complexity-based routing for "ogem/auto" (and "openrouter/auto" / "auto")
 auto_router:

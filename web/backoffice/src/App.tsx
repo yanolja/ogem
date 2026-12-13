@@ -131,6 +131,10 @@ const INITIAL_AUTH_CONFIG: AuthConfig = {
   loginUrl: '/auth/login',
   logoutUrl: '/auth/logout',
   apiKeyFallbackEnabled: true,
+  samlEnabled: false,
+  samlProviderName: 'SAML SSO',
+  samlLoginUrl: '/auth/saml/login',
+  samlMetadataUrl: '/auth/saml/metadata',
 };
 
 function createRoomRecord(

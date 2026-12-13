@@ -244,14 +244,40 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	registerAPI("/v1beta/models", proxy.HandleGeminiAuthentication(proxy.HandleGeminiListModels))
 	registerAPI("/v1beta/models/", proxy.HandleGeminiAuthentication(proxy.HandleGeminiModelAction))
 
-	// MCP Tool Gateway & Realtime API (WebSocket + REST)
-	registerAPI("/v1/mcp", proxy.HandleAuthentication(proxy.HandleMCP))
-	registerAPI("/v1/mcp/tools", proxy.HandleAuthentication(proxy.HandleMCPListTools))
+	// MCP Tool Gateway (Streamable-HTTP, Legacy HTTP+SSE, OAuth 2.1 Bearer) & Realtime API (WebSocket + REST)
+	registerAPI("/v1/mcp", proxy.HandleMCPAuthentication(proxy.HandleMCP))
+	registerAPI("/v1/mcp/tools", proxy.HandleMCPAuthentication(proxy.HandleMCPListTools))
+	registerAPI("/v1/mcp/sse", proxy.HandleMCPAuthentication(proxy.HandleMCPLegacySSE))
+	registerAPI("/v1/mcp/messages", proxy.HandleMCPAuthentication(proxy.HandleMCPLegacyMessages))
 	registerAPI("/v1/realtime", proxy.HandleRealtimeAuthentication(proxy.HandleRealtime))
 	registerAPI("/v1/realtime/client_secrets", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
 	registerAPI("/v1/realtime/sessions", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
 	registerAPI("/v1/realtime/transcription_sessions", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
 	registerAPI("/v1/realtime/calls", proxy.HandleAuthentication(proxy.HandleRealtimeREST))
+
+	// A2A Protocol Proxy & Agent Registry (/a2a/{id}*, /v1/agents*)
+	registerAPI("/a2a/", proxy.HandleAuthentication(proxy.HandleA2ARoute))
+	registerAPI("/v1/agents", proxy.HandleAuthentication(proxy.HandleA2AAgentsCRUD))
+	registerAPI("/v1/agents/", proxy.HandleAuthentication(proxy.HandleA2AAgentsCRUD))
+
+	// Native Cloud SDK Passthroughs (/bedrock/*, /vertex_ai/live, /vertex_ai/*, /v1beta/live)
+	registerAPI("/bedrock/", proxy.HandleAuthentication(proxy.HandleBedrockPassthrough))
+	registerAPI("/vertex_ai/live", proxy.HandleLiveWSAuthentication(proxy.HandleLiveWSPassthrough))
+	registerAPI("/vertex_ai/", proxy.HandleAuthentication(proxy.HandleVertexPassthrough))
+	registerAPI("/v1beta/live", proxy.HandleLiveWSAuthentication(proxy.HandleLiveWSPassthrough))
+
+	// Specialized Enterprise Data-Plane APIs (Vector Stores/RAG, Videos, OCR, Search, Prompts, Evals)
+	registerAPI("/v1/vector_stores", proxy.HandleAuthentication(proxy.HandleVectorRAG))
+	registerAPI("/v1/vector_stores/", proxy.HandleAuthentication(proxy.HandleVectorRAG))
+	registerAPI("/v1/rag/", proxy.HandleAuthentication(proxy.HandleVectorRAG))
+	registerAPI("/v1/videos", proxy.HandleAuthentication(proxy.HandleVideos))
+	registerAPI("/v1/videos/", proxy.HandleAuthentication(proxy.HandleVideos))
+	registerAPI("/v1/ocr", proxy.HandleAuthentication(proxy.HandleOCR))
+	registerAPI("/v1/search", proxy.HandleAuthentication(proxy.HandleSearch))
+	registerAPI("/v1/prompts", proxy.HandleAuthentication(proxy.HandlePrompts))
+	registerAPI("/v1/prompts/", proxy.HandleAuthentication(proxy.HandlePrompts))
+	registerAPI("/v1/evals", proxy.HandleAuthentication(proxy.HandleEvals))
+	registerAPI("/v1/evals/", proxy.HandleAuthentication(proxy.HandleEvals))
 
 	// Files API endpoints (tenant-scoped, exact segment validation)
 	registerAPI("/v1/files", func(w http.ResponseWriter, r *http.Request) {
@@ -451,7 +477,7 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 				"anthropic-version", "anthropic-beta", "anthropic-dangerous-direct-browser-access",
 				"anthropic-workspace-id", "anthropic-user-profile-id",
 				"x-goog-api-client", "x-goog-user-project",
-				"MCP-Protocol-Version", "Mcp-Session-Id", "Last-Event-ID",
+				"MCP-Protocol-Version", "Mcp-Session-Id", "Last-Event-ID", "X-MCP-Toolset",
 				"OpenAI-Beta", "OpenAI-Organization", "OpenAI-Project",
 				"X-Request-ID", "traceparent",
 				"HTTP-Referer", "X-Title", "X-OpenRouter-Title", "X-OpenRouter-Categories",
@@ -513,12 +539,31 @@ func BuildHTTPHandler(proxy *server.ModelProxy, cfg *config.Config, middlewares 
 	rootMux.HandleFunc("/health", proxy.HandleHealth)
 	rootMux.HandleFunc("/metrics", proxy.HandleMetrics)
 
-	// Browser OIDC SSO lifecycle routes (unauthenticated; CSRF-protected on POST)
+	// Browser OIDC & SAML 2.0 SSO lifecycle routes (unauthenticated; CSRF-protected on POST)
 	rootMux.HandleFunc("/auth/config", proxy.HandleAuthConfig)
 	rootMux.HandleFunc("/auth/login", proxy.HandleAuthLogin)
 	rootMux.HandleFunc("/auth/callback", proxy.HandleAuthCallback)
 	rootMux.HandleFunc("/auth/me", proxy.HandleAuthMe)
 	rootMux.HandleFunc("/auth/logout", proxy.HandleAuthLogout)
+	rootMux.HandleFunc("/auth/saml/metadata", proxy.HandleSAMLMetadata)
+	rootMux.HandleFunc("/auth/saml/login", proxy.HandleSAMLLogin)
+	rootMux.HandleFunc("/auth/saml/acs", proxy.HandleSAMLACS)
+
+	// SCIM v2 Provisioning routes (bypasses LLM data-plane auth; SCIMHandler enforces constant-time Bearer auth)
+	rootMux.HandleFunc("/scim/v2", proxy.HandleSCIM)
+	rootMux.HandleFunc("/scim/v2/", proxy.HandleSCIM)
+
+	// MCP OAuth 2.1 discovery, Dynamic Client Registration, Authorization & Token endpoints
+	rootMux.HandleFunc("/.well-known/oauth-protected-resource", proxy.HandleMCPOAuthProtectedResourceMetadata)
+	rootMux.HandleFunc("/.well-known/oauth-protected-resource/v1/mcp", proxy.HandleMCPOAuthProtectedResourceMetadata)
+	rootMux.HandleFunc("/.well-known/oauth-authorization-server", proxy.HandleMCPOAuthAuthorizationServerMetadata)
+	rootMux.HandleFunc("/v1/mcp/oauth/register", proxy.HandleMCPOAuthRegister)
+	rootMux.HandleFunc("/v1/mcp/oauth/authorize", proxy.HandleMCPOAuthAuthorize)
+	rootMux.HandleFunc("/v1/mcp/oauth/token", proxy.HandleMCPOAuthToken)
+
+	// A2A Well-Known Gateway Agent Discovery Card
+	rootMux.HandleFunc("/.well-known/agent.json", proxy.HandleA2ACatalogCard)
+	rootMux.HandleFunc("/.well-known/agent-card.json", proxy.HandleA2ACatalogCard)
 
 	// Control-plane routes (never CORS)
 	rootMux.Handle("/admin", controlMux)

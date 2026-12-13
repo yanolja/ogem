@@ -156,6 +156,18 @@
   padding: 0 var(--space-sm);
 }
 
+.login-sso-btn--secondary {
+  border: 1px solid var(--color-rule-2);
+  background-color: var(--color-paper-2);
+  color: var(--color-ink);
+}
+
+.login-sso-btn--secondary:hover:not(:disabled) {
+  border-color: var(--color-accent-rule);
+  background-color: var(--color-accent-tint);
+  color: var(--color-accent);
+}
+
 .login-sso-hint {
   font-size: 12px;
   color: var(--color-muted);
@@ -4223,6 +4235,155 @@
   color: var(--color-accent);
 }
 
+/* Enterprise Control Plane Panel (SAML, Secrets, SCIM, Guardrails, MCP, A2A) */
+.enterprise-status-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-xs);
+}
+
+.enterprise-status-card {
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-paper-2);
+  padding: var(--space-xs) var(--space-sm);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  min-width: 0;
+}
+
+.enterprise-status-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.enterprise-status-card__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.enterprise-kv-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.enterprise-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.enterprise-kv-row dt {
+  color: var(--color-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.enterprise-kv-row dd {
+  margin: 0;
+  color: var(--color-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.enterprise-subblock {
+  padding-top: var(--space-sm);
+  border-top: 1px solid var(--color-rule);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+.enterprise-subblock__title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.enterprise-truncate-url {
+  display: inline-block;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  font-size: 12px;
+  color: var(--color-ink-2);
+}
+
+.enterprise-toolset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.enterprise-toolset-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  flex-wrap: wrap;
+  padding: var(--space-2xs) var(--space-xs);
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-paper-2);
+}
+
+.enterprise-toolset-row__name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-ink);
+  padding-top: 2px;
+}
+
+.enterprise-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.enterprise-json-textarea {
+  min-height: 116px;
+  padding: var(--space-2xs) var(--space-xs);
+  resize: vertical;
+  font-size: 12px;
+  line-height: 1.5;
+  background-color: var(--color-code-bg);
+  color: var(--color-code-ink);
+  border-color: var(--color-code-rule);
+}
+
+.enterprise-row--killed {
+  background-color: var(--color-err-tint);
+}
+
+.enterprise-btn-resume {
+  border-color: var(--color-ok-rule);
+  background-color: var(--color-ok-tint);
+  color: var(--color-ok);
+  font-weight: 500;
+}
+
+.enterprise-btn-resume:hover:not(:disabled) {
+  border-color: var(--color-ok);
+  background-color: var(--color-ok-tint);
+  color: var(--color-ok);
+}
+
 /* ============================================================================
    Responsive Breakpoints (Verified 1280px / 768px / 414px / 375px / 320px)
    ============================================================================ */
@@ -4266,6 +4427,10 @@
 }
 
 @media (max-width: 960px) {
+  .enterprise-status-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .explorer-layout {
     grid-template-columns: minmax(0, 1fr);
   }

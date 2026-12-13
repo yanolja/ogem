@@ -192,8 +192,8 @@ func cloneMessagesForGuardrails(src []openai.Message) []openai.Message {
 // text inputs without mutating req. Blocks return HTTP 400 GuardrailBlockedError;
 // masks return a cloned request with sanitized text applied.
 func (s *ModelProxy) applyPreCallGuardrails(ctx context.Context, req *openai.ChatCompletionRequest) (*openai.ChatCompletionRequest, error) {
-	pipeline := s.getGuardrails()
-	if pipeline == nil || req == nil {
+	pipelines := s.resolvePreCallPipelines(ctx)
+	if len(pipelines) == 0 || req == nil {
 		return req, nil
 	}
 
@@ -213,7 +213,7 @@ func (s *ModelProxy) applyPreCallGuardrails(ctx context.Context, req *openai.Cha
 			continue
 		}
 		if msg.Content.String != nil && *msg.Content.String != "" {
-			res, err := pipeline.Evaluate(ctx, guardrails.EvaluationInput{
+			res, err := evaluatePipelinesSequential(ctx, pipelines, guardrails.EvaluationInput{
 				Phase:    guardrails.PhasePreCall,
 				Model:    req.Model,
 				TenantID: tenantID,
@@ -240,7 +240,7 @@ func (s *ModelProxy) applyPreCallGuardrails(ctx context.Context, req *openai.Cha
 			if text == "" {
 				continue
 			}
-			res, err := pipeline.Evaluate(ctx, guardrails.EvaluationInput{
+			res, err := evaluatePipelinesSequential(ctx, pipelines, guardrails.EvaluationInput{
 				Phase:    guardrails.PhasePreCall,
 				Model:    req.Model,
 				TenantID: tenantID,
@@ -274,8 +274,8 @@ func (s *ModelProxy) applyPreCallGuardrails(ctx context.Context, req *openai.Cha
 // completion responses. Blocks return HTTP 422 GuardrailBlockedError; masks
 // redact response text in place before caching or writing to the client.
 func (s *ModelProxy) applyPostCallGuardrails(ctx context.Context, model string, resp *openai.ChatCompletionResponse) error {
-	pipeline := s.getGuardrails()
-	if pipeline == nil || resp == nil {
+	pipelines := s.resolvePostCallPipelines(ctx)
+	if len(pipelines) == 0 || resp == nil {
 		return nil
 	}
 
@@ -286,7 +286,7 @@ func (s *ModelProxy) applyPostCallGuardrails(ctx context.Context, model string, 
 			continue
 		}
 		if msg.Content.String != nil && *msg.Content.String != "" {
-			res, err := pipeline.Evaluate(ctx, guardrails.EvaluationInput{
+			res, err := evaluatePipelinesSequential(ctx, pipelines, guardrails.EvaluationInput{
 				Phase:    guardrails.PhasePostCall,
 				Model:    model,
 				TenantID: tenantID,
@@ -313,7 +313,7 @@ func (s *ModelProxy) applyPostCallGuardrails(ctx context.Context, model string, 
 			if text == "" {
 				continue
 			}
-			res, err := pipeline.Evaluate(ctx, guardrails.EvaluationInput{
+			res, err := evaluatePipelinesSequential(ctx, pipelines, guardrails.EvaluationInput{
 				Phase:    guardrails.PhasePostCall,
 				Model:    model,
 				TenantID: tenantID,
@@ -386,10 +386,24 @@ func applyStreamOutputPolicy(
 	state *choiceStreamPolicyState,
 	text string,
 ) (string, error) {
+	if pipeline == nil {
+		return applyStreamOutputPolicies(ctx, nil, model, ownerID, state, text)
+	}
+	return applyStreamOutputPolicies(ctx, []*guardrails.Pipeline{pipeline}, model, ownerID, state, text)
+}
+
+func applyStreamOutputPolicies(
+	ctx context.Context,
+	pipelines []*guardrails.Pipeline,
+	model string,
+	ownerID string,
+	state *choiceStreamPolicyState,
+	text string,
+) (string, error) {
 	if text == "" {
 		return "", nil
 	}
-	if pipeline == nil {
+	if len(pipelines) == 0 {
 		if state != nil {
 			state.tail = trimOverlapTail(state.tail+text, streamGuardrailOverlapBytes)
 		}
@@ -397,7 +411,7 @@ func applyStreamOutputPolicy(
 	}
 
 	outText := text
-	res, err := pipeline.Evaluate(ctx, guardrails.EvaluationInput{
+	res, err := evaluatePipelinesSequential(ctx, pipelines, guardrails.EvaluationInput{
 		Phase:    guardrails.PhaseStream,
 		Model:    model,
 		TenantID: ownerID,
@@ -416,7 +430,7 @@ func applyStreamOutputPolicy(
 
 	if state != nil && state.tail != "" && outText != "" {
 		combined := state.tail + outText
-		winRes, winErr := pipeline.Evaluate(ctx, guardrails.EvaluationInput{
+		winRes, winErr := evaluatePipelinesSequential(ctx, pipelines, guardrails.EvaluationInput{
 			Phase:    guardrails.PhaseStream,
 			Model:    model,
 			TenantID: ownerID,
@@ -776,7 +790,7 @@ func (s *ModelProxy) HandleMCP(w http.ResponseWriter, r *http.Request) {
 		protocol.WriteOpenAIError(w, http.StatusServiceUnavailable, "server_error", "mcp_disabled", "MCP gateway is not configured")
 		return
 	}
-	gw.HandleMCP(w, r)
+	gw.HandleMCP(w, enrichMCPContext(r))
 }
 
 // HandleMCPListTools implements GET /v1/mcp/tools returning the caller's authorized MCP tool catalog.
@@ -786,7 +800,7 @@ func (s *ModelProxy) HandleMCPListTools(w http.ResponseWriter, r *http.Request) 
 		protocol.WriteOpenAIError(w, http.StatusServiceUnavailable, "server_error", "mcp_disabled", "MCP gateway is not configured")
 		return
 	}
-	gw.HandleListTools(w, r)
+	gw.HandleListTools(w, enrichMCPContext(r))
 }
 
 // Native Google Gemini v1beta inbound API handlers (/v1beta/models...)

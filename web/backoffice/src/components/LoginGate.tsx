@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  Building2,
   ChevronDown,
   ChevronRight,
   Eye,
@@ -40,17 +41,26 @@ export function LoginGate({
   t,
   onConnectApiKey,
 }: LoginGateProps) {
-  const [apiKeyExpanded, setApiKeyExpanded] = useState(!authConfig.oidcEnabled);
+  const samlEnabled = Boolean(authConfig.samlEnabled);
+  const hasSso = Boolean(authConfig.oidcEnabled || samlEnabled);
+
+  const [apiKeyExpanded, setApiKeyExpanded] = useState(!hasSso);
   const [baseUrl, setBaseUrl] = useState(standaloneConfig.baseUrl || DEFAULT_OGEM_BASE_URL);
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
 
-  const ssoLabel = `${t.login.ssoButtonPrefix}${authConfig.providerName}${t.login.ssoButtonSuffix}`;
+  const ssoLabel = `${t.login.ssoButtonPrefix}${authConfig.providerName || 'SSO'}${t.login.ssoButtonSuffix}`;
+  const samlLabel = `${t.login.ssoButtonPrefix}${authConfig.samlProviderName || 'SAML SSO'}${t.login.ssoButtonSuffix}`;
 
   const handleOidcLogin = () => {
     const loginPath = authConfig.loginUrl || '/auth/login';
+    window.location.assign(loginPath);
+  };
+
+  const handleSamlLogin = () => {
+    const loginPath = authConfig.samlLoginUrl || '/auth/saml/login';
     window.location.assign(loginPath);
   };
 
@@ -144,22 +154,39 @@ export function LoginGate({
             </div>
           )}
 
-          {authConfig.oidcEnabled && (
+          {hasSso && (
             <div className="login-sso-block">
-              <button
-                type="button"
-                className="btn btn--primary login-sso-btn"
-                onClick={handleOidcLogin}
-              >
-                <ShieldCheck size={16} strokeWidth={1.85} aria-hidden="true" />
-                <span>{ssoLabel}</span>
-                <ArrowRight size={15} strokeWidth={1.85} aria-hidden="true" />
-              </button>
+              {authConfig.oidcEnabled && (
+                <button
+                  type="button"
+                  className="btn btn--primary login-sso-btn"
+                  onClick={handleOidcLogin}
+                >
+                  <ShieldCheck size={16} strokeWidth={1.85} aria-hidden="true" />
+                  <span>{ssoLabel}</span>
+                  <ArrowRight size={15} strokeWidth={1.85} aria-hidden="true" />
+                </button>
+              )}
+              {samlEnabled && (
+                <button
+                  type="button"
+                  className={
+                    authConfig.oidcEnabled
+                      ? 'btn login-sso-btn login-sso-btn--secondary'
+                      : 'btn btn--primary login-sso-btn'
+                  }
+                  onClick={handleSamlLogin}
+                >
+                  <Building2 size={16} strokeWidth={1.85} aria-hidden="true" />
+                  <span>{samlLabel}</span>
+                  <ArrowRight size={15} strokeWidth={1.85} aria-hidden="true" />
+                </button>
+              )}
               <p className="login-sso-hint">{t.login.ssoHint}</p>
             </div>
           )}
 
-          {authConfig.oidcEnabled && authConfig.apiKeyFallbackEnabled && (
+          {hasSso && authConfig.apiKeyFallbackEnabled && (
             <div className="login-divider" aria-hidden="true">
               <span>{t.login.orDivider}</span>
             </div>
@@ -248,7 +275,7 @@ export function LoginGate({
                   <button
                     type="submit"
                     className={
-                      authConfig.oidcEnabled
+                      hasSso
                         ? 'btn login-submit-btn'
                         : 'btn btn--primary login-submit-btn'
                     }

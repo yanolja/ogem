@@ -163,10 +163,10 @@ func PrincipalFromIdentity(id Identity) *RBACPrincipal {
 			if rawRole := strings.TrimSpace(vk.Metadata["rbac_role"]); rawRole != "" {
 				if parsed, valid := ParseRBACRole(rawRole); valid {
 					role = parsed
-				} else if vk.Metadata["auth_method"] == "oidc" {
+				} else if vk.Metadata["auth_method"] == "oidc" || vk.Metadata["auth_method"] == "saml" {
 					role = RBACViewer
 				}
-			} else if vk.Metadata["auth_method"] == "oidc" {
+			} else if vk.Metadata["auth_method"] == "oidc" || vk.Metadata["auth_method"] == "saml" {
 				// Least privilege default for SSO sessions without an explicit role.
 				role = RBACViewer
 			}

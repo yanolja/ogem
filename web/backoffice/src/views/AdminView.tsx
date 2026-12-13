@@ -5,6 +5,7 @@ import {
   KeyRound,
   Lock,
   Shield,
+  ShieldCheck,
   Wrench,
 } from 'lucide-react';
 import type { TranslationStrings } from '../i18n';
@@ -24,6 +25,9 @@ const GovernancePanel = lazy(() =>
 const OperationsPanel = lazy(() =>
   import('../components/admin/OperationsPanel').then((m) => ({ default: m.OperationsPanel })),
 );
+const EnterprisePanel = lazy(() =>
+  import('../components/admin/EnterprisePanel').then((m) => ({ default: m.EnterprisePanel })),
+);
 
 interface AdminViewProps {
   apiCtx: ApiClientContext;
@@ -32,13 +36,14 @@ interface AdminViewProps {
   onGoToChat: () => void;
 }
 
-type AdminTabId = 'keys' | 'orgs' | 'governance' | 'operations';
+type AdminTabId = 'keys' | 'orgs' | 'governance' | 'operations' | 'enterprise';
 
 const WRITE_PERMISSIONS = [
   'keys:write',
   'orgs:write',
   'teams:write',
   'users:write',
+  'config:write',
   'config:reload',
   'oauth:manage',
 ] as const;
@@ -53,12 +58,14 @@ export function AdminView({ apiCtx, authUser, t, onGoToChat }: AdminViewProps) {
     'oauth:manage',
     'config:reload',
   ]);
+  const canEnterprise = hasAnyPermission(authUser, ['config:read', 'users:read']);
 
   const visibleTabs: Array<{ id: AdminTabId; label: string }> = [];
   if (canKeys) visibleTabs.push({ id: 'keys', label: t.admin.tabs.keys });
   if (canOrgs) visibleTabs.push({ id: 'orgs', label: t.admin.tabs.orgs });
   if (canGovernance) visibleTabs.push({ id: 'governance', label: t.admin.tabs.governance });
   if (canOperations) visibleTabs.push({ id: 'operations', label: t.admin.tabs.operations });
+  if (canEnterprise) visibleTabs.push({ id: 'enterprise', label: t.admin.tabs.enterprise });
 
   const [selectedTab, setSelectedTab] = useState<AdminTabId>(visibleTabs[0]?.id ?? 'keys');
   const activeTab: AdminTabId = visibleTabs.some((tab) => tab.id === selectedTab)
@@ -97,6 +104,8 @@ export function AdminView({ apiCtx, authUser, t, onGoToChat }: AdminViewProps) {
         return <FileSearch size={14} strokeWidth={1.75} aria-hidden="true" />;
       case 'operations':
         return <Wrench size={14} strokeWidth={1.75} aria-hidden="true" />;
+      case 'enterprise':
+        return <ShieldCheck size={14} strokeWidth={1.75} aria-hidden="true" />;
     }
   };
 
@@ -150,6 +159,9 @@ export function AdminView({ apiCtx, authUser, t, onGoToChat }: AdminViewProps) {
         )}
         {activeTab === 'operations' && (
           <OperationsPanel apiCtx={apiCtx} authUser={authUser} t={t} />
+        )}
+        {activeTab === 'enterprise' && (
+          <EnterprisePanel apiCtx={apiCtx} authUser={authUser} t={t} />
         )}
       </Suspense>
     </div>

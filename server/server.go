@@ -21,6 +21,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/yanolja/ogem"
+	"github.com/yanolja/ogem/a2a"
 	"github.com/yanolja/ogem/admin"
 	"github.com/yanolja/ogem/alerting"
 	"github.com/yanolja/ogem/auth"
@@ -29,6 +30,7 @@ import (
 	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/diagnostics"
+	"github.com/yanolja/ogem/enterpriseapi"
 	"github.com/yanolja/ogem/extension"
 	"github.com/yanolja/ogem/files"
 	"github.com/yanolja/ogem/guardrails"
@@ -37,6 +39,7 @@ import (
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/oauthpool"
 	"github.com/yanolja/ogem/openai"
+	"github.com/yanolja/ogem/passthrough"
 	"github.com/yanolja/ogem/payload"
 	"github.com/yanolja/ogem/protocol"
 	"github.com/yanolja/ogem/provider"
@@ -60,6 +63,7 @@ import (
 	"github.com/yanolja/ogem/provider/watsonx"
 	"github.com/yanolja/ogem/provider/xai"
 	"github.com/yanolja/ogem/routing"
+	"github.com/yanolja/ogem/secrets"
 	"github.com/yanolja/ogem/security"
 	"github.com/yanolja/ogem/state"
 	"github.com/yanolja/ogem/store"
@@ -277,6 +281,27 @@ type ModelProxy struct {
 	remotePricingSyncer *cost.RemotePricingSyncer
 	oauthPool           *oauthpool.Pool
 	oauthEndpoints      []provider.AiEndpoint
+
+	// Wave 1/2 enterprise subsystems (SCIM, SAML, Secret Manager, MCP OAuth, A2A, Guardrails PolicyRouter, Cloud Passthroughs, Specialized APIs)
+	secretProvider     secrets.Provider
+	virtualKeyMirror   *secrets.VirtualKeyMirror
+	secretManagerCfg   *secrets.Config
+	fallbackSessionMgr *security.SessionManager
+	scimHandler        *auth.SCIMHandler
+	samlSP             *auth.SAMLServiceProvider
+	samlSigner         *samlCookieSigner
+	mcpOAuth           *mcp.OAuthServer
+	a2aGateway         *a2a.Gateway
+	policyRouter       *guardrails.PolicyRouter
+	bedrockPassthrough *passthrough.BedrockHandler
+	vertexPassthrough  *passthrough.VertexHandler
+	liveWSPassthrough  *passthrough.LiveWSHandler
+	vectorRAGHandler   *enterpriseapi.VectorRAGHandler
+	videosHandler      *enterpriseapi.VideosHandler
+	ocrHandler         *enterpriseapi.OCRHandler
+	searchHandler      *enterpriseapi.SearchHandler
+	promptsHandler     *enterpriseapi.PromptsHandler
+	evalsHandler       *enterpriseapi.EvalsHandler
 
 	// Async SpendLog writer (bounded channel, drained on Shutdown)
 	spendLogMu     sync.RWMutex
@@ -1551,8 +1576,13 @@ func buildMCPGateway(cfg *config.Config, logger *zap.SugaredLogger) (*mcp.Gatewa
 		}
 		servers = append(servers, mcp.ServerConfig{
 			Name:                 s.Name,
+			Transport:            s.Transport,
 			URL:                  s.URL,
+			Command:              s.Command,
+			Args:                 s.Args,
+			Env:                  s.Env,
 			Headers:              s.Headers,
+			Auth:                 s.Auth,
 			Timeout:              timeout,
 			Enabled:              s.Enabled,
 			AllowPrivateNetworks: s.AllowPrivateNetworks,
@@ -1643,11 +1673,22 @@ func buildAuthGateWithOIDC(cfg *config.Config, authManager auth.Manager, oidcAut
 }
 
 func buildAuthGateWithOptions(cfg *config.Config, authManager auth.Manager, oidcAuth *auth.OIDCAuthenticator, jwtMgr *auth.JWTManager) *auth.Gate {
+	return buildAuthGateWithCookie(cfg, authManager, oidcAuth, jwtMgr, nil)
+}
+
+func buildAuthGateWithCookie(
+	cfg *config.Config,
+	authManager auth.Manager,
+	oidcAuth *auth.OIDCAuthenticator,
+	jwtMgr *auth.JWTManager,
+	cookieAuth func(r *http.Request) (auth.Identity, auth.Decision),
+) *auth.Gate {
 	if cfg == nil {
 		return auth.NewGate(auth.GateConfig{
-			VirtualKeys:       authManager,
-			External:          composeExternalAuthenticator(nil, jwtMgr),
-			OIDCAuthenticator: oidcAuth,
+			VirtualKeys:         authManager,
+			External:            composeExternalAuthenticator(nil, jwtMgr),
+			OIDCAuthenticator:   oidcAuth,
+			CookieAuthenticator: cookieAuth,
 		})
 	}
 	return auth.NewGate(auth.GateConfig{
@@ -1658,6 +1699,7 @@ func buildAuthGateWithOptions(cfg *config.Config, authManager auth.Manager, oidc
 		AllowUnauthenticated: cfg.AllowUnauthenticated,
 		External:             composeExternalAuthenticator(extension.Current().Authenticate, jwtMgr),
 		OIDCAuthenticator:    oidcAuth,
+		CookieAuthenticator:  cookieAuth,
 	})
 }
 
@@ -2126,6 +2168,20 @@ func parseDurations(cfg *config.Config) (retryInterval, pingInterval, requestTim
 }
 
 func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Config, authManager auth.Manager, logger *zap.SugaredLogger) (*ModelProxy, error) {
+	return NewProxyServerWithSecrets(stateManager, cleanup, cfg, authManager, nil, logger)
+}
+
+// NewProxyServerWithSecrets initializes ModelProxy with an optional pre-initialized
+// external secrets.Provider. When secProvider is nil and cfg.SecretManager is configured,
+// the provider is initialized and config secret references are resolved automatically.
+func NewProxyServerWithSecrets(
+	stateManager state.Manager,
+	cleanup func(),
+	cfg *config.Config,
+	authManager auth.Manager,
+	secProvider secrets.Provider,
+	logger *zap.SugaredLogger,
+) (*ModelProxy, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("config must not be nil")
 	}
@@ -2133,43 +2189,70 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		logger = zap.NewNop().Sugar()
 	}
 
+	ownsSecretProvider := false
+	if secProvider == nil && cfg.SecretManager != nil && strings.TrimSpace(cfg.SecretManager.Provider) != "" {
+		prov, secErr := secrets.NewProvider(context.Background(), *cfg.SecretManager)
+		if secErr != nil {
+			return nil, fmt.Errorf("failed to initialize secret manager: %w", secErr)
+		}
+		if resErr := config.ResolveConfigSecrets(context.Background(), cfg, prov); resErr != nil {
+			_ = prov.Close()
+			return nil, fmt.Errorf("failed to resolve config secrets: %w", resErr)
+		}
+		secProvider = prov
+		ownsSecretProvider = true
+	}
+	closeOwnedSecretProvider := func() {
+		if ownsSecretProvider && secProvider != nil {
+			_ = secProvider.Close()
+		}
+	}
+
 	retryInterval, pingInterval, requestTimeout, err := parseDurations(cfg)
 	if err != nil {
+		closeOwnedSecretProvider()
 		return nil, err
 	}
 
 	if _, err := parseCredentialStrategy(cfg); err != nil {
+		closeOwnedSecretProvider()
 		return nil, err
 	}
 
 	hedgePolicy, err := parseHedgePolicy(cfg.HedgeConfig)
 	if err != nil {
+		closeOwnedSecretProvider()
 		return nil, err
 	}
 
 	breakerCfg, err := parseCircuitBreakerConfig(cfg)
 	if err != nil {
+		closeOwnedSecretProvider()
 		return nil, err
 	}
 
 	presetDefs, err := buildPresetDefinitions(cfg.Presets)
 	if err != nil {
+		closeOwnedSecretProvider()
 		return nil, err
 	}
 
 	residencyGroups, err := buildResidencyRegistry(cfg.ResidencyGroups)
 	if err != nil {
+		closeOwnedSecretProvider()
 		return nil, err
 	}
 
 	usageCallback, err := buildUsageCallback(cfg.UsageCallback, logger)
 	if err != nil {
+		closeOwnedSecretProvider()
 		return nil, fmt.Errorf("failed to initialize usage callback: %w", err)
 	}
 
 	alertMonitor, err := buildAlertMonitor(cfg.Alerting, stateManager, logger)
 	if err != nil {
 		closeCallbackWithTimeout(usageCallback)
+		closeOwnedSecretProvider()
 		return nil, fmt.Errorf("failed to initialize alert monitor: %w", err)
 	}
 
@@ -2177,20 +2260,23 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	if err != nil {
 		closeAlertMonitorWithTimeout(alertMonitor)
 		closeCallbackWithTimeout(usageCallback)
+		closeOwnedSecretProvider()
 		return nil, fmt.Errorf("failed to initialize vertex batch client: %w", err)
 	}
 
-	passthrough, err := newPassthroughRouter(cfg.PassthroughRoutes)
+	passthroughRouterInst, err := newPassthroughRouter(cfg.PassthroughRoutes)
 	if err != nil {
 		closeAlertMonitorWithTimeout(alertMonitor)
 		closeCallbackWithTimeout(usageCallback)
+		closeOwnedSecretProvider()
 		return nil, fmt.Errorf("failed to initialize passthrough routes: %w", err)
 	}
 
 	cleanupParitySubsystems := func() {
-		passthrough.Close()
+		passthroughRouterInst.Close()
 		closeAlertMonitorWithTimeout(alertMonitor)
 		closeCallbackWithTimeout(usageCallback)
+		closeOwnedSecretProvider()
 	}
 
 	// Open optional durable SQL store (SQLite / Postgres) and wire SQL-backed subsystems.
@@ -2487,7 +2573,7 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 		usageCallback:       usageCallback,
 		alertMonitor:        alertMonitor,
 		vertexBatch:         vertexBatch,
-		passthrough:         passthrough,
+		passthrough:         passthroughRouterInst,
 		bgCancel:            bgCancel,
 		logger:              logger,
 		authManager:         authManager,
@@ -2542,6 +2628,22 @@ func NewProxyServer(stateManager state.Manager, cleanup func(), cfg *config.Conf
 	if sqlStore != nil {
 		proxy.startSpendLogWriter()
 		proxy.startBudgetResetLoop(bgCtx)
+	}
+
+	// Initialize Wave 1/2 enterprise subsystems (SCIM, SAML, Secret Manager mirror,
+	// Enterprise MCP & OAuth 2.1, A2A, Guardrails PolicyRouter, Cloud Passthroughs, Specialized APIs).
+	if entErr := proxy.initEnterpriseSubsystems(bgCtx, cfg, secProvider); entErr != nil {
+		if proxy.policyRouter != nil {
+			_ = proxy.policyRouter.Close()
+		}
+		if proxy.fallbackSessionMgr != nil {
+			_ = proxy.fallbackSessionMgr.Close()
+		}
+		if proxy.mcpGateway != nil && proxy.mcpGateway != mcpGateway {
+			_ = proxy.mcpGateway.Close()
+		}
+		proxy.stopSpendLogWriter()
+		return nil, entErr
 	}
 
 	if cacheManager != nil {
@@ -2835,7 +2937,11 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	}
 
 	newJWTManager := buildJWTManager(newCfg, s.logger)
-	newAuthGate := buildAuthGateWithOptions(newCfg, currentAuthManager, newOIDCAuth, newJWTManager)
+	var reloadCookieAuth func(r *http.Request) (auth.Identity, auth.Decision)
+	if _, existingSigner := s.getSAMLServiceProvider(); existingSigner != nil {
+		reloadCookieAuth = s.authenticateSAMLCookie
+	}
+	newAuthGate := buildAuthGateWithCookie(newCfg, currentAuthManager, newOIDCAuth, newJWTManager, reloadCookieAuth)
 	newFallbacks := cloneFallbackModels(newCfg.FallbackModels)
 	newBgCtx, newBgCancel := context.WithCancel(context.Background())
 
@@ -3306,6 +3412,9 @@ func (s *ModelProxy) Shutdown() {
 		pricingSyncer := s.remotePricingSyncer
 		oPool := s.oauthPool
 		sqlSt := s.sqlStore
+		policyRouter := s.policyRouter
+		fallbackSM := s.fallbackSessionMgr
+		secProv := s.secretProvider
 		s.mutex.RUnlock()
 
 		if bgCancel != nil {
@@ -3353,6 +3462,17 @@ func (s *ModelProxy) Shutdown() {
 		}
 		if gCloser != nil {
 			_ = gCloser.Close()
+		}
+		if policyRouter != nil {
+			_ = policyRouter.Close()
+		}
+		if fallbackSM != nil {
+			_ = fallbackSM.Close()
+		}
+		if secProv != nil {
+			if err := secProv.Close(); err != nil && s.logger != nil {
+				s.logger.Warnw("Failed to close secret manager provider", "error", err)
+			}
 		}
 		if mcpGW != nil {
 			_ = mcpGW.Close()
@@ -3467,6 +3587,7 @@ func (s *ModelProxy) HandleLegacyAdminCreateKey(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	s.mirrorVirtualKeyCreate(r.Context(), virtualKey.ID, virtualKey.Key)
 	s.emitControlPlaneAudit(r, "create", "virtual_key", virtualKey.ID, "success", map[string]any{
 		"name": virtualKey.Name,
 	})
@@ -3511,6 +3632,7 @@ func (s *ModelProxy) HandleLegacyAdminDeleteKey(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	s.mirrorVirtualKeyDelete(r.Context(), keyID)
 	s.emitControlPlaneAudit(r, "delete", "virtual_key", keyID, "success", nil)
 
 	if err := writeJSON(w, map[string]string{"status": "deleted"}); err != nil && s.logger != nil {
@@ -3641,7 +3763,7 @@ func (s *ModelProxy) SetGuardrails(pipeline *guardrails.Pipeline) {
 func (s *ModelProxy) policyVersion() string {
 	s.mutex.RLock()
 	cfg := s.config
-	hasPipeline := s.guardrails != nil
+	hasPipeline := s.guardrails != nil || (s.policyRouter != nil && len(s.policyRouter.Policies()) > 0)
 	s.mutex.RUnlock()
 	return computePolicyVersion(cfg, hasPipeline, s.policyEpoch.Load())
 }

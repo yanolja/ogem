@@ -22,6 +22,7 @@ import (
 	"github.com/yanolja/ogem/cache"
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/diagnostics"
+	"github.com/yanolja/ogem/guardrails"
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/payload"
@@ -534,7 +535,17 @@ func (s *ModelProxy) prepareChatRequest(
 	ctx context.Context,
 	openAiRequest *openai.ChatCompletionRequest,
 ) (*preparedChatRequest, error) {
-	if openAiRequest == nil || len(openAiRequest.Messages) == 0 {
+	if openAiRequest == nil {
+		return nil, BadRequestError{fmt.Errorf("no messages provided")}
+	}
+	if strings.TrimSpace(openAiRequest.PromptID) != "" {
+		resolvedReq, promptErr := s.resolveChatPromptReference(ctx, openAiRequest)
+		if promptErr != nil {
+			return nil, promptErr
+		}
+		openAiRequest = resolvedReq
+	}
+	if len(openAiRequest.Messages) == 0 {
 		return nil, BadRequestError{fmt.Errorf("no messages provided")}
 	}
 	if strings.TrimSpace(openAiRequest.Model) == "" && len(openAiRequest.Models) == 0 {
@@ -844,63 +855,110 @@ func (s *ModelProxy) executeChatCompletion(
 		filterRejectErr = BadRequestError{fmt.Errorf("explicit safety_settings require a native Gemini backend (studio or vertex)")}
 	}
 
-	resp, meta, err := executeModelOperation(ctx, s, modelExecOptions[*openai.ChatCompletionResponse]{
-		EndpointPath:    endpointPath,
-		RawModel:        effectiveReq.Model,
-		ExtraModels:     prepared.extraModels,
-		ProviderPrefs:   prepared.providerPrefs,
-		EstimatedTokens: estTokens,
-		FilterEndpoint:  filterEndpoint,
-		FilterRejectErr: filterRejectErr,
-		ChatRequest:     effectiveReq,
-		AllowHedge:      true,
-		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ChatCompletionResponse], error) {
-			reqCopy := cloneChatRequestForEndpoint(effectiveReq, ep, resolvedModel)
-			callCtx = withOpenRouterAttribution(callCtx, ep)
-			out, callErr := ep.endpoint.GenerateChatCompletion(callCtx, reqCopy)
-			if callErr != nil {
-				return endpointCallResult[*openai.ChatCompletionResponse]{}, callErr
-			}
-			if out == nil {
-				return endpointCallResult[*openai.ChatCompletionResponse]{}, fmt.Errorf("empty chat completion response")
-			}
+	runUpstream := func(execCtx context.Context) (*openai.ChatCompletionResponse, executionMeta, error) {
+		return executeModelOperation(execCtx, s, modelExecOptions[*openai.ChatCompletionResponse]{
+			EndpointPath:    endpointPath,
+			RawModel:        effectiveReq.Model,
+			ExtraModels:     prepared.extraModels,
+			ProviderPrefs:   prepared.providerPrefs,
+			EstimatedTokens: estTokens,
+			FilterEndpoint:  filterEndpoint,
+			FilterRejectErr: filterRejectErr,
+			ChatRequest:     effectiveReq,
+			AllowHedge:      true,
+			Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ChatCompletionResponse], error) {
+				reqCopy := cloneChatRequestForEndpoint(effectiveReq, ep, resolvedModel)
+				callCtx = withOpenRouterAttribution(callCtx, ep)
+				out, callErr := ep.endpoint.GenerateChatCompletion(callCtx, reqCopy)
+				if callErr != nil {
+					return endpointCallResult[*openai.ChatCompletionResponse]{}, callErr
+				}
+				if out == nil {
+					return endpointCallResult[*openai.ChatCompletionResponse]{}, fmt.Errorf("empty chat completion response")
+				}
 
-			// Apply outbound PII masking and OpenRouter reasoning exclusion when enabled.
-			if maskPII && piiMasker != nil {
-				maskChatResponsePII(piiMasker, out)
-			}
-			if prepared.excludeReasoning {
-				stripChatResponseReasoning(out)
-			}
+				// Apply outbound PII masking and OpenRouter reasoning exclusion when enabled.
+				if maskPII && piiMasker != nil {
+					maskChatResponsePII(piiMasker, out)
+				}
+				if prepared.excludeReasoning {
+					stripChatResponseReasoning(out)
+				}
 
-			calculatedCost := cost.CalculateChatCostForProvider(ep.endpoint.Provider(), resolvedModel, out.Usage)
-			if out.Usage.Cost == nil && (calculatedCost > 0 || prepared.includeUsageCost) {
-				c := calculatedCost
-				out.Usage.Cost = &c
+				calculatedCost := cost.CalculateChatCostForProvider(ep.endpoint.Provider(), resolvedModel, out.Usage)
+				if out.Usage.Cost == nil && (calculatedCost > 0 || prepared.includeUsageCost) {
+					c := calculatedCost
+					out.Usage.Cost = &c
+				}
+				totalToks := int64(out.Usage.TotalTokens)
+				if totalToks == 0 {
+					totalToks = int64(out.Usage.PromptTokens + out.Usage.CompletionTokens)
+				}
+				var cachedToks, reasoningToks int64
+				if out.Usage.PromptTokensDetails != nil {
+					cachedToks = int64(out.Usage.PromptTokensDetails.CachedTokens)
+				}
+				if out.Usage.CompletionTokensDetails != nil {
+					reasoningToks = int64(out.Usage.CompletionTokensDetails.ReasoningTokens)
+				}
+				return endpointCallResult[*openai.ChatCompletionResponse]{
+					Value:           out,
+					ResponseID:      out.Id,
+					InputTokens:     int64(out.Usage.PromptTokens),
+					OutputTokens:    int64(out.Usage.CompletionTokens),
+					CachedTokens:    cachedToks,
+					ReasoningTokens: reasoningToks,
+					TotalTokens:     totalToks,
+					CostUSD:         calculatedCost,
+				}, nil
+			},
+		})
+	}
+
+	var (
+		resp *openai.ChatCompletionResponse
+		meta executionMeta
+		err  error
+	)
+	if duringPipe := s.resolveDuringCallPipeline(ctx); duringPipe != nil {
+		type execOutcome struct {
+			resp *openai.ChatCompletionResponse
+			meta executionMeta
+		}
+		outcome, duringRes, duringErr := guardrails.EvaluateDuringCall(
+			ctx,
+			duringPipe,
+			guardrails.EvaluationInput{
+				Phase:    guardrails.PhasePreCall,
+				Model:    effectiveReq.Model,
+				TenantID: cacheTenantPrefix(ctx),
+				Content:  collectChatRequestPromptText(effectiveReq),
+			},
+			func(upstreamCtx context.Context) (execOutcome, error) {
+				rOut, mOut, eOut := runUpstream(upstreamCtx)
+				return execOutcome{resp: rOut, meta: mOut}, eOut
+			},
+		)
+		if duringRes.Action == guardrails.ActionBlock || duringRes.Action == guardrails.ActionFlag {
+			reason := duringRes.Reason
+			if reason == "" {
+				reason = "request blocked by during_call guardrail policy"
 			}
-			totalToks := int64(out.Usage.TotalTokens)
-			if totalToks == 0 {
-				totalToks = int64(out.Usage.PromptTokens + out.Usage.CompletionTokens)
+			return nil, executionMeta{Model: effectiveReq.Model, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, GuardrailBlockedError{Status: http.StatusBadRequest, Reason: reason}
+		}
+		if duringErr != nil && errors.Is(duringErr, guardrails.ErrGuardrailFailed) {
+			reason := duringRes.Reason
+			if reason == "" {
+				reason = "request blocked by during_call guardrail policy"
 			}
-			var cachedToks, reasoningToks int64
-			if out.Usage.PromptTokensDetails != nil {
-				cachedToks = int64(out.Usage.PromptTokensDetails.CachedTokens)
-			}
-			if out.Usage.CompletionTokensDetails != nil {
-				reasoningToks = int64(out.Usage.CompletionTokensDetails.ReasoningTokens)
-			}
-			return endpointCallResult[*openai.ChatCompletionResponse]{
-				Value:           out,
-				ResponseID:      out.Id,
-				InputTokens:     int64(out.Usage.PromptTokens),
-				OutputTokens:    int64(out.Usage.CompletionTokens),
-				CachedTokens:    cachedToks,
-				ReasoningTokens: reasoningToks,
-				TotalTokens:     totalToks,
-				CostUSD:         calculatedCost,
-			}, nil
-		},
-	})
+			return nil, executionMeta{Model: effectiveReq.Model, TotalLatency: time.Since(reqStart), Cache: cacheStatusBypass}, GuardrailBlockedError{Status: http.StatusBadRequest, Reason: reason}
+		}
+		resp = outcome.resp
+		meta = outcome.meta
+		err = duringErr
+	} else {
+		resp, meta, err = runUpstream(ctx)
+	}
 	if err != nil {
 		return nil, meta, err
 	}
@@ -990,7 +1048,7 @@ func (s *ModelProxy) executeChatStream(
 	models = s.applyPreCallFallbackSelection(models, estInputTokens, residencyGroup)
 
 	// Check streaming replay cache before upstream dispatch (enforcing virtual-key & tenant admission first).
-	if cacheMgr := s.getCacheManager(); cacheMgr != nil && !streamPIIRedact && s.getGuardrails() == nil {
+	if cacheMgr := s.getCacheManager(); cacheMgr != nil && !streamPIIRedact && len(s.resolvePostCallPipelines(ctx)) == 0 && s.resolveDuringCallPipeline(ctx) == nil {
 		if err := s.validateVirtualKeyForModel(ctx, models[0]); err != nil {
 			return false, err
 		}
@@ -1454,10 +1512,10 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 		}
 	}
 
-	guardrailPipeline := s.getGuardrails()
+	guardrailPipelines := s.resolvePostCallPipelines(ctx)
 	ownerID := cacheTenantPrefix(ctx)
 	cacheMgr := s.getCacheManager()
-	captureForCache := cacheMgr != nil && !streamPIIRedact && guardrailPipeline == nil
+	captureForCache := cacheMgr != nil && !streamPIIRedact && len(guardrailPipelines) == 0
 	var cachedChunks []*openai.ChatCompletionStreamResponse
 
 	choiceStates := make(map[int]*choiceStreamPolicyState)
@@ -1575,7 +1633,7 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 		if remaining == "" {
 			return nil
 		}
-		safeTail, gErr := applyStreamOutputPolicy(ctx, guardrailPipeline, ep.modelStatus.Name, ownerID, st, remaining)
+		safeTail, gErr := applyStreamOutputPolicies(ctx, guardrailPipelines, ep.modelStatus.Name, ownerID, st, remaining)
 		if gErr != nil {
 			return gErr
 		}
@@ -1709,7 +1767,7 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 					if deltaText == "" {
 						c.Delta.Content = nil
 					} else {
-						safeText, gErr := applyStreamOutputPolicy(ctx, guardrailPipeline, ep.modelStatus.Name, ownerID, st, deltaText)
+						safeText, gErr := applyStreamOutputPolicies(ctx, guardrailPipelines, ep.modelStatus.Name, ownerID, st, deltaText)
 						if gErr != nil {
 							streamErr = gErr
 							attemptCancel()

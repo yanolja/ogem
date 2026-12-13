@@ -175,6 +175,11 @@ type ChatCompletionRequest struct {
 	Route      string                 `json:"route,omitempty"`
 	Usage      *OpenRouterUsageConfig `json:"usage,omitempty"`
 
+	// Versioned prompt registry resolution extensions (stripped before upstream dispatch).
+	PromptID        string            `json:"prompt_id,omitempty"`
+	PromptVersion   int               `json:"prompt_version,omitempty"`
+	PromptVariables map[string]string `json:"prompt_variables,omitempty"`
+
 	// Internal Anthropic protocol pass-through metadata (never serialized on OpenAI wire).
 	AnthropicBeta    string                  `json:"-"`
 	AnthropicVersion string                  `json:"-"`
@@ -204,6 +209,9 @@ func (r *ChatCompletionRequest) StripGatewayExtensionsPreserveSafety() *ChatComp
 	cp.Plugins = nil
 	cp.Route = ""
 	cp.Usage = nil
+	cp.PromptID = ""
+	cp.PromptVersion = 0
+	cp.PromptVariables = nil
 	return &cp
 }
 

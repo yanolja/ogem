@@ -29,13 +29,14 @@ var (
 	ErrGuardrailFailed = errors.New("guardrail evaluation failed")
 )
 
-// Action is the closed 3-state guardrail verdict.
+// Action is the closed 4-state guardrail verdict.
 type Action uint8
 
 const (
 	ActionAllow Action = iota
 	ActionBlock
 	ActionMask
+	ActionFlag
 )
 
 // String returns the canonical wire name for Action.
@@ -47,6 +48,8 @@ func (a Action) String() string {
 		return "block"
 	case ActionMask:
 		return "mask"
+	case ActionFlag:
+		return "flag"
 	default:
 		return "unknown"
 	}
@@ -61,6 +64,8 @@ func ParseAction(raw string) (Action, error) {
 		return ActionBlock, nil
 	case "mask":
 		return ActionMask, nil
+	case "flag":
+		return ActionFlag, nil
 	default:
 		return ActionBlock, fmt.Errorf("invalid guardrail action %q", raw)
 	}
@@ -69,7 +74,7 @@ func ParseAction(raw string) (Action, error) {
 // MarshalJSON encodes Action as a canonical JSON string.
 func (a Action) MarshalJSON() ([]byte, error) {
 	switch a {
-	case ActionAllow, ActionBlock, ActionMask:
+	case ActionAllow, ActionBlock, ActionMask, ActionFlag:
 		return json.Marshal(a.String())
 	default:
 		return nil, fmt.Errorf("invalid guardrail action value %d", a)
@@ -242,6 +247,7 @@ type PipelineStats struct {
 	Evaluations int64 `json:"evaluations"`
 	Blocked     int64 `json:"blocked"`
 	Masked      int64 `json:"masked"`
+	Flagged     int64 `json:"flagged,omitempty"`
 	Errors      int64 `json:"errors"`
 }
 
@@ -262,6 +268,7 @@ type Pipeline struct {
 	evaluations atomic.Int64
 	blocked     atomic.Int64
 	masked      atomic.Int64
+	flagged     atomic.Int64
 	errors      atomic.Int64
 }
 
@@ -365,6 +372,9 @@ func (p *Pipeline) Evaluate(ctx context.Context, input EvaluationInput) (Evaluat
 	wasMasked := false
 	lastMaskRail := ""
 	lastMaskReason := ""
+	wasFlagged := false
+	lastFlagRail := ""
+	lastFlagReason := ""
 	maxScore := 0.0
 
 	for _, entry := range entries {
@@ -436,6 +446,13 @@ func (p *Pipeline) Evaluate(ctx context.Context, input EvaluationInput) (Evaluat
 			if res.Score > maxScore {
 				maxScore = res.Score
 			}
+		case ActionFlag:
+			wasFlagged = true
+			lastFlagRail = res.Guardrail
+			lastFlagReason = res.Reason
+			if res.Score > maxScore {
+				maxScore = res.Score
+			}
 		case ActionAllow:
 			if res.Score > maxScore {
 				maxScore = res.Score
@@ -463,6 +480,16 @@ func (p *Pipeline) Evaluate(ctx context.Context, input EvaluationInput) (Evaluat
 		}, nil
 	}
 
+	if wasFlagged {
+		p.flagged.Add(1)
+		return EvaluationResult{
+			Action:    ActionFlag,
+			Guardrail: lastFlagRail,
+			Reason:    lastFlagReason,
+			Score:     maxScore,
+		}, nil
+	}
+
 	return EvaluationResult{
 		Action: ActionAllow,
 		Score:  maxScore,
@@ -487,6 +514,8 @@ func (p *Pipeline) EvaluateMessages(
 
 	wasMasked := false
 	var lastMask EvaluationResult
+	wasFlagged := false
+	var lastFlag EvaluationResult
 	maxScore := 0.0
 
 	for i, text := range texts {
@@ -502,16 +531,24 @@ func (p *Pipeline) EvaluateMessages(
 		if res.Score > maxScore {
 			maxScore = res.Score
 		}
-		if res.Action == ActionMask {
+		switch res.Action {
+		case ActionMask:
 			out[i] = res.ModifiedContent
 			wasMasked = true
 			lastMask = res
+		case ActionFlag:
+			wasFlagged = true
+			lastFlag = res
 		}
 	}
 
 	if wasMasked {
 		lastMask.Score = maxScore
 		return out, lastMask, nil
+	}
+	if wasFlagged {
+		lastFlag.Score = maxScore
+		return out, lastFlag, nil
 	}
 
 	return out, EvaluationResult{Action: ActionAllow, Score: maxScore}, nil
@@ -526,6 +563,7 @@ func (p *Pipeline) Stats() PipelineStats {
 		Evaluations: p.evaluations.Load(),
 		Blocked:     p.blocked.Load(),
 		Masked:      p.masked.Load(),
+		Flagged:     p.flagged.Load(),
 		Errors:      p.errors.Load(),
 	}
 }

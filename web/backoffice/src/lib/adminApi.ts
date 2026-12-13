@@ -1228,3 +1228,598 @@ export async function clearCooldowns(
 export async function fetchPayloadRules(ctx: ApiClientContext): Promise<PayloadRulesResponse> {
   return adminRequest<PayloadRulesResponse>(ctx, 'GET', '/admin/api/payload-rules');
 }
+
+// ============================================================================
+// 6. Enterprise: Secrets, SCIM v2, Guardrail Policies, MCP Registry, A2A Agents
+// ============================================================================
+
+export function isSubsystemUnavailableError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 404 || err.status === 501 || err.status === 503);
+}
+
+export interface SecretsManagerStatus {
+  enabled: boolean;
+  provider?: string;
+  read_only: boolean;
+  virtual_key_mirror: boolean;
+  key_prefix?: string;
+  cache_ttl?: string | number;
+  healthy?: boolean;
+  message?: string;
+}
+
+export interface SCIMTokenItem {
+  id: string;
+  name: string;
+  org_id?: string;
+  allowed_domains?: string[];
+  active: boolean;
+  last_used_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
+  token?: string;
+}
+
+export interface CreateSCIMTokenPayload {
+  name: string;
+  org_id?: string;
+  allowed_domains?: string[];
+  active?: boolean;
+}
+
+export type GuardrailKind =
+  | 'presidio'
+  | 'lakera'
+  | 'azure_content_safety'
+  | 'openai_moderation'
+  | 'bedrock_guardrail'
+  | 'pii'
+  | 'prompt_injection'
+  | 'keyword'
+  | 'webhook';
+
+export type GuardrailMode =
+  | 'pre_call'
+  | 'during_call'
+  | 'post_call'
+  | 'logging_only'
+  | 'pre_mcp_call'
+  | 'post_mcp_call';
+
+export interface GuardrailPolicyItem {
+  id: string;
+  name: string;
+  kind: GuardrailKind | string;
+  mode: GuardrailMode | string;
+  config_json: string;
+  scope_org_id?: string;
+  scope_team_id?: string;
+  scope_key_id?: string;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface UpsertGuardrailPolicyPayload {
+  id?: string;
+  name: string;
+  kind: GuardrailKind | string;
+  mode: GuardrailMode | string;
+  config_json?: string;
+  scope_org_id?: string;
+  scope_team_id?: string;
+  scope_key_id?: string;
+  enabled: boolean;
+}
+
+export type MCPTransportType = 'streamable_http' | 'stdio';
+
+export type MCPAuthMode =
+  | 'none'
+  | 'static'
+  | 'bearer'
+  | 'oauth2_client_credentials'
+  | 'caller_passthrough'
+  | 'byok';
+
+export interface MCPServerItem {
+  id?: string;
+  name: string;
+  transport: MCPTransportType | string;
+  url?: string;
+  command?: string;
+  args?: string[];
+  enabled: boolean;
+  connected?: boolean;
+  auth_mode?: string;
+  allow_private_networks?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface UpsertMCPServerPayload {
+  name: string;
+  transport: MCPTransportType;
+  url?: string;
+  command?: string;
+  args?: string[];
+  enabled: boolean;
+  allow_private_networks?: boolean;
+  auth?: {
+    mode: string;
+    token?: string;
+    token_url?: string;
+    client_id?: string;
+    client_secret?: string;
+    scopes?: string[];
+  };
+}
+
+export interface MCPToolsetItem {
+  name: string;
+  tools: string[];
+}
+
+export type A2AAdapterType =
+  | 'a2a'
+  | 'vertex_agent'
+  | 'bedrock_agentcore'
+  | 'langgraph'
+  | 'azure_foundry';
+
+export interface A2AAgentItem {
+  id: string;
+  name: string;
+  description?: string;
+  adapter: A2AAdapterType | string;
+  endpoint_url: string;
+  allowed_orgs?: string[];
+  allowed_teams?: string[];
+  allowed_keys?: string[];
+  killed: boolean;
+  killed_reason?: string;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface UpsertA2AAgentPayload {
+  id?: string;
+  name: string;
+  description?: string;
+  adapter: A2AAdapterType | string;
+  endpoint_url: string;
+  allowed_orgs?: string[];
+  allowed_teams?: string[];
+  allowed_keys?: string[];
+  enabled: boolean;
+}
+
+function asObject(value: unknown): Record<string, unknown> {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return {};
+}
+
+function asStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function extractListPayload<T>(
+  raw: unknown,
+  keys: readonly string[],
+): { enabled: boolean; items: T[] } {
+  if (Array.isArray(raw)) {
+    return { enabled: true, items: raw as T[] };
+  }
+  const obj = asObject(raw);
+  const enabled = obj.enabled === false ? false : true;
+  for (const key of keys) {
+    if (Array.isArray(obj[key])) {
+      return { enabled, items: obj[key] as T[] };
+    }
+  }
+  return { enabled, items: [] };
+}
+
+export async function fetchSecretsStatus(ctx: ApiClientContext): Promise<SecretsManagerStatus> {
+  const raw = await adminRequest<Record<string, unknown>>(ctx, 'GET', '/admin/api/secrets/status');
+  const body = asObject(raw?.data && typeof raw.data === 'object' ? raw.data : raw);
+  const provider =
+    typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : undefined;
+  const enabled = typeof body.enabled === 'boolean' ? body.enabled : Boolean(provider);
+  const readOnly = Boolean(body.read_only ?? body.readOnly ?? false);
+  const virtualKeyMirror = Boolean(
+    body.virtual_key_mirror ??
+      body.mirror_virtual_keys ??
+      body.key_mirror_enabled ??
+      body.virtualKeyMirror ??
+      false,
+  );
+  return {
+    enabled,
+    provider,
+    read_only: readOnly,
+    virtual_key_mirror: virtualKeyMirror,
+    key_prefix: typeof body.key_prefix === 'string' ? body.key_prefix : undefined,
+    cache_ttl:
+      typeof body.cache_ttl === 'string' || typeof body.cache_ttl === 'number'
+        ? body.cache_ttl
+        : undefined,
+    healthy: typeof body.healthy === 'boolean' ? body.healthy : undefined,
+    message: typeof body.message === 'string' ? body.message : undefined,
+  };
+}
+
+function normalizeSCIMToken(raw: unknown): SCIMTokenItem {
+  const top = asObject(raw);
+  const nested = asObject(top.record ?? top.data ?? top.token_record);
+  const src = Object.keys(nested).length > 0 && typeof nested.id === 'string' ? nested : top;
+  const rawSecret =
+    typeof top.token === 'string' && top.token.trim()
+      ? top.token.trim()
+      : typeof top.raw_token === 'string' && top.raw_token.trim()
+        ? top.raw_token.trim()
+        : typeof top.secret === 'string' && top.secret.trim()
+          ? top.secret.trim()
+          : typeof top.bearer_token === 'string' && top.bearer_token.trim()
+            ? top.bearer_token.trim()
+            : typeof src.token === 'string' && src.token.trim()
+              ? src.token.trim()
+              : undefined;
+
+  return {
+    id: typeof src.id === 'string' ? src.id : '',
+    name: typeof src.name === 'string' ? src.name : '',
+    org_id: typeof src.org_id === 'string' && src.org_id ? src.org_id : undefined,
+    allowed_domains: asStringList(src.allowed_domains),
+    active: src.active === false ? false : true,
+    last_used_at: typeof src.last_used_at === 'string' ? src.last_used_at : null,
+    created_at: typeof src.created_at === 'string' ? src.created_at : undefined,
+    updated_at: typeof src.updated_at === 'string' ? src.updated_at : undefined,
+    token: rawSecret,
+  };
+}
+
+export async function listSCIMTokens(
+  ctx: ApiClientContext,
+): Promise<{ enabled: boolean; tokens: SCIMTokenItem[] }> {
+  const raw = await adminRequest<unknown>(ctx, 'GET', '/admin/api/scim/tokens');
+  const { enabled, items } = extractListPayload<unknown>(raw, ['tokens', 'data', 'items']);
+  return {
+    enabled,
+    tokens: items.map(normalizeSCIMToken).filter((item) => item.id || item.name),
+  };
+}
+
+export async function createSCIMToken(
+  ctx: ApiClientContext,
+  payload: CreateSCIMTokenPayload,
+): Promise<SCIMTokenItem> {
+  const body: Record<string, unknown> = {
+    name: payload.name.trim(),
+    active: payload.active ?? true,
+  };
+  if (payload.org_id?.trim()) body.org_id = payload.org_id.trim();
+  if (payload.allowed_domains && payload.allowed_domains.length > 0) {
+    body.allowed_domains = payload.allowed_domains;
+  }
+  const raw = await adminRequest<unknown>(ctx, 'POST', '/admin/api/scim/tokens', body);
+  return normalizeSCIMToken(raw);
+}
+
+export async function deleteSCIMToken(ctx: ApiClientContext, id: string): Promise<void> {
+  await adminRequest<void>(ctx, 'DELETE', `/admin/api/scim/tokens/${encodeURIComponent(id)}`);
+}
+
+function normalizeGuardrailPolicy(raw: unknown): GuardrailPolicyItem {
+  const obj = asObject(raw);
+  let configJson = '{}';
+  if (typeof obj.config_json === 'string' && obj.config_json.trim()) {
+    configJson = obj.config_json.trim();
+  } else if (obj.config && typeof obj.config === 'object') {
+    configJson = JSON.stringify(obj.config);
+  }
+  return {
+    id: typeof obj.id === 'string' ? obj.id : typeof obj.name === 'string' ? obj.name : '',
+    name: typeof obj.name === 'string' ? obj.name : '',
+    kind: typeof obj.kind === 'string' ? obj.kind : 'webhook',
+    mode: typeof obj.mode === 'string' ? obj.mode : 'pre_call',
+    config_json: configJson,
+    scope_org_id: typeof obj.scope_org_id === 'string' && obj.scope_org_id ? obj.scope_org_id : undefined,
+    scope_team_id:
+      typeof obj.scope_team_id === 'string' && obj.scope_team_id ? obj.scope_team_id : undefined,
+    scope_key_id: typeof obj.scope_key_id === 'string' && obj.scope_key_id ? obj.scope_key_id : undefined,
+    enabled: obj.enabled === false ? false : true,
+    created_at: typeof obj.created_at === 'string' ? obj.created_at : undefined,
+    updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : undefined,
+  };
+}
+
+export async function listGuardrailPolicies(
+  ctx: ApiClientContext,
+): Promise<{ enabled: boolean; policies: GuardrailPolicyItem[] }> {
+  const raw = await adminRequest<unknown>(ctx, 'GET', '/admin/api/guardrails');
+  const { enabled, items } = extractListPayload<unknown>(raw, [
+    'policies',
+    'guardrails',
+    'data',
+    'items',
+  ]);
+  return {
+    enabled,
+    policies: items.map(normalizeGuardrailPolicy).filter((p) => p.id || p.name),
+  };
+}
+
+export async function upsertGuardrailPolicy(
+  ctx: ApiClientContext,
+  payload: UpsertGuardrailPolicyPayload,
+): Promise<GuardrailPolicyItem> {
+  const body: Record<string, unknown> = {
+    name: payload.name.trim(),
+    kind: payload.kind,
+    mode: payload.mode,
+    config_json: payload.config_json?.trim() || '{}',
+    enabled: payload.enabled,
+  };
+  if (payload.id?.trim()) body.id = payload.id.trim();
+  if (payload.scope_org_id?.trim()) body.scope_org_id = payload.scope_org_id.trim();
+  if (payload.scope_team_id?.trim()) body.scope_team_id = payload.scope_team_id.trim();
+  if (payload.scope_key_id?.trim()) body.scope_key_id = payload.scope_key_id.trim();
+
+  const raw = await adminRequest<unknown>(ctx, 'POST', '/admin/api/guardrails', body);
+  const wrapped = asObject(raw);
+  return normalizeGuardrailPolicy(wrapped.policy ?? wrapped.data ?? raw);
+}
+
+export async function deleteGuardrailPolicy(ctx: ApiClientContext, id: string): Promise<void> {
+  await adminRequest<void>(ctx, 'DELETE', `/admin/api/guardrails/${encodeURIComponent(id)}`);
+}
+
+function normalizeMCPServer(raw: unknown): MCPServerItem {
+  const obj = asObject(raw);
+  let parsedCfg: Record<string, unknown> = {};
+  if (typeof obj.config_json === 'string' && obj.config_json.trim()) {
+    try {
+      parsedCfg = asObject(JSON.parse(obj.config_json));
+    } catch {
+      parsedCfg = {};
+    }
+  }
+  const authObj = asObject(obj.auth ?? parsedCfg.auth);
+  const url =
+    typeof obj.url === 'string' && obj.url
+      ? obj.url
+      : typeof parsedCfg.url === 'string' && parsedCfg.url
+        ? parsedCfg.url
+        : undefined;
+  const command =
+    typeof obj.command === 'string' && obj.command
+      ? obj.command
+      : typeof parsedCfg.command === 'string' && parsedCfg.command
+        ? parsedCfg.command
+        : undefined;
+  const rawTransport =
+    typeof obj.transport === 'string' && obj.transport
+      ? obj.transport
+      : typeof parsedCfg.transport === 'string' && parsedCfg.transport
+        ? parsedCfg.transport
+        : command && !url
+          ? 'stdio'
+          : 'streamable_http';
+  const authMode =
+    typeof obj.auth_mode === 'string' && obj.auth_mode
+      ? obj.auth_mode
+      : typeof authObj.mode === 'string' && authObj.mode
+        ? authObj.mode
+        : 'none';
+
+  return {
+    id: typeof obj.id === 'string' ? obj.id : undefined,
+    name: typeof obj.name === 'string' ? obj.name : '',
+    transport: rawTransport,
+    url,
+    command,
+    args: asStringList(obj.args ?? parsedCfg.args),
+    enabled: obj.enabled === false ? false : true,
+    connected: typeof obj.connected === 'boolean' ? obj.connected : undefined,
+    auth_mode: authMode,
+    allow_private_networks: Boolean(obj.allow_private_networks ?? parsedCfg.allow_private_networks),
+    created_at: typeof obj.created_at === 'string' ? obj.created_at : undefined,
+    updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : undefined,
+  };
+}
+
+export async function listMCPServers(
+  ctx: ApiClientContext,
+): Promise<{ enabled: boolean; servers: MCPServerItem[] }> {
+  const raw = await adminRequest<unknown>(ctx, 'GET', '/admin/api/mcp/servers');
+  const { enabled, items } = extractListPayload<unknown>(raw, ['servers', 'data', 'items']);
+  return {
+    enabled,
+    servers: items.map(normalizeMCPServer).filter((s) => s.name),
+  };
+}
+
+export async function upsertMCPServer(
+  ctx: ApiClientContext,
+  payload: UpsertMCPServerPayload,
+): Promise<MCPServerItem> {
+  const body: Record<string, unknown> = {
+    name: payload.name.trim(),
+    transport: payload.transport,
+    enabled: payload.enabled,
+  };
+  if (payload.transport === 'stdio') {
+    if (payload.command?.trim()) body.command = payload.command.trim();
+    if (payload.args && payload.args.length > 0) body.args = payload.args;
+  } else {
+    if (payload.url?.trim()) body.url = payload.url.trim();
+    if (payload.allow_private_networks) body.allow_private_networks = true;
+    if (payload.auth && payload.auth.mode && payload.auth.mode !== 'none') {
+      const authPayload: Record<string, unknown> = { mode: payload.auth.mode };
+      if (payload.auth.token?.trim()) authPayload.token = payload.auth.token.trim();
+      if (payload.auth.token_url?.trim()) authPayload.token_url = payload.auth.token_url.trim();
+      if (payload.auth.client_id?.trim()) authPayload.client_id = payload.auth.client_id.trim();
+      if (payload.auth.client_secret?.trim()) {
+        authPayload.client_secret = payload.auth.client_secret.trim();
+      }
+      if (payload.auth.scopes && payload.auth.scopes.length > 0) {
+        authPayload.scopes = payload.auth.scopes;
+      }
+      body.auth = authPayload;
+    }
+  }
+  const raw = await adminRequest<unknown>(ctx, 'POST', '/admin/api/mcp/servers', body);
+  const wrapped = asObject(raw);
+  return normalizeMCPServer(wrapped.server ?? wrapped.data ?? raw);
+}
+
+export async function deleteMCPServer(ctx: ApiClientContext, name: string): Promise<void> {
+  await adminRequest<void>(ctx, 'DELETE', `/admin/api/mcp/servers/${encodeURIComponent(name)}`);
+}
+
+export async function listMCPToolsets(
+  ctx: ApiClientContext,
+): Promise<{ enabled: boolean; toolsets: MCPToolsetItem[] }> {
+  const raw = await adminRequest<unknown>(ctx, 'GET', '/admin/api/mcp/toolsets');
+  if (Array.isArray(raw)) {
+    return {
+      enabled: true,
+      toolsets: raw
+        .map((item) => {
+          const obj = asObject(item);
+          return {
+            name: typeof obj.name === 'string' ? obj.name : '',
+            tools: asStringList(obj.tools ?? obj.patterns),
+          };
+        })
+        .filter((ts) => ts.name),
+    };
+  }
+  const obj = asObject(raw);
+  const enabled = obj.enabled === false ? false : true;
+  const source = obj.toolsets ?? obj.data ?? raw;
+  if (Array.isArray(source)) {
+    return {
+      enabled,
+      toolsets: source
+        .map((item) => {
+          const entry = asObject(item);
+          return {
+            name: typeof entry.name === 'string' ? entry.name : '',
+            tools: asStringList(entry.tools ?? entry.patterns),
+          };
+        })
+        .filter((ts) => ts.name),
+    };
+  }
+  const mapObj = asObject(source);
+  const toolsets: MCPToolsetItem[] = [];
+  for (const [k, v] of Object.entries(mapObj)) {
+    if (k === 'enabled' || k === 'count' || k === 'total') continue;
+    if (Array.isArray(v)) {
+      toolsets.push({ name: k, tools: asStringList(v) });
+    }
+  }
+  toolsets.sort((a, b) => a.name.localeCompare(b.name));
+  return { enabled, toolsets };
+}
+
+function normalizeA2AAgent(raw: unknown): A2AAgentItem {
+  const obj = asObject(raw);
+  return {
+    id: typeof obj.id === 'string' && obj.id ? obj.id : typeof obj.name === 'string' ? obj.name : '',
+    name: typeof obj.name === 'string' ? obj.name : '',
+    description: typeof obj.description === 'string' && obj.description ? obj.description : undefined,
+    adapter: typeof obj.adapter === 'string' && obj.adapter ? obj.adapter : 'a2a',
+    endpoint_url: typeof obj.endpoint_url === 'string' ? obj.endpoint_url : '',
+    allowed_orgs: asStringList(obj.allowed_orgs),
+    allowed_teams: asStringList(obj.allowed_teams),
+    allowed_keys: asStringList(obj.allowed_keys),
+    killed: Boolean(obj.killed),
+    killed_reason:
+      typeof obj.killed_reason === 'string' && obj.killed_reason ? obj.killed_reason : undefined,
+    enabled: obj.enabled === false ? false : true,
+    created_at: typeof obj.created_at === 'string' ? obj.created_at : undefined,
+    updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : undefined,
+  };
+}
+
+export async function listA2AAgents(
+  ctx: ApiClientContext,
+): Promise<{ enabled: boolean; agents: A2AAgentItem[] }> {
+  const raw = await adminRequest<unknown>(ctx, 'GET', '/admin/api/agents');
+  const { enabled, items } = extractListPayload<unknown>(raw, ['agents', 'data', 'items']);
+  return {
+    enabled,
+    agents: items.map(normalizeA2AAgent).filter((a) => a.id || a.name),
+  };
+}
+
+export async function upsertA2AAgent(
+  ctx: ApiClientContext,
+  payload: UpsertA2AAgentPayload,
+): Promise<A2AAgentItem> {
+  const body: Record<string, unknown> = {
+    name: payload.name.trim(),
+    adapter: payload.adapter,
+    endpoint_url: payload.endpoint_url.trim(),
+    enabled: payload.enabled,
+  };
+  if (payload.id?.trim()) body.id = payload.id.trim();
+  if (payload.description?.trim()) body.description = payload.description.trim();
+  if (payload.allowed_orgs && payload.allowed_orgs.length > 0) {
+    body.allowed_orgs = payload.allowed_orgs;
+  }
+  if (payload.allowed_teams && payload.allowed_teams.length > 0) {
+    body.allowed_teams = payload.allowed_teams;
+  }
+  if (payload.allowed_keys && payload.allowed_keys.length > 0) {
+    body.allowed_keys = payload.allowed_keys;
+  }
+  const raw = await adminRequest<unknown>(ctx, 'POST', '/admin/api/agents', body);
+  const wrapped = asObject(raw);
+  return normalizeA2AAgent(wrapped.agent ?? wrapped.data ?? raw);
+}
+
+export async function deleteA2AAgent(ctx: ApiClientContext, id: string): Promise<void> {
+  await adminRequest<void>(ctx, 'DELETE', `/admin/api/agents/${encodeURIComponent(id)}`);
+}
+
+export async function killA2AAgent(
+  ctx: ApiClientContext,
+  id: string,
+  reason?: string,
+): Promise<A2AAgentItem | void> {
+  const raw = await adminRequest<unknown>(
+    ctx,
+    'POST',
+    `/admin/api/agents/${encodeURIComponent(id)}/kill`,
+    reason?.trim() ? { reason: reason.trim() } : {},
+  );
+  if (!raw) return;
+  const wrapped = asObject(raw);
+  return normalizeA2AAgent(wrapped.agent ?? wrapped.data ?? raw);
+}
+
+export async function resumeA2AAgent(
+  ctx: ApiClientContext,
+  id: string,
+): Promise<A2AAgentItem | void> {
+  const raw = await adminRequest<unknown>(
+    ctx,
+    'POST',
+    `/admin/api/agents/${encodeURIComponent(id)}/resume`,
+    {},
+  );
+  if (!raw) return;
+  const wrapped = asObject(raw);
+  return normalizeA2AAgent(wrapped.agent ?? wrapped.data ?? raw);
+}

@@ -22,6 +22,8 @@ import (
 	"github.com/yanolja/ogem/cache"
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/diagnostics"
+	"github.com/yanolja/ogem/enterpriseapi"
+	"github.com/yanolja/ogem/mcp"
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/oauthpool"
 	"github.com/yanolja/ogem/openai"
@@ -30,6 +32,7 @@ import (
 	"github.com/yanolja/ogem/provider"
 	"github.com/yanolja/ogem/provider/compat"
 	"github.com/yanolja/ogem/routing"
+	"github.com/yanolja/ogem/secrets"
 	"github.com/yanolja/ogem/security"
 	"github.com/yanolja/ogem/store"
 	"github.com/yanolja/ogem/utils/env"
@@ -97,14 +100,19 @@ type GuardrailsConfig struct {
 	AllowPrivateNetworks bool              `yaml:"allow_private_networks,omitempty" json:"allow_private_networks,omitempty"`
 }
 
-// MCPServerConfig configures an upstream Streamable-HTTP MCP server.
+// MCPServerConfig configures an upstream Streamable-HTTP or stdio MCP server.
 type MCPServerConfig struct {
-	Name                 string            `yaml:"name" json:"name"`
-	URL                  string            `yaml:"url" json:"url"`
-	Headers              map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
-	Timeout              string            `yaml:"timeout,omitempty" json:"timeout,omitempty"`
-	Enabled              bool              `yaml:"enabled" json:"enabled"`
-	AllowPrivateNetworks bool              `yaml:"allow_private_networks,omitempty" json:"allow_private_networks,omitempty"`
+	Name                 string                  `yaml:"name" json:"name"`
+	Transport            string                  `yaml:"transport,omitempty" json:"transport,omitempty"`
+	URL                  string                  `yaml:"url,omitempty" json:"url,omitempty"`
+	Command              string                  `yaml:"command,omitempty" json:"command,omitempty"`
+	Args                 []string                `yaml:"args,omitempty" json:"args,omitempty"`
+	Env                  []string                `yaml:"env,omitempty" json:"env,omitempty"`
+	Headers              map[string]string       `yaml:"headers,omitempty" json:"headers,omitempty"`
+	Auth                 *mcp.UpstreamAuthConfig `yaml:"auth,omitempty" json:"auth,omitempty"`
+	Timeout              string                  `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	Enabled              bool                    `yaml:"enabled" json:"enabled"`
+	AllowPrivateNetworks bool                    `yaml:"allow_private_networks,omitempty" json:"allow_private_networks,omitempty"`
 }
 
 // AutoRouterConfig configures ordered model preferences for ogem/auto complexity tiers.
@@ -520,6 +528,19 @@ type Config struct {
 	// OpenAI WebSocket Responses API proxy (/v1/responses upgrade + /backend-api/codex/responses).
 	EnableResponsesWS      bool   `yaml:"enable_responses_ws,omitempty" json:"enable_responses_ws,omitempty"`
 	ResponsesWSUpstreamURL string `yaml:"responses_ws_upstream_url,omitempty" json:"responses_ws_upstream_url,omitempty"`
+
+	// Enterprise identity, secret management, MCP, A2A, guardrails, cloud passthrough, and data-plane APIs.
+	SCIM              *auth.SCIMConfig            `yaml:"scim,omitempty" json:"scim,omitempty"`
+	SAML              *auth.SAMLConfig            `yaml:"saml,omitempty" json:"saml,omitempty"`
+	SecretManager     *secrets.Config             `yaml:"secret_manager,omitempty" json:"secret_manager,omitempty"`
+	MCPOAuth          *mcp.OAuthConfig            `yaml:"mcp_oauth,omitempty" json:"mcp_oauth,omitempty"`
+	MCPEnterprise     *mcp.EnterpriseConfig       `yaml:"mcp_enterprise,omitempty" json:"mcp_enterprise,omitempty"`
+	A2A               *A2AConfig                  `yaml:"a2a,omitempty" json:"a2a,omitempty"`
+	GuardrailPolicies []GuardrailPolicyConfig     `yaml:"guardrail_policies,omitempty" json:"guardrail_policies,omitempty"`
+	CloudPassthrough  *CloudPassthroughConfig     `yaml:"cloud_passthrough,omitempty" json:"cloud_passthrough,omitempty"`
+	Videos            *enterpriseapi.VideosConfig `yaml:"videos,omitempty" json:"videos,omitempty"`
+	OCR               *enterpriseapi.OCRConfig    `yaml:"ocr,omitempty" json:"ocr,omitempty"`
+	Search            *enterpriseapi.SearchConfig `yaml:"search,omitempty" json:"search,omitempty"`
 }
 
 // Redacted returns a shallow copy of Config with all non-empty API secrets masked
@@ -805,6 +826,8 @@ func (c *Config) Redacted() Config {
 	cp.AuditLog = redactAuditConfig(c.AuditLog, redact)
 	cp.ContentFilter = redactContentFilterConfig(c.ContentFilter, redact)
 	cp.Encryption = redactEncryptionConfig(c.Encryption, redact)
+
+	redactEnterpriseConfig(c, &cp, redact)
 
 	return cp
 }
@@ -1391,6 +1414,8 @@ func applyEnterpriseEnvOverrides(cfg *Config) {
 		}
 		cfg.ProviderCredentials = normalized
 	}
+
+	applyEnterpriseFeatureEnvOverrides(cfg)
 }
 
 func normalizeCredentialStrategyName(raw string) (string, error) {
