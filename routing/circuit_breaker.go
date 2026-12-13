@@ -1,7 +1,7 @@
 package routing
 
 import (
-	"encoding/json"
+	"github.com/goccy/go-json"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -126,6 +126,11 @@ type CircuitSnapshot struct {
 	OpenedUntil          *time.Time   `json:"opened_until,omitempty"`
 }
 
+type breakerKey struct {
+	provider string
+	region   string
+}
+
 type circuitEntry struct {
 	state                BreakerState
 	consecutiveFailures  int
@@ -139,20 +144,22 @@ type circuitEntry struct {
 // CircuitBreakerRegistry tracks independent 3-state circuit breakers per
 // (provider, region) endpoint. All exported methods are safe for concurrent use.
 type CircuitBreakerRegistry struct {
-	enabled atomic.Bool
-	mu      sync.RWMutex
-	cfg     BreakerConfig
-	entries map[string]*circuitEntry
-	now     func() time.Time
+	enabled       atomic.Bool
+	mu            sync.RWMutex
+	cfg           BreakerConfig
+	entries       map[string]*circuitEntry
+	entriesByPair map[breakerKey]*circuitEntry
+	now           func() time.Time
 }
 
 // NewCircuitBreakerRegistry creates a thread-safe per-endpoint circuit breaker registry.
 func NewCircuitBreakerRegistry(cfg BreakerConfig) *CircuitBreakerRegistry {
 	normalized := normalizeBreakerConfig(cfg)
 	reg := &CircuitBreakerRegistry{
-		cfg:     normalized,
-		entries: make(map[string]*circuitEntry),
-		now:     time.Now,
+		cfg:           normalized,
+		entries:       make(map[string]*circuitEntry),
+		entriesByPair: make(map[breakerKey]*circuitEntry),
+		now:           time.Now,
 	}
 	reg.enabled.Store(normalized.Enabled)
 	return reg
@@ -196,7 +203,7 @@ func (r *CircuitBreakerRegistry) CanAllow(provider, region string) bool {
 		return true
 	}
 
-	entry, exists := r.entries[circuitEndpointKey(provider, region)]
+	entry, exists := r.entriesByPair[breakerKey{provider: provider, region: region}]
 	if !exists {
 		return true
 	}
@@ -222,15 +229,15 @@ func (r *CircuitBreakerRegistry) Allow(provider, region string) bool {
 		return true
 	}
 
-	key := circuitEndpointKey(provider, region)
+	bk := breakerKey{provider: provider, region: region}
 
-	// RLock fast-path for already-tracked Closed (or still-Open) circuits.
+	// RLock fast-path for already-tracked Closed (or still-Open) circuits with zero string allocation.
 	r.mu.RLock()
 	if !r.cfg.Enabled {
 		r.mu.RUnlock()
 		return true
 	}
-	if entry, exists := r.entries[key]; exists {
+	if entry, exists := r.entriesByPair[bk]; exists {
 		switch entry.state {
 		case BreakerClosed:
 			r.mu.RUnlock()
@@ -286,14 +293,22 @@ func (r *CircuitBreakerRegistry) Allow(provider, region string) bool {
 // does not stay wedged in HalfOpen. Safe to call on nil receivers or when no
 // probe slot is held (clamped at 0).
 func (r *CircuitBreakerRegistry) ReleaseProbe(provider, region string) {
-	if r == nil {
+	if r == nil || !r.enabled.Load() {
 		return
 	}
+
+	bk := breakerKey{provider: provider, region: region}
+	r.mu.RLock()
+	if entry, exists := r.entriesByPair[bk]; !exists || entry.halfOpenInFlight == 0 {
+		r.mu.RUnlock()
+		return
+	}
+	r.mu.RUnlock()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	entry, exists := r.entries[circuitEndpointKey(provider, region)]
+	entry, exists := r.entriesByPair[bk]
 	if !exists {
 		return
 	}
@@ -311,7 +326,7 @@ func (r *CircuitBreakerRegistry) RecordSuccess(provider, region string) {
 		return
 	}
 
-	key := circuitEndpointKey(provider, region)
+	bk := breakerKey{provider: provider, region: region}
 
 	// RLock fast-path when circuit is already Closed with zero consecutive failures.
 	r.mu.RLock()
@@ -319,7 +334,7 @@ func (r *CircuitBreakerRegistry) RecordSuccess(provider, region string) {
 		r.mu.RUnlock()
 		return
 	}
-	if entry, exists := r.entries[key]; exists && entry.state == BreakerClosed && entry.consecutiveFailures == 0 {
+	if entry, exists := r.entriesByPair[bk]; exists && entry.state == BreakerClosed && entry.consecutiveFailures == 0 {
 		entry.consecutiveSuccesses.Add(1)
 		r.mu.RUnlock()
 		return
@@ -410,7 +425,7 @@ func (r *CircuitBreakerRegistry) State(provider, region string) BreakerState {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	entry, exists := r.entries[circuitEndpointKey(provider, region)]
+	entry, exists := r.entriesByPair[breakerKey{provider: provider, region: region}]
 	if !exists {
 		return BreakerClosed
 	}
@@ -431,7 +446,7 @@ func (r *CircuitBreakerRegistry) resetExisting(provider, region string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	entry, exists := r.entries[circuitEndpointKey(provider, region)]
+	entry, exists := r.entriesByPair[breakerKey{provider: provider, region: region}]
 	if !exists {
 		return false
 	}
@@ -453,12 +468,11 @@ func (r *CircuitBreakerRegistry) snapshotEndpoint(provider, region string) (Circ
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	key := circuitEndpointKey(provider, region)
-	entry, exists := r.entries[key]
+	entry, exists := r.entriesByPair[breakerKey{provider: provider, region: region}]
 	if !exists {
 		return CircuitSnapshot{}, false
 	}
-	return snapshotFromEntry(key, entry), true
+	return snapshotFromEntry(circuitEndpointKey(provider, region), entry), true
 }
 
 // Snapshot returns a point-in-time copy of all tracked endpoint circuits.
@@ -501,14 +515,16 @@ func (r *CircuitBreakerRegistry) currentTime() time.Time {
 }
 
 func (r *CircuitBreakerRegistry) getOrCreateEntryLocked(provider, region string, now time.Time) *circuitEntry {
-	key := circuitEndpointKey(provider, region)
-	entry, exists := r.entries[key]
+	bk := breakerKey{provider: provider, region: region}
+	entry, exists := r.entriesByPair[bk]
 	if !exists {
+		key := circuitEndpointKey(provider, region)
 		entry = &circuitEntry{
 			state:           BreakerClosed,
 			lastStateChange: now,
 		}
 		r.entries[key] = entry
+		r.entriesByPair[bk] = entry
 	}
 	return entry
 }

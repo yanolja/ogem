@@ -4,8 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
+	"github.com/goccy/go-json"
 	"math"
 	"slices"
 	"strings"
@@ -299,22 +299,26 @@ func (r *Router) SyncSharedMetrics(ctx context.Context) error {
 
 	r.mutex.RLock()
 	for endpointKey, m := range r.endpointMetrics {
+		totalReqs := m.loadTotalRequests()
 		m.mutex.RLock()
-		if m.TotalRequests > 0 && m.TotalRequests > m.lastPublishedRequests {
-			ema := m.RecentLatency
+		lastPubReqs := m.lastPublishedRequests
+		lastPubAt := m.lastPublishedAt
+		m.mutex.RUnlock()
+		if totalReqs > 0 && totalReqs > lastPubReqs {
+			ema := m.loadRecentLatency()
 			if ema <= 0 {
-				ema = m.AverageLatency
+				ema = m.loadAverageLatency()
 			}
-			sr := m.RecentSuccessRate
-			if m.lastUpdated.IsZero() && m.TotalRequests > 0 {
-				sr = float64(m.SuccessfulRequests) / float64(m.TotalRequests)
+			sr := m.loadRecentSuccessRate()
+			if !m.hasRecentStats.Load() && totalReqs > 0 {
+				sr = float64(m.loadSuccessfulRequests()) / float64(totalReqs)
 			}
 			ts := now
-			if !m.lastPublishedAt.IsZero() && !ts.After(m.lastPublishedAt) {
-				ts = m.lastPublishedAt.Add(time.Nanosecond)
+			if !lastPubAt.IsZero() && !ts.After(lastPubAt) {
+				ts = lastPubAt.Add(time.Nanosecond)
 			}
-			p50 := m.percentileLatencyLocked(0.50)
-			p95 := m.percentileLatencyLocked(0.95)
+			p50 := m.percentileLatency(0.50)
+			p95 := m.percentileLatency(0.95)
 			toPublish = append(toPublish, publishItem{
 				key: endpointKey,
 				payload: SharedEndpointMetrics{
@@ -324,14 +328,13 @@ func (r *Router) SyncSharedMetrics(ctx context.Context) error {
 					P50NS:        p50.Nanoseconds(),
 					P95NS:        p95.Nanoseconds(),
 					SuccessRate:  clampUnitFloat(sr),
-					SampleCount:  m.TotalRequests,
+					SampleCount:  totalReqs,
 				},
 				metrics:  m,
-				samples:  m.TotalRequests,
+				samples:  totalReqs,
 				sentTime: ts,
 			})
 		}
-		m.mutex.RUnlock()
 	}
 	r.mutex.RUnlock()
 
@@ -423,6 +426,25 @@ func (r *Router) mergeRemoteEndpointMetrics(endpointKey string, remote SharedEnd
 			CircuitState: CircuitClosed,
 		}
 		r.endpointMetrics[endpointKey] = metrics
+		if slash := strings.IndexByte(endpointKey, '/'); slash >= 0 {
+			rk := routerEndpointKey{
+				provider: endpointKey[:slash],
+				region:   endpointKey[slash+1:],
+			}
+			oldSnap := r.metricsSnap.Load()
+			newLen := 1
+			if oldSnap != nil {
+				newLen = len(*oldSnap) + 1
+			}
+			nextSnap := make(map[routerEndpointKey]*EndpointMetrics, newLen)
+			if oldSnap != nil {
+				for k, v := range *oldSnap {
+					nextSnap[k] = v
+				}
+			}
+			nextSnap[rk] = metrics
+			r.metricsSnap.Store(&nextSnap)
+		}
 	}
 	r.lastMergedRemote[endpointKey] = remoteMergeStamp{
 		podID:       remote.PodID,
@@ -439,16 +461,17 @@ func (r *Router) mergeRemoteEndpointMetrics(endpointKey string, remote SharedEnd
 	metrics.mutex.Lock()
 	defer metrics.mutex.Unlock()
 
-	localSamples := metrics.TotalRequests + metrics.sharedSamples
+	localSamples := metrics.loadTotalRequests() + metrics.sharedSamples
 	wLocal := float64(min(localSamples, maxSharedMergeWeight))
 	wRemote := float64(min(remote.SampleCount, maxSharedMergeWeight))
 
 	if wLocal <= 0 {
 		if remoteEMA > 0 {
-			metrics.RecentLatency = remoteEMA
-			metrics.AverageLatency = remoteEMA
+			metrics.recentLatencyNS.Store(int64(remoteEMA))
+			metrics.avgLatencyNS.Store(int64(remoteEMA))
 		}
-		metrics.RecentSuccessRate = remoteSR
+		metrics.recentSuccessRateBits.Store(math.Float64bits(remoteSR))
+		metrics.hasRecentStats.Store(true)
 		if remoteP50 > 0 {
 			metrics.sharedP50 = remoteP50
 		}
@@ -458,23 +481,28 @@ func (r *Router) mergeRemoteEndpointMetrics(endpointKey string, remote SharedEnd
 	} else {
 		alpha := wRemote / (wLocal + wRemote)
 		if remoteEMA > 0 {
-			baseRecent := metrics.RecentLatency
+			baseRecent := metrics.loadRecentLatency()
 			if baseRecent <= 0 {
-				baseRecent = metrics.AverageLatency
+				baseRecent = metrics.loadAverageLatency()
 			}
 			if baseRecent <= 0 {
-				metrics.RecentLatency = remoteEMA
-				metrics.AverageLatency = remoteEMA
+				metrics.recentLatencyNS.Store(int64(remoteEMA))
+				metrics.avgLatencyNS.Store(int64(remoteEMA))
 			} else {
-				metrics.RecentLatency = time.Duration(float64(baseRecent)*(1-alpha) + float64(remoteEMA)*alpha)
-				if metrics.AverageLatency <= 0 {
-					metrics.AverageLatency = remoteEMA
+				mergedRecent := time.Duration(float64(baseRecent)*(1-alpha) + float64(remoteEMA)*alpha)
+				metrics.recentLatencyNS.Store(int64(mergedRecent))
+				curAvg := metrics.loadAverageLatency()
+				if curAvg <= 0 {
+					metrics.avgLatencyNS.Store(int64(remoteEMA))
 				} else {
-					metrics.AverageLatency = time.Duration(float64(metrics.AverageLatency)*(1-alpha) + float64(remoteEMA)*alpha)
+					mergedAvg := time.Duration(float64(curAvg)*(1-alpha) + float64(remoteEMA)*alpha)
+					metrics.avgLatencyNS.Store(int64(mergedAvg))
 				}
 			}
 		}
-		metrics.RecentSuccessRate = clampUnitFloat(metrics.RecentSuccessRate*(1-alpha) + remoteSR*alpha)
+		mergedSR := clampUnitFloat(metrics.loadRecentSuccessRate()*(1-alpha) + remoteSR*alpha)
+		metrics.recentSuccessRateBits.Store(math.Float64bits(mergedSR))
+		metrics.hasRecentStats.Store(true)
 		if remoteP50 > 0 {
 			if metrics.sharedP50 <= 0 {
 				metrics.sharedP50 = remoteP50

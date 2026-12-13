@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yanolja/ogem"
@@ -109,56 +110,188 @@ type GatewayHealthResponse struct {
 	MetricsEnabled      bool                               `json:"metrics_enabled"`
 }
 
-// activityRing is a bounded, thread-safe circular buffer of sanitized ActivityRecord entries.
-type activityRing struct {
+const (
+	activityShardCount = 32
+	activityShardInit  = 64
+)
+
+type activityEntry struct {
+	rec      ActivityRecord
+	zeroSeq  uint64 // populated only when rec.Timestamp.IsZero()
+	localSeq uint64
+}
+
+type activityShard struct {
 	mu      sync.RWMutex
-	entries []ActivityRecord
-	cap     int
+	entries []activityEntry
 	head    int
 	count   int
+	seq     uint64
+	_       [64]byte // cache-line isolation between adjacent shards
+}
+
+type activityShardToken struct {
+	idx uint32
+}
+
+var (
+	activityShardNext   atomic.Uint32
+	activityShardTokens = [activityShardCount]activityShardToken{
+		{idx: 0}, {idx: 1}, {idx: 2}, {idx: 3}, {idx: 4}, {idx: 5}, {idx: 6}, {idx: 7},
+		{idx: 8}, {idx: 9}, {idx: 10}, {idx: 11}, {idx: 12}, {idx: 13}, {idx: 14}, {idx: 15},
+		{idx: 16}, {idx: 17}, {idx: 18}, {idx: 19}, {idx: 20}, {idx: 21}, {idx: 22}, {idx: 23},
+		{idx: 24}, {idx: 25}, {idx: 26}, {idx: 27}, {idx: 28}, {idx: 29}, {idx: 30}, {idx: 31},
+	}
+	activityShardPool = sync.Pool{
+		New: func() any {
+			idx := (activityShardNext.Add(1) - 1) & (activityShardCount - 1)
+			return &activityShardTokens[idx]
+		},
+	}
+)
+
+// activityRing is a bounded, thread-safe circular buffer of sanitized ActivityRecord entries.
+// When capacity >= activityShardCount, writes stripe across 32 cache-line-padded sub-rings
+// via a static zero-alloc token pool to eliminate multi-core lock contention.
+type activityRing struct {
+	cap       int
+	sharded   bool
+	zeroTSSeq atomic.Uint64
+	_         [40]byte
+	shards    [activityShardCount]activityShard
 }
 
 func newActivityRing(capacity int) *activityRing {
 	if capacity <= 0 {
 		capacity = defaultActivityRingCapacity
 	}
-	return &activityRing{
-		entries: make([]ActivityRecord, capacity),
+	r := &activityRing{
 		cap:     capacity,
+		sharded: capacity >= activityShardCount,
 	}
+	if !r.sharded {
+		r.shards[0].entries = make([]activityEntry, capacity)
+	}
+	return r
 }
 
 func (r *activityRing) Add(rec ActivityRecord) {
 	if r == nil || r.cap <= 0 {
 		return
 	}
-	r.mu.Lock()
-	r.entries[r.head] = rec
-	r.head = (r.head + 1) % r.cap
-	if r.count < r.cap {
-		r.count++
+
+	var zeroSeq uint64
+	if r.sharded && rec.Timestamp.IsZero() {
+		zeroSeq = r.zeroTSSeq.Add(1)
 	}
-	r.mu.Unlock()
+
+	var shard *activityShard
+	var tok *activityShardToken
+	if r.sharded {
+		tok, _ = activityShardPool.Get().(*activityShardToken)
+		if tok == nil {
+			tok = &activityShardTokens[0]
+		}
+		shard = &r.shards[tok.idx]
+	} else {
+		shard = &r.shards[0]
+	}
+
+	shard.mu.Lock()
+	shard.seq++
+	entry := activityEntry{
+		rec:      rec,
+		zeroSeq:  zeroSeq,
+		localSeq: shard.seq,
+	}
+	if len(shard.entries) == 0 {
+		shard.entries = make([]activityEntry, min(r.cap, activityShardInit))
+	} else if shard.count == len(shard.entries) && len(shard.entries) < r.cap {
+		nextCap := min(len(shard.entries)*4, r.cap)
+		grown := make([]activityEntry, nextCap)
+		oldest := shard.head
+		n1 := copy(grown, shard.entries[oldest:])
+		copy(grown[n1:], shard.entries[:oldest])
+		shard.entries = grown
+		shard.head = shard.count
+	}
+	shard.entries[shard.head] = entry
+	shard.head++
+	if shard.head == len(shard.entries) {
+		shard.head = 0
+	}
+	if shard.count < len(shard.entries) {
+		shard.count++
+	}
+	shard.mu.Unlock()
+
+	if tok != nil {
+		activityShardPool.Put(tok)
+	}
 }
 
 // SnapshotNewestFirst returns a copy of all retained records ordered newest-first.
 func (r *activityRing) SnapshotNewestFirst() []ActivityRecord {
-	if r == nil {
+	if r == nil || r.cap <= 0 {
 		return nil
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	if r.count == 0 {
-		return nil
-	}
-	out := make([]ActivityRecord, r.count)
-	for i := 0; i < r.count; i++ {
-		idx := r.head - 1 - i
-		if idx < 0 {
-			idx += r.cap
+	if !r.sharded {
+		shard := &r.shards[0]
+		shard.mu.RLock()
+		defer shard.mu.RUnlock()
+		if shard.count == 0 {
+			return nil
 		}
-		out[i] = r.entries[idx]
+		out := make([]ActivityRecord, shard.count)
+		ringLen := len(shard.entries)
+		for i := 0; i < shard.count; i++ {
+			idx := shard.head - 1 - i
+			if idx < 0 {
+				idx += ringLen
+			}
+			out[i] = shard.entries[idx].rec
+		}
+		return out
+	}
+
+	var all []activityEntry
+	for sIdx := 0; sIdx < activityShardCount; sIdx++ {
+		shard := &r.shards[sIdx]
+		shard.mu.RLock()
+		if shard.count > 0 {
+			ringLen := len(shard.entries)
+			if all == nil {
+				all = make([]activityEntry, 0, min(r.cap*2, shard.count*4))
+			}
+			for i := 0; i < shard.count; i++ {
+				idx := shard.head - 1 - i
+				if idx < 0 {
+					idx += ringLen
+				}
+				all = append(all, shard.entries[idx])
+			}
+		}
+		shard.mu.RUnlock()
+	}
+	if len(all) == 0 {
+		return nil
+	}
+
+	sort.Slice(all, func(i, j int) bool {
+		ti, tj := all[i].rec.Timestamp, all[j].rec.Timestamp
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		if all[i].zeroSeq != all[j].zeroSeq {
+			return all[i].zeroSeq > all[j].zeroSeq
+		}
+		return all[i].localSeq > all[j].localSeq
+	})
+
+	n := min(len(all), r.cap)
+	out := make([]ActivityRecord, n)
+	for i := 0; i < n; i++ {
+		out[i] = all[i].rec
 	}
 	return out
 }
@@ -175,8 +308,13 @@ func (s *ModelProxy) getActivityRing() *activityRing {
 	return s.activity
 }
 
+var activityErrReplacer = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ")
+
 func sanitizeActivityError(errMsg string) string {
-	cleaned := strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(errMsg))
+	if errMsg == "" {
+		return ""
+	}
+	cleaned := strings.TrimSpace(activityErrReplacer.Replace(errMsg))
 	if cleaned == "" {
 		return ""
 	}

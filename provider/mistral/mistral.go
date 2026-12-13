@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
@@ -93,15 +94,11 @@ func (p *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
 		return
 	}
 	if client != nil && p.client != client {
-		if p.client != nil {
-			p.client.CloseIdleConnections()
-		}
+		provider.CloseIdleConnectionsIfDedicated(p.client)
 		p.client = client
 	}
 	if streamClient != nil && p.streamClient != streamClient {
-		if p.streamClient != nil {
-			p.streamClient.CloseIdleConnections()
-		}
+		provider.CloseIdleConnectionsIfDedicated(p.streamClient)
 		p.streamClient = streamClient
 	}
 }
@@ -139,7 +136,9 @@ func remapMistralToolCallID(id string) string {
 }
 
 func sanitizeMistralChatRequest(openaiRequest *openai.ChatCompletionRequest, stream bool) (*openai.ChatCompletionRequest, map[string]string) {
-	cp := openaiRequest.StripOpenAIIncompatibleFields()
+	stripped := openaiRequest.StripOpenAIIncompatibleFields()
+	cpVal := *stripped
+	cp := &cpVal
 
 	if cp.MaxCompletionTokens != nil {
 		maxTok := *cp.MaxCompletionTokens
@@ -178,21 +177,31 @@ func sanitizeMistralChatRequest(openaiRequest *openai.ChatCompletionRequest, str
 	}
 
 	if len(cp.Messages) > 0 {
-		for i := range cp.Messages {
-			msg := &cp.Messages[i]
-			if msg.ToolCallId != nil && *msg.ToolCallId != "" {
-				mapped := remapID(*msg.ToolCallId)
-				msg.ToolCallId = &mapped
+		msgsCloned := false
+		ensureMsgsCloned := func() {
+			if !msgsCloned {
+				cloned := make([]openai.Message, len(cp.Messages))
+				copy(cloned, cp.Messages)
+				cp.Messages = cloned
+				msgsCloned = true
 			}
-			if len(msg.ToolCalls) > 0 {
-				tcs := make([]openai.ToolCall, len(msg.ToolCalls))
-				copy(tcs, msg.ToolCalls)
+		}
+		for i := range cp.Messages {
+			if cp.Messages[i].ToolCallId != nil && *cp.Messages[i].ToolCallId != "" {
+				ensureMsgsCloned()
+				mapped := remapID(*cp.Messages[i].ToolCallId)
+				cp.Messages[i].ToolCallId = &mapped
+			}
+			if len(cp.Messages[i].ToolCalls) > 0 {
+				ensureMsgsCloned()
+				tcs := make([]openai.ToolCall, len(cp.Messages[i].ToolCalls))
+				copy(tcs, cp.Messages[i].ToolCalls)
 				for j := range tcs {
 					if tcs[j].Id != "" {
 						tcs[j].Id = remapID(tcs[j].Id)
 					}
 				}
-				msg.ToolCalls = tcs
+				cp.Messages[i].ToolCalls = tcs
 			}
 		}
 	}
@@ -559,7 +568,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 }
 
 func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
-	responseCh := make(chan *openai.ChatCompletionStreamResponse)
+	responseCh := make(chan *openai.ChatCompletionStreamResponse, 32)
 	errorCh := make(chan error, 1)
 
 	go func() {
@@ -1024,11 +1033,7 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 }
 
 func (p *Endpoint) Shutdown() error {
-	if p.client != nil {
-		p.client.CloseIdleConnections()
-	}
-	if p.streamClient != nil {
-		p.streamClient.CloseIdleConnections()
-	}
+	provider.CloseIdleConnectionsIfDedicated(p.client)
+	provider.CloseIdleConnectionsIfDedicated(p.streamClient)
 	return nil
 }

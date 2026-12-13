@@ -379,7 +379,7 @@ func (s *ModelProxy) handleNativeResponsesPassthrough(
 			inToks = int64(estTokens)
 			totalToks = inToks + outToks
 		}
-		costUSD := cost.CalculateChatCostForProvider(prov, resolvedModel, openai.Usage{
+		costUSD := cost.CalculateChatCostForProviderRegion(prov, reg, resolvedModel, openai.Usage{
 			PromptTokens:     clampInt32(inToks),
 			CompletionTokens: clampInt32(outToks),
 			TotalTokens:      clampInt32(totalToks),
@@ -428,7 +428,7 @@ func (s *ModelProxy) handleNativeResponsesPassthrough(
 		inToks = int64(estTokens)
 		totalToks = inToks + outToks
 	}
-	costUSD := cost.CalculateChatCostForProvider(prov, resolvedModel, openai.Usage{
+	costUSD := cost.CalculateChatCostForProviderRegion(prov, reg, resolvedModel, openai.Usage{
 		PromptTokens:     clampInt32(inToks),
 		CompletionTokens: clampInt32(outToks),
 		TotalTokens:      clampInt32(totalToks),
@@ -835,9 +835,7 @@ func normalizeCompletionChunkID(id string) string {
 func (l *legacyCompletionStreamSink) WriteStart(meta executionMeta) error {
 	l.startMeta = meta
 	clearStreamDeadlines(l.w)
-	l.w.Header().Set("Content-Type", "text/event-stream")
-	l.w.Header().Set("Cache-Control", "no-cache, no-store")
-	l.w.Header().Set("Connection", "keep-alive")
+	setSSEHeaders(l.w)
 	writeAttributionHeaders(l.w, meta)
 	l.w.WriteHeader(http.StatusOK)
 	l.flusher.Flush()
@@ -1017,7 +1015,7 @@ func (s *ModelProxy) handleCompletionsStream(
 				if meta.TotalTokens == 0 {
 					meta.TotalTokens = meta.InputTokens + meta.OutputTokens
 				}
-				meta.CostUSD = cost.CalculateChatCostForProvider(meta.Provider, meta.Model, *usage)
+				meta.CostUSD = cost.CalculateChatCostForProviderRegion(meta.Provider, meta.Region, meta.Model, *usage)
 			}
 			s.recordGeneration(ctx, cmplID, meta)
 		},
@@ -1174,7 +1172,7 @@ func (s *ModelProxy) executeNativeLegacyCompletionStream(
 		} else if finalUsage.TotalTokens == 0 {
 			finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
 		}
-		costUSD := cost.CalculateChatCostForProvider(prov, resolvedModel, finalUsage)
+		costUSD := cost.CalculateChatCostForProviderRegion(prov, reg, resolvedModel, finalUsage)
 		meta := executionMeta{
 			Provider:        prov,
 			Region:          reg,
@@ -1417,16 +1415,29 @@ func (s *ModelProxy) selectAnthropicBatchEndpoints() []provider.AnthropicBatchEn
 	return out
 }
 
+const (
+	canonicalAnthropicRequestIDHeader = "Request-Id"
+	canonicalAnthropicBetaHeader      = "Anthropic-Beta"
+	canonicalAnthropicVersionHeader   = "Anthropic-Version"
+)
+
 func setAnthropicRequestIDHeader(w http.ResponseWriter, r *http.Request) {
+	if bag := requestBagFromContext(r.Context()); bag != nil && bag.requestID != "" {
+		w.Header()[canonicalAnthropicRequestIDHeader] = bag.reqIDHdr[:1:1]
+		return
+	}
 	if reqID := RequestIDFromContext(r.Context()); reqID != "" {
-		w.Header().Set("request-id", reqID)
+		w.Header()[canonicalAnthropicRequestIDHeader] = []string{reqID}
 	}
 }
 
-func extractSanitizedHeaderValues(r *http.Request, name string, maxBytes int) string {
-	vals := r.Header.Values(name)
+func extractSanitizedCanonicalHeaderValues(r *http.Request, canonicalName string, maxBytes int) string {
+	vals := r.Header[canonicalName]
 	if len(vals) == 0 {
 		return ""
+	}
+	if len(vals) == 1 {
+		return sanitizeAppHeaderValue(vals[0], maxBytes)
 	}
 	parts := make([]string, 0, len(vals))
 	for _, v := range vals {
@@ -1524,7 +1535,7 @@ func (s *ModelProxy) HandleAnthropicMessageBatchCreate(w http.ResponseWriter, r 
 	defer cancel()
 
 	effectiveBody := s.rewriteAnthropicBatchAliases(bodyBytes)
-	betaHeader := extractSanitizedHeaderValues(r, "anthropic-beta", 1024)
+	betaHeader := extractSanitizedCanonicalHeaderValues(r, canonicalAnthropicBetaHeader, 1024)
 	respBytes, err := targetEP.CreateMessageBatch(execCtx, effectiveBody, betaHeader)
 	if err != nil {
 		handleAnthropicError(w, mapUpstreamStatusError(err, InternalServerError{fmt.Errorf("failed to create message batch")}))
@@ -1640,7 +1651,7 @@ func (s *ModelProxy) HandleAnthropicMessageBatchList(w http.ResponseWriter, r *h
 	execCtx, cancel := s.withRequestTimeout(r.Context())
 	defer cancel()
 
-	betaHeader := extractSanitizedHeaderValues(r, "anthropic-beta", 1024)
+	betaHeader := extractSanitizedCanonicalHeaderValues(r, canonicalAnthropicBetaHeader, 1024)
 
 	// Fast path: only native Anthropic batch endpoint configured and caller is admin.
 	if vb == nil && len(batchEPs) > 0 && scope == files.AdminScope() {
@@ -1785,7 +1796,7 @@ func (s *ModelProxy) executeAnthropicBatchJSONOp(
 		}
 		execCtx, cancel := s.withRequestTimeout(r.Context())
 		defer cancel()
-		betaHeader := extractSanitizedHeaderValues(r, "anthropic-beta", 1024)
+		betaHeader := extractSanitizedCanonicalHeaderValues(r, canonicalAnthropicBetaHeader, 1024)
 		respBytes, err := invoke(execCtx, vb, batchID, betaHeader)
 		if err != nil {
 			handleAnthropicError(w, mapUpstreamStatusError(err, NotFoundError{fmt.Errorf("message batch not found: %s", batchID)}))
@@ -1806,7 +1817,7 @@ func (s *ModelProxy) executeAnthropicBatchJSONOp(
 	execCtx, cancel := s.withRequestTimeout(r.Context())
 	defer cancel()
 
-	betaHeader := extractSanitizedHeaderValues(r, "anthropic-beta", 1024)
+	betaHeader := extractSanitizedCanonicalHeaderValues(r, canonicalAnthropicBetaHeader, 1024)
 	var lastErr error
 	for _, ep := range batchEPs {
 		respBytes, err := invoke(execCtx, ep, batchID, betaHeader)
@@ -1873,7 +1884,7 @@ func (s *ModelProxy) HandleAnthropicMessageBatchResults(w http.ResponseWriter, r
 			handleAnthropicError(w, UnavailableError{fmt.Errorf("vertex AI message batch backend is not configured")})
 			return
 		}
-		betaHeader := extractSanitizedHeaderValues(r, "anthropic-beta", 1024)
+		betaHeader := extractSanitizedCanonicalHeaderValues(r, canonicalAnthropicBetaHeader, 1024)
 		rc, err := vb.GetMessageBatchResults(r.Context(), batchID, betaHeader)
 		if err != nil {
 			handleAnthropicError(w, mapUpstreamStatusError(err, NotFoundError{fmt.Errorf("message batch results not found: %s", batchID)}))
@@ -1891,7 +1902,7 @@ func (s *ModelProxy) HandleAnthropicMessageBatchResults(w http.ResponseWriter, r
 		return
 	}
 
-	betaHeader := extractSanitizedHeaderValues(r, "anthropic-beta", 1024)
+	betaHeader := extractSanitizedCanonicalHeaderValues(r, canonicalAnthropicBetaHeader, 1024)
 	var lastErr error
 	for _, ep := range batchEPs {
 		rc, err := ep.GetMessageBatchResults(r.Context(), batchID, betaHeader)
@@ -2431,11 +2442,11 @@ func (s *ModelProxy) HandleSpendCalculate(w http.ResponseWriter, r *http.Request
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
 
-	prov, _, bareModel, parseErr := s.resolveModelIdentifier(resolvedModel)
+	prov, reg, bareModel, parseErr := s.resolveModelIdentifier(resolvedModel)
 	if parseErr != nil {
 		bareModel = resolvedModel
 	}
-	calculatedCost := cost.CalculateChatCostForProvider(prov, bareModel, usage)
+	calculatedCost := cost.CalculateChatCostForProviderRegion(prov, reg, bareModel, usage)
 
 	if err := writeJSON(w, map[string]any{
 		"cost":              calculatedCost,

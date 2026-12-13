@@ -22,10 +22,34 @@ import (
 )
 
 const (
-	maxLocalRateLimitWaits = 3
-	maxLocalRateLimitWait  = 10 * time.Second
-	usageSettleTimeout     = 3 * time.Second
+	maxLocalRateLimitWaits            = 2
+	maxLocalRateLimitWait             = 3 * time.Second
+	maxLocalRateLimitWaitWithFallback = 2 * time.Second
+	usageSettleTimeout                = 3 * time.Second
 )
+
+func isFallbackServed(requestedModel, actualModel string, usedFallbackModel bool) bool {
+	if !usedFallbackModel || requestedModel == "" || actualModel == "" {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(requestedModel), strings.TrimSpace(actualModel))
+}
+
+func boundedLocalRateLimitWait(shortestWaiting time.Duration, hasFallbackModels bool, endpointCount int) (time.Duration, bool) {
+	if hasFallbackModels && shortestWaiting > maxLocalRateLimitWaitWithFallback {
+		// Fail over immediately to fallback models instead of blocking behind a saturated primary.
+		return 0, false
+	}
+	waitCap := maxLocalRateLimitWait
+	if (hasFallbackModels || endpointCount > 1) && maxLocalRateLimitWaitWithFallback < waitCap {
+		waitCap = maxLocalRateLimitWaitWithFallback
+	}
+	waitDur := shortestWaiting
+	if waitDur > waitCap {
+		waitDur = waitCap
+	}
+	return waitDur, true
+}
 
 var errHedgeAttemptSkipped = errors.New("hedge attempt skipped by local admission")
 
@@ -46,21 +70,39 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 }
 
 type tpmWindow struct {
+	mu    sync.Mutex
 	start time.Time
 	used  int
 }
 
 // endpointTPMTracker enforces per-endpoint 1-minute MaxTokensPerMinute budgets
 // using pre-flight estimates and post-flight reconciliation with actual usage.
+// Uses per-endpoint locks inside sync.Map to avoid global lock contention across regions.
 type endpointTPMTracker struct {
-	mu      sync.Mutex
-	windows map[string]*tpmWindow
+	windows sync.Map // map[string]*tpmWindow
 }
 
 func newEndpointTPMTracker() *endpointTPMTracker {
-	return &endpointTPMTracker{
-		windows: make(map[string]*tpmWindow),
+	return &endpointTPMTracker{}
+}
+
+func (t *endpointTPMTracker) loadWindow(key string) (*tpmWindow, bool) {
+	if raw, ok := t.windows.Load(key); ok {
+		if w, valid := raw.(*tpmWindow); valid {
+			return w, true
+		}
 	}
+	return nil, false
+}
+
+func (t *endpointTPMTracker) getOrCreateWindow(key string, now time.Time) *tpmWindow {
+	if w, ok := t.loadWindow(key); ok {
+		return w
+	}
+	created := &tpmWindow{start: now}
+	actual, _ := t.windows.LoadOrStore(key, created)
+	w, _ := actual.(*tpmWindow)
+	return w
 }
 
 // CanAllow checks whether estimatedTokens would currently fit within limitTPM
@@ -70,12 +112,14 @@ func (t *endpointTPMTracker) CanAllow(key string, limitTPM int, estimatedTokens 
 		return true
 	}
 
+	w, ok := t.loadWindow(key)
+	if !ok {
+		return estimatedTokens <= limitTPM
+	}
 	now := time.Now()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	w, ok := t.windows[key]
-	if !ok || now.Sub(w.start) >= time.Minute {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if now.Sub(w.start) >= time.Minute {
 		return estimatedTokens <= limitTPM
 	}
 	return w.used+estimatedTokens <= limitTPM
@@ -90,13 +134,13 @@ func (t *endpointTPMTracker) Allow(key string, limitTPM int, estimatedTokens int
 	}
 
 	now := time.Now()
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	w := t.getOrCreateWindow(key, now)
+	w.mu.Lock()
+	defer w.mu.Unlock()
 
-	w, ok := t.windows[key]
-	if !ok || now.Sub(w.start) >= time.Minute {
-		w = &tpmWindow{start: now}
-		t.windows[key] = w
+	if now.Sub(w.start) >= time.Minute {
+		w.start = now
+		w.used = 0
 	}
 
 	if w.used+estimatedTokens > limitTPM {
@@ -120,13 +164,13 @@ func (t *endpointTPMTracker) Reconcile(key string, estimatedTokens int, actualTo
 		return
 	}
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	w, ok := t.windows[key]
+	w, ok := t.loadWindow(key)
 	if !ok {
 		return
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	w.used += actualTokens - estimatedTokens
 	if w.used < 0 {
 		w.used = 0
@@ -143,7 +187,10 @@ func (s *ModelProxy) getTPMTracker() *endpointTPMTracker {
 }
 
 func tpmKeyFor(ep *endpointStatus, modelOrAlias string) string {
-	return fmt.Sprintf("%s/%s/%s", ep.endpoint.Provider(), ep.endpoint.Region(), effectiveRateKey(ep.modelStatus, modelOrAlias))
+	if ep.tpmKey != "" && (ep.modelStatus != nil && (ep.modelStatus.RateKey != "" || ep.modelStatus.Name != "")) {
+		return ep.tpmKey
+	}
+	return ep.endpoint.Provider() + "/" + ep.endpoint.Region() + "/" + effectiveRateKey(ep.modelStatus, modelOrAlias)
 }
 
 func mapVirtualKeyError(err error) error {
@@ -268,7 +315,7 @@ func (s *ModelProxy) estimateOperationCost(endpointPath, model string, estTokens
 	if estTokens <= 0 || strings.TrimSpace(model) == "" {
 		return 0
 	}
-	provHint, _, bareModel, err := s.resolveModelIdentifier(model)
+	provHint, regHint, bareModel, err := s.resolveModelIdentifier(model)
 	if err != nil {
 		bareModel = model
 	}
@@ -279,7 +326,7 @@ func (s *ModelProxy) estimateOperationCost(endpointPath, model string, estTokens
 			TotalTokens:  toks,
 		})
 	}
-	return cost.CalculateChatCostForProvider(provHint, bareModel, openai.Usage{
+	return cost.CalculateChatCostForProviderRegion(provHint, regHint, bareModel, openai.Usage{
 		PromptTokens: clampInt32(int64(estTokens)),
 	})
 }
@@ -322,8 +369,9 @@ func (s *ModelProxy) admitTenantRequest(ctx context.Context, model string, estTo
 
 // inferenceQuotaLease manages atomic virtual-key quota reservation/settlement and
 // tenant usage accounting for a single inference request (sync or streaming).
-// Either Settle or Release executes at most once via sync.Once using a bounded
-// background context so canceled client requests never drop usage settlement.
+// Returned by value so callers keep it on the stack with zero heap allocations.
+// Either Settle or Release executes at most once using a bounded background
+// context so canceled client requests never drop usage settlement.
 type inferenceQuotaLease struct {
 	proxy       *ModelProxy
 	vk          *auth.VirtualKey
@@ -331,7 +379,7 @@ type inferenceQuotaLease struct {
 	reserver    auth.QuotaReserver
 	reservation auth.QuotaReservation
 	reserved    bool
-	once        sync.Once
+	settled     bool
 }
 
 func (s *ModelProxy) admitAndReserveInference(
@@ -339,32 +387,45 @@ func (s *ModelProxy) admitAndReserveInference(
 	endpointPath string,
 	model string,
 	estTokens int64,
-) (*inferenceQuotaLease, error) {
+) (inferenceQuotaLease, error) {
 	if estTokens < 0 {
 		estTokens = 0
 	}
-	estCost := s.estimateOperationCost(endpointPath, model, int(estTokens))
-	lease := &inferenceQuotaLease{
-		proxy:    s,
-		tenantID: s.resolveTenantID(ctx),
+	tenantID := s.resolveTenantID(ctx)
+	vk, hasVK := auth.IdentityFromContext(ctx).VirtualKeyReadOnly()
+	if !hasVK || vk == nil || vk.Key == "" || s.authManager == nil {
+		vk = nil
 	}
 
-	if vk, ok := auth.IdentityFromContext(ctx).VirtualKeyReadOnly(); ok && vk != nil && vk.Key != "" && s.authManager != nil {
-		lease.vk = vk
+	// Only compute pre-flight cost estimate when a virtual-key budget cap or
+	// tenant admission check actually consumes it; actual post-call cost is
+	// always computed and settled accurately in Settle().
+	var estCost float64
+	if tenantID != "" || (vk != nil && vk.Budget != nil && *vk.Budget > 0) {
+		estCost = s.estimateOperationCost(endpointPath, model, int(estTokens))
+	}
+
+	lease := inferenceQuotaLease{
+		proxy:    s,
+		tenantID: tenantID,
+		vk:       vk,
+	}
+
+	if vk != nil {
 		if qr, ok := s.authManager.(auth.QuotaReserver); ok && qr != nil {
 			_, res, err := qr.ReserveUsage(ctx, vk.Key, model, estTokens, estCost)
 			if err != nil {
 				if s.logger != nil {
 					s.logger.Warnw("Virtual key quota reservation rejected", "error", err, "key_id", vk.ID, "model", model)
 				}
-				return nil, mapVirtualKeyError(err)
+				return inferenceQuotaLease{}, mapVirtualKeyError(err)
 			}
 			lease.reserver = qr
 			lease.reservation = res
 			lease.reserved = true
 		} else {
 			if err := s.validateVirtualKeyForModel(ctx, model); err != nil {
-				return nil, err
+				return inferenceQuotaLease{}, err
 			}
 		}
 	}
@@ -376,7 +437,7 @@ func (s *ModelProxy) admitAndReserveInference(
 				if s.logger != nil {
 					s.logger.Warnw("Tenant admission rejected", "error", err, "tenant_id", lease.tenantID, "model", model)
 				}
-				return nil, mapTenantAdmissionError(err)
+				return inferenceQuotaLease{}, mapTenantAdmissionError(err)
 			}
 		}
 	}
@@ -385,44 +446,62 @@ func (s *ModelProxy) admitAndReserveInference(
 }
 
 func (l *inferenceQuotaLease) Settle(model string, actualTokens int64, actualCost float64) {
-	if l == nil {
+	if l == nil || l.settled {
 		return
 	}
-	l.once.Do(func() {
-		settleCtx, cancel := context.WithTimeout(context.Background(), usageSettleTimeout)
+	l.settled = true
+	hasAuthWork := (l.reserved && l.reserver != nil) || (l.vk != nil && l.vk.Key != "" && l.proxy != nil && l.proxy.authManager != nil)
+	var tm *tenancy.TenantManager
+	if l.tenantID != "" && l.proxy != nil {
+		tm = l.proxy.getTenantManager()
+	}
+	if !hasAuthWork && tm == nil {
+		return
+	}
+
+	// Skip context.WithTimeout/timer allocation for purely in-memory settlement.
+	settleCtx := context.Background()
+	var cancel context.CancelFunc
+	_, isMemAuth := l.proxy.authManager.(*auth.MemoryManager)
+	if !isMemAuth || tm != nil {
+		settleCtx, cancel = context.WithTimeout(settleCtx, usageSettleTimeout)
 		defer cancel()
+	}
 
-		if l.reserved && l.reserver != nil {
-			if err := l.reserver.SettleUsage(settleCtx, l.reservation, actualTokens, actualCost); err != nil && l.proxy != nil && l.proxy.logger != nil {
-				l.proxy.logger.Warnw("Failed to settle virtual key quota reservation", "error", err, "key_id", l.reservation.KeyID)
-			}
-		} else if l.vk != nil && l.vk.Key != "" && l.proxy != nil && l.proxy.authManager != nil {
-			if err := l.proxy.authManager.UpdateUsage(settleCtx, l.vk.Key, actualTokens, actualCost); err != nil && l.proxy.logger != nil {
-				l.proxy.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", l.vk.ID)
-			}
+	if l.reserved && l.reserver != nil {
+		if err := l.reserver.SettleUsage(settleCtx, l.reservation, actualTokens, actualCost); err != nil && l.proxy != nil && l.proxy.logger != nil {
+			l.proxy.logger.Warnw("Failed to settle virtual key quota reservation", "error", err, "key_id", l.reservation.KeyID)
 		}
+	} else if l.vk != nil && l.vk.Key != "" && l.proxy != nil && l.proxy.authManager != nil {
+		if err := l.proxy.authManager.UpdateUsage(settleCtx, l.vk.Key, actualTokens, actualCost); err != nil && l.proxy.logger != nil {
+			l.proxy.logger.Warnw("Failed to update virtual key usage", "error", err, "key_id", l.vk.ID)
+		}
+	}
 
-		if l.tenantID != "" && l.proxy != nil {
-			if tm := l.proxy.getTenantManager(); tm != nil {
-				if err := tm.RecordInferenceUsage(settleCtx, l.tenantID, model, actualTokens, actualCost); err != nil && l.proxy.logger != nil {
-					l.proxy.logger.Warnw("Failed to record tenant inference usage", "error", err, "tenant_id", l.tenantID, "model", model)
-				}
-			}
+	if tm != nil {
+		if err := tm.RecordInferenceUsage(settleCtx, l.tenantID, model, actualTokens, actualCost); err != nil && l.proxy != nil && l.proxy.logger != nil {
+			l.proxy.logger.Warnw("Failed to record tenant inference usage", "error", err, "tenant_id", l.tenantID, "model", model)
 		}
-	})
+	}
 }
 
 func (l *inferenceQuotaLease) Release() {
-	if l == nil {
+	if l == nil || l.settled {
 		return
 	}
-	l.once.Do(func() {
-		if l.reserved && l.reserver != nil {
-			releaseCtx, cancel := context.WithTimeout(context.Background(), usageSettleTimeout)
+	l.settled = true
+	if l.reserved && l.reserver != nil {
+		releaseCtx := context.Background()
+		var cancel context.CancelFunc
+		if l.proxy == nil {
+			releaseCtx, cancel = context.WithTimeout(releaseCtx, usageSettleTimeout)
 			defer cancel()
-			l.reserver.ReleaseReservation(releaseCtx, l.reservation)
+		} else if _, isMemAuth := l.proxy.authManager.(*auth.MemoryManager); !isMemAuth {
+			releaseCtx, cancel = context.WithTimeout(releaseCtx, usageSettleTimeout)
+			defer cancel()
 		}
-	})
+		l.reserver.ReleaseReservation(releaseCtx, l.reservation)
+	}
 }
 
 // recordInferenceOutcome records atomic proxy stats and Prometheus monitoring metrics
@@ -610,12 +689,7 @@ func (s *ModelProxy) recordRouterOutcome(ep *endpointStatus, latency time.Durati
 	if s.router == nil || ep == nil {
 		return
 	}
-	s.router.RecordRequestResult(&routing.EndpointStatus{
-		Endpoint:    ep.endpoint,
-		Latency:     ep.latency,
-		ModelStatus: ep.modelStatus,
-		Tags:        ep.tags,
-	}, latency, costUSD, success, errMsg)
+	s.router.RecordRequestResult(ep.asRoutingEndpoint(), latency, costUSD, success, errMsg)
 }
 
 type endpointCallResult[T any] struct {
@@ -802,17 +876,18 @@ func executeModelOperation[T any](
 	defer cancelTimeout()
 
 	var residencyGroup *routing.ResidencyGroup
+	var modelChainBuf [4]string
 	var models []string
 	if grp, ok := s.resolveResidencyGroup(strings.TrimSpace(opts.RawModel)); ok && grp != nil {
 		residencyGroup = grp
 		if !grp.AllowFallbacks {
 			// Strict data-residency compliance: never expand cross-model or caller-supplied fallbacks.
-			models = []string{grp.Model}
+			models = append(modelChainBuf[:0], grp.Model)
 		} else {
-			models = s.resolveModelChainWithExtra(grp.Model, opts.ExtraModels)
+			models = s.resolveModelChainWithExtraBuf(modelChainBuf[:0], grp.Model, opts.ExtraModels)
 		}
 	} else {
-		models = s.resolveModelChainWithExtra(opts.RawModel, opts.ExtraModels)
+		models = s.resolveModelChainWithExtraBuf(modelChainBuf[:0], opts.RawModel, opts.ExtraModels)
 	}
 	if len(models) == 0 {
 		err := BadRequestError{fmt.Errorf("model is required")}
@@ -821,7 +896,12 @@ func executeModelOperation[T any](
 		return zero, meta, err
 	}
 
+	origPrimaryModel := models[0]
 	models = s.applyPreCallFallbackSelection(models, opts.EstimatedTokens, residencyGroup)
+	reqModel := requestedModelFromContext(execCtx)
+	if reqModel == "" {
+		reqModel = origPrimaryModel
+	}
 
 	// Atomically reserve virtual-key quota and check tenant admission BEFORE dispatching upstream.
 	lease, admitErr := s.admitAndReserveInference(execCtx, opts.EndpointPath, models[0], int64(opts.EstimatedTokens))
@@ -840,10 +920,7 @@ func executeModelOperation[T any](
 		return zero, meta, err
 	}
 
-	seenModels := make(map[string]struct{}, len(models)+4)
-	for _, m := range models {
-		seenModels[strings.TrimSpace(m)] = struct{}{}
-	}
+	var seenModels map[string]struct{}
 
 	var lastErr, requestedErr error
 	for modelIdx := 0; modelIdx < len(models); modelIdx++ {
@@ -901,11 +978,15 @@ func executeModelOperation[T any](
 			var allEndpoints []*endpointStatus
 			selectedEP, allEndpoints, routerSelected, err = s.intelligentRouteRequestWithResidency(execCtx, desiredProvider, desiredRegion, modelOrAlias, opts.ChatRequest, activeResidency)
 			if err == nil && len(allEndpoints) > 0 {
-				endpoints = make([]*endpointStatus, 0, len(allEndpoints))
-				endpoints = append(endpoints, selectedEP)
-				for _, ep := range allEndpoints {
-					if ep != selectedEP {
-						endpoints = append(endpoints, ep)
+				if allEndpoints[0] == selectedEP {
+					endpoints = allEndpoints
+				} else {
+					endpoints = make([]*endpointStatus, 0, len(allEndpoints))
+					endpoints = append(endpoints, selectedEP)
+					for _, ep := range allEndpoints {
+						if ep != selectedEP {
+							endpoints = append(endpoints, ep)
+						}
 					}
 				}
 			}
@@ -950,6 +1031,7 @@ func executeModelOperation[T any](
 			}
 		}
 
+		usedFallbackModel := modelIdx > 0 || !strings.EqualFold(candidateModel, origPrimaryModel)
 		res, meta, execErr := executeAcrossEndpoints(
 			execCtx,
 			s,
@@ -962,6 +1044,10 @@ func executeModelOperation[T any](
 			opts,
 		)
 		if execErr == nil {
+			if meta.RequestedModel == "" {
+				meta.RequestedModel = reqModel
+			}
+			meta.FallbackUsed = isFallbackServed(meta.RequestedModel, meta.Model, usedFallbackModel)
 			lease.Settle(meta.Model, meta.TotalTokens, meta.CostUSD)
 			s.recordInferenceOutcome(ctx, opts.EndpointPath, "POST", 200, meta, "")
 			return res, meta, nil
@@ -976,14 +1062,22 @@ func executeModelOperation[T any](
 			break
 		}
 		// Inject error-class-specific fallback models (context_window, content_policy, rate_limit, etc.) next.
-		if classFallbacks := s.resolveErrorClassFallbacks(candidateModel, execErr, seenModels, residencyGroup); len(classFallbacks) > 0 {
-			nextIdx := modelIdx + 1
-			expanded := make([]string, 0, len(models)+len(classFallbacks))
-			expanded = append(expanded, models[:nextIdx]...)
-			expanded = append(expanded, classFallbacks...)
-			expanded = append(expanded, models[nextIdx:]...)
-			models = expanded
-			continue
+		if s.getFallbackPolicy() != nil {
+			if seenModels == nil {
+				seenModels = make(map[string]struct{}, len(models)+4)
+				for _, m := range models {
+					seenModels[strings.TrimSpace(m)] = struct{}{}
+				}
+			}
+			if classFallbacks := s.resolveErrorClassFallbacks(candidateModel, execErr, seenModels, residencyGroup); len(classFallbacks) > 0 {
+				nextIdx := modelIdx + 1
+				expanded := make([]string, 0, len(models)+len(classFallbacks))
+				expanded = append(expanded, models[:nextIdx]...)
+				expanded = append(expanded, classFallbacks...)
+				expanded = append(expanded, models[nextIdx:]...)
+				models = expanded
+				continue
+			}
 		}
 		// A request the model refuses as invalid (a parameter it does not support) is the
 		// caller's to fix. Another model would answer a request the caller did not make.
@@ -1072,18 +1166,27 @@ func executeAcrossEndpoints[T any](
 	}
 
 	// Prioritize endpoints that are NOT currently in model/account cooldown.
-	// If at least one non-cooled-down endpoint exists (or fallback models remain), skip cooled-down endpoints strictly.
-	if len(remainingEndpoints) > 0 {
-		avail := make([]*endpointStatus, 0, len(remainingEndpoints))
-		for _, ep := range remainingEndpoints {
-			if s.isEndpointCooldownAvailable(ctx, ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name) {
+	// Lazily allocate a filtered slice only when a cooldown tracker has active cooldowns.
+	if ct := s.CooldownTracker(); ct != nil && ct.HasActiveCooldowns() && len(remainingEndpoints) > 0 {
+		var avail []*endpointStatus
+		for i, ep := range remainingEndpoints {
+			if ok, _ := ct.IsAvailable(ctx, ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name, ep.endpoint.Region()); !ok {
+				if avail == nil {
+					avail = make([]*endpointStatus, 0, len(remainingEndpoints))
+					avail = append(avail, remainingEndpoints[:i]...)
+				}
+				continue
+			}
+			if avail != nil {
 				avail = append(avail, ep)
 			}
 		}
-		if len(avail) > 0 {
-			remainingEndpoints = avail
-		} else if hasFallbackModels {
-			return zero, executionMeta{}, RateLimitError{fmt.Errorf("all endpoints for model %s are in cooldown", modelOrAlias)}
+		if avail != nil {
+			if len(avail) > 0 {
+				remainingEndpoints = avail
+			} else if hasFallbackModels {
+				return zero, executionMeta{}, RateLimitError{fmt.Errorf("all endpoints for model %s are in cooldown", modelOrAlias)}
+			}
 		}
 	}
 
@@ -1170,7 +1273,7 @@ func executeAcrossEndpoints[T any](
 				if tpmReserved {
 					s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), opts.EstimatedTokens, 0)
 				}
-				estCost := cost.CalculateChatCostForProvider(prov, ep.modelStatus.Name, openai.Usage{PromptTokens: clampInt32(int64(opts.EstimatedTokens))})
+				estCost := cost.CalculateChatCostForProviderRegion(prov, reg, ep.modelStatus.Name, openai.Usage{PromptTokens: clampInt32(int64(opts.EstimatedTokens))})
 				s.recordRouterOutcome(ep, upstreamLatency, estCost, false, callErr.Error())
 
 				_ = s.recordEndpointFailureHealth(ctx, prov, reg, ep.modelStatus.Name, callErr, true)
@@ -1222,6 +1325,9 @@ func executeAcrossEndpoints[T any](
 				Provider:        prov,
 				Region:          reg,
 				Model:           ep.modelStatus.Name,
+				providerHdr:     ep.providerHdr,
+				regionHdr:       ep.regionHdr,
+				modelHdr:        ep.modelHdr,
 				RequestedModel:  requestedModelFromContext(ctx),
 				ResponseID:      callRes.ResponseID,
 				TotalLatency:    time.Since(reqStart),
@@ -1239,15 +1345,23 @@ func executeAcrossEndpoints[T any](
 		}
 
 		// If at least one endpoint only needs a short local RPM/TPM spacing wait, sleep cancelably and retry.
-		if bestEndpoint != nil && shortestWaiting > 0 && waitAttempt < maxLocalRateLimitWaits {
-			waitDur := shortestWaiting
-			if waitDur > maxLocalRateLimitWait {
-				waitDur = maxLocalRateLimitWait
+		if bestEndpoint != nil && shortestWaiting > 0 {
+			if waitAttempt < maxLocalRateLimitWaits {
+				waitDur, shouldWait := boundedLocalRateLimitWait(shortestWaiting, hasFallbackModels, len(remainingEndpoints))
+				if !shouldWait {
+					if lastErr == nil {
+						lastErr = RateLimitError{fmt.Errorf("local rate limit wait exceeded for model %s", modelOrAlias)}
+					}
+					break
+				}
+				if err := sleepWithContext(ctx, waitDur); err != nil {
+					return zero, executionMeta{}, RequestTimeoutError{fmt.Errorf("request canceled")}
+				}
+				continue
 			}
-			if err := sleepWithContext(ctx, waitDur); err != nil {
-				return zero, executionMeta{}, RequestTimeoutError{fmt.Errorf("request canceled")}
+			if lastErr == nil {
+				lastErr = RateLimitError{fmt.Errorf("local rate limit exceeded for model %s", modelOrAlias)}
 			}
-			continue
 		}
 
 		break
@@ -1463,6 +1577,9 @@ func executeHedgedPair[T any](
 		Provider:        winnerProv,
 		Region:          winnerReg,
 		Model:           winnerEP.modelStatus.Name,
+		providerHdr:     winnerEP.providerHdr,
+		regionHdr:       winnerEP.regionHdr,
+		modelHdr:        winnerEP.modelHdr,
 		RequestedModel:  requestedModelFromContext(ctx),
 		ResponseID:      hedgeRes.Value.ResponseID,
 		TotalLatency:    time.Since(reqStart),

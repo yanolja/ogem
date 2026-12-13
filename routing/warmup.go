@@ -68,35 +68,34 @@ func (r *Router) StaleEndpoints(endpoints []*EndpointStatus) []*EndpointStatus {
 
 	var stale []*EndpointStatus
 
-	r.mutex.RLock()
-	defer r.mutex.RUnlock()
-
 	for _, ep := range endpoints {
-		key := endpointStatusKey(ep)
-		if key == "" {
+		if ep == nil || ep.Endpoint == nil {
 			continue
 		}
-		if reg != nil && ep != nil && ep.Endpoint != nil && !reg.CanAllow(ep.Endpoint.Provider(), ep.Endpoint.Region()) {
+		prov := ep.Endpoint.Provider()
+		region := ep.Endpoint.Region()
+		if reg != nil && !reg.CanAllow(prov, region) {
 			continue
 		}
-		metrics, exists := r.endpointMetrics[key]
+		metrics, exists := r.lookupEndpointMetricsPair(prov, region)
 		if !exists {
 			stale = append(stale, ep)
 			continue
 		}
 
-		metrics.mutex.RLock()
-		circuitState := metrics.CircuitState
-		lastFailure := metrics.LastFailureTime
-		lastUsed := metrics.LastUsed
-		metrics.mutex.RUnlock()
-
-		if reg == nil && circuitState == CircuitOpen {
-			if cfg.CircuitBreaker == nil || now.Sub(lastFailure) <= cfg.CircuitBreaker.Timeout {
-				continue
+		if reg == nil {
+			metrics.mutex.RLock()
+			circuitState := metrics.CircuitState
+			lastFailure := metrics.LastFailureTime
+			metrics.mutex.RUnlock()
+			if circuitState == CircuitOpen {
+				if cfg.CircuitBreaker == nil || now.Sub(lastFailure) <= cfg.CircuitBreaker.Timeout {
+					continue
+				}
 			}
 		}
 
+		lastUsed := metrics.loadLastUsed()
 		if lastUsed.IsZero() || now.Sub(lastUsed) >= staleAfter {
 			stale = append(stale, ep)
 		}
@@ -123,25 +122,24 @@ func (r *Router) maybeSelectWarmupEndpoint(
 
 	var staleAlternatives []*EndpointStatus
 
-	r.mutex.RLock()
 	for _, ep := range available {
-		key := endpointStatusKey(ep)
-		if key == "" || ep == primary || key == primaryKey {
+		if ep == nil || ep.Endpoint == nil || ep == primary {
 			continue
 		}
-		metrics, exists := r.endpointMetrics[key]
+		key := endpointStatusKey(ep)
+		if key == "" || key == primaryKey {
+			continue
+		}
+		metrics, exists := r.lookupEndpointMetricsPair(ep.Endpoint.Provider(), ep.Endpoint.Region())
 		if !exists {
 			staleAlternatives = append(staleAlternatives, ep)
 			continue
 		}
-		metrics.mutex.RLock()
-		lastUsed := metrics.LastUsed
-		metrics.mutex.RUnlock()
+		lastUsed := metrics.loadLastUsed()
 		if lastUsed.IsZero() || now.Sub(lastUsed) >= norm.StaleAfter {
 			staleAlternatives = append(staleAlternatives, ep)
 		}
 	}
-	r.mutex.RUnlock()
 
 	if len(staleAlternatives) == 0 {
 		return primary, false

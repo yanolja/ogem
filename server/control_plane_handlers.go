@@ -131,9 +131,11 @@ func (s *ModelProxy) RegisterControlPlaneRoutes(m *http.ServeMux) {
 	m.HandleFunc("/admin/api/diagnostics/spool", s.HandleAdminDiagnosticsSpool)
 	m.HandleFunc("/admin/api/diagnostics/spool/", s.HandleAdminDiagnosticsSpoolItem)
 
-	// Remote Pricing Sync
+	// Remote Pricing Sync & GCP Billing Regional Pricing Sync
 	m.HandleFunc("/admin/api/pricing/status", s.HandleAdminPricingStatus)
 	m.HandleFunc("/admin/api/pricing/sync", s.HandleAdminPricingSync)
+	m.HandleFunc("/admin/api/pricing/gcp-billing/status", s.HandleAdminGCPBillingPricingStatus)
+	m.HandleFunc("/admin/api/pricing/gcp-billing/sync", s.HandleAdminGCPBillingPricingSync)
 
 	// Routing Cooldowns & Credential Pools
 	m.HandleFunc("/admin/api/routing/cooldowns", s.HandleAdminRoutingCooldowns)
@@ -1697,6 +1699,61 @@ func (s *ModelProxy) HandleAdminPricingSync(w http.ResponseWriter, r *http.Reque
 	s.emitControlPlaneAudit(r, "sync", "remote_pricing", "catalog", "success", map[string]any{
 		"model_count":         status.ModelCount,
 		"catalog_model_count": status.CatalogModelCount,
+	})
+	_ = writeJSON(w, status)
+}
+
+func (s *ModelProxy) HandleAdminGCPBillingPricingStatus(w http.ResponseWriter, r *http.Request) {
+	setControlPlaneSecurityHeaders(w)
+	if r.Method != http.MethodGet {
+		protocol.WriteOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if !auth.Enforce(s.RequirePermission(auth.PermProvidersRead), w, r) {
+		return
+	}
+	syncer := s.GCPBillingSyncer()
+	if syncer == nil {
+		_ = writeJSON(w, cost.GCPBillingSyncStatus{
+			Enabled: false,
+		})
+		return
+	}
+	_ = writeJSON(w, syncer.Status())
+}
+
+func (s *ModelProxy) HandleAdminGCPBillingPricingSync(w http.ResponseWriter, r *http.Request) {
+	setControlPlaneSecurityHeaders(w)
+	if r.Method != http.MethodPost {
+		protocol.WriteOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if !auth.Enforce(s.RequirePermission(auth.PermConfigReload), w, r) {
+		return
+	}
+	syncer := s.GCPBillingSyncer()
+	if syncer == nil {
+		protocol.WriteOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "gcp_billing_pricing_disabled", "GCP billing pricing sync is not enabled")
+		return
+	}
+	err := syncer.SyncNow(r.Context())
+	status := syncer.Status()
+	if err != nil {
+		s.emitControlPlaneAudit(r, "sync", "gcp_billing_pricing", "vertex", "error", map[string]any{
+			"error": sanitizePublicErrorMessage(err.Error(), "sync failed"),
+		})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":  sanitizePublicErrorMessage(err.Error(), "GCP billing pricing sync failed"),
+			"status": status,
+		})
+		return
+	}
+	s.emitControlPlaneAudit(r, "sync", "gcp_billing_pricing", "vertex", "success", map[string]any{
+		"paired_models":               status.PairedModels,
+		"derived_regional_multiplier": status.DerivedRegionalMultiplier,
+		"regional_pricing_overrides":  status.RegionalPricingOverrides,
 	})
 	_ = writeJSON(w, status)
 }

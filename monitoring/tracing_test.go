@@ -240,3 +240,25 @@ func TestGenAISpan_ErrorAndNilSafety(t *testing.T) {
 	assert.NotContains(t, spans[0].Status.Description, "\n")
 	assert.LessOrEqual(t, len(spans[0].Status.Description), maxSpanErrorMessageLen)
 }
+
+func BenchmarkStartGenAISpan_Disabled(b *testing.B) {
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, span := StartGenAISpan(ctx, "chat", "vertex", "us-central1", "gemini-3.8-flash")
+		RecordGenAISpanResult(span, 1200, 350, 400, 0.0024, nil)
+		span.End()
+	}
+}
+
+func BenchmarkStartGenAISpan_Disabled_Parallel(b *testing.B) {
+	ctx := context.Background()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_, span := StartGenAISpan(ctx, "chat", "vertex", "us-central1", "gemini-3.8-flash")
+			RecordGenAISpanResult(span, 1200, 350, 400, 0.0024, nil)
+			span.End()
+		}
+	})
+}

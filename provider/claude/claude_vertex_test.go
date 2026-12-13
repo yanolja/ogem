@@ -8,7 +8,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +20,8 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 
 	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
@@ -339,4 +344,247 @@ func TestVertexBetaFilteringWireAndValidation(t *testing.T) {
 		}},
 	})
 	require.ErrorIs(t, err, image.ErrImageBudgetExceeded)
+}
+
+type rewritingRoundTripper struct {
+	target    *url.URL
+	transport http.RoundTripper
+	mu        sync.Mutex
+	seenURLs  []string
+	seenAuth  []string
+}
+
+func (rt *rewritingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.mu.Lock()
+	rt.seenURLs = append(rt.seenURLs, req.URL.String())
+	rt.seenAuth = append(rt.seenAuth, req.Header.Get("Authorization"))
+	rt.mu.Unlock()
+
+	cloned := req.Clone(req.Context())
+	cloned.URL.Scheme = rt.target.Scheme
+	cloned.URL.Host = rt.target.Host
+	cloned.Host = rt.target.Host
+	return rt.transport.RoundTrip(cloned)
+}
+
+func TestVertexClaudeMaxRetriesZeroOn429(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"RESOURCE_EXHAUSTED"}}`))
+	}))
+	defer srv.Close()
+
+	targetURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	testAuthToken := "unit-test-bearer-value"
+	fakeCreds := &google.Credentials{
+		ProjectID:   "test-proj",
+		TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: testAuthToken}),
+	}
+
+	t.Run("vertex endpoint sync and stream return immediately after 1 attempt on 429", func(t *testing.T) {
+		rt := &rewritingRoundTripper{target: targetURL, transport: srv.Client().Transport}
+		hc := &http.Client{Transport: rt}
+
+		ep, err := NewVertexEndpointWithCredentials("test-proj", "us-east5", fakeCreds)
+		require.NoError(t, err)
+		ep.SetHTTPClients(hc, hc)
+		defer func() { _ = ep.Shutdown() }()
+
+		// Sync 429 must hit server exactly once and return in <50ms.
+		hits.Store(0)
+		start := time.Now()
+		_, err = ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+			Model:    "claude-sonnet-5-5",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
+		})
+		elapsed := time.Since(start)
+		require.Error(t, err)
+		assert.Equal(t, int32(1), hits.Load(), "SDK must NOT retry 429s internally")
+		assert.Less(t, elapsed, 50*time.Millisecond, "429 must fail fast without SDK retry backoff")
+		var statusErr *provider.HTTPStatusError
+		require.ErrorAs(t, err, &statusErr)
+		assert.Equal(t, http.StatusTooManyRequests, statusErr.StatusCode)
+		assert.True(t, statusErr.IsRateLimit())
+		assert.Equal(t, 5*time.Second, statusErr.RetryAfter)
+
+		// Stream 429 must also hit server exactly once and return in <50ms.
+		hits.Store(0)
+		start = time.Now()
+		respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+			Model:    "claude-sonnet-5-5",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
+		})
+		for range respCh {
+		}
+		streamErr := <-errCh
+		elapsed = time.Since(start)
+		require.Error(t, streamErr)
+		assert.Equal(t, int32(1), hits.Load(), "streaming SDK must NOT retry 429s internally")
+		assert.Less(t, elapsed, 50*time.Millisecond, "streaming 429 must fail fast without SDK retry backoff")
+		require.ErrorAs(t, streamErr, &statusErr)
+		assert.Equal(t, http.StatusTooManyRequests, statusErr.StatusCode)
+	})
+
+	t.Run("direct NewEndpoint disables SDK retries on 429", func(t *testing.T) {
+		rt := &rewritingRoundTripper{target: targetURL, transport: srv.Client().Transport}
+		hc := &http.Client{Transport: rt}
+
+		ep, err := NewEndpoint("sk-ant-test")
+		require.NoError(t, err)
+		ep.SetHTTPClients(hc, hc)
+		defer func() { _ = ep.Shutdown() }()
+
+		hits.Store(0)
+		start := time.Now()
+		_, err = ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+			Model:    "claude-sonnet-5-5",
+			Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("hi")}}},
+		})
+		elapsed := time.Since(start)
+		require.Error(t, err)
+		assert.Equal(t, int32(1), hits.Load(), "direct Claude client must NOT retry 429s internally")
+		assert.Less(t, elapsed, 50*time.Millisecond)
+	})
+}
+
+func TestVertexClaudeGlobalAndRegionalURLConstruction(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		lastBody   map[string]any
+		streamMode atomic.Bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		_ = json.Unmarshal(raw, &decoded)
+		mu.Lock()
+		lastBody = decoded
+		mu.Unlock()
+
+		if streamMode.Load() {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(
+				"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_global_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n" +
+					"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello global\"}}\n\n" +
+					"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n" +
+					"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_sync_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":5,"output_tokens":2}}`))
+	}))
+	defer srv.Close()
+
+	targetURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	globalTestBearer := "unit-test-global-bearer"
+	fakeCreds := &google.Credentials{
+		ProjectID:   "my-gcp-project",
+		TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: globalTestBearer}),
+	}
+
+	cases := []struct {
+		name          string
+		region        string
+		wantRegion    string
+		wantSyncURL   string
+		wantStreamURL string
+	}{
+		{
+			name:          "global region uses global aiplatform host",
+			region:        "global",
+			wantRegion:    "global",
+			wantSyncURL:   "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/anthropic/models/claude-sonnet-5-5:rawPredict",
+			wantStreamURL: "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/anthropic/models/claude-sonnet-5-5:streamRawPredict",
+		},
+		{
+			name:          "uppercase GLOBAL with whitespace normalizes cleanly",
+			region:        " GLOBAL ",
+			wantRegion:    "global",
+			wantSyncURL:   "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/anthropic/models/claude-sonnet-5-5:rawPredict",
+			wantStreamURL: "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/anthropic/models/claude-sonnet-5-5:streamRawPredict",
+		},
+		{
+			name:          "regional us-east5 uses regional aiplatform host",
+			region:        "us-east5",
+			wantRegion:    "us-east5",
+			wantSyncURL:   "https://us-east5-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-5:rawPredict",
+			wantStreamURL: "https://us-east5-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-east5/publishers/anthropic/models/claude-sonnet-5-5:streamRawPredict",
+		},
+		{
+			name:          "multi-region us uses rep host",
+			region:        "us",
+			wantRegion:    "us",
+			wantSyncURL:   "https://aiplatform.us.rep.googleapis.com/v1/projects/my-gcp-project/locations/us/publishers/anthropic/models/claude-sonnet-5-5:rawPredict",
+			wantStreamURL: "https://aiplatform.us.rep.googleapis.com/v1/projects/my-gcp-project/locations/us/publishers/anthropic/models/claude-sonnet-5-5:streamRawPredict",
+		},
+		{
+			name:          "multi-region eu uses rep host",
+			region:        "eu",
+			wantRegion:    "eu",
+			wantSyncURL:   "https://aiplatform.eu.rep.googleapis.com/v1/projects/my-gcp-project/locations/eu/publishers/anthropic/models/claude-sonnet-5-5:rawPredict",
+			wantStreamURL: "https://aiplatform.eu.rep.googleapis.com/v1/projects/my-gcp-project/locations/eu/publishers/anthropic/models/claude-sonnet-5-5:streamRawPredict",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &rewritingRoundTripper{target: targetURL, transport: srv.Client().Transport}
+			hc := &http.Client{Transport: rt}
+
+			ep, err := NewVertexEndpointWithCredentials("my-gcp-project", tc.region, fakeCreds)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantRegion, ep.Region())
+			ep.SetHTTPClients(hc, hc)
+			defer func() { _ = ep.Shutdown() }()
+
+			// Sync check
+			streamMode.Store(false)
+			resp, err := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+				Model:    "claude-sonnet-5-5",
+				Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("ping")}}},
+			})
+			require.NoError(t, err)
+			require.Len(t, resp.Choices, 1)
+			assert.Equal(t, "ok", *resp.Choices[0].Message.Content.String)
+
+			mu.Lock()
+			assert.Equal(t, defaultVertexAnthropicVersion, lastBody["anthropic_version"])
+			assert.NotContains(t, lastBody, "model")
+			mu.Unlock()
+
+			// Stream check
+			streamMode.Store(true)
+			respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+				Model:    "claude-sonnet-5-5",
+				Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: utils.ToPtr("ping")}}},
+			})
+			var text strings.Builder
+			for chunk := range respCh {
+				for _, ch := range chunk.Choices {
+					if ch.Delta.Content != nil {
+						text.WriteString(*ch.Delta.Content)
+					}
+				}
+			}
+			require.NoError(t, <-errCh)
+			assert.Equal(t, "hello global", text.String())
+
+			rt.mu.Lock()
+			require.Len(t, rt.seenURLs, 2)
+			assert.Equal(t, tc.wantSyncURL, rt.seenURLs[0])
+			assert.Equal(t, tc.wantStreamURL, rt.seenURLs[1])
+			assert.NotContains(t, rt.seenURLs[0], "global-aiplatform.googleapis.com")
+			assert.NotContains(t, rt.seenURLs[1], "global-aiplatform.googleapis.com")
+			assert.Equal(t, "Bearer "+globalTestBearer, rt.seenAuth[0])
+			assert.Equal(t, "Bearer "+globalTestBearer, rt.seenAuth[1])
+			rt.mu.Unlock()
+		})
+	}
 }

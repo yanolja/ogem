@@ -2,7 +2,6 @@ package bedrock
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -17,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
@@ -93,7 +93,7 @@ func NewEndpoint(region string, accessKey string, secretKey string, sessionToken
 		config.WithHTTPClient(httpClient),
 	)
 	if err != nil {
-		httpClient.CloseIdleConnections()
+		provider.CloseIdleConnectionsIfDedicated(httpClient)
 		return nil, fmt.Errorf("failed to load AWS config: %w", err)
 	}
 
@@ -167,7 +167,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 }
 
 func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
-	responseCh := make(chan *openai.ChatCompletionStreamResponse)
+	responseCh := make(chan *openai.ChatCompletionStreamResponse, 32)
 	errorCh := make(chan error, 1)
 
 	go func() {
@@ -855,9 +855,7 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 }
 
 func (p *Endpoint) Shutdown() error {
-	if p.httpClient != nil {
-		p.httpClient.CloseIdleConnections()
-	}
+	provider.CloseIdleConnectionsIfDedicated(p.httpClient)
 	return nil
 }
 

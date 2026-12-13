@@ -1209,3 +1209,55 @@ func TestRouter_ConcurrentHotPathRace(t *testing.T) {
 		}
 	}
 }
+
+func TestRouter_LockFreeMetricsConcurrency(t *testing.T) {
+	logger := zaptest.NewLogger(t).Sugar()
+	router := NewRouter(&RoutingConfig{
+		Strategy:          StrategyPerformanceBased,
+		LatencyWeight:     0.4,
+		SuccessRateWeight: 0.3,
+		LoadWeight:        0.2,
+		CostWeight:        0.1,
+	}, nil, logger)
+	reg := NewCircuitBreakerRegistry(BreakerConfig{Enabled: true, FailureThreshold: 1000})
+	router.SetCircuitBreakers(reg)
+
+	ep := &EndpointStatus{
+		Endpoint: &mockEndpoint{provider: "openai", region: "openai"},
+		Latency:  20 * time.Millisecond,
+	}
+
+	const workers = 16
+	const perWorker = 100
+	var wg sync.WaitGroup
+	for g := 0; g < workers; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				success := (i % 10) != 0
+				router.RecordRequestResult(ep, time.Duration(10+i%40)*time.Millisecond, 0.001, success, "")
+				router.RecordTokenUsage("openai", "openai", 50)
+				router.RecordOutputTokens("openai", "openai", 25, 250*time.Millisecond)
+				if i%20 == 0 {
+					_ = router.AdaptiveHedgeDelay("openai", "openai", 100*time.Millisecond)
+					if snap := router.GetEndpointMetrics(ep); snap != nil {
+						_ = snap.P50Latency()
+						_ = snap.P95Latency()
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	m := router.GetEndpointMetrics(ep)
+	assert.NotNil(t, m)
+	assert.Equal(t, int64(workers*perWorker), m.TotalRequests)
+	assert.Equal(t, int64(workers*perWorker*9/10), m.SuccessfulRequests)
+	assert.Equal(t, int64(workers*perWorker/10), m.FailedRequests)
+	assert.Greater(t, m.P50Latency(), time.Duration(0))
+	assert.Greater(t, m.P95Latency(), time.Duration(0))
+	assert.Greater(t, m.ThroughputTPM, 0.0)
+	assert.Greater(t, m.ThroughputTPS, 0.0)
+}

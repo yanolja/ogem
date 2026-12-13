@@ -2,8 +2,8 @@ package protocol
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
+	"github.com/goccy/go-json"
 	"sort"
 	"strings"
 	"time"

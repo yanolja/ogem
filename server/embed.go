@@ -296,6 +296,7 @@ func (s *ModelProxy) RegisterEndpoint(ep provider.AiEndpoint, models ...string) 
 	if s.pingUnhealthy != nil {
 		delete(s.pingUnhealthy, healthKey)
 	}
+	s.rebuildRoutingSnapshotLocked()
 	s.mutex.Unlock()
 
 	if ct := s.CooldownTracker(); ct != nil {

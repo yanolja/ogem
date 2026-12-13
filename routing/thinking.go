@@ -40,7 +40,7 @@ func ParseThinkingSuffix(model string) (baseModel string, effort string, budgetT
 			rawBase := strings.TrimSpace(candidate[:openIdx])
 			rawArg := strings.TrimSpace(candidate[openIdx+1 : len(candidate)-1])
 			if rawBase != "" && rawArg != "" {
-				lowerArg := strings.ToLower(rawArg)
+				lowerArg := normLowerTrimASCII(rawArg)
 				switch lowerArg {
 				case "minimal", "low", "medium", "high", "max", "none", "auto":
 					return rawBase + preservedBatch, lowerArg, nil, true
@@ -54,6 +54,11 @@ func ParseThinkingSuffix(model string) (baseModel string, effort string, budgetT
 				}
 			}
 		}
+	}
+
+	// Fast path: if there is no colon, `:thinking` variant cannot match.
+	if strings.IndexByte(trimmed, ':') < 0 {
+		return model, "", nil, false
 	}
 
 	// 2. OpenRouter `:thinking` variant compatibility.
@@ -141,15 +146,65 @@ func SanitizeThinkingForFailover(req *openai.ChatCompletionRequest, fromProvider
 	return sanitizeThinkingCopy(req, family, stripAllSignatures)
 }
 
+func messagesNeedThinkingSanitization(msgs []openai.Message, targetFamily thinkingProviderFamily, stripAllSignatures bool) bool {
+	for i := range msgs {
+		m := &msgs[i]
+		if len(m.ThinkingBlocks) > 0 {
+			return true
+		}
+		if (targetFamily == thinkingFamilyOpenAI || targetFamily == thinkingFamilyGeneric) && m.ReasoningContent != nil {
+			return true
+		}
+		if m.Content != nil && len(m.Content.Parts) > 0 {
+			for j := range m.Content.Parts {
+				p := &m.Content.Parts[j]
+				if p.ThoughtSignature != "" && (targetFamily != thinkingFamilyGemini || stripAllSignatures) {
+					return true
+				}
+				if p.Type != "" && p.Type != "text" && p.Type != "image_url" {
+					pt := normLowerTrimASCII(p.Type)
+					if isForeignReasoningPartType(pt, targetFamily, stripAllSignatures) {
+						return true
+					}
+				}
+			}
+		}
+		if (targetFamily != thinkingFamilyGemini || stripAllSignatures) && len(m.ToolCalls) > 0 {
+			for j := range m.ToolCalls {
+				if m.ToolCalls[j].ThoughtSignature != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func sanitizeThinkingCopy(
 	req *openai.ChatCompletionRequest,
 	targetFamily thinkingProviderFamily,
 	stripAllSignatures bool,
 ) *openai.ChatCompletionRequest {
+	thinkingNeedsChange := false
+	if req.Thinking != nil {
+		switch targetFamily {
+		case thinkingFamilyClaude:
+			thinkingNeedsChange = req.Thinking.ThinkingLevel != "" || req.Thinking.IncludeThoughts != nil
+		case thinkingFamilyGemini:
+			thinkingNeedsChange = req.Thinking.Display != ""
+		default:
+			thinkingNeedsChange = true
+		}
+	}
+	msgsNeedChange := len(req.Messages) > 0 && messagesNeedThinkingSanitization(req.Messages, targetFamily, stripAllSignatures)
+	if !thinkingNeedsChange && !msgsNeedChange {
+		return req
+	}
+
 	cp := *req
 
 	// Sanitize top-level thinking configuration for the target provider family.
-	if req.Thinking != nil {
+	if thinkingNeedsChange {
 		switch targetFamily {
 		case thinkingFamilyClaude:
 			tCopy := *req.Thinking
@@ -166,7 +221,7 @@ func sanitizeThinkingCopy(
 		}
 	}
 
-	if len(req.Messages) == 0 {
+	if !msgsNeedChange {
 		return &cp
 	}
 

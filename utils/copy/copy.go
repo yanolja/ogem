@@ -1,6 +1,6 @@
 package copy
 
-import "encoding/json"
+import json "github.com/goccy/go-json"
 
 func Deep[T any](src T) (T, error) {
 	var dst T

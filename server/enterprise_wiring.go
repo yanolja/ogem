@@ -2,9 +2,9 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/goccy/go-json"
 	"net/http"
 	"slices"
 	"strings"
@@ -786,6 +786,7 @@ func (s *ModelProxy) HandleAdminMCPServers(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			s.mcpGateway = created
+			s.refreshRuntimeSnapshotLocked()
 			gw = created
 		}
 		s.mutex.Unlock()
@@ -1214,9 +1215,29 @@ func (s *ModelProxy) getPolicyRouter() *guardrails.PolicyRouter {
 	if s == nil {
 		return nil
 	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.policyRouter
+	}
 	s.mutex.RLock()
 	r := s.policyRouter
 	s.mutex.RUnlock()
+	return r
+}
+
+func (s *ModelProxy) getActivePolicyRouter() *guardrails.PolicyRouter {
+	if s == nil {
+		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		if !snap.hasGuardrailPolicies {
+			return nil
+		}
+		return snap.policyRouter
+	}
+	r := s.getPolicyRouter()
+	if r == nil || len(r.Policies()) == 0 {
+		return nil
+	}
 	return r
 }
 
@@ -1254,6 +1275,9 @@ func (s *ModelProxy) reloadPolicyRouter(ctx context.Context) error {
 	}
 
 	s.policyEpoch.Add(1)
+	s.mutex.Lock()
+	s.refreshRuntimeSnapshotLocked()
+	s.mutex.Unlock()
 	if cm := s.getCacheManager(); cm != nil {
 		cm.SetPolicyVersion(s.policyVersion())
 	}
@@ -1279,11 +1303,16 @@ func extractCallerGuardrailScope(ctx context.Context) (orgID, teamID, keyID stri
 }
 
 func (s *ModelProxy) resolvePreCallPipelines(ctx context.Context) []*guardrails.Pipeline {
+	base := s.getGuardrails()
+	router := s.getActivePolicyRouter()
+	if (base == nil || base.Len() == 0) && router == nil {
+		return nil
+	}
 	var pipes []*guardrails.Pipeline
-	if base := s.getGuardrails(); base != nil && base.Len() > 0 {
+	if base != nil && base.Len() > 0 {
 		pipes = append(pipes, base)
 	}
-	if router := s.getPolicyRouter(); router != nil {
+	if router != nil {
 		orgID, teamID, keyID := extractCallerGuardrailScope(ctx)
 		if p := router.Resolve(orgID, teamID, keyID, guardrails.ModePreCall); p != nil && p.Len() > 0 {
 			pipes = append(pipes, p)
@@ -1296,11 +1325,16 @@ func (s *ModelProxy) resolvePreCallPipelines(ctx context.Context) []*guardrails.
 }
 
 func (s *ModelProxy) resolvePostCallPipelines(ctx context.Context) []*guardrails.Pipeline {
+	base := s.getGuardrails()
+	router := s.getActivePolicyRouter()
+	if (base == nil || base.Len() == 0) && router == nil {
+		return nil
+	}
 	var pipes []*guardrails.Pipeline
-	if base := s.getGuardrails(); base != nil && base.Len() > 0 {
+	if base != nil && base.Len() > 0 {
 		pipes = append(pipes, base)
 	}
-	if router := s.getPolicyRouter(); router != nil {
+	if router != nil {
 		orgID, teamID, keyID := extractCallerGuardrailScope(ctx)
 		if p := router.Resolve(orgID, teamID, keyID, guardrails.ModePostCall); p != nil && p.Len() > 0 {
 			pipes = append(pipes, p)
@@ -1310,7 +1344,7 @@ func (s *ModelProxy) resolvePostCallPipelines(ctx context.Context) []*guardrails
 }
 
 func (s *ModelProxy) resolveDuringCallPipeline(ctx context.Context) *guardrails.Pipeline {
-	router := s.getPolicyRouter()
+	router := s.getActivePolicyRouter()
 	if router == nil {
 		return nil
 	}

@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"strconv"
+	"sync"
 	"time"
 )
 
@@ -48,38 +50,83 @@ type VirtualKey struct {
 	UsageStats     *UsageStats       `json:"usage_stats,omitempty"`
 }
 
+// clonedVKBlock packs a cloned VirtualKey and all its copied scalar/struct pointer
+// targets (plus up to 4 allowed models inline) into a single heap allocation.
+type clonedVKBlock struct {
+	vk            VirtualKey
+	usageStats    UsageStats
+	maxTokens     int64
+	maxRequests   int64
+	maxRPM        int64
+	maxTPM        int64
+	budget        float64
+	budgetResetAt time.Time
+	expiresAt     time.Time
+	graceUntil    time.Time
+	lastUsed      time.Time
+	modelsInline  [4]string
+}
+
+// usageUpdatedVK packs a copy-on-write VirtualKey with updated UsageStats and LastUsed
+// into a single heap allocation while sharing immutable metadata, models, and limit pointers.
+type usageUpdatedVK struct {
+	vk         VirtualKey
+	usageStats UsageStats
+	lastUsed   time.Time
+}
+
 func cloneVirtualKey(src *VirtualKey) *VirtualKey {
 	if src == nil {
 		return nil
 	}
-	dst := *src
+	blk := cloneVirtualKeyBlock(src)
+	if src.UsageStats != nil {
+		blk.usageStats = *src.UsageStats
+		if src.UsageStats.LastUsed != nil {
+			blk.lastUsed = *src.UsageStats.LastUsed
+			blk.usageStats.LastUsed = &blk.lastUsed
+		}
+		blk.vk.UsageStats = &blk.usageStats
+	}
+	return &blk.vk
+}
+
+func cloneVirtualKeyBlock(src *VirtualKey) *clonedVKBlock {
+	blk := new(clonedVKBlock)
+	blk.vk = *src
+	dst := &blk.vk
 	if src.Models != nil {
-		dst.Models = make([]string, len(src.Models))
-		copy(dst.Models, src.Models)
+		if len(src.Models) > 0 && len(src.Models) <= len(blk.modelsInline) {
+			copy(blk.modelsInline[:], src.Models)
+			dst.Models = blk.modelsInline[:len(src.Models):len(src.Models)]
+		} else {
+			dst.Models = make([]string, len(src.Models))
+			copy(dst.Models, src.Models)
+		}
 	}
 	if src.MaxTokens != nil {
-		v := *src.MaxTokens
-		dst.MaxTokens = &v
+		blk.maxTokens = *src.MaxTokens
+		dst.MaxTokens = &blk.maxTokens
 	}
 	if src.MaxRequests != nil {
-		v := *src.MaxRequests
-		dst.MaxRequests = &v
+		blk.maxRequests = *src.MaxRequests
+		dst.MaxRequests = &blk.maxRequests
 	}
 	if src.MaxRPM != nil {
-		v := *src.MaxRPM
-		dst.MaxRPM = &v
+		blk.maxRPM = *src.MaxRPM
+		dst.MaxRPM = &blk.maxRPM
 	}
 	if src.MaxTPM != nil {
-		v := *src.MaxTPM
-		dst.MaxTPM = &v
+		blk.maxTPM = *src.MaxTPM
+		dst.MaxTPM = &blk.maxTPM
 	}
 	if src.Budget != nil {
-		v := *src.Budget
-		dst.Budget = &v
+		blk.budget = *src.Budget
+		dst.Budget = &blk.budget
 	}
 	if src.BudgetResetAt != nil {
-		t := *src.BudgetResetAt
-		dst.BudgetResetAt = &t
+		blk.budgetResetAt = *src.BudgetResetAt
+		dst.BudgetResetAt = &blk.budgetResetAt
 	}
 	if src.Metadata != nil {
 		dst.Metadata = make(map[string]string, len(src.Metadata))
@@ -88,22 +135,139 @@ func cloneVirtualKey(src *VirtualKey) *VirtualKey {
 		}
 	}
 	if src.ExpiresAt != nil {
-		t := *src.ExpiresAt
-		dst.ExpiresAt = &t
+		blk.expiresAt = *src.ExpiresAt
+		dst.ExpiresAt = &blk.expiresAt
 	}
 	if src.GraceUntil != nil {
-		t := *src.GraceUntil
-		dst.GraceUntil = &t
+		blk.graceUntil = *src.GraceUntil
+		dst.GraceUntil = &blk.graceUntil
 	}
-	if src.UsageStats != nil {
-		stats := *src.UsageStats
-		if src.UsageStats.LastUsed != nil {
-			t := *src.UsageStats.LastUsed
-			stats.LastUsed = &t
+	return blk
+}
+
+// cloneVirtualKeyWithOverlay clones src and populates UsageStats from live atomic counters
+// without extra allocations for UsageStats or LastUsed.
+func cloneVirtualKeyWithOverlay(src *VirtualKey, totalTokens, totalRequests int64, totalCost float64, lastUsedNanos int64) *VirtualKey {
+	if src == nil {
+		return nil
+	}
+	blk := cloneVirtualKeyBlock(src)
+	blk.usageStats = UsageStats{
+		TotalTokens:   totalTokens,
+		TotalRequests: totalRequests,
+		TotalCost:     totalCost,
+	}
+	if lastUsedNanos > 0 {
+		blk.lastUsed = time.Unix(0, lastUsedNanos)
+		blk.usageStats.LastUsed = &blk.lastUsed
+	}
+	blk.vk.UsageStats = &blk.usageStats
+	return &blk.vk
+}
+
+// cloneVirtualKeyWithUsage creates a copy-on-write VirtualKey with updated UsageStats
+// (and optional budget rollover) in a single heap allocation. Callers must only invoke
+// this on immutable internal VirtualKey instances whose Models/Metadata/limit pointers
+// are never mutated in place.
+func cloneVirtualKeyWithUsage(
+	src *VirtualKey,
+	tokensDelta, requestsDelta int64,
+	costDelta float64,
+	usedAt time.Time,
+	updateLastUsed bool,
+	rolledOver bool,
+	newResetAt *time.Time,
+) *VirtualKey {
+	u := new(usageUpdatedVK)
+	u.vk = *src
+	if src.UsageStats != nil && !rolledOver {
+		u.usageStats = *src.UsageStats
+	}
+	if rolledOver {
+		if newResetAt != nil {
+			t := *newResetAt
+			u.vk.BudgetResetAt = &t
+		} else {
+			u.vk.BudgetResetAt = nil
 		}
-		dst.UsageStats = &stats
 	}
-	return &dst
+	u.usageStats.TotalTokens += tokensDelta
+	u.usageStats.TotalRequests += requestsDelta
+	u.usageStats.TotalCost += costDelta
+	if updateLastUsed {
+		u.lastUsed = usedAt
+		u.usageStats.LastUsed = &u.lastUsed
+	} else if src.UsageStats != nil && src.UsageStats.LastUsed != nil && !rolledOver {
+		u.lastUsed = *src.UsageStats.LastUsed
+		u.usageStats.LastUsed = &u.lastUsed
+	}
+	u.vk.UsageStats = &u.usageStats
+	return &u.vk
+}
+
+func formatReservationID(prefix string, seq uint64) string {
+	var buf [40]byte
+	n := copy(buf[:], prefix)
+	return string(strconv.AppendUint(buf[:n], seq, 10))
+}
+
+func parseReservationID(prefix, id string) (uint64, bool) {
+	if len(id) <= len(prefix) || id[:len(prefix)] != prefix {
+		return 0, false
+	}
+	var v uint64
+	for i := len(prefix); i < len(id); i++ {
+		c := id[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		if v > (mathMaxUint64-uint64(c-'0'))/10 {
+			return 0, false
+		}
+		v = v*10 + uint64(c-'0')
+	}
+	return v, true
+}
+
+const (
+	mathMaxUint64      = ^uint64(0)
+	noopReservationID  = "res_0"
+	resSlotIDTableSize = 4096
+	resSlotIDTableMask = resSlotIDTableSize - 1
+)
+
+var (
+	memResSlotOnce sync.Once
+	memResSlotIDs  [resSlotIDTableSize]string
+	sqlResSlotOnce sync.Once
+	sqlResSlotIDs  [resSlotIDTableSize]string
+)
+
+func getMemReservationSlotID(seq uint64) string {
+	memResSlotOnce.Do(func() {
+		for i := range memResSlotIDs {
+			memResSlotIDs[i] = formatReservationID("res_", uint64(i+1))
+		}
+	})
+	return memResSlotIDs[(seq-1)&resSlotIDTableMask]
+}
+
+func getSQLReservationSlotID(seq uint64) string {
+	sqlResSlotOnce.Do(func() {
+		for i := range sqlResSlotIDs {
+			sqlResSlotIDs[i] = formatReservationID("sqlres_", uint64(i+1))
+		}
+	})
+	return sqlResSlotIDs[(seq-1)&resSlotIDTableMask]
+}
+
+func stripeIndexForKeyID(keyID string) uint8 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(keyID); i++ {
+		h ^= uint32(keyID[i])
+		h *= 16777619
+	}
+	return uint8(h & (keyLockStripeCount - 1)) // #nosec G115 -- masked to [0, keyLockStripeCount-1]
 }
 
 type UsageStats struct {
@@ -266,6 +430,7 @@ type QuotaReservation struct {
 	ReservedTokens   int64
 	ReservedCost     float64
 	ReservedRequests int64
+	seq              uint64
 }
 
 // QuotaReserver is an optional interface implemented by virtual key managers that

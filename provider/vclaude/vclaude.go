@@ -13,7 +13,10 @@ import (
 	"github.com/yanolja/ogem/provider/claude"
 )
 
-var _ provider.AiEndpoint = (*Endpoint)(nil)
+var (
+	_ provider.AiEndpoint                 = (*Endpoint)(nil)
+	_ provider.RawAnthropicStreamEndpoint = (*Endpoint)(nil)
+)
 
 // Endpoint is a backwards-compatible wrapper around provider/claude's Vertex AI
 // backend. New code should use provider/vertex instead.
@@ -57,6 +60,14 @@ func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *o
 
 func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
 	return ep.delegate().GenerateChatCompletionStream(ctx, openaiRequest)
+}
+
+func (ep *Endpoint) GenerateRawAnthropicStream(
+	ctx context.Context,
+	openaiRequest *openai.ChatCompletionRequest,
+	onEvent func(eventType, data []byte) error,
+) (provider.RawAnthropicStreamSummary, error) {
+	return ep.delegate().GenerateRawAnthropicStream(ctx, openaiRequest, onEvent)
 }
 
 func (ep *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {

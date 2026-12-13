@@ -705,8 +705,201 @@ func TestDefaultSleepAndAttributeTypes(t *testing.T) {
 	assert.False(t, hasBadNum)
 }
 
+func TestCallbackDispatcher_TransportPoolingAndFastMarshalParity(t *testing.T) {
+	disp, err := NewCallbackDispatcher(CallbackConfig{
+		Enabled:              true,
+		URL:                  "http://127.0.0.1:18080/usage",
+		APIKey:               "secret-key",
+		AllowPrivateNetworks: true,
+		RetryDelays:          []time.Duration{},
+	}, zap.NewNop().Sugar())
+	require.NoError(t, err)
+	defer func() { _ = disp.Close(context.Background()) }()
+
+	require.NotNil(t, disp.ownedTransport)
+	assert.GreaterOrEqual(t, disp.ownedTransport.MaxIdleConnsPerHost, 64)
+	assert.GreaterOrEqual(t, disp.ownedTransport.MaxIdleConns, 128)
+
+	// Verify fast-path direct JSON encoding matches BuildPayload JSON identically
+	// across metadata, spoofed keys, escaped keys, duplicate keys, nested JSON, and tiny floats.
+	events := []UsageEvent{
+		{Cost: 0.0125, Model: "gemini-3.8-flash", Provider: "vertex", InputTokens: 100, OutputTokens: 50, CachedTokens: 20, Stream: boolPtr(true), RequestID: "req-1"},
+		{Cost: 0.0, UpstreamCost: floatPtr(0.0)},
+		{Cost: 0.04, Model: "claude-sonnet-5-5", RequestedModel: "ogem/auto", Provider: "vertex", Stream: boolPtr(false)},
+		{
+			RawMetadata:  `{"transactionId":"tx-99","serviceId":"svc-1","snowflake":9007199254740993,"flag":true,"nilVal":null}`,
+			Cost:         1e-8,
+			Model:        "gemini-3.8-flash",
+			Provider:     "vertex",
+			InputTokens:  120,
+			OutputTokens: 45,
+			RequestID:    "req-meta-1",
+		},
+		{
+			RawMetadata: `{"transactionId":"tx-spoof","cost":999,"upstreamCost":888,"attributes":{"evil":"x"}}`,
+			Cost:        0.02,
+			Model:       "gemini-3.8-flash",
+		},
+		{
+			RawMetadata: `{"transactionId":"tx-esc","\u0063ost":999,"nested":{"arr":[1,2,"a\"b"]}}`,
+			Cost:        0.03,
+			Model:       "gemini-3.8-flash",
+		},
+		{
+			RawMetadata: `{"dup":1,"dup":2,"ok":"yes"}`,
+			Cost:        0.05,
+			Model:       "gemini-3.8-flash",
+		},
+	}
+	for _, ev := range events {
+		for _, margin := range []float64{1.0, 1.25} {
+			fastBytes, err := marshalCallbackEvent(ev, margin)
+			require.NoError(t, err)
+
+			mapPayload, err := BuildPayload(ev, margin)
+			require.NoError(t, err)
+			mapBytes, err := json.Marshal(mapPayload)
+			require.NoError(t, err)
+
+			assert.JSONEq(t, string(mapBytes), string(fastBytes))
+		}
+	}
+
+	// Verify malformed metadata fails closed with ErrInvalidMetadata in encodeCallbackEvent too.
+	for _, bad := range []string{"{broken", "[1,2]", "null", `"str"`, `{"a":1}{"b":2}`, `{"a":1} trailing`} {
+		_, err := marshalCallbackEvent(UsageEvent{RawMetadata: bad, Cost: 0.01}, 1.0)
+		require.ErrorIs(t, err, ErrInvalidMetadata, "raw=%q", bad)
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func BenchmarkExtractMetadataHeader(b *testing.B) {
+	h := http.Header{}
+	h.Set(DefaultMetadataHeader, `{"transactionId":"tx-1","serviceId":"svc-1"}`)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ExtractMetadataHeader(h, DefaultMetadataHeader)
+	}
+}
+
+func BenchmarkBuildPayload_WithMetadata(b *testing.B) {
+	stream := true
+	ev := UsageEvent{
+		RawMetadata:  `{"transactionId":"tx-99","serviceId":"svc-1","snowflake":9007199254740993}`,
+		Cost:         0.0125,
+		Model:        "gemini-3.8-flash",
+		Provider:     "vertex",
+		InputTokens:  1200,
+		OutputTokens: 350,
+		CachedTokens: 400,
+		Stream:       &stream,
+		RequestID:    "req-123456",
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = BuildPayload(ev, 1.0)
+	}
+}
+
+func BenchmarkBuildPayload_NoMetadata(b *testing.B) {
+	stream := false
+	ev := UsageEvent{
+		Cost:         0.0125,
+		Model:        "gemini-3.8-flash",
+		Provider:     "vertex",
+		InputTokens:  1200,
+		OutputTokens: 350,
+		Stream:       &stream,
+		RequestID:    "req-123456",
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = BuildPayload(ev, 1.0)
+	}
+}
+
+func BenchmarkDeliver_MarshalAndSend(b *testing.B) {
+	noopClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	disp, err := NewCallbackDispatcher(CallbackConfig{
+		Enabled:              true,
+		URL:                  "http://127.0.0.1:9999/usage",
+		APIKey:               "test-key",
+		AllowPrivateNetworks: true,
+		RetryDelays:          []time.Duration{},
+	}, zap.NewNop().Sugar(), WithHTTPClient(noopClient))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = disp.Close(context.Background()) }()
+
+	stream := true
+	ev := UsageEvent{
+		RawMetadata:  `{"transactionId":"tx-99","serviceId":"svc-1"}`,
+		Cost:         0.0125,
+		Model:        "gemini-3.8-flash",
+		Provider:     "vertex",
+		InputTokens:  1200,
+		OutputTokens: 350,
+		CachedTokens: 400,
+		Stream:       &stream,
+		RequestID:    "req-123456",
+	}
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := disp.deliver(ctx, ev); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkReport_Enqueue(b *testing.B) {
+	noopClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	disp, err := NewCallbackDispatcher(CallbackConfig{
+		Enabled:              true,
+		URL:                  "http://127.0.0.1:9999/usage",
+		APIKey:               "test-key",
+		AllowPrivateNetworks: true,
+		MaxQueueSize:         8192,
+		Workers:              4,
+		RetryDelays:          []time.Duration{},
+	}, zap.NewNop().Sugar(), WithHTTPClient(noopClient))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = disp.Close(context.Background()) }()
+
+	ev := UsageEvent{
+		Cost:         0.0125,
+		Model:        "gemini-3.8-flash",
+		Provider:     "vertex",
+		InputTokens:  1200,
+		OutputTokens: 350,
+		RequestID:    "req-123456",
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		disp.Report(ev)
+	}
 }

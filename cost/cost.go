@@ -7,7 +7,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,11 +43,15 @@ const (
 )
 
 const (
-	tokensPerMillion      = 1_000_000.0
-	unitsPerThousand      = 1_000.0
-	secondsPerMinute      = 60.0
-	maxPricingFileBytes   = 32 << 20 // 32 MiB
-	maxLookupCacheEntries = 16384
+	tokensPerMillion           = 1_000_000.0
+	unitsPerThousand           = 1_000.0
+	secondsPerMinute           = 60.0
+	maxPricingFileBytes        = 32 << 20 // 32 MiB
+	maxLookupCacheEntries      = 16384
+	lookupCacheShardCount      = 16
+	vertexRegionalMultiple     = 1.10
+	minValidRegionalMultiplier = 0.5
+	maxValidRegionalMultiplier = 5.0
 )
 
 // ImagePricing contains pricing information for image generation models.
@@ -97,20 +100,110 @@ type cachedPricingLookup struct {
 	found   bool
 }
 
+type pricingLookupKey struct {
+	provider string
+	model    string
+}
+
+type pricingLookupShard struct {
+	mu      sync.RWMutex
+	entries map[pricingLookupKey]cachedPricingLookup
+}
+
+// pricingLookupCache is a sharded, zero-allocation-on-read cache keyed by
+// (provider, model) struct values, avoiding string concatenation and sync.Map boxing.
+type pricingLookupCache struct {
+	shards [lookupCacheShardCount]pricingLookupShard
+}
+
+func hashPricingLookupKey(k pricingLookupKey) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(k.provider); i++ {
+		h ^= uint32(k.provider[i])
+		h *= 16777619
+	}
+	h ^= 0
+	h *= 16777619
+	for i := 0; i < len(k.model); i++ {
+		h ^= uint32(k.model[i])
+		h *= 16777619
+	}
+	return h & (lookupCacheShardCount - 1)
+}
+
+func (lc *pricingLookupCache) load(k pricingLookupKey) (cachedPricingLookup, bool) {
+	shard := &lc.shards[hashPricingLookupKey(k)]
+	shard.mu.RLock()
+	entry, ok := shard.entries[k]
+	shard.mu.RUnlock()
+	return entry, ok
+}
+
+func (lc *pricingLookupCache) loadOrStore(k pricingLookupKey, val cachedPricingLookup) (cachedPricingLookup, bool) {
+	shard := &lc.shards[hashPricingLookupKey(k)]
+	shard.mu.Lock()
+	if shard.entries == nil {
+		shard.entries = make(map[pricingLookupKey]cachedPricingLookup, 8)
+	}
+	if existing, ok := shard.entries[k]; ok {
+		shard.mu.Unlock()
+		return existing, true
+	}
+	shard.entries[k] = val
+	shard.mu.Unlock()
+	return val, false
+}
+
+// Range visits every cached entry across all shards (compatible with sync.Map.Range).
+func (lc *pricingLookupCache) Range(fn func(key, value any) bool) {
+	for i := range lc.shards {
+		shard := &lc.shards[i]
+		shard.mu.RLock()
+		for k, v := range shard.entries {
+			if !fn(k, v) {
+				shard.mu.RUnlock()
+				return
+			}
+		}
+		shard.mu.RUnlock()
+	}
+}
+
 // PricingCatalog is an immutable snapshot of global and provider-scoped model pricing.
 // Readers access the active catalog lock-free; reloads build a fresh snapshot and
 // publish it atomically via SwapDefaultCatalog (automatically discarding stale memoized lookups).
 type PricingCatalog struct {
 	models          map[string]ModelPricing
 	providers       map[string]map[string]ModelPricing
-	lookupCache     sync.Map // key: prov + "\x00" + raw -> cachedPricingLookup
+	providerFilter  [4]uint64
+	lookupCache     pricingLookupCache
 	lookupCacheSize atomic.Int64
 }
 
+func providerFilterBit(prov string) (uint32, uint64) {
+	var h uint32 = 2166136261
+	for i := 0; i < len(prov); i++ {
+		h ^= uint32(prov[i])
+		h *= 16777619
+	}
+	return h & 3, uint64(1) << ((h >> 2) & 63)
+}
+
+func buildProviderFilter(providers map[string]map[string]ModelPricing) [4]uint64 {
+	var f [4]uint64
+	for prov := range providers {
+		idx, bit := providerFilterBit(prov)
+		f[idx] |= bit
+	}
+	return f
+}
+
 func newDefaultCatalog() *PricingCatalog {
+	providers := defaultProviderPricingCatalog()
 	return &PricingCatalog{
-		models:    defaultModelPricingCatalog(),
-		providers: defaultProviderPricingCatalog(),
+		models:         defaultModelPricingCatalog(),
+		providers:      providers,
+		providerFilter: buildProviderFilter(providers),
 	}
 }
 
@@ -131,8 +224,9 @@ func cloneCatalog(src *PricingCatalog) *PricingCatalog {
 		providers[prov] = pmCopy
 	}
 	return &PricingCatalog{
-		models:    models,
-		providers: providers,
+		models:         models,
+		providers:      providers,
+		providerFilter: buildProviderFilter(providers),
 	}
 }
 
@@ -1023,33 +1117,361 @@ var providerPrefixMappings = []struct {
 	{"deepgram/", "deepgram"},
 }
 
-// localZeroCostProviders enumerates all 13 self-hosted / local inference engines
-// whose default cost is $0.00 unless explicitly overridden via LoadPricingFile or UpdateModelPricing.
-var localZeroCostProviders = map[string]struct{}{
-	"ollama":     {},
-	"vllm":       {},
-	"lmstudio":   {},
-	"sglang":     {},
-	"llamacpp":   {},
-	"llamafile":  {},
-	"docker":     {},
-	"xinference": {},
-	"infinity":   {},
-	"localai":    {},
-	"triton":     {},
-	"oobabooga":  {},
-	"lemonade":   {},
+func isLocalZeroCostProvider(provider string) bool {
+	switch provider {
+	case "ollama",
+		"vllm",
+		"lmstudio",
+		"sglang",
+		"llamacpp",
+		"llamafile",
+		"docker",
+		"xinference",
+		"infinity",
+		"localai",
+		"triton",
+		"oobabooga",
+		"lemonade":
+		return true
+	default:
+		return false
+	}
 }
 
-func isLocalZeroCostProvider(provider string) bool {
-	_, ok := localZeroCostProviders[provider]
-	return ok
+// normalizeLookupToken trims whitespace and lowercases s without allocating when
+// s is already trimmed lowercase ASCII (the hot-path common case).
+func normalizeLookupToken(s string) string {
+	n := len(s)
+	if n == 0 {
+		return ""
+	}
+	if s[0] > ' ' && s[0] < 0x80 && s[n-1] > ' ' && s[n-1] < 0x80 {
+		clean := true
+		for i := 0; i < n; i++ {
+			c := s[i]
+			if (c >= 'A' && c <= 'Z') || c >= 0x80 {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			return s
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func trimASCIISpace(s string) string {
+	n := len(s)
+	if n == 0 || (s[0] > ' ' && s[n-1] > ' ') {
+		return s
+	}
+	return trimASCIISpaceSlow(s)
+}
+
+func trimASCIISpaceSlow(s string) string {
+	start := 0
+	end := len(s)
+	for start < end && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r') {
+		start++
+	}
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\n' || s[end-1] == '\r') {
+		end--
+	}
+	return s[start:end]
+}
+
+func hasPrefixFoldASCII(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasSuffixFoldASCII(s, lowerSuffix string) bool {
+	if len(s) < len(lowerSuffix) {
+		return false
+	}
+	off := len(s) - len(lowerSuffix)
+	for i := 0; i < len(lowerSuffix); i++ {
+		c := s[off+i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerSuffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isVertexProvider(provider, model string) bool {
+	if provider == "vertex" || provider == "vclaude" || provider == "vertex_ai" {
+		return true
+	}
+	if provider != "" {
+		p := trimASCIISpace(provider)
+		if p != "" {
+			return strings.EqualFold(p, "vertex") ||
+				strings.EqualFold(p, "vclaude") ||
+				strings.EqualFold(p, "vertex_ai")
+		}
+	}
+	if strings.IndexByte(model, '/') < 0 {
+		return false
+	}
+	m := trimASCIISpace(model)
+	return hasPrefixFoldASCII(m, "vertex/") ||
+		hasPrefixFoldASCII(m, "vertex_ai/") ||
+		hasPrefixFoldASCII(m, "vclaude/")
+}
+
+func stripVertexModelPrefixes(m string) string {
+	if strings.IndexByte(m, '/') < 0 {
+		return m
+	}
+	for {
+		switch {
+		case hasPrefixFoldASCII(m, "vertex_ai/"):
+			m = m[len("vertex_ai/"):]
+		case hasPrefixFoldASCII(m, "vertex/"):
+			m = m[len("vertex/"):]
+		case hasPrefixFoldASCII(m, "vclaude/"):
+			m = m[len("vclaude/"):]
+		case hasPrefixFoldASCII(m, "publishers/anthropic/models/"):
+			m = m[len("publishers/anthropic/models/"):]
+		case hasPrefixFoldASCII(m, "publishers/google/models/"):
+			m = m[len("publishers/google/models/"):]
+		case hasPrefixFoldASCII(m, "google/"):
+			m = m[len("google/"):]
+		case hasPrefixFoldASCII(m, "anthropic/"):
+			m = m[len("anthropic/"):]
+		case hasPrefixFoldASCII(m, "models/"):
+			m = m[len("models/"):]
+		default:
+			return m
+		}
+	}
+}
+
+func isVertexRegionalPremiumModel(model string) bool {
+	m := trimASCIISpace(model)
+	if len(m) < 7 {
+		return false
+	}
+
+	// Fast path: bare lowercase "gemini-" or "claude-" cannot have an outer slash prefix.
+	if strings.HasPrefix(m, "gemini-") {
+		return isEligibleGeminiVersion(m[len("gemini-"):])
+	}
+	if strings.HasPrefix(m, "claude-") {
+		return !strings.HasPrefix(m, "claude-2") && !strings.HasPrefix(m, "claude-instant")
+	}
+
+	m = stripVertexModelPrefixes(m)
+	if len(m) < 7 {
+		return false
+	}
+
+	c0 := m[0]
+	if (c0 == 'g' || c0 == 'G') && hasPrefixFoldASCII(m, "gemini-") {
+		return isEligibleGeminiVersion(m[len("gemini-"):])
+	}
+	if (c0 == 'c' || c0 == 'C') && hasPrefixFoldASCII(m, "claude-") {
+		return !hasPrefixFoldASCII(m, "claude-2") && !hasPrefixFoldASCII(m, "claude-instant")
+	}
+	return false
+}
+
+func isEligibleGeminiVersion(rest string) bool {
+	if len(rest) == 0 || rest[0] < '0' || rest[0] > '9' {
+		// Immediately excludes gemini-embedding-*, gemini-nano-banana-*, gemini-pro, etc.
+		return false
+	}
+	i := 0
+	major := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		major = major*10 + int(rest[i]-'0')
+		i++
+	}
+	eligible := false
+	if major >= 3 {
+		eligible = true
+	} else if major == 2 && i+1 < len(rest) && (rest[i] == '.' || rest[i] == '-') {
+		j := i + 1
+		minor := 0
+		for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
+			minor = minor*10 + int(rest[j]-'0')
+			j++
+		}
+		eligible = j > i+1 && minor >= 5
+	}
+	if !eligible {
+		return false
+	}
+	tail := rest[i:]
+	if len(tail) < 4 {
+		return true
+	}
+	// Exclude TTS, image, and embedding variants (e.g. gemini-3.8-flash-tts).
+	if hasSuffixFoldASCII(tail, "-tts") || hasExcludedGeminiSuffix(tail) {
+		return false
+	}
+	return true
+}
+
+func hasExcludedGeminiSuffix(rest string) bool {
+	n := len(rest)
+	for i := 0; i < n; i++ {
+		switch rest[i] {
+		case '-':
+			if i+5 <= n && hasPrefixFoldASCII(rest[i:], "-tts-") {
+				return true
+			}
+			if i+6 <= n && hasPrefixFoldASCII(rest[i:], "-image") {
+				return true
+			}
+		case 'e', 'E':
+			if i+9 <= n && hasPrefixFoldASCII(rest[i:], "embedding") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// vertexRegionalPricingSnapshot holds live GCP Cloud Billing synced Vertex AI regional
+// pricing state published atomically without locking hot-path readers. Stored independently
+// of defaultCatalog so RemotePricingSyncer / LoadPricingFile reloads never discard synced
+// GCP billing ratios or overrides.
+type vertexRegionalPricingSnapshot struct {
+	fallbackMultiplier float64
+	defaultMultiplier  float64
+	modelMultipliers   map[string]float64
+	globalOverrides    map[string]ModelPricing
+	regionalOverrides  map[string]ModelPricing
+}
+
+var defaultVertexRegionalPricing atomic.Pointer[vertexRegionalPricingSnapshot]
+
+func isValidRegionalMultiplier(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= minValidRegionalMultiplier && v <= maxValidRegionalMultiplier
+}
+
+// ResetVertexRegionalPricing clears any live GCP Cloud Billing synced regional multipliers
+// and overrides, restoring the built-in default 1.10x Vertex regional multiplier.
+func ResetVertexRegionalPricing() {
+	defaultVertexRegionalPricing.Store(nil)
+}
+
+func swapVertexRegionalPricing(snap *vertexRegionalPricingSnapshot) {
+	defaultVertexRegionalPricing.Store(snap)
+}
+
+func lookupSyncedMultiplier(snap *vertexRegionalPricingSnapshot, model string) (float64, bool) {
+	if snap == nil || len(snap.modelMultipliers) == 0 {
+		return 0, false
+	}
+	raw := normalizeLookupToken(model)
+	if m, ok := snap.modelMultipliers[raw]; ok && isValidRegionalMultiplier(m) {
+		return m, true
+	}
+	if canonical := normalizeModelName(raw); canonical != raw {
+		if m, ok := snap.modelMultipliers[canonical]; ok && isValidRegionalMultiplier(m) {
+			return m, true
+		}
+	}
+	return 0, false
+}
+
+func lookupSyncedModelPricing(overrides map[string]ModelPricing, model string) (ModelPricing, bool) {
+	if len(overrides) == 0 {
+		return ModelPricing{}, false
+	}
+	raw := normalizeLookupToken(model)
+	if p, ok := overrides[raw]; ok {
+		return p, true
+	}
+	if canonical := normalizeModelName(raw); canonical != raw {
+		if p, ok := overrides[canonical]; ok {
+			return p, true
+		}
+	}
+	return ModelPricing{}, false
+}
+
+// normalizeVertexRegion strips whitespace and multi-account "#acct-N" suffixes from region.
+// Returns the normalized base region and true if it represents a non-global regional endpoint.
+func normalizeVertexRegion(region string) (string, bool) {
+	reg := trimASCIISpace(region)
+	if reg == "" {
+		return "", false
+	}
+	if idx := strings.IndexByte(reg, '#'); idx >= 0 {
+		reg = trimASCIISpace(reg[:idx])
+		if reg == "" {
+			return "", false
+		}
+	}
+	if len(reg) == len("global") && (reg == "global" || strings.EqualFold(reg, "global")) {
+		return "global", false
+	}
+	return reg, true
+}
+
+// VertexRegionalMultiplier returns the GCP Vertex AI regional endpoint pricing multiplier
+// for a given (provider, region, model) tuple.
+//
+// Google Cloud Vertex AI bills non-global endpoints (single-region endpoints such as
+// us-central1, asia-northeast3, us-east5, europe-west4, and geo-pinned endpoints such as
+// us or eu) at a regional premium relative to the global endpoint SKU (default +10% / 1.10x,
+// dynamically updated when GCPBillingSyncer is active) for Gemini 2.5+/3.x+/4.x+ and
+// Claude-on-Vertex models. Multi-account region suffixes (e.g. "#acct-1") are stripped
+// before evaluation. Returns 1.0 for non-Vertex providers, empty or global regions, and
+// embedding/image/audio/legacy models.
+func VertexRegionalMultiplier(provider, region, model string) float64 {
+	return vertexRegionalMultiplierWithSnap(defaultVertexRegionalPricing.Load(), provider, region, model)
+}
+
+func vertexRegionalMultiplierWithSnap(snap *vertexRegionalPricingSnapshot, provider, region, model string) float64 {
+	if !isVertexProvider(provider, model) {
+		return 1.0
+	}
+	if _, isRegional := normalizeVertexRegion(region); !isRegional {
+		return 1.0
+	}
+	if snap != nil {
+		if m, ok := lookupSyncedMultiplier(snap, model); ok {
+			return m
+		}
+	}
+	if !isVertexRegionalPremiumModel(model) {
+		return 1.0
+	}
+	if snap != nil {
+		if isValidRegionalMultiplier(snap.defaultMultiplier) {
+			return snap.defaultMultiplier
+		}
+		if isValidRegionalMultiplier(snap.fallbackMultiplier) {
+			return snap.fallbackMultiplier
+		}
+	}
+	return vertexRegionalMultiple
 }
 
 // IsLocalZeroCostProvider reports whether provider is a self-hosted / local
 // inference engine whose default token cost is genuinely $0.00.
 func IsLocalZeroCostProvider(provider string) bool {
-	return isLocalZeroCostProvider(strings.ToLower(strings.TrimSpace(provider)))
+	return isLocalZeroCostProvider(normalizeLookupToken(provider))
 }
 
 func inferProviderFromModel(raw string) string {
@@ -1065,54 +1487,72 @@ func lookupPricing(provider, model string) (ModelPricing, bool) {
 	return defaultCatalog.Load().lookup(provider, model)
 }
 
+func lookupPricingValue(provider, model string) (ModelPricing, bool) {
+	return defaultCatalog.Load().lookupValue(provider, model)
+}
+
 func (c *PricingCatalog) lookup(provider, model string) (ModelPricing, bool) {
-	prov := strings.ToLower(strings.TrimSpace(provider))
-	raw := strings.ToLower(strings.TrimSpace(model))
+	p, ok := c.lookupValue(provider, model)
+	if !ok {
+		return ModelPricing{}, false
+	}
+	return cloneModelPricing(p), true
+}
+
+func (c *PricingCatalog) lookupValue(provider, model string) (ModelPricing, bool) {
+	prov := normalizeLookupToken(provider)
+	raw := normalizeLookupToken(model)
 	if raw == "" {
 		return ModelPricing{}, false
 	}
 
 	// O(1) direct exact-hit fast-path before provider-prefix scans and normalizeModelName.
 	if prov != "" {
-		if pm, ok := c.providers[prov]; ok {
-			if p, exists := pm[raw]; exists {
-				return cloneModelPricing(p), true
+		inProviders := false
+		if idx, bit := providerFilterBit(prov); (c.providerFilter[idx] & bit) != 0 {
+			if pm, ok := c.providers[prov]; ok {
+				inProviders = true
+				if p, exists := pm[raw]; exists {
+					return p, true
+				}
 			}
-		} else if isLocalZeroCostProvider(prov) {
-			if base, exists := c.models[raw]; exists {
-				return ModelPricing{
-					ContextWindow:   base.ContextWindow,
-					MaxOutputTokens: base.MaxOutputTokens,
-				}, true
-			}
-		} else if prov != "azure" {
-			if p, exists := c.models[raw]; exists {
-				return cloneModelPricing(p), true
+		}
+		if !inProviders {
+			if isLocalZeroCostProvider(prov) {
+				if base, exists := c.models[raw]; exists {
+					return ModelPricing{
+						ContextWindow:   base.ContextWindow,
+						MaxOutputTokens: base.MaxOutputTokens,
+					}, true
+				}
+			} else if prov != "azure" {
+				if p, exists := c.models[raw]; exists {
+					return p, true
+				}
 			}
 		}
 	} else if strings.IndexByte(raw, '/') < 0 {
 		// Every providerPrefixMappings prefix contains '/', so models without '/'
 		// cannot match inferProviderFromModel and resolve directly via c.models[raw].
 		if p, exists := c.models[raw]; exists {
-			return cloneModelPricing(p), true
+			return p, true
 		}
 	}
 
 	// O(1) bounded per-catalog memoization for aliased, dated, prefixed, and unknown model IDs.
-	cacheKey := prov + "\x00" + raw
-	if cached, ok := c.lookupCache.Load(cacheKey); ok {
-		entry := cached.(cachedPricingLookup)
+	cacheKey := pricingLookupKey{provider: prov, model: raw}
+	if entry, ok := c.lookupCache.load(cacheKey); ok {
 		if !entry.found {
 			return ModelPricing{}, false
 		}
-		return cloneModelPricing(entry.pricing), true
+		return entry.pricing, true
 	}
 
 	p, found := c.lookupSlow(prov, raw)
 
 	if c.lookupCacheSize.Load() < maxLookupCacheEntries {
 		if c.lookupCacheSize.Add(1) <= maxLookupCacheEntries {
-			if _, loaded := c.lookupCache.LoadOrStore(cacheKey, cachedPricingLookup{
+			if _, loaded := c.lookupCache.loadOrStore(cacheKey, cachedPricingLookup{
 				pricing: cloneModelPricing(p),
 				found:   found,
 			}); loaded {
@@ -1200,26 +1640,27 @@ func UpdateModelPricing(provider, model string, pricing ModelPricing) {
 	defaultCatalog.Store(next)
 }
 
-// CalculateDetailedCostWithCache calculates the USD cost for a request taking into account
-// prompt cache read discounts, cache creation (write) surcharges, and reasoning token rates.
-// cachedReadTokens and cacheCreationTokens are clamped so cachedReadTokens + cacheCreationTokens <= inputTokens.
-func CalculateDetailedCostWithCache(
-	provider, model string,
-	inputTokens, cachedReadTokens, cacheCreationTokens, outputTokens, reasoningTokens int,
+// CalculateDetailedCostWithCacheAndRegion calculates the USD cost for a request taking into
+// account prompt cache read discounts, cache creation (write) surcharges, reasoning token
+// rates, and region-specific provider surcharges (such as Vertex AI's +10% regional endpoint SKU).
+// cachedInputTokens and cacheCreationTokens are clamped so cachedInputTokens + cacheCreationTokens <= inputTokens.
+func CalculateDetailedCostWithCacheAndRegion(
+	provider, region, model string,
+	inputTokens, cachedInputTokens, cacheCreationTokens, outputTokens, reasoningTokens int,
 ) float64 {
 	if inputTokens < 0 {
 		inputTokens = 0
 	}
-	if cachedReadTokens < 0 {
-		cachedReadTokens = 0
+	if cachedInputTokens < 0 {
+		cachedInputTokens = 0
 	}
 	if cacheCreationTokens < 0 {
 		cacheCreationTokens = 0
 	}
-	if cachedReadTokens > inputTokens {
-		cachedReadTokens = inputTokens
+	if cachedInputTokens > inputTokens {
+		cachedInputTokens = inputTokens
 	}
-	if remaining := inputTokens - cachedReadTokens; cacheCreationTokens > remaining {
+	if remaining := inputTokens - cachedInputTokens; cacheCreationTokens > remaining {
 		cacheCreationTokens = remaining
 	}
 	if outputTokens < 0 {
@@ -1229,19 +1670,78 @@ func CalculateDetailedCostWithCache(
 		reasoningTokens = 0
 	}
 
-	pricing, exists := lookupPricing(provider, model)
-	if !exists {
-		pricing = defaultFallbackChatPricing()
+	var (
+		pricing             ModelPricing
+		exists              bool
+		usedRegionalPricing bool
+	)
+
+	snap := defaultVertexRegionalPricing.Load()
+	if snap != nil && isVertexProvider(provider, model) {
+		_, isRegional := normalizeVertexRegion(region)
+		if isRegional {
+			if p, ok := lookupSyncedModelPricing(snap.regionalOverrides, model); ok {
+				pricing = p
+				exists = true
+				usedRegionalPricing = true
+			}
+		}
+		if !exists {
+			if p, ok := lookupSyncedModelPricing(snap.globalOverrides, model); ok {
+				pricing = p
+				exists = true
+			}
+		}
 	}
 
-	uncachedInputTokens := inputTokens - cachedReadTokens - cacheCreationTokens
-	inputCost := float64(uncachedInputTokens) * pricing.InputTokenPrice / tokensPerMillion
-	cachedReadCost := float64(cachedReadTokens) * effectiveCachedInputRate(pricing) / tokensPerMillion
-	cacheCreationCost := float64(cacheCreationTokens) * effectiveCacheCreationRate(pricing) / tokensPerMillion
-	outputCost := float64(outputTokens) * pricing.OutputTokenPrice / tokensPerMillion
-	reasoningCost := float64(reasoningTokens) * effectiveReasoningRate(pricing) / tokensPerMillion
+	if !exists {
+		pricing, exists = lookupPricingValue(provider, model)
+		if !exists {
+			pricing = defaultFallbackChatPricing()
+		}
+	}
 
-	return inputCost + cachedReadCost + cacheCreationCost + outputCost + reasoningCost
+	uncachedInputTokens := inputTokens - cachedInputTokens - cacheCreationTokens
+	var total float64
+	if uncachedInputTokens > 0 {
+		total += float64(uncachedInputTokens) * pricing.InputTokenPrice
+	}
+	if cachedInputTokens > 0 {
+		total += float64(cachedInputTokens) * effectiveCachedInputRate(pricing)
+	}
+	if cacheCreationTokens > 0 {
+		total += float64(cacheCreationTokens) * effectiveCacheCreationRate(pricing)
+	}
+	if outputTokens > 0 {
+		total += float64(outputTokens) * pricing.OutputTokenPrice
+	}
+	if reasoningTokens > 0 {
+		total += float64(reasoningTokens) * effectiveReasoningRate(pricing)
+	}
+	total /= tokensPerMillion
+
+	if region != "" && !usedRegionalPricing {
+		if mult := vertexRegionalMultiplierWithSnap(snap, provider, region, model); mult != 1.0 {
+			total *= mult
+		}
+	}
+	return total
+}
+
+// CalculateDetailedCostWithCache calculates the USD cost for a request taking into account
+// prompt cache read discounts, cache creation (write) surcharges, and reasoning token rates.
+// cachedReadTokens and cacheCreationTokens are clamped so cachedReadTokens + cacheCreationTokens <= inputTokens.
+func CalculateDetailedCostWithCache(
+	provider, model string,
+	inputTokens, cachedReadTokens, cacheCreationTokens, outputTokens, reasoningTokens int,
+) float64 {
+	return CalculateDetailedCostWithCacheAndRegion(provider, "", model, inputTokens, cachedReadTokens, cacheCreationTokens, outputTokens, reasoningTokens)
+}
+
+// CalculateDetailedCostForRegion calculates the USD cost for a request taking into account
+// cached input token discounts, reasoning token rates, and region-specific provider surcharges.
+func CalculateDetailedCostForRegion(provider, region, model string, inputTokens, cachedInputTokens, outputTokens, reasoningTokens int) float64 {
+	return CalculateDetailedCostWithCacheAndRegion(provider, region, model, inputTokens, cachedInputTokens, 0, outputTokens, reasoningTokens)
 }
 
 // CalculateDetailedCost calculates the USD cost for a request taking into account
@@ -1250,17 +1750,18 @@ func CalculateDetailedCostWithCache(
 // and cached tokens pay CachedInputTokenCost (falling back to InputTokenPrice if unset).
 // reasoningTokens pay ReasoningTokenCost (defaulting to OutputTokenPrice if 0).
 func CalculateDetailedCost(provider, model string, inputTokens, cachedInputTokens, outputTokens, reasoningTokens int) float64 {
-	return CalculateDetailedCostWithCache(provider, model, inputTokens, cachedInputTokens, 0, outputTokens, reasoningTokens)
+	return CalculateDetailedCostWithCacheAndRegion(provider, "", model, inputTokens, cachedInputTokens, 0, outputTokens, reasoningTokens)
 }
 
 // CalculateCost calculates the USD cost for a model given total input and output token counts.
 func CalculateCost(model string, inputTokens, outputTokens int) float64 {
-	return CalculateDetailedCost("", model, inputTokens, 0, outputTokens, 0)
+	return CalculateDetailedCostWithCacheAndRegion("", "", model, inputTokens, 0, 0, outputTokens, 0)
 }
 
-// CalculateChatCostForProvider calculates the USD cost for a chat completion request
-// using provider-scoped pricing overrides when available.
-func CalculateChatCostForProvider(provider, model string, usage openai.Usage) float64 {
+// CalculateChatCostForProviderRegion calculates the USD cost for a chat completion request
+// using provider-scoped pricing overrides and region-specific surcharges (such as Vertex AI's
+// +10% regional endpoint SKU premium).
+func CalculateChatCostForProviderRegion(provider, region, model string, usage openai.Usage) float64 {
 	promptTokens := int(usage.PromptTokens)
 	cachedTokens := 0
 	cacheCreationTokens := 0
@@ -1287,7 +1788,13 @@ func CalculateChatCostForProvider(provider, model string, usage openai.Usage) fl
 		outputTokens = completionTokens - reasoningTokens
 	}
 
-	return RoundUSD(CalculateDetailedCostWithCache(provider, model, promptTokens, cachedTokens, cacheCreationTokens, outputTokens, reasoningTokens))
+	return RoundUSD(CalculateDetailedCostWithCacheAndRegion(provider, region, model, promptTokens, cachedTokens, cacheCreationTokens, outputTokens, reasoningTokens))
+}
+
+// CalculateChatCostForProvider calculates the USD cost for a chat completion request
+// using provider-scoped pricing overrides when available.
+func CalculateChatCostForProvider(provider, model string, usage openai.Usage) float64 {
+	return CalculateChatCostForProviderRegion(provider, "", model, usage)
 }
 
 // RoundUSD drops float noise below a trillionth of a dollar: token prices per
@@ -1414,25 +1921,73 @@ func GetModelPricingForProvider(provider, model string) (ModelPricing, error) {
 	return pricing, nil
 }
 
-var (
-	bedrockVersionSuffixRe = regexp.MustCompile(`-v\d+:\d+$`)
-	dateSuffixRe           = regexp.MustCompile(`(?:@|-)\d{8}$|-\d{4}-\d{2}-\d{2}$`)
-)
+func isASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// stripBedrockVersionSuffix strips a trailing "-v<digits>:<digits>" suffix without regex overhead.
+func stripBedrockVersionSuffix(s string) string {
+	colon := strings.LastIndexByte(s, ':')
+	if colon < 3 || colon == len(s)-1 || !isASCIIDigits(s[colon+1:]) {
+		return s
+	}
+	i := colon - 1
+	for i >= 0 && s[i] >= '0' && s[i] <= '9' {
+		i--
+	}
+	if i == colon-1 || i < 1 || s[i] != 'v' || s[i-1] != '-' {
+		return s
+	}
+	return s[:i-1]
+}
+
+// stripDateSuffix strips trailing "@YYYYMMDD", "-YYYYMMDD", or "-YYYY-MM-DD" suffixes without regex overhead.
+func stripDateSuffix(s string) string {
+	n := len(s)
+	if n >= 11 {
+		base := n - 11
+		if s[base] == '-' &&
+			s[base+5] == '-' &&
+			s[base+8] == '-' &&
+			isASCIIDigits(s[base+1:base+5]) &&
+			isASCIIDigits(s[base+6:base+8]) &&
+			isASCIIDigits(s[base+9:base+11]) {
+			return s[:base]
+		}
+	}
+	if n >= 9 {
+		base := n - 9
+		if (s[base] == '@' || s[base] == '-') && isASCIIDigits(s[base+1:base+9]) {
+			return s[:base]
+		}
+	}
+	return s
+}
 
 // normalizeModelName normalizes provider-prefixed, regional, and dated model names
 // into canonical catalog keys. Azure prefixes are evaluated before base model rules
 // so azure-* identifiers are never shadowed by bare OpenAI names.
 func normalizeModelName(model string) string {
-	lower := strings.ToLower(strings.TrimSpace(model))
+	lower := normalizeLookupToken(model)
 	if lower == "" {
 		return ""
 	}
 
 	// Handle Azure prefixes FIRST so azure-* models are never shadowed by OpenAI rules.
-	for _, azurePrefix := range []string{"azure_openai/", "azure/", "azure-"} {
-		if strings.HasPrefix(lower, azurePrefix) {
-			rest := strings.TrimPrefix(lower, azurePrefix)
-			return "azure-" + normalizeBaseModelName(rest)
+	if strings.HasPrefix(lower, "azure") {
+		for _, azurePrefix := range []string{"azure_openai/", "azure/", "azure-"} {
+			if strings.HasPrefix(lower, azurePrefix) {
+				rest := strings.TrimPrefix(lower, azurePrefix)
+				return "azure-" + normalizeBaseModelName(rest)
+			}
 		}
 	}
 
@@ -1704,8 +2259,8 @@ func normalizeBaseModelName(lower string) string {
 
 	// Strip Bedrock version suffixes (-v1:0), batch tags (@batch), and date pins.
 	clean := strings.TrimSuffix(lower, "@batch")
-	clean = bedrockVersionSuffixRe.ReplaceAllString(clean, "")
-	clean = dateSuffixRe.ReplaceAllString(clean, "")
+	clean = stripBedrockVersionSuffix(clean)
+	clean = stripDateSuffix(clean)
 
 	// OpenAI Dec 2026 models (most specific first)
 	switch {
@@ -1736,28 +2291,33 @@ func normalizeBaseModelName(lower string) string {
 	}
 
 	// Anthropic Claude Dec 2026 models (accept both hyphen and dot version forms)
-	claudeNorm := strings.ReplaceAll(clean, ".", "-")
-	switch {
-	case strings.Contains(claudeNorm, "claude-fable-5-2"):
-		return "claude-fable-5-2"
-	case strings.Contains(claudeNorm, "claude-opus-5-5"):
-		return "claude-opus-5-5"
-	case strings.Contains(claudeNorm, "claude-sonnet-5-5"):
-		return "claude-sonnet-5-5"
-	case strings.Contains(claudeNorm, "claude-haiku-5-5"):
-		return "claude-haiku-5-5"
-	case strings.Contains(claudeNorm, "claude-opus-4-8"):
-		return "claude-opus-4-8"
-	case strings.Contains(claudeNorm, "claude-opus-4-6"):
-		return "claude-opus-4-6"
-	case strings.Contains(claudeNorm, "claude-sonnet-4-6"):
-		return "claude-sonnet-4-6"
-	case strings.Contains(claudeNorm, "claude-opus-4-5"):
-		return "claude-opus-4-5"
-	case strings.Contains(claudeNorm, "claude-sonnet-4-5"):
-		return "claude-sonnet-4-5"
-	case strings.Contains(claudeNorm, "claude-haiku-4-5"):
-		return "claude-haiku-4-5"
+	if strings.Contains(clean, "claude") {
+		claudeNorm := clean
+		if strings.IndexByte(clean, '.') >= 0 {
+			claudeNorm = strings.ReplaceAll(clean, ".", "-")
+		}
+		switch {
+		case strings.Contains(claudeNorm, "claude-fable-5-2"):
+			return "claude-fable-5-2"
+		case strings.Contains(claudeNorm, "claude-opus-5-5"):
+			return "claude-opus-5-5"
+		case strings.Contains(claudeNorm, "claude-sonnet-5-5"):
+			return "claude-sonnet-5-5"
+		case strings.Contains(claudeNorm, "claude-haiku-5-5"):
+			return "claude-haiku-5-5"
+		case strings.Contains(claudeNorm, "claude-opus-4-8"):
+			return "claude-opus-4-8"
+		case strings.Contains(claudeNorm, "claude-opus-4-6"):
+			return "claude-opus-4-6"
+		case strings.Contains(claudeNorm, "claude-sonnet-4-6"):
+			return "claude-sonnet-4-6"
+		case strings.Contains(claudeNorm, "claude-opus-4-5"):
+			return "claude-opus-4-5"
+		case strings.Contains(claudeNorm, "claude-sonnet-4-5"):
+			return "claude-sonnet-4-5"
+		case strings.Contains(claudeNorm, "claude-haiku-4-5"):
+			return "claude-haiku-4-5"
+		}
 	}
 
 	// Google Gemini Dec 2026 models (most specific first)
@@ -2196,6 +2756,8 @@ func (c *PricingCatalog) applyUpdate(provider, model string, pricing ModelPricin
 		if c.providers[prov] == nil {
 			c.providers[prov] = make(map[string]ModelPricing)
 		}
+		idx, bit := providerFilterBit(prov)
+		c.providerFilter[idx] |= bit
 		key := normalized
 		if prov == "azure" {
 			key = strings.TrimPrefix(normalized, "azure-")

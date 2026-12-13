@@ -438,7 +438,7 @@ func detectNativeProviders(cfg *Config, lookup func(string) string, register reg
 			vertexRegion = strings.TrimSpace(lookup("GOOGLE_CLOUD_REGION"))
 		}
 		if vertexRegion == "" {
-			vertexRegion = "us-central1"
+			vertexRegion = "global"
 		}
 		claudeRegion := strings.TrimSpace(lookup("VERTEX_CLAUDE_REGION"))
 		if claudeRegion == "" {

@@ -4,9 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/goccy/go-json"
 	"io"
 	"strings"
 
@@ -126,6 +126,9 @@ func (c BootstrapBufferConfig) normalized() (maxFrames int, maxBytes int, patter
 }
 
 func mergeOverloadPatterns(extra []string) []string {
+	if len(extra) == 0 {
+		return defaultOverloadPatterns
+	}
 	out := make([]string, 0, len(defaultOverloadPatterns)+len(extra))
 	seen := make(map[string]struct{}, len(defaultOverloadPatterns)+len(extra))
 	for _, p := range defaultOverloadPatterns {
@@ -821,28 +824,32 @@ func (b *BootstrappedChatStream) Replay(ctx context.Context) (<-chan *openai.Cha
 // server/chat_handlers.go can fail over transparently to the next endpoint.
 // Non-retryable errors before content are returned directly; an empty stream
 // returns ErrBootstrapEmpty.
-func BootstrapChatStream(
+// BootstrapChatStreamInto buffers initial chunks into dst (allowing callers to
+// pass a stack-allocated backing array for zero-allocation bootstrap) until
+// substantive content arrives or maxFrames is reached.
+func BootstrapChatStreamInto(
 	ctx context.Context,
 	chunks <-chan *openai.ChatCompletionStreamResponse,
 	errs <-chan error,
 	maxFrames int,
-) (*BootstrappedChatStream, error) {
+	dst []*openai.ChatCompletionStreamResponse,
+) ([]*openai.ChatCompletionStreamResponse, <-chan *openai.ChatCompletionStreamResponse, <-chan error, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if maxFrames <= 0 {
 		maxFrames = DefaultBootstrapMaxFrames
 	}
-	patterns := mergeOverloadPatterns(nil)
+	patterns := defaultOverloadPatterns
 
-	var buffered []*openai.ChatCompletionStreamResponse
+	buffered := dst[:0]
 	srcChunks := chunks
 	srcErrs := errs
 
 	for srcChunks != nil || srcErrs != nil {
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, nil, nil, false, ctx.Err()
 
 		case err, ok := <-srcErrs:
 			if !ok {
@@ -853,12 +860,12 @@ func BootstrapChatStream(
 				continue
 			}
 			if isRetryableErrorString(err.Error(), patterns) || hasRetryableHTTPCodeInError(err.Error()) {
-				return nil, &BootstrapRetryableError{
+				return nil, nil, nil, false, &BootstrapRetryableError{
 					Message: err.Error(),
 					Cause:   err,
 				}
 			}
-			return nil, err
+			return nil, nil, nil, false, err
 
 		case chunk, ok := <-srcChunks:
 			if !ok {
@@ -871,17 +878,30 @@ func BootstrapChatStream(
 			buffered = append(buffered, chunk)
 			hasContent := chatChunkHasSubstantiveContent(chunk)
 			if hasContent || len(buffered) >= maxFrames {
-				return &BootstrappedChatStream{
-					Buffered:         buffered,
-					Chunks:           srcChunks,
-					Errs:             srcErrs,
-					CommittedByLimit: !hasContent,
-				}, nil
+				return buffered, srcChunks, srcErrs, !hasContent, nil
 			}
 		}
 	}
 
-	return nil, ErrBootstrapEmpty
+	return nil, nil, nil, false, ErrBootstrapEmpty
+}
+
+func BootstrapChatStream(
+	ctx context.Context,
+	chunks <-chan *openai.ChatCompletionStreamResponse,
+	errs <-chan error,
+	maxFrames int,
+) (*BootstrappedChatStream, error) {
+	buffered, srcChunks, srcErrs, byLimit, err := BootstrapChatStreamInto(ctx, chunks, errs, maxFrames, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &BootstrappedChatStream{
+		Buffered:         buffered,
+		Chunks:           srcChunks,
+		Errs:             srcErrs,
+		CommittedByLimit: byLimit,
+	}, nil
 }
 
 func chatChunkHasSubstantiveContent(chunk *openai.ChatCompletionStreamResponse) bool {

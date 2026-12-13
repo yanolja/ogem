@@ -24,10 +24,10 @@ const (
 	maxLocalAffinityEntries   = 16384
 	maxSubagentDepth          = 8
 
-	headerSessionID          = "X-Session-ID"
-	headerOgemSessionID      = "X-Ogem-Session-ID"
-	headerClaudeSessionID    = "X-Claude-Session-ID"
-	headerAnthropicSessionID = "Anthropic-Session-ID"
+	canonicalHeaderSessionID          = "X-Session-Id"
+	canonicalHeaderOgemSessionID      = "X-Ogem-Session-Id"
+	canonicalHeaderClaudeSessionID    = "X-Claude-Session-Id"
+	canonicalHeaderAnthropicSessionID = "Anthropic-Session-Id"
 )
 
 // AffinityRebindPolicy controls when a sticky session binding is allowed to move
@@ -135,7 +135,7 @@ func SessionIDFromContext(ctx context.Context) string {
 //  6. metadata["session_id"] or metadata["prompt_cache_key"] (string)
 //  7. user (only when cfg != nil && cfg.FallbackToUser)
 func ExtractSessionID(headers http.Header, metadata map[string]any, user string, cfg *SessionAffinityConfig) string {
-	if headers != nil {
+	if len(headers) > 0 {
 		if cfg != nil {
 			if customHeader := strings.TrimSpace(cfg.Header); customHeader != "" {
 				if v := strings.TrimSpace(headers.Get(customHeader)); v != "" {
@@ -143,14 +143,16 @@ func ExtractSessionID(headers http.Header, metadata map[string]any, user string,
 				}
 			}
 		}
-		for _, hdr := range []string{
-			headerSessionID,
-			headerOgemSessionID,
-			headerClaudeSessionID,
-			headerAnthropicSessionID,
+		for _, hdr := range [...]string{
+			canonicalHeaderSessionID,
+			canonicalHeaderOgemSessionID,
+			canonicalHeaderClaudeSessionID,
+			canonicalHeaderAnthropicSessionID,
 		} {
-			if v := strings.TrimSpace(headers.Get(hdr)); v != "" {
-				return v
+			if vals := headers[hdr]; len(vals) > 0 {
+				if v := strings.TrimSpace(vals[0]); v != "" {
+					return v
+				}
 			}
 		}
 	}
@@ -191,7 +193,7 @@ func ExtractAffinityKey(
 	}
 
 	// 1. Explicit headers (custom, X-Session-ID, X-Ogem-Session-ID, X-Claude-Session-ID, Anthropic-Session-ID).
-	if headers != nil {
+	if len(headers) > 0 {
 		if cfg != nil {
 			if customHeader := strings.TrimSpace(cfg.Header); customHeader != "" {
 				if v := strings.TrimSpace(headers.Get(customHeader)); v != "" {
@@ -199,14 +201,16 @@ func ExtractAffinityKey(
 				}
 			}
 		}
-		for _, hdr := range []string{
-			headerSessionID,
-			headerOgemSessionID,
-			headerClaudeSessionID,
-			headerAnthropicSessionID,
+		for _, hdr := range [...]string{
+			canonicalHeaderSessionID,
+			canonicalHeaderOgemSessionID,
+			canonicalHeaderClaudeSessionID,
+			canonicalHeaderAnthropicSessionID,
 		} {
-			if v := strings.TrimSpace(headers.Get(hdr)); v != "" {
-				return v
+			if vals := headers[hdr]; len(vals) > 0 {
+				if v := strings.TrimSpace(vals[0]); v != "" {
+					return v
+				}
 			}
 		}
 	}

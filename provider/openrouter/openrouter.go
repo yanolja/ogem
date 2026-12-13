@@ -3,7 +3,6 @@ package openrouter
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -12,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
@@ -28,6 +29,8 @@ const (
 var (
 	_ provider.AiEndpoint             = (*Endpoint)(nil)
 	_ provider.HTTPClientConfigurable = (*Endpoint)(nil)
+
+	headerValueSanitizer = strings.NewReplacer("\r", "", "\n", "")
 )
 
 // AttributionHeaders carries optional OpenRouter app attribution headers
@@ -97,15 +100,11 @@ func (p *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
 		return
 	}
 	if client != nil && p.client != client {
-		if p.client != nil {
-			p.client.CloseIdleConnections()
-		}
+		provider.CloseIdleConnectionsIfDedicated(p.client)
 		p.client = client
 	}
 	if streamClient != nil && p.streamClient != streamClient {
-		if p.streamClient != nil {
-			p.streamClient.CloseIdleConnections()
-		}
+		provider.CloseIdleConnectionsIfDedicated(p.streamClient)
 		p.streamClient = streamClient
 	}
 }
@@ -127,7 +126,10 @@ func (p *Endpoint) SetAttribution(headers AttributionHeaders) {
 }
 
 func sanitizeHeaderValue(v string) string {
-	return strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(v))
+	if !strings.ContainsAny(v, "\r\n") {
+		return strings.TrimSpace(v)
+	}
+	return strings.TrimSpace(headerValueSanitizer.Replace(v))
 }
 
 func (p *Endpoint) endpointURL(elem ...string) (string, error) {
@@ -235,7 +237,7 @@ func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *op
 }
 
 func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
-	responseCh := make(chan *openai.ChatCompletionStreamResponse)
+	responseCh := make(chan *openai.ChatCompletionStreamResponse, 32)
 	errorCh := make(chan error, 1)
 
 	go func() {
@@ -567,11 +569,7 @@ func (p *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 }
 
 func (p *Endpoint) Shutdown() error {
-	if p.client != nil {
-		p.client.CloseIdleConnections()
-	}
-	if p.streamClient != nil {
-		p.streamClient.CloseIdleConnections()
-	}
+	provider.CloseIdleConnectionsIfDedicated(p.client)
+	provider.CloseIdleConnectionsIfDedicated(p.streamClient)
 	return nil
 }

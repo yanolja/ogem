@@ -4,11 +4,13 @@ import (
 	"container/list"
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 )
@@ -213,12 +215,191 @@ type storedResponseEntry struct {
 	ownerElem *list.Element
 }
 
-type generationEntry struct {
+type generationSlot struct {
+	used      bool
 	id        string
 	rec       GenerationRecord
 	sizeBytes int64
-	elem      *list.Element
-	ownerElem *list.Element
+	prev      int
+	next      int
+	ownerPrev int
+	ownerNext int
+}
+
+type genOwnerRing struct {
+	head int
+	tail int
+}
+
+const numGenerationShards = 64
+
+type generationShard struct {
+	mu               sync.RWMutex
+	inited           bool
+	maxEntries       int
+	maxBytesPerOwner int64
+	maxTotalBytes    int64
+	byID             map[string]int
+	slots            []generationSlot
+	head             int
+	tail             int
+	freeHead         int
+	ownerOrder       map[string]genOwnerRing
+	ownerBytes       map[string]int64
+	totalBytes       int64
+	_                [64]byte // cache-line padding to prevent false sharing across cores
+}
+
+func fnv1a64String(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
+}
+
+func (sh *generationShard) ensureInitLocked() {
+	if sh.inited {
+		return
+	}
+	initCap := min(sh.maxEntries, 64)
+	if initCap < 8 {
+		initCap = 8
+	}
+	sh.byID = make(map[string]int, initCap)
+	sh.slots = make([]generationSlot, 0, initCap)
+	sh.head = -1
+	sh.tail = -1
+	sh.freeHead = -1
+	sh.ownerOrder = make(map[string]genOwnerRing)
+	sh.ownerBytes = make(map[string]int64)
+	sh.inited = true
+}
+
+func (sh *generationShard) unlinkGlobalLocked(idx int) {
+	slot := &sh.slots[idx]
+	if slot.prev >= 0 {
+		sh.slots[slot.prev].next = slot.next
+	} else {
+		sh.head = slot.next
+	}
+	if slot.next >= 0 {
+		sh.slots[slot.next].prev = slot.prev
+	} else {
+		sh.tail = slot.prev
+	}
+	slot.prev = -1
+	slot.next = -1
+}
+
+func (sh *generationShard) pushBackGlobalLocked(idx int) {
+	slot := &sh.slots[idx]
+	slot.prev = sh.tail
+	slot.next = -1
+	if sh.tail >= 0 {
+		sh.slots[sh.tail].next = idx
+	} else {
+		sh.head = idx
+	}
+	sh.tail = idx
+}
+
+func (sh *generationShard) unlinkOwnerLocked(owner string, idx int) {
+	slot := &sh.slots[idx]
+	ring, ok := sh.ownerOrder[owner]
+	if !ok {
+		slot.ownerPrev = -1
+		slot.ownerNext = -1
+		return
+	}
+	if slot.ownerPrev >= 0 {
+		sh.slots[slot.ownerPrev].ownerNext = slot.ownerNext
+	} else {
+		ring.head = slot.ownerNext
+	}
+	if slot.ownerNext >= 0 {
+		sh.slots[slot.ownerNext].ownerPrev = slot.ownerPrev
+	} else {
+		ring.tail = slot.ownerPrev
+	}
+	slot.ownerPrev = -1
+	slot.ownerNext = -1
+	if ring.head < 0 {
+		delete(sh.ownerOrder, owner)
+	} else {
+		sh.ownerOrder[owner] = ring
+	}
+}
+
+func (sh *generationShard) pushBackOwnerLocked(owner string, idx int) {
+	slot := &sh.slots[idx]
+	ring, ok := sh.ownerOrder[owner]
+	if !ok {
+		slot.ownerPrev = -1
+		slot.ownerNext = -1
+		sh.ownerOrder[owner] = genOwnerRing{head: idx, tail: idx}
+		return
+	}
+	slot.ownerPrev = ring.tail
+	slot.ownerNext = -1
+	if ring.tail >= 0 {
+		sh.slots[ring.tail].ownerNext = idx
+	} else {
+		ring.head = idx
+	}
+	ring.tail = idx
+	sh.ownerOrder[owner] = ring
+}
+
+func (sh *generationShard) allocSlotLocked() int {
+	if sh.freeHead >= 0 {
+		idx := sh.freeHead
+		sh.freeHead = sh.slots[idx].next
+		return idx
+	}
+	idx := len(sh.slots)
+	sh.slots = append(sh.slots, generationSlot{
+		prev:      -1,
+		next:      -1,
+		ownerPrev: -1,
+		ownerNext: -1,
+	})
+	return idx
+}
+
+func (sh *generationShard) removeSlotLocked(idx int) {
+	if idx < 0 || idx >= len(sh.slots) || !sh.slots[idx].used {
+		return
+	}
+	owner := sh.slots[idx].rec.OwnerID
+	id := sh.slots[idx].id
+	sizeBytes := sh.slots[idx].sizeBytes
+
+	sh.unlinkGlobalLocked(idx)
+	sh.unlinkOwnerLocked(owner, idx)
+	delete(sh.byID, id)
+	sh.totalBytes -= sizeBytes
+	if sh.totalBytes < 0 {
+		sh.totalBytes = 0
+	}
+	if rem := sh.ownerBytes[owner] - sizeBytes; rem <= 0 {
+		delete(sh.ownerBytes, owner)
+	} else {
+		sh.ownerBytes[owner] = rem
+	}
+
+	sh.slots[idx] = generationSlot{
+		prev:      -1,
+		next:      sh.freeHead,
+		ownerPrev: -1,
+		ownerNext: -1,
+	}
+	sh.freeHead = idx
 }
 
 // ResponseStore is a bounded, memory-capped, tenant-isolated, thread-safe
@@ -238,9 +419,15 @@ type ResponseStore struct {
 	respOrder      *list.List
 	ownerRespOrder map[string]*list.List
 
-	generations   map[string]*generationEntry
-	genOrder      *list.List
-	ownerGenOrder map[string]*list.List
+	genSharded    bool
+	genShards     [numGenerationShards]generationShard
+	generations   map[string]int
+	genSlots      []generationSlot
+	genHead       int
+	genTail       int
+	genFreeHead   int
+	genInited     bool
+	ownerGenOrder map[string]genOwnerRing
 
 	ownerBytes map[string]int64
 	totalBytes int64
@@ -279,7 +466,9 @@ func NewResponseStoreWithConfig(cfg ResponseStoreConfig) *ResponseStore {
 	if cfg.MaxHistoryDepth <= 0 {
 		cfg.MaxHistoryDepth = DefaultMaxHistoryDepth
 	}
-	return &ResponseStore{
+	shardedGen := cfg.MaxEntries >= numGenerationShards
+	initGenCap := min(cfg.MaxEntries, 4096)
+	rs := &ResponseStore{
 		maxEntries:       cfg.MaxEntries,
 		ttl:              cfg.TTL,
 		maxBytesPerOwner: cfg.MaxBytesPerOwner,
@@ -289,11 +478,31 @@ func NewResponseStoreWithConfig(cfg ResponseStoreConfig) *ResponseStore {
 		responses:        make(map[string]*storedResponseEntry),
 		respOrder:        list.New(),
 		ownerRespOrder:   make(map[string]*list.List),
-		generations:      make(map[string]*generationEntry),
-		genOrder:         list.New(),
-		ownerGenOrder:    make(map[string]*list.List),
+		genSharded:       shardedGen,
 		ownerBytes:       make(map[string]int64),
 	}
+	if shardedGen {
+		shardMaxEntries := (cfg.MaxEntries + numGenerationShards - 1) / numGenerationShards
+		if shardMaxEntries < 1 {
+			shardMaxEntries = 1
+		}
+		shardMaxPerOwner := max(cfg.MaxBytesPerOwner/8, 4096)
+		shardMaxTotal := max(cfg.MaxTotalBytes/numGenerationShards, 4096)
+		for i := range rs.genShards {
+			rs.genShards[i].maxEntries = shardMaxEntries
+			rs.genShards[i].maxBytesPerOwner = shardMaxPerOwner
+			rs.genShards[i].maxTotalBytes = shardMaxTotal
+		}
+	} else {
+		rs.generations = make(map[string]int, initGenCap)
+		rs.genSlots = make([]generationSlot, 0, initGenCap)
+		rs.genHead = -1
+		rs.genTail = -1
+		rs.genFreeHead = -1
+		rs.genInited = true
+		rs.ownerGenOrder = make(map[string]genOwnerRing)
+	}
+	return rs
 }
 
 func (s *ResponseStore) ensureInitializedLocked() {
@@ -324,14 +533,21 @@ func (s *ResponseStore) ensureInitializedLocked() {
 	if s.ownerRespOrder == nil {
 		s.ownerRespOrder = make(map[string]*list.List)
 	}
-	if s.generations == nil {
-		s.generations = make(map[string]*generationEntry)
-	}
-	if s.genOrder == nil {
-		s.genOrder = list.New()
-	}
-	if s.ownerGenOrder == nil {
-		s.ownerGenOrder = make(map[string]*list.List)
+	if !s.genInited {
+		initGenCap := min(s.maxEntries, 4096)
+		if s.generations == nil {
+			s.generations = make(map[string]int, initGenCap)
+		}
+		if s.genSlots == nil {
+			s.genSlots = make([]generationSlot, 0, initGenCap)
+		}
+		s.genHead = -1
+		s.genTail = -1
+		s.genFreeHead = -1
+		if s.ownerGenOrder == nil {
+			s.ownerGenOrder = make(map[string]genOwnerRing)
+		}
+		s.genInited = true
 	}
 	if s.ownerBytes == nil {
 		s.ownerBytes = make(map[string]int64)
@@ -408,21 +624,118 @@ func (s *ResponseStore) removeResponseEntryLocked(entry *storedResponseEntry) {
 	s.deductBytesLocked(entry.rec.OwnerID, entry.sizeBytes)
 }
 
-func (s *ResponseStore) removeGenerationEntryLocked(entry *generationEntry) {
-	if entry == nil {
+func (s *ResponseStore) unlinkGlobalGenLocked(idx int) {
+	slot := &s.genSlots[idx]
+	if slot.prev >= 0 {
+		s.genSlots[slot.prev].next = slot.next
+	} else {
+		s.genHead = slot.next
+	}
+	if slot.next >= 0 {
+		s.genSlots[slot.next].prev = slot.prev
+	} else {
+		s.genTail = slot.prev
+	}
+	slot.prev = -1
+	slot.next = -1
+}
+
+func (s *ResponseStore) pushBackGlobalGenLocked(idx int) {
+	slot := &s.genSlots[idx]
+	slot.prev = s.genTail
+	slot.next = -1
+	if s.genTail >= 0 {
+		s.genSlots[s.genTail].next = idx
+	} else {
+		s.genHead = idx
+	}
+	s.genTail = idx
+}
+
+func (s *ResponseStore) unlinkOwnerGenLocked(owner string, idx int) {
+	slot := &s.genSlots[idx]
+	ring, ok := s.ownerGenOrder[owner]
+	if !ok {
+		slot.ownerPrev = -1
+		slot.ownerNext = -1
 		return
 	}
-	if entry.elem != nil && s.genOrder != nil {
-		s.genOrder.Remove(entry.elem)
+	if slot.ownerPrev >= 0 {
+		s.genSlots[slot.ownerPrev].ownerNext = slot.ownerNext
+	} else {
+		ring.head = slot.ownerNext
 	}
-	if ownerList, ok := s.ownerGenOrder[entry.rec.OwnerID]; ok && entry.ownerElem != nil {
-		ownerList.Remove(entry.ownerElem)
-		if ownerList.Len() == 0 {
-			delete(s.ownerGenOrder, entry.rec.OwnerID)
-		}
+	if slot.ownerNext >= 0 {
+		s.genSlots[slot.ownerNext].ownerPrev = slot.ownerPrev
+	} else {
+		ring.tail = slot.ownerPrev
 	}
-	delete(s.generations, entry.id)
-	s.deductBytesLocked(entry.rec.OwnerID, entry.sizeBytes)
+	slot.ownerPrev = -1
+	slot.ownerNext = -1
+	if ring.head < 0 {
+		delete(s.ownerGenOrder, owner)
+	} else {
+		s.ownerGenOrder[owner] = ring
+	}
+}
+
+func (s *ResponseStore) pushBackOwnerGenLocked(owner string, idx int) {
+	slot := &s.genSlots[idx]
+	ring, ok := s.ownerGenOrder[owner]
+	if !ok {
+		ring = genOwnerRing{head: idx, tail: idx}
+		slot.ownerPrev = -1
+		slot.ownerNext = -1
+		s.ownerGenOrder[owner] = ring
+		return
+	}
+	slot.ownerPrev = ring.tail
+	slot.ownerNext = -1
+	if ring.tail >= 0 {
+		s.genSlots[ring.tail].ownerNext = idx
+	} else {
+		ring.head = idx
+	}
+	ring.tail = idx
+	s.ownerGenOrder[owner] = ring
+}
+
+func (s *ResponseStore) allocGenerationSlotLocked() int {
+	if s.genFreeHead >= 0 {
+		idx := s.genFreeHead
+		s.genFreeHead = s.genSlots[idx].next
+		return idx
+	}
+	idx := len(s.genSlots)
+	s.genSlots = append(s.genSlots, generationSlot{
+		prev:      -1,
+		next:      -1,
+		ownerPrev: -1,
+		ownerNext: -1,
+	})
+	return idx
+}
+
+func (s *ResponseStore) removeGenerationSlotLocked(idx int) {
+	if idx < 0 || idx >= len(s.genSlots) || !s.genSlots[idx].used {
+		return
+	}
+	owner := s.genSlots[idx].rec.OwnerID
+	id := s.genSlots[idx].id
+	sizeBytes := s.genSlots[idx].sizeBytes
+
+	s.unlinkGlobalGenLocked(idx)
+	s.unlinkOwnerGenLocked(owner, idx)
+	delete(s.generations, id)
+	s.deductBytesLocked(owner, sizeBytes)
+
+	s.genSlots[idx] = generationSlot{
+		prev:      -1,
+		next:      s.genFreeHead,
+		ownerPrev: -1,
+		ownerNext: -1,
+	}
+	s.genFreeHead = idx
 }
 
 func (s *ResponseStore) evictOldestForOwnerLocked(owner string) bool {
@@ -437,16 +750,9 @@ func (s *ResponseStore) evictOldestForOwnerLocked(owner string) bool {
 			return true
 		}
 	}
-	if ownerList, ok := s.ownerGenOrder[owner]; ok {
-		if front := ownerList.Front(); front != nil {
-			id, _ := front.Value.(string)
-			if entry, exists := s.generations[id]; exists {
-				s.removeGenerationEntryLocked(entry)
-				return true
-			}
-			ownerList.Remove(front)
-			return true
-		}
+	if ring, ok := s.ownerGenOrder[owner]; ok && ring.head >= 0 {
+		s.removeGenerationSlotLocked(ring.head)
+		return true
 	}
 	return false
 }
@@ -465,13 +771,8 @@ func (s *ResponseStore) evictOldestGlobalLocked(preferResponses bool) bool {
 		return false
 	}
 	evictGen := func() bool {
-		if front := s.genOrder.Front(); front != nil {
-			id, _ := front.Value.(string)
-			if entry, ok := s.generations[id]; ok {
-				s.removeGenerationEntryLocked(entry)
-				return true
-			}
-			s.genOrder.Remove(front)
+		if s.genHead >= 0 {
+			s.removeGenerationSlotLocked(s.genHead)
 			return true
 		}
 		return false
@@ -502,7 +803,9 @@ func (s *ResponseStore) SaveResponse(rec StoredResponse) {
 
 	now := s.nowLocked()
 	s.evictExpiredResponsesLocked(now)
-	s.evictExpiredGenerationsLocked(now)
+	if !s.genSharded {
+		s.evictExpiredGenerationsLocked(now)
+	}
 
 	stored := cloneStoredResponse(rec)
 	stored.Response.ID = id
@@ -744,6 +1047,11 @@ func (s *ResponseStore) SaveGeneration(rec GenerationRecord) {
 		return
 	}
 
+	if s.genSharded {
+		s.saveGenerationSharded(id, rec)
+		return
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureInitializedLocked()
@@ -763,8 +1071,27 @@ func (s *ResponseStore) SaveGeneration(rec GenerationRecord) {
 		return
 	}
 
-	if existing, ok := s.generations[id]; ok {
-		s.removeGenerationEntryLocked(existing)
+	if existingIdx, ok := s.generations[id]; ok {
+		existing := &s.genSlots[existingIdx]
+		if existing.rec.OwnerID == stored.OwnerID &&
+			s.ownerBytes[stored.OwnerID]-existing.sizeBytes+sizeBytes <= s.maxBytesPerOwner &&
+			s.totalBytes-existing.sizeBytes+sizeBytes <= s.maxTotalBytes {
+			delta := sizeBytes - existing.sizeBytes
+			existing.rec = stored
+			existing.sizeBytes = sizeBytes
+			s.ownerBytes[stored.OwnerID] += delta
+			s.totalBytes += delta
+			if existingIdx != s.genTail {
+				s.unlinkGlobalGenLocked(existingIdx)
+				s.pushBackGlobalGenLocked(existingIdx)
+			}
+			if ring, rok := s.ownerGenOrder[stored.OwnerID]; rok && existingIdx != ring.tail {
+				s.unlinkOwnerGenLocked(stored.OwnerID, existingIdx)
+				s.pushBackOwnerGenLocked(stored.OwnerID, existingIdx)
+			}
+			return
+		}
+		s.removeGenerationSlotLocked(existingIdx)
 	}
 
 	for s.ownerBytes[stored.OwnerID]+sizeBytes > s.maxBytesPerOwner {
@@ -773,17 +1100,8 @@ func (s *ResponseStore) SaveGeneration(rec GenerationRecord) {
 		}
 	}
 
-	for len(s.generations) >= s.maxEntries {
-		front := s.genOrder.Front()
-		if front == nil {
-			break
-		}
-		oldestID, _ := front.Value.(string)
-		if entry, ok := s.generations[oldestID]; ok {
-			s.removeGenerationEntryLocked(entry)
-		} else {
-			s.genOrder.Remove(front)
-		}
+	for len(s.generations) >= s.maxEntries && s.genHead >= 0 {
+		s.removeGenerationSlotLocked(s.genHead)
 	}
 
 	for s.totalBytes+sizeBytes > s.maxTotalBytes {
@@ -792,40 +1110,31 @@ func (s *ResponseStore) SaveGeneration(rec GenerationRecord) {
 		}
 	}
 
-	elem := s.genOrder.PushBack(id)
-	ownerList, ok := s.ownerGenOrder[stored.OwnerID]
-	if !ok {
-		ownerList = list.New()
-		s.ownerGenOrder[stored.OwnerID] = ownerList
-	}
-	ownerElem := ownerList.PushBack(id)
-
-	s.generations[id] = &generationEntry{
+	idx := s.allocGenerationSlotLocked()
+	s.genSlots[idx] = generationSlot{
+		used:      true,
 		id:        id,
 		rec:       stored,
 		sizeBytes: sizeBytes,
-		elem:      elem,
-		ownerElem: ownerElem,
+		prev:      -1,
+		next:      -1,
+		ownerPrev: -1,
+		ownerNext: -1,
 	}
+	s.pushBackGlobalGenLocked(idx)
+	s.pushBackOwnerGenLocked(stored.OwnerID, idx)
+	s.generations[id] = idx
 	s.ownerBytes[stored.OwnerID] += sizeBytes
 	s.totalBytes += sizeBytes
 }
 
 func (s *ResponseStore) evictExpiredGenerationsLocked(now time.Time) {
-	for front := s.genOrder.Front(); front != nil; {
-		next := front.Next()
-		id, _ := front.Value.(string)
-		entry, ok := s.generations[id]
-		if !ok {
-			s.genOrder.Remove(front)
-			front = next
-			continue
-		}
-		if !s.isExpiredLocked(entry.rec.CreatedAt, now) {
+	for s.genHead >= 0 {
+		idx := s.genHead
+		if !s.isExpiredLocked(s.genSlots[idx].rec.CreatedAt, now) {
 			break
 		}
-		s.removeGenerationEntryLocked(entry)
-		front = next
+		s.removeGenerationSlotLocked(idx)
 	}
 }
 
@@ -840,16 +1149,21 @@ func (s *ResponseStore) GetGeneration(id, callerOwnerID string, isMaster bool) (
 		return nil, false
 	}
 
+	if s.genSharded {
+		return s.getGenerationSharded(id, callerOwnerID, isMaster)
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	if len(s.generations) == 0 {
 		return nil, false
 	}
-	entry, ok := s.generations[id]
-	if !ok {
+	idx, ok := s.generations[id]
+	if !ok || idx < 0 || idx >= len(s.genSlots) || !s.genSlots[idx].used {
 		return nil, false
 	}
+	entry := &s.genSlots[idx]
 	if s.isExpiredLocked(entry.rec.CreatedAt, s.nowLocked()) {
 		return nil, false
 	}
@@ -859,6 +1173,232 @@ func (s *ResponseStore) GetGeneration(id, callerOwnerID string, isMaster bool) (
 
 	cp := entry.rec
 	return &cp, true
+}
+
+func (s *ResponseStore) shardForGenerationID(id string) *generationShard {
+	return &s.genShards[fnv1a64String(id)&(numGenerationShards-1)]
+}
+
+func (s *ResponseStore) saveGenerationSharded(id string, rec GenerationRecord) {
+	sh := s.shardForGenerationID(id)
+	now := s.nowLocked()
+	ttl := s.effectiveTTLLocked()
+
+	stored := rec
+	stored.ID = id
+	if stored.CreatedAt.IsZero() {
+		stored.CreatedAt = now
+	}
+	sizeBytes := estimateGenerationRecordBytes(stored)
+
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	sh.ensureInitLocked()
+
+	if sizeBytes > sh.maxBytesPerOwner || sizeBytes > sh.maxTotalBytes {
+		return
+	}
+
+	// Evict expired head entries in this shard.
+	for sh.head >= 0 {
+		idx := sh.head
+		if now.Sub(sh.slots[idx].rec.CreatedAt) < ttl {
+			break
+		}
+		sh.removeSlotLocked(idx)
+	}
+
+	// In-place zero-alloc update when overwriting an existing ID for the same owner.
+	if existingIdx, ok := sh.byID[id]; ok {
+		existing := &sh.slots[existingIdx]
+		if existing.rec.OwnerID == stored.OwnerID &&
+			sh.ownerBytes[stored.OwnerID]-existing.sizeBytes+sizeBytes <= sh.maxBytesPerOwner &&
+			sh.totalBytes-existing.sizeBytes+sizeBytes <= sh.maxTotalBytes {
+			delta := sizeBytes - existing.sizeBytes
+			existing.rec = stored
+			existing.sizeBytes = sizeBytes
+			sh.ownerBytes[stored.OwnerID] += delta
+			sh.totalBytes += delta
+			if existingIdx != sh.tail {
+				sh.unlinkGlobalLocked(existingIdx)
+				sh.pushBackGlobalLocked(existingIdx)
+			}
+			if ring, rok := sh.ownerOrder[stored.OwnerID]; rok && existingIdx != ring.tail {
+				sh.unlinkOwnerLocked(stored.OwnerID, existingIdx)
+				sh.pushBackOwnerLocked(stored.OwnerID, existingIdx)
+			}
+			return
+		}
+		sh.removeSlotLocked(existingIdx)
+	}
+
+	for sh.ownerBytes[stored.OwnerID]+sizeBytes > sh.maxBytesPerOwner {
+		ring, ok := sh.ownerOrder[stored.OwnerID]
+		if !ok || ring.head < 0 {
+			break
+		}
+		sh.removeSlotLocked(ring.head)
+	}
+
+	for len(sh.byID) >= sh.maxEntries && sh.head >= 0 {
+		sh.removeSlotLocked(sh.head)
+	}
+
+	for sh.totalBytes+sizeBytes > sh.maxTotalBytes && sh.head >= 0 {
+		sh.removeSlotLocked(sh.head)
+	}
+
+	idx := sh.allocSlotLocked()
+	sh.slots[idx] = generationSlot{
+		used:      true,
+		id:        id,
+		rec:       stored,
+		sizeBytes: sizeBytes,
+		prev:      -1,
+		next:      -1,
+		ownerPrev: -1,
+		ownerNext: -1,
+	}
+	sh.pushBackGlobalLocked(idx)
+	sh.pushBackOwnerLocked(stored.OwnerID, idx)
+	sh.byID[id] = idx
+	sh.ownerBytes[stored.OwnerID] += sizeBytes
+	sh.totalBytes += sizeBytes
+}
+
+func (s *ResponseStore) getGenerationSharded(id, callerOwnerID string, isMaster bool) (*GenerationRecord, bool) {
+	sh := s.shardForGenerationID(id)
+	now := s.nowLocked()
+	ttl := s.effectiveTTLLocked()
+
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+
+	if len(sh.byID) == 0 {
+		return nil, false
+	}
+	idx, ok := sh.byID[id]
+	if !ok || idx < 0 || idx >= len(sh.slots) || !sh.slots[idx].used {
+		return nil, false
+	}
+	entry := &sh.slots[idx]
+	if now.Sub(entry.rec.CreatedAt) >= ttl {
+		return nil, false
+	}
+	if !ownerAuthorized(entry.rec.OwnerID, callerOwnerID, isMaster) {
+		return nil, false
+	}
+	cp := entry.rec
+	return &cp, true
+}
+
+// DeleteGeneration removes the generation record identified by id only when it
+// exists, has not expired, and passes strict tenant authorization.
+func (s *ResponseStore) DeleteGeneration(id, callerOwnerID string, isMaster bool) bool {
+	if s == nil {
+		return false
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	if s.genSharded {
+		sh := s.shardForGenerationID(id)
+		now := s.nowLocked()
+		ttl := s.effectiveTTLLocked()
+		sh.mu.Lock()
+		defer sh.mu.Unlock()
+		if len(sh.byID) == 0 {
+			return false
+		}
+		idx, ok := sh.byID[id]
+		if !ok || idx < 0 || idx >= len(sh.slots) || !sh.slots[idx].used {
+			return false
+		}
+		entry := &sh.slots[idx]
+		if now.Sub(entry.rec.CreatedAt) >= ttl {
+			sh.removeSlotLocked(idx)
+			return false
+		}
+		if !ownerAuthorized(entry.rec.OwnerID, callerOwnerID, isMaster) {
+			return false
+		}
+		sh.removeSlotLocked(idx)
+		return true
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.generations) == 0 {
+		return false
+	}
+	idx, ok := s.generations[id]
+	if !ok || idx < 0 || idx >= len(s.genSlots) || !s.genSlots[idx].used {
+		return false
+	}
+	entry := &s.genSlots[idx]
+	if s.isExpiredLocked(entry.rec.CreatedAt, s.nowLocked()) {
+		s.removeGenerationSlotLocked(idx)
+		return false
+	}
+	if !ownerAuthorized(entry.rec.OwnerID, callerOwnerID, isMaster) {
+		return false
+	}
+	s.removeGenerationSlotLocked(idx)
+	return true
+}
+
+// ListGenerations returns unexpired generation records visible to the caller,
+// merged across all shards and sorted newest-first by CreatedAt.
+func (s *ResponseStore) ListGenerations(callerOwnerID string, isMaster bool) []GenerationRecord {
+	if s == nil {
+		return nil
+	}
+	now := s.nowLocked()
+	ttl := s.effectiveTTLLocked()
+	var out []GenerationRecord
+
+	if s.genSharded {
+		for i := range s.genShards {
+			sh := &s.genShards[i]
+			sh.mu.RLock()
+			for idx := sh.head; idx >= 0; idx = sh.slots[idx].next {
+				rec := sh.slots[idx].rec
+				if now.Sub(rec.CreatedAt) >= ttl {
+					continue
+				}
+				if !ownerAuthorized(rec.OwnerID, callerOwnerID, isMaster) {
+					continue
+				}
+				out = append(out, rec)
+			}
+			sh.mu.RUnlock()
+		}
+	} else {
+		s.mu.RLock()
+		for idx := s.genHead; idx >= 0; idx = s.genSlots[idx].next {
+			rec := s.genSlots[idx].rec
+			if now.Sub(rec.CreatedAt) >= ttl {
+				continue
+			}
+			if !ownerAuthorized(rec.OwnerID, callerOwnerID, isMaster) {
+				continue
+			}
+			out = append(out, rec)
+		}
+		s.mu.RUnlock()
+	}
+
+	slices.SortFunc(out, func(a, b GenerationRecord) int {
+		if a.CreatedAt.After(b.CreatedAt) {
+			return -1
+		}
+		if a.CreatedAt.Before(b.CreatedAt) {
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
 }
 
 // StateResponseStore implements ResponseStorage backed by any shared KVStore

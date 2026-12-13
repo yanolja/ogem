@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
+	"sync/atomic"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -17,6 +19,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 const (
@@ -24,6 +27,61 @@ const (
 	genAITracerName           = "ogem/gen_ai"
 	maxSpanErrorMessageLen    = 256
 )
+
+type cachedTracerState struct {
+	tp       trace.TracerProvider
+	tracer   trace.Tracer
+	disabled bool
+}
+
+var genAITracerState atomic.Pointer[cachedTracerState]
+
+func isNoopTracerProvider(tp trace.TracerProvider) bool {
+	if tp == nil {
+		return true
+	}
+	if _, ok := tp.(noop.TracerProvider); ok {
+		return true
+	}
+	if _, ok := tp.(*noop.TracerProvider); ok {
+		return true
+	}
+	rt := reflect.TypeOf(tp)
+	if rt.Kind() == reflect.Pointer {
+		elem := rt.Elem()
+		if elem.Name() == "tracerProvider" && elem.PkgPath() == "go.opentelemetry.io/otel/internal/global" {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveGenAITracer returns (tracer, disabled) for the currently active global TracerProvider.
+// Because only comparable TracerProvider values are cached in genAITracerState, comparing
+// cached.tp == tp is guaranteed panic-free and zero-allocation on the hot path.
+func resolveGenAITracer() (trace.Tracer, bool) {
+	tp := otel.GetTracerProvider()
+	if tp == nil {
+		return nil, true
+	}
+	if cached := genAITracerState.Load(); cached != nil && cached.tp == tp {
+		return cached.tracer, cached.disabled
+	}
+
+	disabled := isNoopTracerProvider(tp)
+	var tr trace.Tracer
+	if !disabled {
+		tr = tp.Tracer(genAITracerName)
+	}
+	if reflect.TypeOf(tp).Comparable() {
+		genAITracerState.Store(&cachedTracerState{
+			tp:       tp,
+			tracer:   tr,
+			disabled: disabled,
+		})
+	}
+	return tr, disabled
+}
 
 // TracingConfig configures global OpenTelemetry distributed tracing.
 type TracingConfig struct {
@@ -148,11 +206,16 @@ func TracingMiddleware(serviceName string) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, disabled := resolveGenAITracer(); disabled && r.Header.Get("Traceparent") == "" {
+				next.ServeHTTP(w, r)
+				return
+			}
+
 			propagator := otel.GetTextMapPropagator()
 			extractedCtx := propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 
 			tracer := otel.Tracer(name)
-			spanName := fmt.Sprintf("%s %s", r.Method, r.URL.Path)
+			spanName := r.Method + " " + r.URL.Path
 			ctx, span := tracer.Start(
 				extractedCtx,
 				spanName,
@@ -172,9 +235,11 @@ func TracingMiddleware(serviceName string) func(http.Handler) http.Handler {
 			tw := &tracingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 			next.ServeHTTP(tw, r.WithContext(ctx))
 
-			span.SetAttributes(attribute.Int("http.status_code", tw.statusCode))
-			if tw.statusCode >= http.StatusInternalServerError {
-				span.SetStatus(codes.Error, http.StatusText(tw.statusCode))
+			if span.IsRecording() {
+				span.SetAttributes(attribute.Int("http.status_code", tw.statusCode))
+				if tw.statusCode >= http.StatusInternalServerError {
+					span.SetStatus(codes.Error, http.StatusText(tw.statusCode))
+				}
 			}
 		})
 	}
@@ -182,61 +247,78 @@ func TracingMiddleware(serviceName string) func(http.Handler) http.Handler {
 
 // StartGenAISpan starts an OpenTelemetry client span annotated with GenAI
 // semantic convention attributes for an upstream LLM provider call.
+// When tracing is disabled, it returns immediately with zero allocations.
 func StartGenAISpan(ctx context.Context, operation, provider, region, model string) (context.Context, trace.Span) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	tracer, disabled := resolveGenAITracer()
+	if disabled || tracer == nil {
+		return ctx, trace.SpanFromContext(ctx)
+	}
+
 	op := strings.TrimSpace(operation)
 	if op == "" {
 		op = "chat"
 	}
+	m := strings.TrimSpace(model)
 	spanName := op
-	if m := strings.TrimSpace(model); m != "" {
+	if m != "" {
 		spanName = op + " " + m
 	}
 
-	attrs := make([]attribute.KeyValue, 0, 4)
-	attrs = append(attrs, attribute.String("gen_ai.operation.name", op))
+	var attrs [4]attribute.KeyValue
+	n := 0
+	attrs[n] = attribute.String("gen_ai.operation.name", op)
+	n++
 	if p := strings.TrimSpace(provider); p != "" {
-		attrs = append(attrs, attribute.String("gen_ai.system", p))
+		attrs[n] = attribute.String("gen_ai.system", p)
+		n++
 	}
-	if m := strings.TrimSpace(model); m != "" {
-		attrs = append(attrs, attribute.String("gen_ai.request.model", m))
+	if m != "" {
+		attrs[n] = attribute.String("gen_ai.request.model", m)
+		n++
 	}
 	if r := strings.TrimSpace(region); r != "" {
-		attrs = append(attrs, attribute.String("ogem.region", r))
+		attrs[n] = attribute.String("ogem.region", r)
+		n++
 	}
 
-	return otel.Tracer(genAITracerName).Start(
+	return tracer.Start(
 		ctx,
 		spanName,
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(attrs...),
+		trace.WithAttributes(attrs[:n]...),
 	)
 }
 
 // RecordGenAISpanResult annotates span with token usage, cost, and outcome status
-// following OTel GenAI semantic conventions. Nil spans are safely ignored.
+// following OTel GenAI semantic conventions. Nil and non-recording spans are ignored with zero allocations.
 func RecordGenAISpanResult(span trace.Span, promptTokens, completionTokens, cachedTokens int32, costUSD float64, err error) {
-	if span == nil {
+	if span == nil || !span.IsRecording() {
 		return
 	}
 
-	attrs := make([]attribute.KeyValue, 0, 4)
+	var attrs [4]attribute.KeyValue
+	n := 0
 	if promptTokens > 0 {
-		attrs = append(attrs, attribute.Int64("gen_ai.usage.input_tokens", int64(promptTokens)))
+		attrs[n] = attribute.Int64("gen_ai.usage.input_tokens", int64(promptTokens))
+		n++
 	}
 	if completionTokens > 0 {
-		attrs = append(attrs, attribute.Int64("gen_ai.usage.output_tokens", int64(completionTokens)))
+		attrs[n] = attribute.Int64("gen_ai.usage.output_tokens", int64(completionTokens))
+		n++
 	}
 	if cachedTokens > 0 {
-		attrs = append(attrs, attribute.Int64("gen_ai.usage.cached_tokens", int64(cachedTokens)))
+		attrs[n] = attribute.Int64("gen_ai.usage.cached_tokens", int64(cachedTokens))
+		n++
 	}
 	if costUSD > 0 {
-		attrs = append(attrs, attribute.Float64("ogem.cost_usd", costUSD))
+		attrs[n] = attribute.Float64("ogem.cost_usd", costUSD)
+		n++
 	}
-	if len(attrs) > 0 {
-		span.SetAttributes(attrs...)
+	if n > 0 {
+		span.SetAttributes(attrs[:n]...)
 	}
 
 	if err != nil {
@@ -252,6 +334,11 @@ func RecordGenAISpanResult(span trace.Span, promptTokens, completionTokens, cach
 func InjectTraceHeaders(ctx context.Context, h http.Header) {
 	if ctx == nil || h == nil {
 		return
+	}
+	if !trace.SpanContextFromContext(ctx).IsValid() {
+		if _, disabled := resolveGenAITracer(); disabled {
+			return
+		}
 	}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(h))
 }

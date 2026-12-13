@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -19,14 +20,52 @@ const (
 	maxLabelValueLength        = 128
 	overflowLabelValue         = "_other"
 	aggregateUserLabelValue    = "aggregate"
+	maxMetricSeriesCache       = 4096
 )
+
+type requestMetricKey struct {
+	provider   string
+	model      string
+	endpoint   string
+	method     string
+	statusCode string
+	userID     string
+	teamID     string
+}
+
+type cachedReqSeries struct {
+	reqCounter  prometheus.Counter
+	reqDuration prometheus.Observer
+	providerLat prometheus.Observer
+}
+
+type usageMetricKey struct {
+	provider string
+	model    string
+	userID   string
+	teamID   string
+}
+
+type cachedUsageSeries struct {
+	tokensInputOnce  sync.Once
+	tokensInput      prometheus.Counter
+	tokensOutputOnce sync.Once
+	tokensOutput     prometheus.Counter
+	tokensTotalOnce  sync.Once
+	tokensTotal      prometheus.Counter
+	costOnce         sync.Once
+	costCounter      prometheus.Counter
+}
 
 // labelCardinalityCap bounds the number of distinct values admitted for a Prometheus label,
 // mapping any excess values to overflowLabelValue ("_other") to prevent memory blowups.
+// Reads are lock-free via an immutable copy-on-write map snapshot; at most max writes occur
+// over the lifetime of the limiter.
 type labelCardinalityCap struct {
-	mu   sync.RWMutex
-	max  int
-	seen map[string]struct{}
+	mu       sync.Mutex
+	max      int
+	seen     map[string]struct{}
+	snapshot atomic.Pointer[map[string]struct{}]
 }
 
 func newLabelCardinalityCap(maxValues int) *labelCardinalityCap {
@@ -47,27 +86,37 @@ func (c *labelCardinalityCap) bound(value string) string {
 		value = value[:maxLabelValueLength]
 	}
 
-	c.mu.RLock()
-	_, ok := c.seen[value]
-	c.mu.RUnlock()
-	if ok {
-		return value
+	if snap := c.snapshot.Load(); snap != nil {
+		if _, ok := (*snap)[value]; ok {
+			return value
+		}
+		if len(*snap) >= c.max {
+			return overflowLabelValue
+		}
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if _, ok := c.seen[value]; ok {
+		c.mu.Unlock()
 		return value
 	}
 	if len(c.seen) >= c.max {
+		c.mu.Unlock()
 		return overflowLabelValue
 	}
 	c.seen[value] = struct{}{}
+	next := make(map[string]struct{}, len(c.seen))
+	for k := range c.seen {
+		next[k] = struct{}{}
+	}
+	c.snapshot.Store(&next)
+	c.mu.Unlock()
 	return value
 }
 
 // normalizeEndpointPath strips query strings and collapses dynamic resource IDs so
 // per-resource paths (e.g. /v1/files/file-123/content) do not explode Prometheus cardinality.
+// Zero-allocation fast path when no segment requires dynamic ID substitution.
 func normalizeEndpointPath(path string) string {
 	if path == "" {
 		return ""
@@ -75,13 +124,110 @@ func normalizeEndpointPath(path string) string {
 	if idx := strings.IndexByte(path, '?'); idx >= 0 {
 		path = path[:idx]
 	}
-	parts := strings.Split(path, "/")
-	for i := 0; i < len(parts); i++ {
-		if i > 0 && isDynamicResourceParent(parts[i-1]) && parts[i] != "" && !isKnownSubresource(parts[i]) {
-			parts[i] = ":id"
+
+	// Fast pass: inspect segments in-place without allocating unless a dynamic ID is present.
+	needsRewrite := false
+	prevSeg := ""
+	hasPrev := false
+	pos := 0
+	for pos <= len(path) {
+		rel := strings.IndexByte(path[pos:], '/')
+		var seg string
+		if rel < 0 {
+			seg = path[pos:]
+		} else {
+			seg = path[pos : pos+rel]
 		}
+		if hasPrev && isDynamicResourceParent(prevSeg) && seg != "" && !isKnownSubresource(seg) {
+			needsRewrite = true
+			break
+		}
+		prevSeg = seg
+		hasPrev = true
+		if rel < 0 {
+			break
+		}
+		pos += rel + 1
 	}
-	return strings.Join(parts, "/")
+	if !needsRewrite {
+		return path
+	}
+
+	var b strings.Builder
+	b.Grow(len(path))
+	prevSeg = ""
+	hasPrev = false
+	pos = 0
+	for pos <= len(path) {
+		if hasPrev {
+			b.WriteByte('/')
+		}
+		rel := strings.IndexByte(path[pos:], '/')
+		var seg string
+		if rel < 0 {
+			seg = path[pos:]
+		} else {
+			seg = path[pos : pos+rel]
+		}
+		if hasPrev && isDynamicResourceParent(prevSeg) && seg != "" && !isKnownSubresource(seg) {
+			b.WriteString(":id")
+			prevSeg = ":id"
+		} else {
+			b.WriteString(seg)
+			prevSeg = seg
+		}
+		hasPrev = true
+		if rel < 0 {
+			break
+		}
+		pos += rel + 1
+	}
+	return b.String()
+}
+
+func statusCodeString(code int) string {
+	switch code {
+	case http.StatusOK:
+		return "200"
+	case http.StatusCreated:
+		return "201"
+	case http.StatusAccepted:
+		return "202"
+	case http.StatusNoContent:
+		return "204"
+	case http.StatusBadRequest:
+		return "400"
+	case http.StatusUnauthorized:
+		return "401"
+	case http.StatusForbidden:
+		return "403"
+	case http.StatusNotFound:
+		return "404"
+	case http.StatusMethodNotAllowed:
+		return "405"
+	case http.StatusRequestTimeout:
+		return "408"
+	case http.StatusConflict:
+		return "409"
+	case http.StatusRequestEntityTooLarge:
+		return "413"
+	case http.StatusUnprocessableEntity:
+		return "422"
+	case http.StatusTooManyRequests:
+		return "429"
+	case 499:
+		return "499"
+	case http.StatusInternalServerError:
+		return "500"
+	case http.StatusBadGateway:
+		return "502"
+	case http.StatusServiceUnavailable:
+		return "503"
+	case http.StatusGatewayTimeout:
+		return "504"
+	default:
+		return strconv.Itoa(code)
+	}
 }
 
 func isDynamicResourceParent(segment string) bool {
@@ -123,6 +269,21 @@ type PrometheusMonitor struct {
 	mu            sync.RWMutex
 	customMetrics map[string]prometheus.Collector
 
+	// Lazily resolved fixed-label counters for response cache hit/miss.
+	cacheHitOnce     sync.Once
+	cacheHitCounter  prometheus.Counter
+	cacheMissOnce    sync.Once
+	cacheMissCounter prometheus.Counter
+
+	// Lock-free copy-on-write caches for resolved Prometheus Counter/Observer handles,
+	// eliminating per-request WithLabelValues label hashing and RWMutex contention.
+	reqSeriesMu     sync.Mutex
+	reqSeries       map[requestMetricKey]*cachedReqSeries
+	reqSeriesSnap   atomic.Pointer[map[requestMetricKey]*cachedReqSeries]
+	usageSeriesMu   sync.Mutex
+	usageSeries     map[usageMetricKey]*cachedUsageSeries
+	usageSeriesSnap atomic.Pointer[map[usageMetricKey]*cachedUsageSeries]
+
 	// Bounded cardinality limiters for high-cardinality labels
 	endpointCap  *labelCardinalityCap
 	modelCap     *labelCardinalityCap
@@ -145,6 +306,8 @@ func NewPrometheusMonitor(config *PrometheusConfig, logger *zap.SugaredLogger) (
 		registry:      registry,
 		logger:        logger,
 		customMetrics: make(map[string]prometheus.Collector),
+		reqSeries:     make(map[requestMetricKey]*cachedReqSeries),
+		usageSeries:   make(map[usageMetricKey]*cachedUsageSeries),
 		endpointCap:   newLabelCardinalityCap(maxCard),
 		modelCap:      newLabelCardinalityCap(maxCard),
 		userCap:       newLabelCardinalityCap(maxCard),
@@ -485,8 +648,78 @@ func (p *PrometheusMonitor) recordSummary(metric *Metric) error {
 	return nil
 }
 
+func (p *PrometheusMonitor) getOrCreateReqSeries(k requestMetricKey) *cachedReqSeries {
+	if snap := p.reqSeriesSnap.Load(); snap != nil {
+		if entry, ok := (*snap)[k]; ok {
+			return entry
+		}
+		if len(*snap) >= maxMetricSeriesCache {
+			return nil
+		}
+	}
+
+	p.reqSeriesMu.Lock()
+	if entry, ok := p.reqSeries[k]; ok {
+		p.reqSeriesMu.Unlock()
+		return entry
+	}
+	if len(p.reqSeries) >= maxMetricSeriesCache {
+		p.reqSeriesMu.Unlock()
+		return nil
+	}
+	entry := &cachedReqSeries{
+		reqCounter: p.requestsTotal.WithLabelValues(
+			k.provider, k.model, k.endpoint, k.method, k.statusCode, k.userID, k.teamID,
+		),
+		reqDuration: p.requestDuration.WithLabelValues(
+			k.provider, k.model, k.endpoint, k.method,
+		),
+	}
+	if k.provider != "" {
+		entry.providerLat = p.providerLatency.WithLabelValues(k.provider, k.model)
+	}
+	p.reqSeries[k] = entry
+	next := make(map[requestMetricKey]*cachedReqSeries, len(p.reqSeries))
+	for mk, mv := range p.reqSeries {
+		next[mk] = mv
+	}
+	p.reqSeriesSnap.Store(&next)
+	p.reqSeriesMu.Unlock()
+	return entry
+}
+
+func (p *PrometheusMonitor) getOrCreateUsageSeries(k usageMetricKey) *cachedUsageSeries {
+	if snap := p.usageSeriesSnap.Load(); snap != nil {
+		if entry, ok := (*snap)[k]; ok {
+			return entry
+		}
+		if len(*snap) >= maxMetricSeriesCache {
+			return nil
+		}
+	}
+
+	p.usageSeriesMu.Lock()
+	if entry, ok := p.usageSeries[k]; ok {
+		p.usageSeriesMu.Unlock()
+		return entry
+	}
+	if len(p.usageSeries) >= maxMetricSeriesCache {
+		p.usageSeriesMu.Unlock()
+		return nil
+	}
+	entry := &cachedUsageSeries{}
+	p.usageSeries[k] = entry
+	next := make(map[usageMetricKey]*cachedUsageSeries, len(p.usageSeries))
+	for mk, mv := range p.usageSeries {
+		next[mk] = mv
+	}
+	p.usageSeriesSnap.Store(&next)
+	p.usageSeriesMu.Unlock()
+	return entry
+}
+
 // RecordRequestMetrics records request-specific metrics with bounded label cardinality
-// using positional WithLabelValues to avoid per-request prometheus.Labels map allocations.
+// using lock-free cached Counter/Observer handles to avoid per-request label hashing and RWMutex contention.
 func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error {
 	model := p.modelCap.bound(metrics.Model)
 	endpoint := p.endpointCap.bound(normalizeEndpointPath(metrics.Endpoint))
@@ -495,50 +728,95 @@ func (p *PrometheusMonitor) RecordRequestMetrics(metrics *RequestMetrics) error 
 		userID = p.userCap.bound(metrics.UserID)
 	}
 	teamID := p.teamCap.bound(metrics.TeamID)
-	statusCode := strconv.Itoa(metrics.StatusCode)
+	statusCode := statusCodeString(metrics.StatusCode)
 	durationSecs := metrics.Duration.Seconds()
 
-	// Record request count: ["provider", "model", "endpoint", "method", "status_code", "user_id", "team_id"]
-	p.requestsTotal.WithLabelValues(
-		metrics.Provider,
-		model,
-		endpoint,
-		metrics.Method,
-		statusCode,
-		userID,
-		teamID,
-	).Inc()
-
-	// Record request duration: ["provider", "model", "endpoint", "method"]
-	p.requestDuration.WithLabelValues(
-		metrics.Provider,
-		model,
-		endpoint,
-		metrics.Method,
-	).Observe(durationSecs)
-
-	// Record token metrics: ["provider", "model", "type", "user_id", "team_id"]
-	if metrics.InputTokens > 0 {
-		p.tokensTotal.WithLabelValues(metrics.Provider, model, "input", userID, teamID).Add(float64(metrics.InputTokens))
+	reqKey := requestMetricKey{
+		provider:   metrics.Provider,
+		model:      model,
+		endpoint:   endpoint,
+		method:     metrics.Method,
+		statusCode: statusCode,
+		userID:     userID,
+		teamID:     teamID,
 	}
-	if metrics.OutputTokens > 0 {
-		p.tokensTotal.WithLabelValues(metrics.Provider, model, "output", userID, teamID).Add(float64(metrics.OutputTokens))
-	}
-	if metrics.TotalTokens > 0 {
-		p.tokensTotal.WithLabelValues(metrics.Provider, model, "total", userID, teamID).Add(float64(metrics.TotalTokens))
+	if s := p.getOrCreateReqSeries(reqKey); s != nil {
+		s.reqCounter.Inc()
+		s.reqDuration.Observe(durationSecs)
+		if s.providerLat != nil {
+			s.providerLat.Observe(durationSecs)
+		}
+	} else {
+		p.requestsTotal.WithLabelValues(
+			metrics.Provider, model, endpoint, metrics.Method, statusCode, userID, teamID,
+		).Inc()
+		p.requestDuration.WithLabelValues(
+			metrics.Provider, model, endpoint, metrics.Method,
+		).Observe(durationSecs)
+		if metrics.Provider != "" {
+			p.providerLatency.WithLabelValues(metrics.Provider, model).Observe(durationSecs)
+		}
 	}
 
-	// Record cost: ["provider", "model", "user_id", "team_id"]
-	if metrics.Cost > 0 {
-		p.costTotal.WithLabelValues(metrics.Provider, model, userID, teamID).Add(metrics.Cost)
+	if metrics.InputTokens > 0 || metrics.OutputTokens > 0 || metrics.TotalTokens > 0 || metrics.Cost > 0 {
+		usageKey := usageMetricKey{
+			provider: metrics.Provider,
+			model:    model,
+			userID:   userID,
+			teamID:   teamID,
+		}
+		if u := p.getOrCreateUsageSeries(usageKey); u != nil {
+			if metrics.InputTokens > 0 {
+				u.tokensInputOnce.Do(func() {
+					u.tokensInput = p.tokensTotal.WithLabelValues(metrics.Provider, model, "input", userID, teamID)
+				})
+				u.tokensInput.Add(float64(metrics.InputTokens))
+			}
+			if metrics.OutputTokens > 0 {
+				u.tokensOutputOnce.Do(func() {
+					u.tokensOutput = p.tokensTotal.WithLabelValues(metrics.Provider, model, "output", userID, teamID)
+				})
+				u.tokensOutput.Add(float64(metrics.OutputTokens))
+			}
+			if metrics.TotalTokens > 0 {
+				u.tokensTotalOnce.Do(func() {
+					u.tokensTotal = p.tokensTotal.WithLabelValues(metrics.Provider, model, "total", userID, teamID)
+				})
+				u.tokensTotal.Add(float64(metrics.TotalTokens))
+			}
+			if metrics.Cost > 0 {
+				u.costOnce.Do(func() {
+					u.costCounter = p.costTotal.WithLabelValues(metrics.Provider, model, userID, teamID)
+				})
+				u.costCounter.Add(metrics.Cost)
+			}
+		} else {
+			if metrics.InputTokens > 0 {
+				p.tokensTotal.WithLabelValues(metrics.Provider, model, "input", userID, teamID).Add(float64(metrics.InputTokens))
+			}
+			if metrics.OutputTokens > 0 {
+				p.tokensTotal.WithLabelValues(metrics.Provider, model, "output", userID, teamID).Add(float64(metrics.OutputTokens))
+			}
+			if metrics.TotalTokens > 0 {
+				p.tokensTotal.WithLabelValues(metrics.Provider, model, "total", userID, teamID).Add(float64(metrics.TotalTokens))
+			}
+			if metrics.Cost > 0 {
+				p.costTotal.WithLabelValues(metrics.Provider, model, userID, teamID).Add(metrics.Cost)
+			}
+		}
 	}
 
-	// Record cache hit: ["cache_type", "hit"]
-	p.cacheHitsTotal.WithLabelValues("response", strconv.FormatBool(metrics.CacheHit)).Inc()
-
-	// Record provider latency: ["provider", "model"]
-	if metrics.Provider != "" {
-		p.providerLatency.WithLabelValues(metrics.Provider, model).Observe(durationSecs)
+	// Record cache hit: ["cache_type", "hit"] via lazily resolved counter (avoids per-request label hashing).
+	if metrics.CacheHit {
+		p.cacheHitOnce.Do(func() {
+			p.cacheHitCounter = p.cacheHitsTotal.WithLabelValues("response", "true")
+		})
+		p.cacheHitCounter.Inc()
+	} else {
+		p.cacheMissOnce.Do(func() {
+			p.cacheMissCounter = p.cacheHitsTotal.WithLabelValues("response", "false")
+		})
+		p.cacheMissCounter.Inc()
 	}
 
 	return nil
@@ -555,12 +833,16 @@ func (p *PrometheusMonitor) RecordError(errorMsg string, labels map[string]strin
 	return nil
 }
 
-// StartRequest starts request tracing (no-op for Prometheus)
+func noopFinish() {}
+
+// StartRequest starts request tracing (no-op for Prometheus when debug logging is disabled).
 func (p *PrometheusMonitor) StartRequest(ctx context.Context, operation string) (context.Context, func()) {
+	if p.logger == nil || !p.logger.Desugar().Core().Enabled(zap.DebugLevel) {
+		return ctx, noopFinish
+	}
 	start := time.Now()
 
 	return ctx, func() {
-		// Could record operation duration here if needed
 		p.logger.Debugw("Request completed", "operation", operation, "duration", time.Since(start))
 	}
 }

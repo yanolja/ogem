@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	json "github.com/goccy/go-json"
@@ -53,6 +54,7 @@ var (
 	_ provider.ResponsesEndpoint            = (*Endpoint)(nil)
 	_ provider.RealtimeRESTEndpoint         = (*Endpoint)(nil)
 	_ provider.HTTPClientConfigurable       = (*Endpoint)(nil)
+	_ provider.RawOpenAIStreamEndpoint      = (*Endpoint)(nil)
 )
 
 type (
@@ -80,16 +82,65 @@ type EndpointOptions struct {
 	Project      string
 }
 
+// staticOpenAIHeaders holds immutable pre-canonicalized http.Header maps shared
+// read-only across concurrent requests (RoundTripper implementations must never
+// mutate req.Header in place; DoHTTPRequest clones req.Header if client.Jar != nil).
+type staticOpenAIHeaders struct {
+	jsonHeaders http.Header
+	sseHeaders  http.Header
+	bareHeaders http.Header
+}
+
+func buildStaticOpenAIHeaders(authSlice, orgSlice, projSlice []string) *staticOpenAIHeaders {
+	build := func(hasJSON, acceptSSE bool) http.Header {
+		h := make(http.Header, 5)
+		if hasJSON {
+			h["Content-Type"] = provider.HeaderContentTypeJSON
+		}
+		if acceptSSE {
+			h["Accept"] = provider.HeaderAcceptSSE
+		}
+		if len(authSlice) > 0 {
+			h["Authorization"] = authSlice
+		}
+		if len(orgSlice) > 0 {
+			h[canonicalOpenAIOrgHeader] = orgSlice
+		}
+		if len(projSlice) > 0 {
+			h[canonicalOpenAIProjHeader] = projSlice
+		}
+		return h
+	}
+	return &staticOpenAIHeaders{
+		jsonHeaders: build(true, false),
+		sseHeaders:  build(true, true),
+		bareHeaders: build(false, false),
+	}
+}
+
 type Endpoint struct {
-	apiKey       string
-	baseUrl      *url.URL
-	client       *http.Client
-	streamClient *http.Client
-	providerName string
-	region       string
-	headerMu     sync.RWMutex
-	organization string
-	project      string
+	apiKey                   string
+	authHeaderValue          string
+	authHeaderSlice          []string
+	baseUrl                  *url.URL
+	cachedBaseURL            *url.URL
+	chatCompletionsURL       string
+	completionsURL           string
+	embeddingsURL            string
+	chatCompletionsParsedURL *url.URL
+	completionsParsedURL     *url.URL
+	embeddingsParsedURL      *url.URL
+	client                   *http.Client
+	streamClient             *http.Client
+	providerName             string
+	region                   string
+	headerMu                 sync.RWMutex
+	hasScopingHeaders        atomic.Bool
+	organization             string
+	project                  string
+	orgHeaderSlice           []string
+	projHeaderSlice          []string
+	staticHeaders            atomic.Pointer[staticOpenAIHeaders]
 
 	batchJobs          map[string]*BatchJob
 	batchJobMutex      sync.RWMutex
@@ -121,39 +172,93 @@ func NewEndpointWithOptions(providerName string, region string, baseUrl string, 
 		return nil, fmt.Errorf("invalid endpoint: URL must use http or https scheme, got: %s", baseUrl)
 	}
 
+	org := sanitizeHeaderValue(opts.Organization)
+	proj := sanitizeHeaderValue(opts.Project)
+	baseStr := strings.TrimRight(parsedBaseUrl.String(), "/")
+	chatURL, _ := url.JoinPath(baseStr, "chat", "completions")
+	compURL, _ := url.JoinPath(baseStr, "completions")
+	embedURL, _ := url.JoinPath(baseStr, "embeddings")
+	chatParsed, _ := url.Parse(chatURL)
+	compParsed, _ := url.Parse(compURL)
+	embedParsed, _ := url.Parse(embedURL)
+	authVal := ""
+	var authSlice []string
+	if apiKey != "" {
+		authVal = "Bearer " + apiKey
+		authSlice = []string{authVal}
+	}
+	var orgSlice, projSlice []string
+	if org != "" {
+		orgSlice = []string{org}
+	}
+	if proj != "" {
+		projSlice = []string{proj}
+	}
+
 	batchCtx, batchCancel := context.WithCancel(context.Background())
 	endpoint := &Endpoint{
-		providerName:       providerName,
-		region:             region,
-		apiKey:             apiKey,
-		baseUrl:            parsedBaseUrl,
-		client:             provider.NewHTTPClient(),
-		streamClient:       provider.NewStreamHTTPClient(),
-		organization:       sanitizeHeaderValue(opts.Organization),
-		project:            sanitizeHeaderValue(opts.Project),
-		batchJobs:          make(map[string]*BatchJob),
-		batchChan:          make(chan *BatchJob, 16),
-		stopBatchSignal:    make(chan struct{}),
-		batchCtx:           batchCtx,
-		batchCancel:        batchCancel,
-		batchFlushInterval: defaultBatchFlushInterval,
-		batchPollInterval:  defaultBatchPollInterval,
+		providerName:             providerName,
+		region:                   region,
+		apiKey:                   apiKey,
+		authHeaderValue:          authVal,
+		authHeaderSlice:          authSlice,
+		baseUrl:                  parsedBaseUrl,
+		cachedBaseURL:            parsedBaseUrl,
+		chatCompletionsURL:       chatURL,
+		completionsURL:           compURL,
+		embeddingsURL:            embedURL,
+		chatCompletionsParsedURL: chatParsed,
+		completionsParsedURL:     compParsed,
+		embeddingsParsedURL:      embedParsed,
+		client:                   provider.NewHTTPClient(),
+		streamClient:             provider.NewStreamHTTPClient(),
+		organization:             org,
+		project:                  proj,
+		orgHeaderSlice:           orgSlice,
+		projHeaderSlice:          projSlice,
+		batchJobs:                make(map[string]*BatchJob),
+		batchChan:                make(chan *BatchJob, 16),
+		stopBatchSignal:          make(chan struct{}),
+		batchCtx:                 batchCtx,
+		batchCancel:              batchCancel,
+		batchFlushInterval:       defaultBatchFlushInterval,
+		batchPollInterval:        defaultBatchPollInterval,
 	}
+	if org != "" || proj != "" {
+		endpoint.hasScopingHeaders.Store(true)
+	}
+	endpoint.staticHeaders.Store(buildStaticOpenAIHeaders(authSlice, orgSlice, projSlice))
 
 	return endpoint, nil
 }
 
 // SetOrganization configures the OpenAI-Organization header sent on upstream requests.
 func (p *Endpoint) SetOrganization(org string) {
+	cleaned := sanitizeHeaderValue(org)
+	var slice []string
+	if cleaned != "" {
+		slice = []string{cleaned}
+	}
 	p.headerMu.Lock()
-	p.organization = sanitizeHeaderValue(org)
+	p.organization = cleaned
+	p.orgHeaderSlice = slice
+	p.hasScopingHeaders.Store(p.organization != "" || p.project != "")
+	p.staticHeaders.Store(buildStaticOpenAIHeaders(p.authHeaderSlice, p.orgHeaderSlice, p.projHeaderSlice))
 	p.headerMu.Unlock()
 }
 
 // SetProject configures the OpenAI-Project header sent on upstream requests.
 func (p *Endpoint) SetProject(project string) {
+	cleaned := sanitizeHeaderValue(project)
+	var slice []string
+	if cleaned != "" {
+		slice = []string{cleaned}
+	}
 	p.headerMu.Lock()
-	p.project = sanitizeHeaderValue(project)
+	p.project = cleaned
+	p.projHeaderSlice = slice
+	p.hasScopingHeaders.Store(p.organization != "" || p.project != "")
+	p.staticHeaders.Store(buildStaticOpenAIHeaders(p.authHeaderSlice, p.orgHeaderSlice, p.projHeaderSlice))
 	p.headerMu.Unlock()
 }
 
@@ -173,51 +278,173 @@ func (p *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
 	}
 }
 
+var (
+	headerValueSanitizer       = strings.NewReplacer("\r", "", "\n", "")
+	multipartFilenameSanitizer = strings.NewReplacer(`\`, "_", `"`, "_", "\r", "", "\n", "")
+	canonicalOpenAIOrgHeader   = http.CanonicalHeaderKey("OpenAI-Organization")
+	canonicalOpenAIProjHeader  = http.CanonicalHeaderKey("OpenAI-Project")
+	legacySSEPrefixSpace       = []byte("data: ")
+	legacySSEPrefixBare        = []byte("data:")
+	legacySSEDoneMarker        = []byte("[DONE]")
+	legacySSENullLiteral       = []byte("null")
+	legacySSEErrorNeedle       = []byte(`"error"`)
+)
+
 func sanitizeHeaderValue(v string) string {
-	return strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(v))
+	if !strings.ContainsAny(v, "\r\n") {
+		return strings.TrimSpace(v)
+	}
+	return strings.TrimSpace(headerValueSanitizer.Replace(v))
 }
 
 func (p *Endpoint) endpointURL(elem ...string) (string, error) {
+	if p.baseUrl == p.cachedBaseURL && p.cachedBaseURL != nil {
+		switch len(elem) {
+		case 1:
+			switch elem[0] {
+			case "completions":
+				if p.completionsURL != "" {
+					return p.completionsURL, nil
+				}
+			case "embeddings":
+				if p.embeddingsURL != "" {
+					return p.embeddingsURL, nil
+				}
+			}
+		case 2:
+			if elem[0] == "chat" && elem[1] == "completions" && p.chatCompletionsURL != "" {
+				return p.chatCompletionsURL, nil
+			}
+		}
+	}
 	base := strings.TrimRight(p.baseUrl.String(), "/")
 	return url.JoinPath(base, elem...)
 }
 
-func (p *Endpoint) setAuthHeader(req *http.Request) {
-	if p.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+p.apiKey)
+func (p *Endpoint) endpointParsedURL(elem ...string) (*url.URL, error) {
+	if p.baseUrl == p.cachedBaseURL && p.cachedBaseURL != nil {
+		switch len(elem) {
+		case 1:
+			switch elem[0] {
+			case "completions":
+				if p.completionsParsedURL != nil {
+					return p.completionsParsedURL, nil
+				}
+			case "embeddings":
+				if p.embeddingsParsedURL != nil {
+					return p.embeddingsParsedURL, nil
+				}
+			}
+		case 2:
+			if elem[0] == "chat" && elem[1] == "completions" && p.chatCompletionsParsedURL != nil {
+				return p.chatCompletionsParsedURL, nil
+			}
+		}
+	}
+	raw, err := p.endpointURL(elem...)
+	if err != nil {
+		return nil, err
+	}
+	return url.Parse(raw)
+}
+
+func (p *Endpoint) buildRequestHeaders(hasJSONBody, acceptSSE bool) http.Header {
+	if sh := p.staticHeaders.Load(); sh != nil {
+		if hasJSONBody && acceptSSE {
+			return sh.sseHeaders
+		}
+		if hasJSONBody {
+			return sh.jsonHeaders
+		}
+		if !acceptSSE {
+			return sh.bareHeaders
+		}
+	}
+	headers := make(http.Header, 4)
+	if hasJSONBody {
+		headers["Content-Type"] = provider.HeaderContentTypeJSON
+	}
+	if acceptSSE {
+		headers["Accept"] = provider.HeaderAcceptSSE
+	}
+	if len(p.authHeaderSlice) > 0 {
+		headers["Authorization"] = p.authHeaderSlice
+	} else if p.authHeaderValue != "" {
+		headers["Authorization"] = []string{p.authHeaderValue}
+	} else if p.apiKey != "" {
+		headers["Authorization"] = []string{"Bearer " + p.apiKey}
+	}
+	if !p.hasScopingHeaders.Load() {
+		return headers
 	}
 	p.headerMu.RLock()
-	org := p.organization
-	proj := p.project
+	orgSlice := p.orgHeaderSlice
+	projSlice := p.projHeaderSlice
 	p.headerMu.RUnlock()
-	if org != "" {
-		req.Header.Set("OpenAI-Organization", org)
+	if len(orgSlice) > 0 {
+		headers[canonicalOpenAIOrgHeader] = orgSlice
 	}
-	if proj != "" {
-		req.Header.Set("OpenAI-Project", proj)
+	if len(projSlice) > 0 {
+		headers[canonicalOpenAIProjHeader] = projSlice
+	}
+	return headers
+}
+
+func (p *Endpoint) setAuthHeader(req *http.Request) {
+	if len(p.authHeaderSlice) > 0 {
+		req.Header["Authorization"] = p.authHeaderSlice
+	} else if p.authHeaderValue != "" {
+		req.Header.Set("Authorization", p.authHeaderValue)
+	} else if p.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	}
+	if !p.hasScopingHeaders.Load() {
+		return
+	}
+	p.headerMu.RLock()
+	orgSlice := p.orgHeaderSlice
+	projSlice := p.projHeaderSlice
+	p.headerMu.RUnlock()
+	if len(orgSlice) > 0 {
+		req.Header[canonicalOpenAIOrgHeader] = orgSlice
+	}
+	if len(projSlice) > 0 {
+		req.Header[canonicalOpenAIProjHeader] = projSlice
 	}
 }
 
 func (p *Endpoint) doJSONRequest(ctx context.Context, method string, endpointPath string, payload any, out any) error {
-	var bodyReader io.Reader
-	if payload != nil {
-		jsonData, err := json.Marshal(payload)
-		if err != nil {
-			return fmt.Errorf("failed to marshal request: %w", err)
-		}
-		bodyReader = bytes.NewReader(jsonData)
-	}
-
-	httpRequest, err := http.NewRequestWithContext(ctx, method, endpointPath, bodyReader)
+	parsedURL, err := url.Parse(endpointPath)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
-	if payload != nil {
-		httpRequest.Header.Set("Content-Type", "application/json")
-	}
-	p.setAuthHeader(httpRequest)
+	return p.doJSONRequestURL(ctx, method, parsedURL, payload, out)
+}
 
-	httpResponse, err := p.client.Do(httpRequest)
+func (p *Endpoint) doJSONRequestURL(ctx context.Context, method string, parsedURL *url.URL, payload any, out any) error {
+	var (
+		jb   *provider.JSONBuffer
+		body []byte
+	)
+	if payload != nil {
+		jb = provider.AcquireJSONBuffer()
+		var err error
+		body, err = jb.Encode(payload)
+		if err != nil {
+			jb.Release()
+			return fmt.Errorf("failed to marshal request: %w", err)
+		}
+	}
+
+	headers := p.buildRequestHeaders(payload != nil, false)
+	httpRequest, err := provider.NewDirectHTTPRequestWithURL(ctx, method, parsedURL, body, headers)
+	if err != nil {
+		jb.Release()
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+
+	httpResponse, err := provider.DoHTTPRequest(p.client, httpRequest, body)
+	jb.Release()
 	if err != nil {
 		return fmt.Errorf("failed to send request: %w", err)
 	}
@@ -234,17 +461,35 @@ func (p *Endpoint) doJSONRequest(ctx context.Context, method string, endpointPat
 		return nil
 	}
 
-	body, err := provider.ReadBoundedBody(httpResponse.Body, provider.MaxResponseBodyBytes)
-	if err != nil {
-		return fmt.Errorf("failed to read response body: %w", err)
-	}
-	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("failed to decode response: %w", err)
-	}
-	return nil
+	return provider.DecodeBoundedJSON(httpResponse.Body, provider.MaxResponseBodyBytes, out)
 }
 
-var maxCompletionTokensModelPrefixes = []string{"o1", "o3", "o4", "gpt-5", "gpt-6"}
+var (
+	maxCompletionTokensModelPrefixes = []string{"o1", "o3", "o4", "gpt-5", "gpt-6"}
+	openaiBoolTrue                   = true
+	outboundChatReqPool              = sync.Pool{
+		New: func() any {
+			return new(openai.ChatCompletionRequest)
+		},
+	}
+)
+
+func acquireOutboundChatReq(src *openai.ChatCompletionRequest) *openai.ChatCompletionRequest {
+	dst, ok := outboundChatReqPool.Get().(*openai.ChatCompletionRequest)
+	if !ok || dst == nil {
+		dst = new(openai.ChatCompletionRequest)
+	}
+	*dst = *src
+	return dst
+}
+
+func releaseOutboundChatReq(req *openai.ChatCompletionRequest) {
+	if req == nil {
+		return
+	}
+	*req = openai.ChatCompletionRequest{}
+	outboundChatReqPool.Put(req)
+}
 
 // requiresMaxCompletionTokens reports whether model belongs to OpenAI's newer
 // reasoning/frontier families that reject legacy max_tokens in favor of max_completion_tokens.
@@ -262,43 +507,76 @@ func requiresMaxCompletionTokens(model string) bool {
 	return false
 }
 
-// prepareOutboundChatRequest clones openaiRequest, strips non-OpenAI extension
-// fields, and auto-remaps legacy max_tokens to max_completion_tokens for newer
-// OpenAI reasoning/frontier models when max_completion_tokens is unset.
+// prepareOutboundChatRequest strips non-OpenAI extension fields and auto-remaps
+// legacy max_tokens to max_completion_tokens for newer OpenAI reasoning/frontier
+// models when max_completion_tokens is unset, copying on write so openaiRequest
+// is never mutated.
 func prepareOutboundChatRequest(openaiRequest *openai.ChatCompletionRequest) *openai.ChatCompletionRequest {
 	sanitized := openaiRequest.StripOpenAIIncompatibleFields()
 	if sanitized != nil && sanitized.MaxTokens != nil && sanitized.MaxCompletionTokens == nil && requiresMaxCompletionTokens(sanitized.Model) {
-		v := *sanitized.MaxTokens
-		sanitized.MaxCompletionTokens = &v
+		if sanitized == openaiRequest {
+			cp := *sanitized
+			sanitized = &cp
+		}
+		sanitized.MaxCompletionTokens = sanitized.MaxTokens
 		sanitized.MaxTokens = nil
 	}
 	return sanitized
+}
+
+func prepareOutboundChatRequestPooled(openaiRequest *openai.ChatCompletionRequest, forceStream bool) (outbound *openai.ChatCompletionRequest, pooled *openai.ChatCompletionRequest) {
+	sanitized := openaiRequest.StripOpenAIIncompatibleFields()
+	if sanitized == nil {
+		return nil, nil
+	}
+	needMaxTokRemap := sanitized.MaxTokens != nil && sanitized.MaxCompletionTokens == nil && requiresMaxCompletionTokens(sanitized.Model)
+	needStream := forceStream && (sanitized.Stream == nil || !*sanitized.Stream)
+	if !needMaxTokRemap && !needStream {
+		return sanitized, nil
+	}
+	if sanitized == openaiRequest {
+		pooled = acquireOutboundChatReq(sanitized)
+		sanitized = pooled
+	}
+	if needMaxTokRemap {
+		sanitized.MaxCompletionTokens = sanitized.MaxTokens
+		sanitized.MaxTokens = nil
+	}
+	if needStream {
+		sanitized.Stream = &openaiBoolTrue
+	}
+	return sanitized, pooled
 }
 
 func (p *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
 	if openaiRequest == nil {
 		return nil, fmt.Errorf("request is required")
 	}
-	sanitized := prepareOutboundChatRequest(openaiRequest)
+	sanitized, pooled := prepareOutboundChatRequestPooled(openaiRequest, false)
+	defer releaseOutboundChatReq(pooled)
 	if batchModel, found := strings.CutSuffix(sanitized.Model, "@batch"); found {
+		if sanitized == openaiRequest {
+			pooled = acquireOutboundChatReq(sanitized)
+			sanitized = pooled
+		}
 		sanitized.Model = batchModel
 		return p.GenerateBatchChatCompletion(ctx, sanitized)
 	}
 
-	endpointPath, err := p.endpointURL("chat", "completions")
+	parsedURL, err := p.endpointParsedURL("chat", "completions")
 	if err != nil {
 		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	var openAiResponse openai.ChatCompletionResponse
-	if err := p.doJSONRequest(ctx, http.MethodPost, endpointPath, sanitized, &openAiResponse); err != nil {
+	if err := p.doJSONRequestURL(ctx, http.MethodPost, parsedURL, sanitized, &openAiResponse); err != nil {
 		return nil, err
 	}
 	return &openAiResponse, nil
 }
 
 func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
-	responseCh := make(chan *openai.ChatCompletionStreamResponse, 16)
+	responseCh := make(chan *openai.ChatCompletionStreamResponse, 32)
 	errorCh := make(chan error, 1)
 
 	go func() {
@@ -310,33 +588,32 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 			return
 		}
 
-		streamRequest := *prepareOutboundChatRequest(openaiRequest)
-		streamingEnabled := true
-		streamRequest.Stream = &streamingEnabled
-
-		jsonData, err := json.Marshal(streamRequest)
-		if err != nil {
-			errorCh <- fmt.Errorf("failed to marshal request: %w", err)
-			return
-		}
-
-		endpointPath, err := p.endpointURL("chat", "completions")
+		parsedURL, err := p.endpointParsedURL("chat", "completions")
 		if err != nil {
 			errorCh <- fmt.Errorf("failed to build endpoint path: %w", err)
 			return
 		}
 
-		httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
+		outbound, pooled := prepareOutboundChatRequestPooled(openaiRequest, true)
+		jb := provider.AcquireJSONBuffer()
+		body, err := jb.Encode(outbound)
+		releaseOutboundChatReq(pooled)
 		if err != nil {
+			jb.Release()
+			errorCh <- fmt.Errorf("failed to marshal request: %w", err)
+			return
+		}
+
+		headers := p.buildRequestHeaders(true, true)
+		httpRequest, err := provider.NewDirectHTTPRequestWithURL(ctx, http.MethodPost, parsedURL, body, headers)
+		if err != nil {
+			jb.Release()
 			errorCh <- fmt.Errorf("failed to create request: %w", err)
 			return
 		}
 
-		httpRequest.Header.Set("Content-Type", "application/json")
-		httpRequest.Header.Set("Accept", "text/event-stream")
-		p.setAuthHeader(httpRequest)
-
-		httpResponse, err := p.streamClient.Do(httpRequest)
+		httpResponse, err := provider.DoHTTPRequest(p.streamClient, httpRequest, body)
+		jb.Release()
 		if err != nil {
 			errorCh <- fmt.Errorf("failed to send request: %w", err)
 			return
@@ -355,17 +632,67 @@ func (p *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiReque
 	return responseCh, errorCh
 }
 
+// GenerateRawOpenAIStream implements provider.RawOpenAIStreamEndpoint, forwarding
+// upstream OpenAI SSE data payloads directly to onFrame without struct transcoding.
+func (p *Endpoint) GenerateRawOpenAIStream(
+	ctx context.Context,
+	openaiRequest *openai.ChatCompletionRequest,
+	onFrame func(data []byte) error,
+) (provider.RawStreamSummary, error) {
+	if openaiRequest == nil {
+		return provider.RawStreamSummary{}, fmt.Errorf("request is required")
+	}
+	if onFrame == nil {
+		return provider.RawStreamSummary{}, fmt.Errorf("stream frame callback is required")
+	}
+
+	parsedURL, err := p.endpointParsedURL("chat", "completions")
+	if err != nil {
+		return provider.RawStreamSummary{}, fmt.Errorf("failed to build endpoint path: %w", err)
+	}
+
+	outbound, pooled := prepareOutboundChatRequestPooled(openaiRequest, true)
+	jb := provider.AcquireJSONBuffer()
+	body, err := jb.Encode(outbound)
+	releaseOutboundChatReq(pooled)
+	if err != nil {
+		jb.Release()
+		return provider.RawStreamSummary{}, fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	headers := p.buildRequestHeaders(true, true)
+	httpRequest, err := provider.NewDirectHTTPRequestWithURL(ctx, http.MethodPost, parsedURL, body, headers)
+	if err != nil {
+		jb.Release()
+		return provider.RawStreamSummary{}, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	httpResponse, err := provider.DoHTTPRequest(p.streamClient, httpRequest, body)
+	jb.Release()
+	if err != nil {
+		return provider.RawStreamSummary{}, fmt.Errorf("failed to send request: %w", err)
+	}
+	defer func() { _ = httpResponse.Body.Close() }()
+
+	if err := provider.CheckHTTPStatus(httpResponse); err != nil {
+		provider.DrainAndClose(httpResponse.Body)
+		return provider.RawStreamSummary{}, err
+	}
+
+	return provider.StreamRawOpenAICompatibleSSEWithModel(ctx, httpResponse.Body, openaiRequest.Model, onFrame)
+}
+
 // GenerateCompletion implements provider.TextCompletionEndpoint for legacy /v1/completions calls.
 func (p *Endpoint) GenerateCompletion(ctx context.Context, req *openai.LegacyCompletionRequest) (*openai.LegacyCompletionResponse, error) {
 	if req == nil {
 		return nil, fmt.Errorf("request is required")
 	}
-	endpointPath, err := p.endpointURL("completions")
+	parsedURL, err := p.endpointParsedURL("completions")
 	if err != nil {
 		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 	var resp openai.LegacyCompletionResponse
-	if err := p.doJSONRequest(ctx, http.MethodPost, endpointPath, req, &resp); err != nil {
+	if err := p.doJSONRequestURL(ctx, http.MethodPost, parsedURL, req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -373,7 +700,7 @@ func (p *Endpoint) GenerateCompletion(ctx context.Context, req *openai.LegacyCom
 
 // GenerateCompletionStream implements provider.TextCompletionStreamEndpoint for SSE streaming /v1/completions calls.
 func (p *Endpoint) GenerateCompletionStream(ctx context.Context, req *openai.LegacyCompletionRequest) (<-chan *openai.LegacyCompletionResponse, <-chan error) {
-	responseCh := make(chan *openai.LegacyCompletionResponse, 16)
+	responseCh := make(chan *openai.LegacyCompletionResponse, 32)
 	errorCh := make(chan error, 1)
 
 	go func() {
@@ -386,31 +713,32 @@ func (p *Endpoint) GenerateCompletionStream(ctx context.Context, req *openai.Leg
 		}
 
 		streamReq := *req
-		streamingEnabled := true
-		streamReq.Stream = &streamingEnabled
+		streamReq.Stream = &openaiBoolTrue
 
-		jsonData, err := json.Marshal(streamReq)
-		if err != nil {
-			errorCh <- fmt.Errorf("failed to marshal request: %w", err)
-			return
-		}
-
-		endpointPath, err := p.endpointURL("completions")
+		parsedURL, err := p.endpointParsedURL("completions")
 		if err != nil {
 			errorCh <- fmt.Errorf("failed to build endpoint path: %w", err)
 			return
 		}
 
-		httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointPath, bytes.NewReader(jsonData))
+		jb := provider.AcquireJSONBuffer()
+		body, err := jb.Encode(&streamReq)
 		if err != nil {
+			jb.Release()
+			errorCh <- fmt.Errorf("failed to marshal request: %w", err)
+			return
+		}
+
+		headers := p.buildRequestHeaders(true, true)
+		httpRequest, err := provider.NewDirectHTTPRequestWithURL(ctx, http.MethodPost, parsedURL, body, headers)
+		if err != nil {
+			jb.Release()
 			errorCh <- fmt.Errorf("failed to create request: %w", err)
 			return
 		}
-		httpRequest.Header.Set("Content-Type", "application/json")
-		httpRequest.Header.Set("Accept", "text/event-stream")
-		p.setAuthHeader(httpRequest)
 
-		httpResponse, err := p.streamClient.Do(httpRequest)
+		httpResponse, err := provider.DoHTTPRequest(p.streamClient, httpRequest, body)
+		jb.Release()
 		if err != nil {
 			errorCh <- fmt.Errorf("failed to send request: %w", err)
 			return
@@ -435,82 +763,91 @@ func streamLegacyCompletionSSE(
 	respCh chan<- *openai.LegacyCompletionResponse,
 	errCh chan<- error,
 ) {
-	scanner, releaseScanner := provider.NewPooledSSEScanner(body)
-	defer releaseScanner()
+	br, releaseReader := provider.AcquireSSEReader(body)
+	defer releaseReader()
 	var (
+		overflow                        bytes.Buffer
 		sawDone, sawFinish, sawAnyChunk bool
-		prefixSpace                     = []byte("data: ")
-		prefixBare                      = []byte("data:")
-		doneMarker                      = []byte("[DONE]")
-		nullLiteral                     = []byte("null")
-		errorNeedle                     = []byte(`"error"`)
+		readErr                         error
 	)
 
-	for scanner.Scan() {
-		if ctx.Err() != nil {
-			return
+	for {
+		line, hasLine, err := provider.ReadSSELine(br, &overflow)
+		if hasLine {
+			if ctx.Err() != nil {
+				return
+			}
+			if len(line) > 0 && line[0] != ':' {
+				var data []byte
+				hasData := false
+				switch {
+				case bytes.HasPrefix(line, legacySSEPrefixSpace):
+					data = line[len(legacySSEPrefixSpace):]
+					hasData = true
+				case bytes.HasPrefix(line, legacySSEPrefixBare):
+					data = line[len(legacySSEPrefixBare):]
+					hasData = true
+				}
+				if hasData {
+					raw := bytes.TrimSpace(data)
+					if len(raw) > 0 {
+						if bytes.Equal(raw, legacySSEDoneMarker) {
+							sawDone = true
+							break
+						}
+
+						if bytes.Contains(raw, legacySSEErrorNeedle) {
+							var errProbe struct {
+								Error json.RawMessage `json:"error"`
+							}
+							if uErr := json.Unmarshal(raw, &errProbe); uErr != nil {
+								errCh <- fmt.Errorf("upstream stream decode error: %w", uErr)
+								return
+							}
+							if trimmedErr := bytes.TrimSpace(errProbe.Error); len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, legacySSENullLiteral) {
+								errCh <- fmt.Errorf("upstream stream error: %s", string(trimmedErr))
+								return
+							}
+						}
+
+						var chunk openai.LegacyCompletionResponse
+						if uErr := json.Unmarshal(raw, &chunk); uErr != nil {
+							errCh <- fmt.Errorf("upstream stream decode error: %w", uErr)
+							return
+						}
+						sawAnyChunk = true
+						if !sawFinish {
+							for i := range chunk.Choices {
+								if fr := chunk.Choices[i].FinishReason; fr != nil && strings.TrimSpace(*fr) != "" {
+									sawFinish = true
+									break
+								}
+							}
+						}
+
+						select {
+						case respCh <- &chunk:
+						case <-ctx.Done():
+							return
+						}
+					}
+				}
+			}
 		}
-		line := bytes.TrimRight(scanner.Bytes(), "\r")
-		if len(line) == 0 || line[0] == ':' {
-			continue
-		}
-		var data []byte
-		switch {
-		case bytes.HasPrefix(line, prefixSpace):
-			data = line[len(prefixSpace):]
-		case bytes.HasPrefix(line, prefixBare):
-			data = line[len(prefixBare):]
-		default:
-			continue
-		}
-		raw := bytes.TrimSpace(data)
-		if len(raw) == 0 {
-			continue
-		}
-		if bytes.Equal(raw, doneMarker) {
-			sawDone = true
+
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				readErr = err
+			}
 			break
-		}
-
-		if bytes.Contains(raw, errorNeedle) {
-			var errProbe struct {
-				Error json.RawMessage `json:"error"`
-			}
-			if err := json.Unmarshal(raw, &errProbe); err != nil {
-				errCh <- fmt.Errorf("upstream stream decode error: %w", err)
-				return
-			}
-			if trimmedErr := bytes.TrimSpace(errProbe.Error); len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, nullLiteral) {
-				errCh <- fmt.Errorf("upstream stream error: %s", string(trimmedErr))
-				return
-			}
-		}
-
-		var chunk openai.LegacyCompletionResponse
-		if err := json.Unmarshal(raw, &chunk); err != nil {
-			errCh <- fmt.Errorf("upstream stream decode error: %w", err)
-			return
-		}
-		sawAnyChunk = true
-		for i := range chunk.Choices {
-			if fr := chunk.Choices[i].FinishReason; fr != nil && strings.TrimSpace(*fr) != "" {
-				sawFinish = true
-				break
-			}
-		}
-
-		select {
-		case respCh <- &chunk:
-		case <-ctx.Done():
-			return
 		}
 	}
 
 	if ctx.Err() != nil {
 		return
 	}
-	if err := scanner.Err(); err != nil {
-		errCh <- fmt.Errorf("error reading stream: %w", err)
+	if readErr != nil {
+		errCh <- fmt.Errorf("error reading stream: %w", readErr)
 		return
 	}
 	if !sawDone && !sawFinish {
@@ -526,13 +863,13 @@ func (p *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *open
 	if embeddingRequest == nil {
 		return nil, fmt.Errorf("request is required")
 	}
-	endpointPath, err := p.endpointURL("embeddings")
+	parsedURL, err := p.endpointParsedURL("embeddings")
 	if err != nil {
 		return nil, fmt.Errorf("failed to build endpoint path: %w", err)
 	}
 
 	var embeddingResponse openai.EmbeddingResponse
-	if err := p.doJSONRequest(ctx, http.MethodPost, endpointPath, embeddingRequest, &embeddingResponse); err != nil {
+	if err := p.doJSONRequestURL(ctx, http.MethodPost, parsedURL, embeddingRequest, &embeddingResponse); err != nil {
 		return nil, err
 	}
 	return &embeddingResponse, nil
@@ -1446,7 +1783,7 @@ func sanitizeMultipartFilename(raw, fallback string) string {
 	if name == "" || name == "." || name == "/" || name == ".." {
 		name = fallback
 	}
-	return strings.NewReplacer(`\`, "_", `"`, "_", "\r", "", "\n", "").Replace(name)
+	return multipartFilenameSanitizer.Replace(name)
 }
 
 func (p *Endpoint) TranscribeAudio(ctx context.Context, request *openai.AudioTranscriptionRequest) (*openai.AudioTranscriptionResponse, error) {

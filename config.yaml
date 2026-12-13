@@ -41,6 +41,15 @@ enable_virtual_keys: false
 #   allow_private_networks: false
 #   cache_path: "./data/remote_pricing_cache.json"
 
+# Optional live GCP Cloud Billing Catalog / Pricing API sync for Vertex AI Regional/Global pricing
+# gcp_billing_pricing:
+#   enabled: false
+#   mode: "ratio"                    # "ratio" (live Regional/Global multiplier), "catalog" (v1 list prices), or "account" (v1beta contractPrice)
+#   billing_account: ""              # Optional GCP billing account ID for "account" mode (requires billing.billingAccountPrices.get IAM)
+#   quota_project: ""                # Defaults to GOOGLE_CLOUD_PROJECT when using ADC
+#   interval: 6h
+#   fallback_regional_multiplier: 1.10
+
 # Multimodal image download policy bounds (SSRF dial-control is always active)
 image_timeout: 30s
 image_cache_ttl: 1h
@@ -502,26 +511,28 @@ auto_router:
     - claude-fable-5-2
     - grok-4.7
 
-# Ordered cross-model fallback chains when a primary model is unavailable or rate-limited
-fallback_models:
-  gpt-6.2-astra:
-    - claude-fable-5-2
-    - gemini-4-carbon
-  gpt-6.2-sol:
-    - claude-sonnet-5-5
-    - gemini-3.8-flash
-  gpt-5.4:
-    - claude-sonnet-4-6
-    - gemini-4-hydrogen
-  claude-opus-5-5:
-    - gpt-6.2-astra
-    - gemini-4-carbon
-  claude-sonnet-5-5:
-    - gpt-6.2-sol
-    - gemini-4-hydrogen
-  gemini-4-carbon:
-    - gpt-6.2-astra
-    - claude-opus-5-5
+# Optional ordered cross-model fallback chains when a primary model is unavailable or rate-limited.
+# Disabled by default (opt-in) so a caller requesting one model family (e.g. claude-sonnet-5-5)
+# never silently receives a response from another family without explicit operator consent.
+# fallback_models:
+#   gpt-6.2-astra:
+#     - claude-fable-5-2
+#     - gemini-4-carbon
+#   gpt-6.2-sol:
+#     - claude-sonnet-5-5
+#     - gemini-3.8-flash
+#   gpt-5.4:
+#     - claude-sonnet-4-6
+#     - gemini-4-hydrogen
+#   claude-opus-5-5:
+#     - gpt-6.2-astra
+#     - gemini-4-carbon
+#   claude-sonnet-5-5:
+#     - gpt-6.2-sol
+#     - gemini-4-hydrogen
+#   gemini-4-carbon:
+#     - gpt-6.2-astra
+#     - claude-opus-5-5
 
 # Optional provider-specific endpoint settings (credentials come from environment variables)
 # azure_base_url: "https://your-resource.openai.azure.com"
@@ -629,93 +640,109 @@ providers:
     regions:
       default:
         models:
-          # Google Gemini Frontier Models on Vertex AI (Dec 2026)
+          # Google Gemini Frontier Models on Vertex AI (Dec 2026, inherited by concrete regions)
           - name: "gemini-4-carbon"
             rate_key: "gemini-4-carbon"
-            rpm: 200
-            tpm: 4_000_000
+            rpm: 2_000
+            tpm: 20_000_000
           - name: "gemini-4-argon"
             rate_key: "gemini-4-argon"
-            rpm: 200
-            tpm: 4_000_000
+            rpm: 2_000
+            tpm: 20_000_000
           - name: "gemini-4-neon"
             rate_key: "gemini-4-neon"
-            rpm: 300
-            tpm: 6_000_000
+            rpm: 3_000
+            tpm: 30_000_000
           - name: "gemini-4-hydrogen"
             rate_key: "gemini-4-hydrogen"
-            rpm: 500
-            tpm: 8_000_000
+            rpm: 5_000
+            tpm: 40_000_000
           - name: "gemini-3.8-flash"
             rate_key: "gemini-3.8-flash"
-            rpm: 1_000
-            tpm: 12_000_000
+            rpm: 10_000
+            tpm: 50_000_000
           - name: "gemini-3.5-flash-lite"
             rate_key: "gemini-3.5-flash-lite"
-            rpm: 2_000
-            tpm: 16_000_000
+            rpm: 15_000
+            tpm: 80_000_000
           - name: "gemini-embedding-2"
             rate_key: "gemini-embedding-2"
-            rpm: 2_000
-            tpm: 10_000_000
-      northamerica-northeast1:
-      southamerica-east1:
-      us-central1:
-      us-east1:
-      us-east4:
-      us-east5:
+            rpm: 10_000
+            tpm: 50_000_000
+      # Primary Vertex endpoint: 1.0x Global SKU pricing (no +10% regional surcharge) and
+      # Global Dynamic Shared Quota for both Gemini (inherited from default) and Claude models.
+      global:
         models:
-          # Anthropic Claude Models on Vertex AI (merged natively into vertex)
+          # Anthropic Claude Models on Vertex AI Global (merged natively into vertex)
+          - name: "claude-fable-5-2"
+            rate_key: "claude-fable-5-2"
+            rpm: 1_000
+            tpm: 2_000_000
+          - name: "claude-opus-5-5"
+            rate_key: "claude-opus-5-5"
+            rpm: 1_500
+            tpm: 3_000_000
+          - name: "claude-sonnet-5-5"
+            rate_key: "claude-sonnet-5-5"
+            rpm: 2_000
+            tpm: 4_000_000
+          - name: "claude-haiku-5-5"
+            rate_key: "claude-haiku-5-5"
+            rpm: 4_000
+            tpm: 8_000_000
+          - name: "claude-opus-4-6"
+            rate_key: "claude-opus-4-6"
+            rpm: 1_500
+            tpm: 3_000_000
+          - name: "claude-sonnet-4-6"
+            rate_key: "claude-sonnet-4-6"
+            rpm: 2_000
+            tpm: 4_000_000
+          - name: "claude-haiku-4-5"
+            rate_key: "claude-haiku-4-5"
+            rpm: 4_000
+            tpm: 8_000_000
+      # Opt-in regional Vertex endpoints: tagged "exclusive" so default untagged traffic
+      # routes to vertex/global without incurring +10% regional SKU surcharges or 404s.
+      # Callers needing regional pinning can pass X-Ogem-Tags: regional or define a residency group.
+      us-east5:
+        tags: ["regional", "exclusive"]
+        models:
+          # Anthropic Claude Models on Vertex AI Regional
           - name: "claude-fable-5-2"
             rate_key: "claude-fable-5-2"
             rpm: 500
-            tpm: 250_000
+            tpm: 1_000_000
           - name: "claude-opus-5-5"
             rate_key: "claude-opus-5-5"
             rpm: 1_000
-            tpm: 400_000
+            tpm: 2_000_000
           - name: "claude-sonnet-5-5"
             rate_key: "claude-sonnet-5-5"
             rpm: 1_500
-            tpm: 800_000
+            tpm: 3_000_000
           - name: "claude-haiku-5-5"
             rate_key: "claude-haiku-5-5"
             rpm: 2_000
-            tpm: 1_000_000
+            tpm: 4_000_000
           - name: "claude-opus-4-6"
             rate_key: "claude-opus-4-6"
             rpm: 1_000
-            tpm: 400_000
+            tpm: 2_000_000
           - name: "claude-sonnet-4-6"
             rate_key: "claude-sonnet-4-6"
             rpm: 1_500
-            tpm: 800_000
+            tpm: 3_000_000
           - name: "claude-haiku-4-5"
             rate_key: "claude-haiku-4-5"
             rpm: 2_000
-            tpm: 1_000_000
-      us-south1:
-      us-west1:
-      us-west4:
-      asia-east1:
-      asia-east2:
-      asia-northeast1:
-      asia-northeast3:
-      asia-south1:
-      asia-southeast1:
-      europe-central2:
-      europe-north1:
-      europe-southwest1:
-      europe-west1:
-      europe-west2:
-      europe-west3:
+            tpm: 4_000_000
+      us-central1:
+        tags: ["regional", "exclusive"]
       europe-west4:
-      europe-west6:
-      europe-west8:
-      europe-west9:
-      me-central1:
-      me-central2:
-      me-west1:
+        tags: ["regional", "exclusive"]
+      asia-northeast3:
+        tags: ["regional", "exclusive"]
 
   studio:
     regions:

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -771,4 +773,302 @@ func TestIdentity_VirtualKeyReadOnly(t *testing.T) {
 	assert.NotSame(t, ro1, cloned)
 	cloned.Models[0] = "mutated"
 	assert.Equal(t, "gpt-5.4", ro1.Models[0])
+}
+
+func BenchmarkGateAuthenticate_StaticAPIKey(b *testing.B) {
+	gate := NewGate(GateConfig{
+		APIKey: NewSecret("ogem-static-benchmark-key-0123456789abcdef"),
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer ogem-static-benchmark-key-0123456789abcdef")
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, dec := gate.Authenticate(req)
+		if dec != DecisionAllow {
+			b.Fatal("expected allow")
+		}
+	}
+}
+
+func BenchmarkGateAuthenticate_XAPIKey(b *testing.B) {
+	gate := NewGate(GateConfig{
+		APIKey: NewSecret("ogem-static-benchmark-key-0123456789abcdef"),
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	req.Header.Set("x-api-key", "ogem-static-benchmark-key-0123456789abcdef")
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, dec := gate.Authenticate(req)
+		if dec != DecisionAllow {
+			b.Fatal("expected allow")
+		}
+	}
+}
+
+func BenchmarkGateAuthenticate_VirtualKeyMemory(b *testing.B) {
+	mgr := NewMemoryManager()
+	maxTokens := int64(1000000)
+	budget := 100.0
+	vk, err := mgr.CreateKey(context.Background(), &KeyRequest{
+		Name:      "bench-key",
+		Models:    []string{"gpt-*", "gemini-*"},
+		MaxTokens: &maxTokens,
+		Budget:    &budget,
+		Metadata:  map[string]string{"env": "prod"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	gate := NewGate(GateConfig{
+		VirtualKeys:       mgr,
+		EnableVirtualKeys: true,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer "+vk.Key)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, dec := gate.Authenticate(req)
+		if dec != DecisionAllow {
+			b.Fatal("expected allow")
+		}
+	}
+}
+
+func BenchmarkMemoryManager_ValidateKey_Parallel(b *testing.B) {
+	mgr := NewMemoryManager()
+	maxTokens := int64(1000000)
+	budget := 100.0
+	vk, err := mgr.CreateKey(context.Background(), &KeyRequest{
+		Name:      "bench-key",
+		Models:    []string{"gpt-*", "gemini-*"},
+		MaxTokens: &maxTokens,
+		Budget:    &budget,
+		Metadata:  map[string]string{"env": "prod"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := mgr.ValidateKey(ctx, vk.Key, "gemini-3.8-flash"); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+func BenchmarkMemoryManager_ReserveAndSettle(b *testing.B) {
+	mgr := NewMemoryManager()
+	maxTokens := int64(1_000_000_000)
+	budget := 1_000_000.0
+	vk, err := mgr.CreateKey(context.Background(), &KeyRequest{
+		Name:      "bench-reserve-key",
+		Models:    []string{"gpt-*", "gemini-*"},
+		MaxTokens: &maxTokens,
+		Budget:    &budget,
+		Metadata:  map[string]string{"env": "prod"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, res, err := mgr.ReserveUsage(ctx, vk.Key, "gemini-3.8-flash", 100, 0.001)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := mgr.SettleUsage(ctx, res, 120, 0.0012); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMemoryManager_ReserveAndSettle_Unlimited(b *testing.B) {
+	mgr := NewMemoryManager()
+	vk, err := mgr.CreateKey(context.Background(), &KeyRequest{
+		Name:     "bench-unlimited-key",
+		Models:   []string{"gpt-*", "gemini-*"},
+		Metadata: map[string]string{"env": "prod"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, res, err := mgr.ReserveUsage(ctx, vk.Key, "gemini-3.8-flash", 100, 0.001)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := mgr.SettleUsage(ctx, res, 120, 0.0012); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMemoryManager_ReserveAndSettle_Unlimited_Parallel(b *testing.B) {
+	mgr := NewMemoryManager()
+	vk, err := mgr.CreateKey(context.Background(), &KeyRequest{
+		Name:     "bench-unlimited-key",
+		Models:   []string{"gpt-*", "gemini-*"},
+		Metadata: map[string]string{"env": "prod"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_, res, err := mgr.ReserveUsage(ctx, vk.Key, "gemini-3.8-flash", 100, 0.001)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			if err := mgr.SettleUsage(ctx, res, 120, 0.0012); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+func BenchmarkMemoryManager_ReserveAndSettle_Budgeted_Parallel(b *testing.B) {
+	mgr := NewMemoryManager()
+	const numKeys = 64
+	keys := make([]*VirtualKey, numKeys)
+	maxTokens := int64(1_000_000_000_000)
+	budget := 1_000_000_000.0
+	for i := 0; i < numKeys; i++ {
+		vk, err := mgr.CreateKey(context.Background(), &KeyRequest{
+			Name:      "bench-budget-key",
+			Models:    []string{"gpt-*", "gemini-*"},
+			MaxTokens: &maxTokens,
+			Budget:    &budget,
+			Metadata:  map[string]string{"env": "prod"},
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		keys[i] = vk
+	}
+	ctx := context.Background()
+	var workerSeq atomic.Uint64
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		idx := workerSeq.Add(1)
+		keyVal := keys[idx%numKeys].Key
+		for pb.Next() {
+			_, res, err := mgr.ReserveUsage(ctx, keyVal, "gemini-3.8-flash", 100, 0.001)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			if err := mgr.SettleUsage(ctx, res, 120, 0.0012); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+func BenchmarkMemoryManager_SettleUsage_Only(b *testing.B) {
+	mgr := NewMemoryManager()
+	vk, err := mgr.CreateKey(context.Background(), &KeyRequest{
+		Name:     "bench-settle-key",
+		Models:   []string{"gemini-*"},
+		Metadata: map[string]string{"env": "prod"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	res := QuotaReservation{KeyID: vk.ID, ReservedRequests: 1}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := mgr.SettleUsage(ctx, res, 120, 0.0012); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMemoryManager_SettleUsage_Parallel(b *testing.B) {
+	mgr := NewMemoryManager()
+	vk, err := mgr.CreateKey(context.Background(), &KeyRequest{
+		Name:     "bench-settle-key",
+		Models:   []string{"gemini-*"},
+		Metadata: map[string]string{"env": "prod"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	res := QuotaReservation{ID: noopReservationID, KeyID: vk.ID, ReservedRequests: 1}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if err := mgr.SettleUsage(ctx, res, 120, 0.0012); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+func TestMemoryManager_ShardedUsageAndResetConcurrency(t *testing.T) {
+	ctx := context.Background()
+	mgr := NewMemoryManager()
+	vk, err := mgr.CreateKey(ctx, &KeyRequest{
+		Name:   "sharded-unlimited",
+		Models: []string{"gemini-*"},
+	})
+	require.NoError(t, err)
+
+	const (
+		goroutines = 32
+		iters      = 200
+	)
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for g := 0; g < goroutines; g++ {
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				_, res, rErr := mgr.ReserveUsage(ctx, vk.Key, "gemini-3.8-flash", 10, 0.001)
+				require.NoError(t, rErr)
+				assert.Equal(t, noopReservationID, res.ID)
+				require.NoError(t, mgr.SettleUsage(ctx, res, 15, 0.0025))
+			}
+		}()
+	}
+	wg.Wait()
+
+	got, err := mgr.GetKey(ctx, vk.ID)
+	require.NoError(t, err)
+	require.NotNil(t, got.UsageStats)
+	assert.Equal(t, int64(goroutines*iters), got.UsageStats.TotalRequests)
+	assert.Equal(t, int64(goroutines*iters*15), got.UsageStats.TotalTokens)
+	assert.InDelta(t, float64(goroutines*iters)*0.0025, got.UsageStats.TotalCost, 1e-6)
+	assert.NotNil(t, got.UsageStats.LastUsed)
+
+	// ValidateKey and GetKeyByValue must also overlay all 32 shards accurately.
+	gotByVal, err := mgr.GetKeyByValue(ctx, vk.Key)
+	require.NoError(t, err)
+	assert.Equal(t, got.UsageStats.TotalRequests, gotByVal.UsageStats.TotalRequests)
+	assert.Equal(t, got.UsageStats.TotalTokens, gotByVal.UsageStats.TotalTokens)
+
+	// ResetBudget must clear all 32 shards cleanly.
+	require.NoError(t, mgr.ResetBudget(ctx, vk.ID))
+	afterReset, err := mgr.GetKey(ctx, vk.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), afterReset.UsageStats.TotalRequests)
+	assert.Equal(t, int64(0), afterReset.UsageStats.TotalTokens)
+	assert.InDelta(t, 0.0, afterReset.UsageStats.TotalCost, 1e-12)
 }

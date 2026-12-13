@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,31 +18,46 @@ import (
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
-	"github.com/anthropics/anthropic-sdk-go/vertex"
+	json "github.com/goccy/go-json"
+	"golang.org/x/oauth2/google"
 
 	"github.com/yanolja/ogem/image"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
-	"github.com/yanolja/ogem/utils"
 	"github.com/yanolja/ogem/utils/orderedmap"
 )
 
 // A unique identifier for the Claude provider
 const (
-	REGION                  = "claude"
-	pingModel               = "claude-haiku-5-5"
-	minThinkingBudget       = int64(1024)
-	defaultThinkingBudget   = int64(4096)
-	defaultOutputHeadroom   = int64(4096)
-	defaultAnthropicBaseURL = "https://api.anthropic.com"
-	defaultAnthropicVersion = "2023-06-01"
+	REGION                        = "claude"
+	pingModel                     = "claude-haiku-5-5"
+	minThinkingBudget             = int64(1024)
+	defaultThinkingBudget         = int64(4096)
+	defaultOutputHeadroom         = int64(4096)
+	defaultAnthropicBaseURL       = "https://api.anthropic.com"
+	defaultAnthropicVersion       = "2023-06-01"
+	defaultVertexAnthropicVersion = "vertex-2023-10-16"
 )
 
 var (
-	_ provider.AiEndpoint             = (*Endpoint)(nil)
-	_ provider.AnthropicTokenCounter  = (*Endpoint)(nil)
-	_ provider.AnthropicBatchEndpoint = (*Endpoint)(nil)
-	_ provider.HTTPClientConfigurable = (*Endpoint)(nil)
+	_ provider.AiEndpoint                 = (*Endpoint)(nil)
+	_ provider.AnthropicTokenCounter      = (*Endpoint)(nil)
+	_ provider.AnthropicBatchEndpoint     = (*Endpoint)(nil)
+	_ provider.HTTPClientConfigurable     = (*Endpoint)(nil)
+	_ provider.RawAnthropicStreamEndpoint = (*Endpoint)(nil)
+
+	headerValueSanitizer           = strings.NewReplacer("\r", "", "\n", "")
+	defaultVertexAnthropicVerRaw   = json.RawMessage(`"` + defaultVertexAnthropicVersion + `"`)
+	sseDataPrefixSpace             = []byte("data: ")
+	sseDataPrefix                  = []byte("data:")
+	anthropicSSEPingEvent          = []byte("ping")
+	anthropicSSEMessageStopType    = "message_stop"
+	anthropicSSEMessageDeltaType   = "message_delta"
+	anthropicSSEMessageStartType   = "message_start"
+	anthropicSSEContentStartType   = "content_block_start"
+	anthropicSSEContentDeltaType   = "content_block_delta"
+	anthropicSSEErrorType          = "error"
+	anthropicMaxSchemaConvertDepth = 32
 )
 
 // MessageClient abstracts anthropic-sdk-go's Messages service for testing and custom transports.
@@ -57,41 +71,159 @@ type anthropicClient = MessageClient
 type Endpoint struct {
 	client          anthropicClient
 	streamClient    anthropicClient
+	syncSDK         *anthropic.Client
+	streamSDK       *anthropic.Client
 	apiKey          string
 	baseURL         string
 	httpClient      *http.Client
 	streamHTTP      *http.Client
 	imageDownloader *image.Downloader
 
+	directSyncHTTP      *http.Client
+	directStreamHTTP    *http.Client
+	parsedMessagesURL   *url.URL
+	parsedVertexBaseURL *url.URL
+	vertexURLCache      sync.Map // vertexURLCacheKey -> *url.URL
+	vertexModelPrefix   string
+	apiKeyHeader        []string
+	staticSyncHeaders   http.Header
+	staticStreamHeaders http.Header
+
 	vertexMode   bool
+	vertexCreds  *google.Credentials
 	projectID    string
 	region       string
 	providerName string
 }
 
+func newDirectAnthropicSDKClient(apiKey, baseURL string, hc *http.Client) anthropic.Client {
+	opts := []option.RequestOption{
+		option.WithAPIKey(apiKey),
+		option.WithHTTPClient(hc),
+		option.WithMaxRetries(0),
+	}
+	if base := strings.TrimRight(strings.TrimSpace(baseURL), "/"); base != "" && base != defaultAnthropicBaseURL {
+		opts = append(opts, option.WithBaseURL(base))
+	}
+	return anthropic.NewClient(opts...)
+}
+
+func newVertexAnthropicSDKClient(projectID, region string, hc *http.Client, creds *google.Credentials) anthropic.Client {
+	normRegion := provider.NormalizeVertexRegion(region)
+	authedClient := provider.WrapHTTPClientWithGoogleCredentials(hc, creds)
+	return anthropic.NewClient(
+		option.WithoutEnvironmentDefaults(),
+		option.WithMaxRetries(0),
+		option.WithBaseURL(provider.VertexAIBaseURL(normRegion)+"/"),
+		option.WithHTTPClient(authedClient),
+		option.WithMiddleware(vertexAnthropicMiddleware(normRegion, projectID)),
+	)
+}
+
+func vertexAnthropicMiddleware(region, projectID string) option.Middleware {
+	return func(r *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/v1/user_profiles") {
+			return nil, errors.New("vertex: Vertex AI does not serve the User Profiles API; manage user profiles with a first-party client")
+		}
+
+		if r.Body != nil {
+			buf := provider.AcquireBuffer()
+			_, readErr := buf.ReadFrom(r.Body)
+			_ = r.Body.Close()
+			if readErr != nil {
+				provider.ReleaseBuffer(buf)
+				return nil, readErr
+			}
+			body := make([]byte, buf.Len())
+			copy(body, buf.Bytes())
+			provider.ReleaseBuffer(buf)
+
+			var payload map[string]json.RawMessage
+			if json.Unmarshal(body, &payload) == nil && payload != nil {
+				modified := false
+				if _, exists := payload["anthropic_version"]; !exists {
+					payload["anthropic_version"] = defaultVertexAnthropicVerRaw
+					modified = true
+				}
+
+				if r.URL.Path == "/v1/messages" && r.Method == http.MethodPost {
+					if projectID == "" {
+						return nil, fmt.Errorf("no projectId was given and it could not be resolved from credentials")
+					}
+					var model string
+					if rawModel, ok := payload["model"]; ok {
+						_ = json.Unmarshal(rawModel, &model)
+						delete(payload, "model")
+						modified = true
+					}
+					var stream bool
+					if rawStream, ok := payload["stream"]; ok {
+						_ = json.Unmarshal(rawStream, &stream)
+					}
+					specifier := "rawPredict"
+					if stream {
+						specifier = "streamRawPredict"
+					}
+					r.URL.Path = fmt.Sprintf("/v1/projects/%s/locations/%s/publishers/anthropic/models/%s:%s", projectID, region, model, specifier)
+				} else if r.URL.Path == "/v1/messages/count_tokens" && r.Method == http.MethodPost {
+					if projectID == "" {
+						return nil, fmt.Errorf("no projectId was given and it could not be resolved from credentials")
+					}
+					r.URL.Path = fmt.Sprintf("/v1/projects/%s/locations/%s/publishers/anthropic/models/count-tokens:rawPredict", projectID, region)
+				}
+
+				if modified {
+					encoded, err := json.Marshal(payload)
+					if err != nil {
+						return nil, err
+					}
+					body = encoded
+				}
+			}
+
+			reader := bytes.NewReader(body)
+			r.Body = io.NopCloser(reader)
+			r.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(body)), nil
+			}
+			r.ContentLength = int64(len(body))
+		}
+
+		return next(r)
+	}
+}
+
 func NewEndpoint(apiKey string) (*Endpoint, error) {
 	httpClient := provider.NewHTTPClient()
 	streamHTTP := provider.NewStreamHTTPClient()
-	syncClient := anthropic.NewClient(
-		option.WithAPIKey(apiKey),
-		option.WithHTTPClient(httpClient),
-	)
-	streamClient := anthropic.NewClient(
-		option.WithAPIKey(apiKey),
-		option.WithHTTPClient(streamHTTP),
-	)
+	syncClient := newDirectAnthropicSDKClient(apiKey, defaultAnthropicBaseURL, httpClient)
+	streamClient := newDirectAnthropicSDKClient(apiKey, defaultAnthropicBaseURL, streamHTTP)
+	parsedMessagesURL, _ := url.Parse(defaultAnthropicBaseURL + "/v1/messages")
+	var apiKeyHeader []string
+	if apiKey != "" {
+		apiKeyHeader = []string{apiKey}
+	}
+	staticSyncHeaders, staticStreamHeaders := buildStaticClaudeHeaders(false, apiKeyHeader)
 	return &Endpoint{
-		client:       &syncClient.Messages,
-		streamClient: &streamClient.Messages,
-		apiKey:       apiKey,
-		baseURL:      defaultAnthropicBaseURL,
-		httpClient:   httpClient,
-		streamHTTP:   streamHTTP,
+		client:              &syncClient.Messages,
+		streamClient:        &streamClient.Messages,
+		syncSDK:             &syncClient,
+		streamSDK:           &streamClient,
+		apiKey:              apiKey,
+		baseURL:             defaultAnthropicBaseURL,
+		httpClient:          httpClient,
+		streamHTTP:          streamHTTP,
+		directSyncHTTP:      httpClient,
+		directStreamHTTP:    streamHTTP,
+		parsedMessagesURL:   parsedMessagesURL,
+		apiKeyHeader:        apiKeyHeader,
+		staticSyncHeaders:   staticSyncHeaders,
+		staticStreamHeaders: staticStreamHeaders,
 	}, nil
 }
 
 // NewVertexEndpoint constructs a Claude endpoint backed by Google Vertex AI
-// (Anthropic-on-Vertex) using Application Default Credentials.
+// (Anthropic-on-Vertex) using shared Application Default Credentials.
 func NewVertexEndpoint(projectID string, region string) (*Endpoint, error) {
 	if strings.TrimSpace(projectID) == "" {
 		return nil, fmt.Errorf("vertex project ID is required")
@@ -99,28 +231,52 @@ func NewVertexEndpoint(projectID string, region string) (*Endpoint, error) {
 	if strings.TrimSpace(region) == "" {
 		return nil, fmt.Errorf("vertex region is required")
 	}
-	httpClient := provider.NewHTTPClient()
-	streamHTTP := provider.NewStreamHTTPClient()
-	// Pass custom HTTP clients BEFORE vertex.WithGoogleAuth so Vertex wraps their
-	// transports with Google OAuth while preserving redirect/TLS/timeout hardening.
-	authOpt := vertex.WithGoogleAuth(context.Background(), region, projectID)
-	syncClient := anthropic.NewClient(
-		option.WithHTTPClient(httpClient),
-		authOpt,
-	)
-	streamClient := anthropic.NewClient(
-		option.WithHTTPClient(streamHTTP),
-		authOpt,
-	)
+	creds, err := provider.SharedGoogleCredentials(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	return NewVertexEndpointWithCredentials(projectID, region, creds)
+}
+
+// NewVertexEndpointWithCredentials constructs a Claude endpoint backed by Google Vertex AI
+// using the supplied *google.Credentials, sharing the process-wide HTTP transport pool and
+// disabling SDK-internal retries so Ogem's router controls failover.
+func NewVertexEndpointWithCredentials(projectID string, region string, creds *google.Credentials) (*Endpoint, error) {
+	trimmedProject := strings.TrimSpace(projectID)
+	if trimmedProject == "" {
+		return nil, fmt.Errorf("vertex project ID is required")
+	}
+	normRegion := provider.NormalizeVertexRegion(region)
+	if normRegion == "" {
+		return nil, fmt.Errorf("vertex region is required")
+	}
+	if creds == nil || creds.TokenSource == nil {
+		return nil, fmt.Errorf("vertex google credentials are required")
+	}
+	httpClient := provider.WrapHTTPClientWithGoogleCredentials(provider.NewHTTPClient(), creds)
+	streamHTTP := provider.WrapHTTPClientWithGoogleCredentials(provider.NewStreamHTTPClient(), creds)
+	syncClient := newVertexAnthropicSDKClient(trimmedProject, normRegion, httpClient, creds)
+	streamClient := newVertexAnthropicSDKClient(trimmedProject, normRegion, streamHTTP, creds)
+	parsedVertexBaseURL, _ := url.Parse(provider.VertexAIBaseURL(normRegion))
+	staticSyncHeaders, staticStreamHeaders := buildStaticClaudeHeaders(true, nil)
 	return &Endpoint{
-		client:       &syncClient.Messages,
-		streamClient: &streamClient.Messages,
-		httpClient:   httpClient,
-		streamHTTP:   streamHTTP,
-		vertexMode:   true,
-		projectID:    projectID,
-		region:       region,
-		providerName: "vertex",
+		client:              &syncClient.Messages,
+		streamClient:        &streamClient.Messages,
+		syncSDK:             &syncClient,
+		streamSDK:           &streamClient,
+		httpClient:          httpClient,
+		streamHTTP:          streamHTTP,
+		directSyncHTTP:      httpClient,
+		directStreamHTTP:    streamHTTP,
+		parsedVertexBaseURL: parsedVertexBaseURL,
+		vertexModelPrefix:   "/v1/projects/" + trimmedProject + "/locations/" + normRegion + "/publishers/anthropic/models/",
+		staticSyncHeaders:   staticSyncHeaders,
+		staticStreamHeaders: staticStreamHeaders,
+		vertexMode:          true,
+		vertexCreds:         creds,
+		projectID:           trimmedProject,
+		region:              normRegion,
+		providerName:        "vertex",
 	}, nil
 }
 
@@ -134,7 +290,7 @@ func NewVertexEndpointWithClient(region string, client, streamClient MessageClie
 		httpClient:   httpClient,
 		streamHTTP:   streamHTTP,
 		vertexMode:   true,
-		region:       region,
+		region:       provider.NormalizeVertexRegion(region),
 		providerName: "vertex",
 	}
 }
@@ -157,38 +313,69 @@ func (ep *Endpoint) SetHTTPClients(client, streamClient *http.Client) {
 	if ep == nil {
 		return
 	}
-	buildClient := func(hc *http.Client) *anthropic.MessageService {
+	buildClient := func(hc *http.Client) (*anthropic.Client, *http.Client) {
 		if ep.vertexMode {
 			if strings.TrimSpace(ep.projectID) == "" || strings.TrimSpace(ep.region) == "" {
-				return nil
+				return nil, nil
 			}
-			authOpt := vertex.WithGoogleAuth(context.Background(), ep.region, ep.projectID)
-			c := anthropic.NewClient(option.WithHTTPClient(hc), authOpt)
-			return &c.Messages
+			creds := ep.vertexCreds
+			if creds == nil {
+				var err error
+				creds, err = provider.SharedGoogleCredentials(context.Background())
+				if err != nil {
+					return nil, nil
+				}
+				ep.vertexCreds = creds
+			}
+			normRegion := provider.NormalizeVertexRegion(ep.region)
+			if ep.parsedVertexBaseURL == nil {
+				ep.parsedVertexBaseURL, _ = url.Parse(provider.VertexAIBaseURL(normRegion))
+			}
+			if ep.vertexModelPrefix == "" {
+				ep.vertexModelPrefix = "/v1/projects/" + strings.TrimSpace(ep.projectID) + "/locations/" + normRegion + "/publishers/anthropic/models/"
+			}
+			if ep.staticSyncHeaders == nil || ep.staticStreamHeaders == nil {
+				ep.staticSyncHeaders, ep.staticStreamHeaders = buildStaticClaudeHeaders(true, nil)
+			}
+			authed := provider.WrapHTTPClientWithGoogleCredentials(hc, creds)
+			c := newVertexAnthropicSDKClient(ep.projectID, ep.region, authed, creds)
+			return &c, authed
 		}
 		base := strings.TrimRight(strings.TrimSpace(ep.baseURL), "/")
+		ep.parsedMessagesURL, _ = url.Parse(ep.effectiveBaseURL() + "/v1/messages")
+		if ep.apiKey != "" {
+			ep.apiKeyHeader = []string{ep.apiKey}
+		} else {
+			ep.apiKeyHeader = nil
+		}
+		ep.staticSyncHeaders, ep.staticStreamHeaders = buildStaticClaudeHeaders(false, ep.apiKeyHeader)
 		opts := []option.RequestOption{
 			option.WithAPIKey(ep.apiKey),
 			option.WithHTTPClient(hc),
+			option.WithMaxRetries(0),
 		}
 		if base != "" {
 			opts = append(opts, option.WithBaseURL(base))
 		}
 		c := anthropic.NewClient(opts...)
-		return &c.Messages
+		return &c, hc
 	}
 	if client != nil && ep.httpClient != client {
 		provider.CloseIdleConnectionsIfDedicated(ep.httpClient)
 		ep.httpClient = client
-		if rebuilt := buildClient(client); rebuilt != nil {
-			ep.client = rebuilt
+		if rebuilt, directHC := buildClient(client); rebuilt != nil {
+			ep.syncSDK = rebuilt
+			ep.client = &rebuilt.Messages
+			ep.directSyncHTTP = directHC
 		}
 	}
 	if streamClient != nil && ep.streamHTTP != streamClient {
 		provider.CloseIdleConnectionsIfDedicated(ep.streamHTTP)
 		ep.streamHTTP = streamClient
-		if rebuilt := buildClient(streamClient); rebuilt != nil {
-			ep.streamClient = rebuilt
+		if rebuilt, directHC := buildClient(streamClient); rebuilt != nil {
+			ep.streamSDK = rebuilt
+			ep.streamClient = &rebuilt.Messages
+			ep.directStreamHTTP = directHC
 		}
 	}
 }
@@ -458,7 +645,11 @@ func parseToolArguments(raw string) (map[string]any, error) {
 	if strings.TrimSpace(raw) == "" {
 		return map[string]any{}, nil
 	}
-	return utils.JsonToMap(raw)
+	var result map[string]any
+	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+		return nil, fmt.Errorf("failed to parse JSON: %w", err)
+	}
+	return result, nil
 }
 
 func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Message, toolMap map[string]string) ([]anthropic.ContentBlockParamUnion, error) {
@@ -491,6 +682,15 @@ func (ep *Endpoint) toClaudeMessageBlocks(ctx context.Context, message openai.Me
 			return nil, err
 		}
 		return []anthropic.ContentBlockParamUnion{block}, nil
+	}
+
+	if len(message.ThinkingBlocks) == 0 && len(message.ToolCalls) == 0 && message.FunctionCall == nil &&
+		message.Content != nil && message.Content.String != nil {
+		tb := anthropic.NewTextBlock(*message.Content.String)
+		if ccParam, ok := toAnthropicCacheControl(message.CacheControl); ok && tb.OfText != nil {
+			tb.OfText.CacheControl = ccParam
+		}
+		return []anthropic.ContentBlockParamUnion{tb}, nil
 	}
 
 	var blocks []anthropic.ContentBlockParamUnion
@@ -587,15 +787,64 @@ func orderedMapToMap(om *orderedmap.Map) (map[string]any, error) {
 	if om == nil {
 		return nil, fmt.Errorf("schema is required")
 	}
-	raw, err := json.Marshal(om)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal json_schema: %w", err)
+	return convertOrderedMap(om, 0)
+}
+
+func convertOrderedMap(om *orderedmap.Map, depth int) (map[string]any, error) {
+	if depth >= anthropicMaxSchemaConvertDepth {
+		raw, err := json.Marshal(om)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal json_schema: %w", err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, fmt.Errorf("failed to decode json_schema as object: %w", err)
+		}
+		return out, nil
 	}
-	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("failed to decode json_schema as object: %w", err)
+	keys := om.Keys()
+	out := make(map[string]any, len(keys))
+	for _, k := range keys {
+		rawVal, _ := om.Get(k)
+		v, err := convertOrderedValue(rawVal, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		out[k] = v
 	}
 	return out, nil
+}
+
+func convertOrderedValue(v any, depth int) (any, error) {
+	switch val := v.(type) {
+	case *orderedmap.Map:
+		if val == nil {
+			return nil, nil
+		}
+		return convertOrderedMap(val, depth)
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			c, err := convertOrderedValue(elem, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = c
+		}
+		return out, nil
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			c, err := convertOrderedValue(elem, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = c
+		}
+		return out, nil
+	default:
+		return val, nil
+	}
 }
 
 func mapOutputEffort(raw string) anthropic.OutputConfigEffort {
@@ -991,7 +1240,7 @@ func (ep *Endpoint) toClaudeMessages(ctx context.Context, messages []openai.Mess
 	}
 	ctx = ep.withImageBudget(ctx)
 	claudeMessages := make([]anthropic.MessageParam, 0, len(messages))
-	toolMap := make(map[string]string)
+	var toolMap map[string]string
 
 	for index, message := range messages {
 		if message.Role == "system" {
@@ -999,6 +1248,9 @@ func (ep *Endpoint) toClaudeMessages(ctx context.Context, messages []openai.Mess
 		}
 
 		if message.FunctionCall != nil {
+			if toolMap == nil {
+				toolMap = make(map[string]string)
+			}
 			toolMap[message.FunctionCall.Name] = fmt.Sprintf("call-%s-%d", message.FunctionCall.Name, index)
 		}
 
@@ -1062,7 +1314,10 @@ func (ep *Endpoint) toClaudeSystemMessage(ctx context.Context, openAiRequest *op
 }
 
 func sanitizeHeaderValue(v string) string {
-	return strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(v))
+	if !strings.ContainsAny(v, "\r\n") {
+		return strings.TrimSpace(v)
+	}
+	return strings.TrimSpace(headerValueSanitizer.Replace(v))
 }
 
 func isVertexUnsupportedBeta(token string) bool {
@@ -1197,7 +1452,258 @@ func wrapAnthropicError(err error) error {
 	}
 }
 
+type anthropicWireCacheCreation struct {
+	Ephemeral5mInputTokens int64 `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1hInputTokens int64 `json:"ephemeral_1h_input_tokens"`
+}
+
+type anthropicWireUsage struct {
+	InputTokens              int64                      `json:"input_tokens"`
+	OutputTokens             int64                      `json:"output_tokens"`
+	CacheReadInputTokens     int64                      `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64                      `json:"cache_creation_input_tokens"`
+	CacheCreation            anthropicWireCacheCreation `json:"cache_creation"`
+}
+
+type anthropicWireContentBlock struct {
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	Thinking  string          `json:"thinking"`
+	Signature string          `json:"signature"`
+	Data      string          `json:"data"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
+}
+
+type anthropicWireMessage struct {
+	ID           string                      `json:"id"`
+	StopReason   string                      `json:"stop_reason"`
+	StopSequence string                      `json:"stop_sequence"`
+	Content      []anthropicWireContentBlock `json:"content"`
+	Usage        anthropicWireUsage          `json:"usage"`
+}
+
+type anthropicSSEEvent struct {
+	Type    string `json:"type"`
+	Index   int64  `json:"index"`
+	Message struct {
+		ID    string             `json:"id"`
+		Usage anthropicWireUsage `json:"usage"`
+	} `json:"message"`
+	ContentBlock struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+		Data string `json:"data"`
+	} `json:"content_block"`
+	Delta struct {
+		Type         string `json:"type"`
+		Text         string `json:"text"`
+		Thinking     string `json:"thinking"`
+		Signature    string `json:"signature"`
+		PartialJSON  string `json:"partial_json"`
+		StopReason   string `json:"stop_reason"`
+		StopSequence string `json:"stop_sequence"`
+	} `json:"delta"`
+	Usage anthropicWireUsage `json:"usage"`
+	Error *struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type wireTextResponseSlab struct {
+	resp    openai.ChatCompletionResponse
+	choices [1]openai.Choice
+	content openai.MessageContent
+	text    string
+}
+
+func wireMessageToOpenAIResponse(msg *anthropicWireMessage) *openai.ChatCompletionResponse {
+	if len(msg.Content) == 1 && msg.Content[0].Type == "text" && msg.Content[0].Text != "" && msg.StopSequence == "" {
+		slab := &wireTextResponseSlab{
+			text: msg.Content[0].Text,
+		}
+		slab.content.String = &slab.text
+		stopReason := anthropic.StopReason(msg.StopReason)
+		slab.choices[0] = openai.Choice{
+			Index: 0,
+			Message: openai.Message{
+				Role:    claudeConstRoleAssistant,
+				Content: &slab.content,
+			},
+			FinishReason:  toOpenAiFinishReason(stopReason),
+			RawStopReason: msg.StopReason,
+		}
+		slab.resp = openai.ChatCompletionResponse{
+			Id:      msg.ID,
+			Choices: slab.choices[:],
+			Usage: buildOpenAIUsage(
+				msg.Usage.InputTokens,
+				msg.Usage.OutputTokens,
+				msg.Usage.CacheReadInputTokens,
+				msg.Usage.CacheCreationInputTokens,
+				msg.Usage.CacheCreation.Ephemeral5mInputTokens,
+				msg.Usage.CacheCreation.Ephemeral1hInputTokens,
+			),
+		}
+		return &slab.resp
+	}
+
+	message := openai.Message{Role: claudeConstRoleAssistant}
+
+	var (
+		firstText      string
+		hasFirstText   bool
+		content        strings.Builder
+		firstThink     string
+		hasFirstThink  bool
+		thinking       strings.Builder
+		thinkingBlocks []openai.ThinkingBlock
+		toolCalls      []openai.ToolCall
+	)
+
+	for i := range msg.Content {
+		block := &msg.Content[i]
+		switch block.Type {
+		case "text":
+			if !hasFirstText {
+				firstText = block.Text
+				hasFirstText = true
+			} else {
+				if content.Len() == 0 {
+					content.WriteString(firstText)
+				}
+				content.WriteString(block.Text)
+			}
+		case "thinking":
+			if !hasFirstThink {
+				firstThink = block.Thinking
+				hasFirstThink = true
+			} else {
+				if thinking.Len() == 0 {
+					thinking.WriteString(firstThink)
+				}
+				thinking.WriteString(block.Thinking)
+			}
+			thinkingBlocks = append(thinkingBlocks, openai.ThinkingBlock{
+				Type:      "thinking",
+				Thinking:  block.Thinking,
+				Signature: block.Signature,
+			})
+		case "redacted_thinking":
+			thinkingBlocks = append(thinkingBlocks, openai.ThinkingBlock{
+				Type: "redacted_thinking",
+				Data: block.Data,
+			})
+		case "tool_use":
+			args := string(block.Input)
+			if strings.TrimSpace(args) == "" {
+				args = "{}"
+			}
+			toolCalls = append(toolCalls, openai.ToolCall{
+				Id:   block.ID,
+				Type: "function",
+				Function: &openai.FunctionCall{
+					Name:      block.Name,
+					Arguments: args,
+				},
+			})
+		}
+	}
+
+	if content.Len() > 0 {
+		s := content.String()
+		message.Content = &openai.MessageContent{String: &s}
+	} else if hasFirstText && firstText != "" {
+		s := firstText
+		message.Content = &openai.MessageContent{String: &s}
+	}
+	if thinking.Len() > 0 {
+		s := thinking.String()
+		message.ReasoningContent = &s
+	} else if hasFirstThink && firstThink != "" {
+		s := firstThink
+		message.ReasoningContent = &s
+	}
+	if len(thinkingBlocks) > 0 {
+		message.ThinkingBlocks = thinkingBlocks
+	}
+	if len(toolCalls) > 0 {
+		message.ToolCalls = toolCalls
+	}
+
+	stopReason := anthropic.StopReason(msg.StopReason)
+	choice := openai.Choice{
+		Index:         0,
+		Message:       message,
+		FinishReason:  toOpenAiFinishReason(stopReason),
+		RawStopReason: msg.StopReason,
+	}
+	if msg.StopSequence != "" {
+		ss := msg.StopSequence
+		choice.StopSequence = &ss
+	}
+
+	return &openai.ChatCompletionResponse{
+		Id:      msg.ID,
+		Choices: []openai.Choice{choice},
+		Usage: buildOpenAIUsage(
+			msg.Usage.InputTokens,
+			msg.Usage.OutputTokens,
+			msg.Usage.CacheReadInputTokens,
+			msg.Usage.CacheCreationInputTokens,
+			msg.Usage.CacheCreation.Ephemeral5mInputTokens,
+			msg.Usage.CacheCreation.Ephemeral1hInputTokens,
+		),
+	}
+}
+
 func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (*openai.ChatCompletionResponse, error) {
+	if ep.syncSDK != nil && ep.client == &ep.syncSDK.Messages && ep.directSyncHTTP != nil {
+		jb, stdModel, err := ep.buildDirectAnthropicPayload(ctx, openaiRequest, false)
+		if err != nil {
+			return nil, err
+		}
+		payload := jb.Bytes()
+		req, err := ep.buildDirectHTTPRequest(ctx, openaiRequest, stdModel, payload, false)
+		if err != nil {
+			jb.Release()
+			return nil, err
+		}
+		rawResp, execErr := provider.DoHTTPRequest(ep.directSyncHTTP, req, payload)
+		jb.Release()
+		if execErr != nil {
+			if rawResp != nil && rawResp.Body != nil {
+				provider.DrainAndClose(rawResp.Body)
+			}
+			return nil, wrapAnthropicError(execErr)
+		}
+		if rawResp == nil || rawResp.Body == nil {
+			return nil, fmt.Errorf("nil Claude response")
+		}
+		defer func() {
+			provider.DrainAndClose(rawResp.Body)
+			_ = rawResp.Body.Close()
+		}()
+
+		if err := provider.CheckHTTPStatus(rawResp); err != nil {
+			return nil, err
+		}
+
+		var wireMsg anthropicWireMessage
+		if err := provider.DecodeBoundedJSON(rawResp.Body, provider.MaxResponseBodyBytes, &wireMsg); err != nil {
+			return nil, err
+		}
+		openaiResponse := wireMessageToOpenAIResponse(&wireMsg)
+		finalized := openai.FinalizeResponse(ep.Provider(), ep.Region(), openaiRequest.Model, openaiResponse)
+		if wireMsg.ID != "" {
+			finalized.Id = wireMsg.ID
+		}
+		return finalized, nil
+	}
+
 	claudeParams, err := ep.toClaudeParams(ctx, openaiRequest)
 	if err != nil {
 		return nil, err
@@ -1224,29 +1730,428 @@ func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *o
 	return finalized, nil
 }
 
+type claudeStreamEmitter struct {
+	ctx                   context.Context
+	responseCh            chan<- *openai.ChatCompletionStreamResponse
+	providerName          string
+	regionName            string
+	modelName             string
+	systemFingerprint     string
+	streamID              string
+	created               int64
+	inputTokens           int64
+	outputTokens          int64
+	cacheReadTokens       int64
+	cacheCreationTokens   int64
+	cacheCreation5mTokens int64
+	cacheCreation1hTokens int64
+	sawMessageStop        bool
+	sawMessageDelta       bool
+	toolBlockToCallIdx    map[int64]int32
+	nextToolIdx           int32
+	slab                  *claudeChunkSlab
+}
+
+func (s *claudeStreamEmitter) emit(chunk *openai.ChatCompletionStreamResponse) bool {
+	if s.streamID == "" {
+		chunk.Created = s.created
+		finalized := openai.FinalizeStreamResponse(s.providerName, s.regionName, s.modelName, chunk)
+		s.streamID = finalized.Id
+		chunk = finalized
+	} else {
+		chunk.Id = s.streamID
+		chunk.Created = s.created
+		chunk.Model = s.modelName
+		chunk.ServiceTier = nil
+		chunk.SystemFingerprint = s.systemFingerprint
+		chunk.Object = claudeConstChunkObj
+	}
+	select {
+	case s.responseCh <- chunk:
+		return true
+	case <-s.ctx.Done():
+		return false
+	}
+}
+
+func (s *claudeStreamEmitter) handleMessageStart(id string, usage anthropicWireUsage) bool {
+	if id != "" {
+		s.streamID = id
+	}
+	s.inputTokens = usage.InputTokens
+	s.cacheReadTokens = usage.CacheReadInputTokens
+	s.cacheCreationTokens = usage.CacheCreationInputTokens
+	s.cacheCreation5mTokens = usage.CacheCreation.Ephemeral5mInputTokens
+	s.cacheCreation1hTokens = usage.CacheCreation.Ephemeral1hInputTokens
+	initialUsage := buildOpenAIUsage(
+		s.inputTokens,
+		usage.OutputTokens,
+		s.cacheReadTokens,
+		s.cacheCreationTokens,
+		s.cacheCreation5mTokens,
+		s.cacheCreation1hTokens,
+	)
+	slot := nextClaudeChunkSlot(&s.slab)
+	slot.choice[0] = openai.ChoiceDelta{
+		Index: 0,
+		Delta: openai.MessageDelta{Role: &claudeConstRoleAssistant},
+	}
+	slot.resp.Choices = slot.choice[:]
+	slot.resp.Usage = &initialUsage
+	return s.emit(&slot.resp)
+}
+
+func (s *claudeStreamEmitter) handleContentBlockStart(index int64, blockType, id, name, data string) bool {
+	switch blockType {
+	case "tool_use":
+		callIdx := s.nextToolIdx
+		s.nextToolIdx++
+		if s.toolBlockToCallIdx == nil {
+			s.toolBlockToCallIdx = make(map[int64]int32, 4)
+		}
+		s.toolBlockToCallIdx[index] = callIdx
+		toolID := id
+		fnType := "function"
+		return s.emit(&openai.ChatCompletionStreamResponse{
+			Choices: []openai.ChoiceDelta{
+				{
+					Index: 0,
+					Delta: openai.MessageDelta{
+						ToolCalls: []openai.ToolCallDelta{
+							{
+								Index: &callIdx,
+								Id:    &toolID,
+								Type:  &fnType,
+								Function: &openai.FunctionCall{
+									Name: name,
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	case "redacted_thinking":
+		if data != "" {
+			redacted := data
+			return s.emit(&openai.ChatCompletionStreamResponse{
+				Choices: []openai.ChoiceDelta{
+					{
+						Index: 0,
+						Delta: openai.MessageDelta{RedactedThinkingData: &redacted},
+					},
+				},
+			})
+		}
+	}
+	return true
+}
+
+func (s *claudeStreamEmitter) handleContentBlockDelta(index int64, deltaType, text, thinking, signature, partialJSON string) bool {
+	switch deltaType {
+	case "text_delta":
+		if text == "" {
+			return true
+		}
+		slot := nextClaudeChunkSlot(&s.slab)
+		slot.text = text
+		slot.choice[0] = openai.ChoiceDelta{
+			Index: 0,
+			Delta: openai.MessageDelta{Content: &slot.text},
+		}
+		slot.resp.Choices = slot.choice[:]
+		return s.emit(&slot.resp)
+	case "thinking_delta":
+		if thinking == "" {
+			return true
+		}
+		slot := nextClaudeChunkSlot(&s.slab)
+		slot.text = thinking
+		slot.choice[0] = openai.ChoiceDelta{
+			Index: 0,
+			Delta: openai.MessageDelta{ReasoningContent: &slot.text},
+		}
+		slot.resp.Choices = slot.choice[:]
+		return s.emit(&slot.resp)
+	case "signature_delta":
+		if signature == "" {
+			return true
+		}
+		slot := nextClaudeChunkSlot(&s.slab)
+		slot.text = signature
+		slot.choice[0] = openai.ChoiceDelta{
+			Index: 0,
+			Delta: openai.MessageDelta{ThoughtSignature: &slot.text},
+		}
+		slot.resp.Choices = slot.choice[:]
+		return s.emit(&slot.resp)
+	case "input_json_delta":
+		if partialJSON == "" {
+			return true
+		}
+		if s.toolBlockToCallIdx == nil {
+			s.toolBlockToCallIdx = make(map[int64]int32, 4)
+		}
+		callIdx, ok := s.toolBlockToCallIdx[index]
+		if !ok {
+			callIdx = s.nextToolIdx
+			s.nextToolIdx++
+			s.toolBlockToCallIdx[index] = callIdx
+		}
+		return s.emit(&openai.ChatCompletionStreamResponse{
+			Choices: []openai.ChoiceDelta{
+				{
+					Index: 0,
+					Delta: openai.MessageDelta{
+						ToolCalls: []openai.ToolCallDelta{
+							{
+								Index: &callIdx,
+								Function: &openai.FunctionCall{
+									Arguments: partialJSON,
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	}
+	return true
+}
+
+func (s *claudeStreamEmitter) handleMessageDelta(stopReason anthropic.StopReason, stopSeq string, usage anthropicWireUsage) bool {
+	s.sawMessageDelta = true
+	if usage.InputTokens > 0 {
+		s.inputTokens = usage.InputTokens
+	}
+	if usage.CacheReadInputTokens > 0 {
+		s.cacheReadTokens = usage.CacheReadInputTokens
+	}
+	if usage.CacheCreationInputTokens > 0 {
+		s.cacheCreationTokens = usage.CacheCreationInputTokens
+	}
+	s.outputTokens = usage.OutputTokens
+
+	finalUsage := buildOpenAIUsage(
+		s.inputTokens,
+		s.outputTokens,
+		s.cacheReadTokens,
+		s.cacheCreationTokens,
+		s.cacheCreation5mTokens,
+		s.cacheCreation1hTokens,
+	)
+	slot := nextClaudeChunkSlot(&s.slab)
+	slot.choice[0] = openai.ChoiceDelta{
+		Index:         0,
+		Delta:         openai.MessageDelta{},
+		FinishReason:  claudeFinishReasonPtr(toOpenAiFinishReason(stopReason)),
+		RawStopReason: string(stopReason),
+	}
+	if stopSeq != "" {
+		ss := stopSeq
+		slot.choice[0].StopSequence = &ss
+	}
+	slot.resp.Choices = slot.choice[:]
+	slot.resp.Usage = &finalUsage
+	return s.emit(&slot.resp)
+}
+
+func (ep *Endpoint) streamAnthropicSSEBody(ctx context.Context, body io.ReadCloser, em *claudeStreamEmitter, errorCh chan<- error) {
+	idleReader, releaseIdle := provider.AcquireIdleTimeoutReadCloser(ctx, body, provider.DefaultStreamIdleTimeout)
+	defer releaseIdle()
+
+	br, releaseReader := provider.AcquireSSEReader(idleReader)
+	defer releaseReader()
+
+	var (
+		overflow    bytes.Buffer
+		unescapeBuf []byte
+		ev          anthropicSSEEvent
+		readErr     error
+	)
+
+	for {
+		line, hasLine, err := provider.ReadSSELine(br, &overflow)
+		if hasLine {
+			if ctx.Err() != nil {
+				return
+			}
+			if len(line) > 0 && line[0] != ':' {
+				var data []byte
+				hasData := false
+				switch {
+				case bytes.HasPrefix(line, sseDataPrefixSpace):
+					data = line[len(sseDataPrefixSpace):]
+					hasData = true
+				case bytes.HasPrefix(line, sseDataPrefix):
+					data = line[len(sseDataPrefix):]
+					hasData = true
+				}
+				if hasData {
+					raw := bytes.TrimSpace(data)
+					if len(raw) > 0 && !bytes.Equal(raw, anthropicSSEPingEvent) {
+						if deltaType, deltaText, handled := fastParseAnthropicDelta(raw, &unescapeBuf); handled {
+							switch deltaType {
+							case "text_delta":
+								if !em.handleContentBlockDelta(0, "text_delta", deltaText, "", "", "") {
+									return
+								}
+							case "thinking_delta":
+								if !em.handleContentBlockDelta(0, "thinking_delta", "", deltaText, "", "") {
+									return
+								}
+							case "signature_delta":
+								if !em.handleContentBlockDelta(0, "signature_delta", "", "", deltaText, "") {
+									return
+								}
+							}
+						} else {
+							ev = anthropicSSEEvent{}
+							if uErr := json.Unmarshal(raw, &ev); uErr != nil {
+								errorCh <- fmt.Errorf("upstream %s stream decode error: %w", ep.displayName(), uErr)
+								return
+							}
+							switch ev.Type {
+							case anthropicSSEMessageStartType:
+								if !em.handleMessageStart(ev.Message.ID, ev.Message.Usage) {
+									return
+								}
+							case anthropicSSEContentStartType:
+								if !em.handleContentBlockStart(ev.Index, ev.ContentBlock.Type, ev.ContentBlock.ID, ev.ContentBlock.Name, ev.ContentBlock.Data) {
+									return
+								}
+							case anthropicSSEContentDeltaType:
+								if !em.handleContentBlockDelta(ev.Index, ev.Delta.Type, ev.Delta.Text, ev.Delta.Thinking, ev.Delta.Signature, ev.Delta.PartialJSON) {
+									return
+								}
+							case anthropicSSEMessageDeltaType:
+								if !em.handleMessageDelta(anthropic.StopReason(ev.Delta.StopReason), ev.Delta.StopSequence, ev.Usage) {
+									return
+								}
+							case anthropicSSEMessageStopType:
+								em.sawMessageStop = true
+							case anthropicSSEErrorType:
+								if ev.Error != nil {
+									errorCh <- &provider.HTTPStatusError{
+										Type:    strings.TrimSpace(ev.Error.Type),
+										Message: strings.TrimSpace(ev.Error.Message),
+									}
+								} else {
+									errorCh <- fmt.Errorf("upstream %s stream error", ep.displayName())
+								}
+								return
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				readErr = err
+			}
+			break
+		}
+	}
+
+	if ctx.Err() != nil {
+		return
+	}
+	if readErr != nil {
+		errorCh <- wrapAnthropicError(readErr)
+		return
+	}
+	if !em.sawMessageStop && !em.sawMessageDelta {
+		errorCh <- fmt.Errorf("%w: %s stream ended without message_stop or message_delta", provider.ErrStreamTruncated, ep.displayName())
+	}
+}
+
 func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
-	responseCh := make(chan *openai.ChatCompletionStreamResponse)
+	responseCh := make(chan *openai.ChatCompletionStreamResponse, 32)
 	errorCh := make(chan error, 1)
 
 	go func() {
 		defer close(responseCh)
 		defer close(errorCh)
 
+		streamAPI := ep.streamClient
+		if streamAPI == nil {
+			streamAPI = ep.client
+		}
+		if ep.streamSDK != nil && streamAPI == &ep.streamSDK.Messages && ep.directStreamHTTP != nil {
+			jb, stdModel, err := ep.buildDirectAnthropicPayload(ctx, openaiRequest, true)
+			if err != nil {
+				errorCh <- err
+				return
+			}
+			payload := jb.Bytes()
+			req, reqErr := ep.buildDirectHTTPRequest(ctx, openaiRequest, stdModel, payload, true)
+			if reqErr != nil {
+				jb.Release()
+				errorCh <- reqErr
+				return
+			}
+			rawResp, execErr := provider.DoHTTPRequest(ep.directStreamHTTP, req, payload)
+			jb.Release()
+			if execErr != nil {
+				if rawResp != nil && rawResp.Body != nil {
+					provider.DrainAndClose(rawResp.Body)
+				}
+				errorCh <- wrapAnthropicError(execErr)
+				return
+			}
+			if rawResp == nil || rawResp.Body == nil {
+				errorCh <- fmt.Errorf("failed to initialize %s stream", ep.displayName())
+				return
+			}
+			defer func() { _ = rawResp.Body.Close() }()
+			if statusErr := provider.CheckHTTPStatus(rawResp); statusErr != nil {
+				provider.DrainAndClose(rawResp.Body)
+				errorCh <- statusErr
+				return
+			}
+			provName := ep.Provider()
+			regionName := ep.Region()
+			modelName := openaiRequest.Model
+			em := &claudeStreamEmitter{
+				ctx:               ctx,
+				responseCh:        responseCh,
+				providerName:      provName,
+				regionName:        regionName,
+				modelName:         modelName,
+				systemFingerprint: "open-gemini/" + provName + "/" + regionName + "/" + modelName,
+				created:           time.Now().Unix(),
+			}
+			ep.streamAnthropicSSEBody(ctx, rawResp.Body, em, errorCh)
+			return
+		}
+
 		claudeParams, err := ep.toClaudeParams(ctx, openaiRequest)
 		if err != nil {
 			errorCh <- err
 			return
 		}
-
-		streamAPI := ep.streamClient
-		if streamAPI == nil {
-			streamAPI = ep.client
-		}
 		if streamAPI == nil {
 			errorCh <- fmt.Errorf("%s client is not initialized", ep.displayName())
 			return
 		}
+
+		provName := ep.Provider()
+		regionName := ep.Region()
+		modelName := openaiRequest.Model
+		em := &claudeStreamEmitter{
+			ctx:               ctx,
+			responseCh:        responseCh,
+			providerName:      provName,
+			regionName:        regionName,
+			modelName:         modelName,
+			systemFingerprint: "open-gemini/" + provName + "/" + regionName + "/" + modelName,
+			created:           time.Now().Unix(),
+		}
+
 		opts := ep.buildRequestOptions(openaiRequest)
+
 		stream := streamAPI.NewStreaming(ctx, *claudeParams, opts...)
 		if stream == nil {
 			errorCh <- fmt.Errorf("failed to initialize %s stream", ep.displayName())
@@ -1254,233 +2159,48 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 		}
 		defer func() { _ = stream.Close() }()
 
-		streamID := ""
-		created := time.Now().Unix()
-		var inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, cacheCreation5mTokens, cacheCreation1hTokens int64
-		var sawMessageStop, sawMessageDelta bool
-		toolBlockToCallIdx := make(map[int64]int32)
-		var nextToolIdx int32
-
-		emit := func(chunk *openai.ChatCompletionStreamResponse) bool {
-			if streamID != "" {
-				chunk.Id = streamID
-			}
-			chunk.Created = created
-			finalized := openai.FinalizeStreamResponse(ep.Provider(), ep.Region(), openaiRequest.Model, chunk)
-			if streamID == "" {
-				streamID = finalized.Id
-			}
-			select {
-			case responseCh <- finalized:
-				return true
-			case <-ctx.Done():
-				return false
-			}
-		}
-
 		for stream.Next() {
 			if ctx.Err() != nil {
 				return
 			}
 			ev := stream.Current()
-			switch variant := ev.AsAny().(type) {
-			case anthropic.MessageStartEvent:
-				if variant.Message.ID != "" {
-					streamID = variant.Message.ID
-				}
-				inputTokens = variant.Message.Usage.InputTokens
-				cacheReadTokens = variant.Message.Usage.CacheReadInputTokens
-				cacheCreationTokens = variant.Message.Usage.CacheCreationInputTokens
-				cacheCreation5mTokens = variant.Message.Usage.CacheCreation.Ephemeral5mInputTokens
-				cacheCreation1hTokens = variant.Message.Usage.CacheCreation.Ephemeral1hInputTokens
-				initialUsage := buildOpenAIUsage(
-					inputTokens,
-					variant.Message.Usage.OutputTokens,
-					cacheReadTokens,
-					cacheCreationTokens,
-					cacheCreation5mTokens,
-					cacheCreation1hTokens,
-				)
-				role := "assistant"
-				if !emit(&openai.ChatCompletionStreamResponse{
-					Choices: []openai.ChoiceDelta{
-						{
-							Index: 0,
-							Delta: openai.MessageDelta{Role: &role},
-						},
+			switch ev.Type {
+			case anthropicSSEMessageStartType:
+				if !em.handleMessageStart(ev.Message.ID, anthropicWireUsage{
+					InputTokens:              ev.Message.Usage.InputTokens,
+					OutputTokens:             ev.Message.Usage.OutputTokens,
+					CacheReadInputTokens:     ev.Message.Usage.CacheReadInputTokens,
+					CacheCreationInputTokens: ev.Message.Usage.CacheCreationInputTokens,
+					CacheCreation: anthropicWireCacheCreation{
+						Ephemeral5mInputTokens: ev.Message.Usage.CacheCreation.Ephemeral5mInputTokens,
+						Ephemeral1hInputTokens: ev.Message.Usage.CacheCreation.Ephemeral1hInputTokens,
 					},
-					Usage: &initialUsage,
 				}) {
 					return
 				}
 
-			case anthropic.ContentBlockStartEvent:
-				switch variant.ContentBlock.Type {
-				case "tool_use":
-					callIdx := nextToolIdx
-					nextToolIdx++
-					toolBlockToCallIdx[variant.Index] = callIdx
-					id := variant.ContentBlock.ID
-					fnType := "function"
-					if !emit(&openai.ChatCompletionStreamResponse{
-						Choices: []openai.ChoiceDelta{
-							{
-								Index: 0,
-								Delta: openai.MessageDelta{
-									ToolCalls: []openai.ToolCallDelta{
-										{
-											Index: &callIdx,
-											Id:    &id,
-											Type:  &fnType,
-											Function: &openai.FunctionCall{
-												Name: variant.ContentBlock.Name,
-											},
-										},
-									},
-								},
-							},
-						},
-					}) {
-						return
-					}
-				case "redacted_thinking":
-					if variant.ContentBlock.Data != "" {
-						redacted := variant.ContentBlock.Data
-						if !emit(&openai.ChatCompletionStreamResponse{
-							Choices: []openai.ChoiceDelta{
-								{
-									Index: 0,
-									Delta: openai.MessageDelta{RedactedThinkingData: &redacted},
-								},
-							},
-						}) {
-							return
-						}
-					}
+			case anthropicSSEContentStartType:
+				if !em.handleContentBlockStart(ev.Index, ev.ContentBlock.Type, ev.ContentBlock.ID, ev.ContentBlock.Name, ev.ContentBlock.Data) {
+					return
 				}
 
-			case anthropic.ContentBlockDeltaEvent:
-				switch delta := variant.Delta.AsAny().(type) {
-				case anthropic.TextDelta:
-					if delta.Text == "" {
-						continue
-					}
-					text := delta.Text
-					if !emit(&openai.ChatCompletionStreamResponse{
-						Choices: []openai.ChoiceDelta{
-							{
-								Index: 0,
-								Delta: openai.MessageDelta{Content: &text},
-							},
-						},
-					}) {
-						return
-					}
-
-				case anthropic.ThinkingDelta:
-					if delta.Thinking == "" {
-						continue
-					}
-					thinking := delta.Thinking
-					if !emit(&openai.ChatCompletionStreamResponse{
-						Choices: []openai.ChoiceDelta{
-							{
-								Index: 0,
-								Delta: openai.MessageDelta{ReasoningContent: &thinking},
-							},
-						},
-					}) {
-						return
-					}
-
-				case anthropic.SignatureDelta:
-					if delta.Signature == "" {
-						continue
-					}
-					sig := delta.Signature
-					if !emit(&openai.ChatCompletionStreamResponse{
-						Choices: []openai.ChoiceDelta{
-							{
-								Index: 0,
-								Delta: openai.MessageDelta{ThoughtSignature: &sig},
-							},
-						},
-					}) {
-						return
-					}
-
-				case anthropic.InputJSONDelta:
-					if delta.PartialJSON == "" {
-						continue
-					}
-					callIdx, ok := toolBlockToCallIdx[variant.Index]
-					if !ok {
-						callIdx = nextToolIdx
-						nextToolIdx++
-						toolBlockToCallIdx[variant.Index] = callIdx
-					}
-					if !emit(&openai.ChatCompletionStreamResponse{
-						Choices: []openai.ChoiceDelta{
-							{
-								Index: 0,
-								Delta: openai.MessageDelta{
-									ToolCalls: []openai.ToolCallDelta{
-										{
-											Index: &callIdx,
-											Function: &openai.FunctionCall{
-												Arguments: delta.PartialJSON,
-											},
-										},
-									},
-								},
-							},
-						},
-					}) {
-						return
-					}
+			case anthropicSSEContentDeltaType:
+				if !em.handleContentBlockDelta(ev.Index, ev.Delta.Type, ev.Delta.Text, ev.Delta.Thinking, ev.Delta.Signature, ev.Delta.PartialJSON) {
+					return
 				}
 
-			case anthropic.MessageDeltaEvent:
-				sawMessageDelta = true
-				if variant.Usage.InputTokens > 0 {
-					inputTokens = variant.Usage.InputTokens
-				}
-				if variant.Usage.CacheReadInputTokens > 0 {
-					cacheReadTokens = variant.Usage.CacheReadInputTokens
-				}
-				if variant.Usage.CacheCreationInputTokens > 0 {
-					cacheCreationTokens = variant.Usage.CacheCreationInputTokens
-				}
-				outputTokens = variant.Usage.OutputTokens
-
-				finishReason := toOpenAiFinishReason(variant.Delta.StopReason)
-				usage := buildOpenAIUsage(
-					inputTokens,
-					outputTokens,
-					cacheReadTokens,
-					cacheCreationTokens,
-					cacheCreation5mTokens,
-					cacheCreation1hTokens,
-				)
-				choiceDelta := openai.ChoiceDelta{
-					Index:         0,
-					Delta:         openai.MessageDelta{},
-					FinishReason:  &finishReason,
-					RawStopReason: string(variant.Delta.StopReason),
-				}
-				if variant.Delta.StopSequence != "" {
-					ss := variant.Delta.StopSequence
-					choiceDelta.StopSequence = &ss
-				}
-				if !emit(&openai.ChatCompletionStreamResponse{
-					Choices: []openai.ChoiceDelta{choiceDelta},
-					Usage:   &usage,
+			case anthropicSSEMessageDeltaType:
+				if !em.handleMessageDelta(ev.Delta.StopReason, ev.Delta.StopSequence, anthropicWireUsage{
+					InputTokens:              ev.Usage.InputTokens,
+					OutputTokens:             ev.Usage.OutputTokens,
+					CacheReadInputTokens:     ev.Usage.CacheReadInputTokens,
+					CacheCreationInputTokens: ev.Usage.CacheCreationInputTokens,
 				}) {
 					return
 				}
 
-			case anthropic.MessageStopEvent:
-				sawMessageStop = true
+			case anthropicSSEMessageStopType:
+				em.sawMessageStop = true
 			}
 		}
 
@@ -1491,12 +2211,70 @@ func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequ
 			errorCh <- wrapAnthropicError(err)
 			return
 		}
-		if !sawMessageStop && !sawMessageDelta {
+		if !em.sawMessageStop && !em.sawMessageDelta {
 			errorCh <- fmt.Errorf("%w: %s stream ended without message_stop or message_delta", provider.ErrStreamTruncated, ep.displayName())
 		}
 	}()
 
 	return responseCh, errorCh
+}
+
+// GenerateRawAnthropicStream implements provider.RawAnthropicStreamEndpoint, forwarding
+// upstream Anthropic Messages and Vertex streamRawPredict SSE events directly to onEvent
+// without OpenAI struct transcoding. When a mock MessageClient is injected in tests, it
+// returns provider.ErrRawStreamUnsupported so callers fall back cleanly to the typed stream.
+func (ep *Endpoint) GenerateRawAnthropicStream(
+	ctx context.Context,
+	openaiRequest *openai.ChatCompletionRequest,
+	onEvent func(eventType, data []byte) error,
+) (provider.RawAnthropicStreamSummary, error) {
+	if ep == nil {
+		return provider.RawAnthropicStreamSummary{}, fmt.Errorf("claude endpoint is not initialized")
+	}
+	if openaiRequest == nil {
+		return provider.RawAnthropicStreamSummary{}, fmt.Errorf("request is required")
+	}
+	if onEvent == nil {
+		return provider.RawAnthropicStreamSummary{}, fmt.Errorf("stream event callback is required")
+	}
+
+	streamAPI := ep.streamClient
+	if streamAPI == nil {
+		streamAPI = ep.client
+	}
+	if ep.streamSDK == nil || streamAPI != &ep.streamSDK.Messages || ep.directStreamHTTP == nil {
+		return provider.RawAnthropicStreamSummary{}, provider.ErrRawStreamUnsupported
+	}
+
+	jb, stdModel, err := ep.buildDirectAnthropicPayload(ctx, openaiRequest, true)
+	if err != nil {
+		return provider.RawAnthropicStreamSummary{}, err
+	}
+	payload := jb.Bytes()
+	req, reqErr := ep.buildDirectHTTPRequest(ctx, openaiRequest, stdModel, payload, true)
+	if reqErr != nil {
+		jb.Release()
+		return provider.RawAnthropicStreamSummary{}, reqErr
+	}
+	rawResp, execErr := provider.DoHTTPRequest(ep.directStreamHTTP, req, payload)
+	jb.Release()
+	if execErr != nil {
+		if rawResp != nil && rawResp.Body != nil {
+			provider.DrainAndClose(rawResp.Body)
+		}
+		return provider.RawAnthropicStreamSummary{}, wrapAnthropicError(execErr)
+	}
+	if rawResp == nil || rawResp.Body == nil {
+		return provider.RawAnthropicStreamSummary{}, fmt.Errorf("failed to initialize %s stream", ep.displayName())
+	}
+	defer func() { _ = rawResp.Body.Close() }()
+
+	if statusErr := provider.CheckHTTPStatus(rawResp); statusErr != nil {
+		provider.DrainAndClose(rawResp.Body)
+		return provider.RawAnthropicStreamSummary{}, statusErr
+	}
+
+	return provider.StreamRawAnthropicSSE(ctx, rawResp.Body, onEvent)
 }
 
 func (ep *Endpoint) effectiveBaseURL() string {
@@ -1769,20 +2547,25 @@ func (ep *Endpoint) Shutdown() error {
 }
 
 func isRootJSONSchema(params *orderedmap.Map) bool {
-	for _, entry := range params.Entries() {
-		switch entry.Key {
+	for _, key := range params.Keys() {
+		switch key {
 		case "properties", "$defs", "definitions", "additionalProperties", "anyOf", "oneOf", "allOf":
 			return true
 		case "$schema":
-			if _, ok := entry.Value.(string); ok {
-				return true
+			if val, _ := params.Get(key); val != nil {
+				if _, ok := val.(string); ok {
+					return true
+				}
 			}
 		case "type":
-			if _, ok := entry.Value.(string); ok {
-				return true
+			if val, _ := params.Get(key); val != nil {
+				if _, ok := val.(string); ok {
+					return true
+				}
 			}
 		case "required":
-			switch entry.Value.(type) {
+			val, _ := params.Get(key)
+			switch val.(type) {
 			case []any, []string:
 				return true
 			}
@@ -1815,7 +2598,7 @@ func extractRequiredFields(val any) ([]string, error) {
 }
 
 func toClaudeToolInputSchema(params *orderedmap.Map) (anthropic.ToolInputSchemaParam, error) {
-	if params == nil || len(params.Entries()) == 0 {
+	if params == nil || len(params.Keys()) == 0 {
 		return anthropic.ToolInputSchemaParam{}, nil
 	}
 	if !isRootJSONSchema(params) {
@@ -1827,10 +2610,11 @@ func toClaudeToolInputSchema(params *orderedmap.Map) (anthropic.ToolInputSchemaP
 	var schema anthropic.ToolInputSchemaParam
 	var extraFields map[string]any
 
-	for _, entry := range params.Entries() {
-		switch entry.Key {
+	for _, key := range params.Keys() {
+		val, _ := params.Get(key)
+		switch key {
 		case "type":
-			typeStr, ok := entry.Value.(string)
+			typeStr, ok := val.(string)
 			if !ok {
 				return anthropic.ToolInputSchemaParam{}, fmt.Errorf("tool input schema type must be a string")
 			}
@@ -1838,16 +2622,16 @@ func toClaudeToolInputSchema(params *orderedmap.Map) (anthropic.ToolInputSchemaP
 				return anthropic.ToolInputSchemaParam{}, fmt.Errorf("tool input schema root type must be \"object\", got %q", typeStr)
 			}
 		case "properties":
-			if entry.Value != nil {
-				switch entry.Value.(type) {
+			if val != nil {
+				switch val.(type) {
 				case *orderedmap.Map, map[string]any:
-					schema.Properties = entry.Value
+					schema.Properties = val
 				default:
 					return anthropic.ToolInputSchemaParam{}, fmt.Errorf("tool input schema properties must be an object")
 				}
 			}
 		case "required":
-			req, err := extractRequiredFields(entry.Value)
+			req, err := extractRequiredFields(val)
 			if err != nil {
 				return anthropic.ToolInputSchemaParam{}, err
 			}
@@ -1856,7 +2640,7 @@ func toClaudeToolInputSchema(params *orderedmap.Map) (anthropic.ToolInputSchemaP
 			if extraFields == nil {
 				extraFields = make(map[string]any)
 			}
-			extraFields[entry.Key] = entry.Value
+			extraFields[key] = val
 		}
 	}
 	if len(extraFields) > 0 {
@@ -2048,17 +2832,39 @@ func toOpenAiMessage(claudeMessage *anthropic.Message) (*openai.Message, error) 
 		Role: "assistant",
 	}
 
-	var content strings.Builder
-	var thinking strings.Builder
-	var thinkingBlocks []openai.ThinkingBlock
-	toolCalls := make([]openai.ToolCall, 0)
+	var (
+		firstText      string
+		hasFirstText   bool
+		content        strings.Builder
+		firstThink     string
+		hasFirstThink  bool
+		thinking       strings.Builder
+		thinkingBlocks []openai.ThinkingBlock
+		toolCalls      []openai.ToolCall
+	)
 
 	for _, block := range claudeMessage.Content {
 		switch block.Type {
 		case "text":
-			content.WriteString(block.Text)
+			if !hasFirstText {
+				firstText = block.Text
+				hasFirstText = true
+			} else {
+				if content.Len() == 0 {
+					content.WriteString(firstText)
+				}
+				content.WriteString(block.Text)
+			}
 		case "thinking":
-			thinking.WriteString(block.Thinking)
+			if !hasFirstThink {
+				firstThink = block.Thinking
+				hasFirstThink = true
+			} else {
+				if thinking.Len() == 0 {
+					thinking.WriteString(firstThink)
+				}
+				thinking.WriteString(block.Thinking)
+			}
 			thinkingBlocks = append(thinkingBlocks, openai.ThinkingBlock{
 				Type:      "thinking",
 				Thinking:  block.Thinking,
@@ -2088,9 +2894,15 @@ func toOpenAiMessage(claudeMessage *anthropic.Message) (*openai.Message, error) 
 	if content.Len() > 0 {
 		contentStr := content.String()
 		message.Content = &openai.MessageContent{String: &contentStr}
+	} else if hasFirstText && firstText != "" {
+		contentStr := firstText
+		message.Content = &openai.MessageContent{String: &contentStr}
 	}
 	if thinking.Len() > 0 {
 		thinkingStr := thinking.String()
+		message.ReasoningContent = &thinkingStr
+	} else if hasFirstThink && firstThink != "" {
+		thinkingStr := firstThink
 		message.ReasoningContent = &thinkingStr
 	}
 	if len(thinkingBlocks) > 0 {

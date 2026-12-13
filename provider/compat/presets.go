@@ -1,11 +1,12 @@
 package compat
 
 import (
-	"encoding/json"
 	"fmt"
 	"maps"
 	"sort"
 	"strings"
+
+	json "github.com/goccy/go-json"
 )
 
 // Category is a closed enum classifying built-in OpenAI-compatible provider presets.

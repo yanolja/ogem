@@ -1656,3 +1656,162 @@ func BenchmarkPricingCatalogLookup_AliasedMemoized(b *testing.B) {
 		_, _ = cat.lookup("", "openai/gpt-5.4-2026-01-01")
 	}
 }
+
+func BenchmarkCalculateChatCostForProvider_Exact(b *testing.B) {
+	usage := openai.Usage{
+		PromptTokens:     2500,
+		CompletionTokens: 600,
+		PromptTokensDetails: &openai.PromptTokensDetails{
+			CachedTokens: 1000,
+		},
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = CalculateChatCostForProvider("vertex", "gemini-3.8-flash", usage)
+	}
+}
+
+func BenchmarkCalculateChatCostForProvider_Aliased(b *testing.B) {
+	usage := openai.Usage{
+		PromptTokens:     2500,
+		CompletionTokens: 600,
+		PromptTokensDetails: &openai.PromptTokensDetails{
+			CachedTokens: 1000,
+		},
+	}
+	// Warm memo cache.
+	_ = CalculateChatCostForProvider("vertex", "vertex/gemini-3.8-flash-001", usage)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = CalculateChatCostForProvider("vertex", "vertex/gemini-3.8-flash-001", usage)
+	}
+}
+
+func BenchmarkCalculateChatCostForProviderRegion_VertexRegional(b *testing.B) {
+	usage := openai.Usage{
+		PromptTokens:     2500,
+		CompletionTokens: 600,
+		PromptTokensDetails: &openai.PromptTokensDetails{
+			CachedTokens: 1000,
+		},
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = CalculateChatCostForProviderRegion("vertex", "us-central1", "gemini-3.8-flash", usage)
+	}
+}
+
+func BenchmarkVertexRegionalMultiplier(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_ = VertexRegionalMultiplier("vertex", "asia-northeast3#acct-1", "gemini-3.8-flash")
+	}
+}
+
+func TestVertexRegionalPricing(t *testing.T) {
+	t.Cleanup(func() {
+		ResetVertexRegionalPricing()
+		resetDefaultPricing()
+	})
+	ResetVertexRegionalPricing()
+	resetDefaultPricing()
+
+	t.Run("VertexRegionalMultiplier classifies providers, regions, account suffixes, and models", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			provider string
+			region   string
+			model    string
+			want     float64
+		}{
+			{"vertex global gemini 3.8 flash", "vertex", "global", "gemini-3.8-flash", 1.0},
+			{"vertex global with acct suffix", "vertex", "global#acct-2", "gemini-3.8-flash", 1.0},
+			{"vertex empty region", "vertex", "", "gemini-3.8-flash", 1.0},
+			{"vertex us-central1 gemini 3.8 flash", "vertex", "us-central1", "gemini-3.8-flash", 1.10},
+			{"vertex asia-northeast3 gemini 3.5 flash lite", "vertex", "asia-northeast3", "gemini-3.5-flash-lite", 1.10},
+			{"vertex us-east5 gemini 4 carbon", "vertex", "us-east5", "gemini-4-carbon", 1.10},
+			{"vertex region with #acct-1 suffix", "vertex", "us-central1#acct-1", "gemini-3.8-flash", 1.10},
+			{"vertex uppercase provider and region", "VERTEX", "EUROPE-WEST4#acct-3", "Gemini-3.8-Flash", 1.10},
+			{"vertex us geo endpoint", "vertex", "us", "gemini-2.5-pro", 1.10},
+			{"vertex eu geo endpoint", "vertex", "eu", "gemini-2.5-flash", 1.10},
+			{"vertex claude sonnet 5 5 regional", "vertex", "us-east5", "claude-sonnet-5-5", 1.10},
+			{"vclaude legacy provider regional", "vclaude", "us-east5#acct-1", "claude-sonnet-5-5", 1.10},
+			{"vclaude global endpoint", "vclaude", "global", "claude-sonnet-5-5", 1.0},
+			{"inferred vertex prefix from model", "", "us-central1", "vertex/gemini-3.8-flash", 1.10},
+			{"inferred vclaude prefix from model", "", "us-east5", "vclaude/claude-opus-5-5", 1.10},
+			{"publishers anthropic prefix", "vertex", "us-east5", "publishers/anthropic/models/claude-sonnet-5-5", 1.10},
+			{"non-vertex studio stays 1.0", "studio", "us-central1", "gemini-3.8-flash", 1.0},
+			{"non-vertex openai stays 1.0", "openai", "us-east-1", "gpt-6.2-sol", 1.0},
+			{"non-vertex anthropic stays 1.0", "anthropic", "us-east-1", "claude-sonnet-5-5", 1.0},
+			{"vertex embedding stays 1.0", "vertex", "us-central1", "gemini-embedding-2", 1.0},
+			{"vertex image model stays 1.0", "vertex", "us-central1", "imagen-4.0-generate-001", 1.0},
+			{"vertex nano-banana image stays 1.0", "vertex", "us-central1", "gemini-nano-banana-2.1", 1.0},
+			{"vertex tts stays 1.0", "vertex", "us-central1", "gemini-3.8-flash-tts", 1.0},
+			{"vertex legacy gemini 2.0 stays 1.0", "vertex", "us-central1", "gemini-2.0-flash", 1.0},
+			{"vertex legacy gemini 1.5 stays 1.0", "vertex", "us-central1", "gemini-1.5-pro", 1.0},
+			{"vertex open-weight model garden stays 1.0", "vertex", "us-central1", "llama-4-scout-17b-16e-instruct", 1.0},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := VertexRegionalMultiplier(tc.provider, tc.region, tc.model)
+				assert.InDelta(t, tc.want, got, 1e-12)
+			})
+		}
+	})
+
+	t.Run("region-aware cost scales input, output, cached read, cache write, and reasoning tokens by 1.10x", func(t *testing.T) {
+		models := []struct {
+			provider string
+			region   string
+			model    string
+		}{
+			{"vertex", "us-central1", "gemini-3.8-flash"},
+			{"vertex", "asia-northeast3", "gemini-3.5-flash-lite"},
+			{"vertex", "us-east5", "gemini-4-carbon"},
+			{"vertex", "us-east5#acct-1", "claude-sonnet-5-5"},
+			{"vclaude", "us-east5#acct-2", "claude-sonnet-5-5"},
+		}
+
+		for _, m := range models {
+			globalDetailed := CalculateDetailedCostWithCacheAndRegion(
+				m.provider, "global", m.model,
+				1_000_000, 400_000, 100_000, 200_000, 50_000,
+			)
+			regionalDetailed := CalculateDetailedCostWithCacheAndRegion(
+				m.provider, m.region, m.model,
+				1_000_000, 400_000, 100_000, 200_000, 50_000,
+			)
+			assert.InDelta(t, globalDetailed*1.10, regionalDetailed, 1e-9, "detailed cost mismatch for %s/%s", m.provider, m.model)
+
+			// Backwards-compatible functions without region match global (1.0x).
+			compat := CalculateDetailedCostWithCache(
+				m.provider, m.model,
+				1_000_000, 400_000, 100_000, 200_000, 50_000,
+			)
+			assert.InDelta(t, globalDetailed, compat, 1e-12)
+
+			// CalculateDetailedCostForRegion also applies 1.10x.
+			globalSimple := CalculateDetailedCostForRegion(m.provider, "global", m.model, 500_000, 200_000, 100_000, 25_000)
+			regionalSimple := CalculateDetailedCostForRegion(m.provider, m.region, m.model, 500_000, 200_000, 100_000, 25_000)
+			assert.InDelta(t, globalSimple*1.10, regionalSimple, 1e-9)
+
+			// CalculateChatCostForProviderRegion applies 1.10x across cached, uncached, output, reasoning.
+			usage := openai.Usage{
+				PromptTokens:     1_000_000,
+				CompletionTokens: 250_000,
+				PromptTokensDetails: &openai.PromptTokensDetails{
+					CachedTokens:        400_000,
+					CacheCreationTokens: 100_000,
+				},
+				CompletionTokensDetails: &openai.CompletionTokensDetails{
+					ReasoningTokens: 50_000,
+				},
+			}
+			globalChat := CalculateChatCostForProviderRegion(m.provider, "global", m.model, usage)
+			regionalChat := CalculateChatCostForProviderRegion(m.provider, m.region, m.model, usage)
+			compatChat := CalculateChatCostForProvider(m.provider, m.model, usage)
+			assert.InDelta(t, globalChat, compatChat, 1e-12)
+			assert.InDelta(t, RoundUSD(globalChat*1.10), regionalChat, 1e-9)
+		}
+	})
+}

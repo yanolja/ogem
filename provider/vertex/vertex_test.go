@@ -6,15 +6,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 	"google.golang.org/genai"
 
 	"github.com/yanolja/ogem/image"
@@ -2485,4 +2492,232 @@ func TestVertexUnifiedClaudeAndGeminiDelegation(t *testing.T) {
 		}
 		require.ErrorContains(t, <-errCh, "vertex claude backend is not initialized")
 	})
+}
+
+type vertexInterceptRoundTripper struct {
+	target    *url.URL
+	transport http.RoundTripper
+	mu        sync.Mutex
+	seenURLs  []string
+	seenAuth  []string
+}
+
+func (rt *vertexInterceptRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.mu.Lock()
+	rt.seenURLs = append(rt.seenURLs, req.URL.String())
+	rt.seenAuth = append(rt.seenAuth, req.Header.Get("Authorization"))
+	rt.mu.Unlock()
+
+	cloned := req.Clone(req.Context())
+	cloned.URL.Scheme = rt.target.Scheme
+	cloned.URL.Host = rt.target.Host
+	cloned.Host = rt.target.Host
+	return rt.transport.RoundTrip(cloned)
+}
+
+func TestVertexGlobalRegionURLAndNoRetryForGeminiAndClaude(t *testing.T) {
+	var claudeHits atomic.Int32
+	var forceClaude429 atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/publishers/anthropic/") {
+			claudeHits.Add(1)
+			if forceClaude429.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", "5")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"RESOURCE_EXHAUSTED"}}`))
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, ":streamRawPredict") {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(
+					"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"vmsg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n" +
+						"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"vertex-global-claude\"}}\n\n" +
+						"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+						"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+				))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"vmsg_sync","type":"message","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"claude-ok"}],"usage":{"input_tokens":5,"output_tokens":2}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"gemini-ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"totalTokenCount":6}}`))
+	}))
+	defer srv.Close()
+
+	targetURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	fakeCreds := &google.Credentials{
+		ProjectID:   "prod-proj",
+		TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "shared-adc-token"}),
+	}
+
+	rt := &vertexInterceptRoundTripper{target: targetURL, transport: srv.Client().Transport}
+	customClient := &http.Client{Transport: rt}
+
+	ep, err := NewEndpointWithCredentials("prod-proj", "GLOBAL", fakeCreds, customClient)
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+	assert.Equal(t, "global", ep.Region())
+
+	// 1. Gemini sync request on region=="global" must use https://aiplatform.googleapis.com/...
+	gResp, err := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "gemini-3.8-flash",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hello")}}},
+	})
+	require.NoError(t, err)
+	require.Len(t, gResp.Choices, 1)
+	assert.Equal(t, "gemini-ok", *gResp.Choices[0].Message.Content.String)
+
+	// 2. Claude-on-Vertex sync request on region=="global" must use https://aiplatform.googleapis.com/...:rawPredict
+	cResp, err := ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "claude-sonnet-5-5",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hello")}}},
+	})
+	require.NoError(t, err)
+	require.Len(t, cResp.Choices, 1)
+	assert.Equal(t, "claude-ok", *cResp.Choices[0].Message.Content.String)
+
+	// 3. Claude-on-Vertex stream request on region=="global" must use https://aiplatform.googleapis.com/...:streamRawPredict
+	respCh, errCh := ep.GenerateChatCompletionStream(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "claude-sonnet-5-5",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hello")}}},
+	})
+	var out strings.Builder
+	for chunk := range respCh {
+		for _, ch := range chunk.Choices {
+			if ch.Delta.Content != nil {
+				out.WriteString(*ch.Delta.Content)
+			}
+		}
+	}
+	require.NoError(t, <-errCh)
+	assert.Equal(t, "vertex-global-claude", out.String())
+
+	rt.mu.Lock()
+	require.Len(t, rt.seenURLs, 3)
+	assert.True(t, strings.HasPrefix(rt.seenURLs[0], "https://aiplatform.googleapis.com/"), "gemini global URL must use aiplatform.googleapis.com, got %s", rt.seenURLs[0])
+	assert.Contains(t, rt.seenURLs[0], "/projects/prod-proj/locations/global/publishers/google/models/gemini-3.8-flash:generateContent")
+	assert.Equal(t, "https://aiplatform.googleapis.com/v1/projects/prod-proj/locations/global/publishers/anthropic/models/claude-sonnet-5-5:rawPredict", rt.seenURLs[1])
+	assert.Equal(t, "https://aiplatform.googleapis.com/v1/projects/prod-proj/locations/global/publishers/anthropic/models/claude-sonnet-5-5:streamRawPredict", rt.seenURLs[2])
+	for _, u := range rt.seenURLs {
+		assert.NotContains(t, u, "global-aiplatform.googleapis.com")
+	}
+	for _, auth := range rt.seenAuth {
+		assert.Equal(t, "Bearer shared-adc-token", auth)
+	}
+	rt.mu.Unlock()
+
+	// 4. Claude-on-Vertex 429 through vertex.Endpoint must NOT sleep/retry internally.
+	claudeHits.Store(0)
+	forceClaude429.Store(true)
+	start := time.Now()
+	_, err = ep.GenerateChatCompletion(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "claude-sonnet-5-5",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hello")}}},
+	})
+	elapsed := time.Since(start)
+	require.Error(t, err)
+	assert.Equal(t, int32(1), claudeHits.Load(), "Vertex Claude delegate must receive exactly 1 attempt on 429")
+	assert.Less(t, elapsed, 50*time.Millisecond)
+
+	// 5. Default HTTP client mode shares provider.SharedDefaultTransport() across regions.
+	epA, err := NewEndpointWithCredentials("prod-proj", "global", fakeCreds, nil)
+	require.NoError(t, err)
+	defer func() { _ = epA.Shutdown() }()
+	epB, err := NewEndpointWithCredentials("prod-proj", "us-east5", fakeCreds, nil)
+	require.NoError(t, err)
+	defer func() { _ = epB.Shutdown() }()
+
+	trA, ok := epA.httpClient.Transport.(*oauth2.Transport)
+	require.True(t, ok)
+	trB, ok := epB.httpClient.Transport.(*oauth2.Transport)
+	require.True(t, ok)
+	assert.Same(t, provider.SharedDefaultTransport(), trA.Base)
+	assert.Same(t, provider.SharedDefaultTransport(), trB.Base)
+}
+
+type vertexRawRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f vertexRawRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestVertexEndpoint_GenerateRawAnthropicStream(t *testing.T) {
+	ssePayload := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_vtx_delegate","model":"claude-sonnet-5-5","usage":{"input_tokens":33,"output_tokens":0,"cache_read_input_tokens":5,"cache_creation_input_tokens":2}}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello from vertex"}}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	var (
+		hits        atomic.Int32
+		capturedURL string
+	)
+	rt := vertexRawRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hits.Add(1)
+		capturedURL = req.URL.String()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(ssePayload)),
+		}, nil
+	})
+
+	vertexAuthVal := "unit-vertex-raw-val"
+	fakeCreds := &google.Credentials{
+		ProjectID:   "proj-vtx-raw",
+		TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: vertexAuthVal}),
+	}
+	ep, err := NewEndpointWithCredentials("proj-vtx-raw", "global", fakeCreds, &http.Client{Transport: rt})
+	require.NoError(t, err)
+	defer func() { _ = ep.Shutdown() }()
+
+	var rawEP provider.RawAnthropicStreamEndpoint = ep
+
+	// 1. Gemini models return ErrRawStreamUnsupported without hitting upstream.
+	_, err = rawEP.GenerateRawAnthropicStream(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "gemini-3.8-flash",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
+	}, func(eventType, data []byte) error {
+		return nil
+	})
+	require.ErrorIs(t, err, provider.ErrRawStreamUnsupported)
+	assert.Zero(t, hits.Load())
+
+	// 2. Claude models delegate to Vertex streamRawPredict with zero transcoding.
+	var seen []string
+	summary, err := rawEP.GenerateRawAnthropicStream(context.Background(), &openai.ChatCompletionRequest{
+		Model:    "claude-sonnet-5-5",
+		Messages: []openai.Message{{Role: "user", Content: &openai.MessageContent{String: stringPtr("hi")}}},
+	}, func(eventType, data []byte) error {
+		seen = append(seen, string(eventType))
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), hits.Load())
+	assert.Equal(t,
+		"https://aiplatform.googleapis.com/v1/projects/proj-vtx-raw/locations/global/publishers/anthropic/models/claude-sonnet-5-5:streamRawPredict",
+		capturedURL,
+	)
+	assert.Equal(t, []string{"message_start", "content_block_delta", "message_delta", "message_stop"}, seen)
+	assert.Equal(t, "msg_vtx_delegate", summary.ID)
+	assert.Equal(t, 33, summary.InputTokens)
+	assert.Equal(t, 9, summary.OutputTokens)
+	assert.Equal(t, 5, summary.CachedInputTokens)
+	assert.Equal(t, 2, summary.CacheCreationTokens)
+	assert.Equal(t, "end_turn", summary.StopReason)
+	assert.Equal(t, 4, summary.EventCount)
 }

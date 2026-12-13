@@ -426,3 +426,79 @@ func TestSQLKeyManager_TTLCacheInvalidationInPlaceUsageAndStripedConcurrency(t *
 	}
 	wg.Wait()
 }
+
+func BenchmarkSQLKeyManager_ValidateKey_Cached(b *testing.B) {
+	st, err := store.Open(store.Config{Driver: "sqlite", DSN: ":memory:"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr, err := NewSQLKeyManager(st, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	maxTokens := int64(1000000)
+	budget := 100.0
+	vk, err := mgr.CreateKey(ctx, &KeyRequest{
+		Name:      "sql-bench-key",
+		Models:    []string{"gpt-*", "gemini-*"},
+		MaxTokens: &maxTokens,
+		Budget:    &budget,
+		Metadata:  map[string]string{"env": "prod"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Warm TTL cache.
+	if _, err := mgr.ValidateKey(ctx, vk.Key, "gemini-3.8-flash"); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := mgr.ValidateKey(ctx, vk.Key, "gemini-3.8-flash"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkSQLKeyManager_ValidateKey_CachedParallel(b *testing.B) {
+	st, err := store.Open(store.Config{Driver: "sqlite", DSN: ":memory:"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mgr, err := NewSQLKeyManager(st, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	maxTokens := int64(1000000)
+	budget := 100.0
+	vk, err := mgr.CreateKey(ctx, &KeyRequest{
+		Name:      "sql-bench-key",
+		Models:    []string{"gpt-*", "gemini-*"},
+		MaxTokens: &maxTokens,
+		Budget:    &budget,
+		Metadata:  map[string]string{"env": "prod"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := mgr.ValidateKey(ctx, vk.Key, "gemini-3.8-flash"); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := mgr.ValidateKey(ctx, vk.Key, "gemini-3.8-flash"); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}

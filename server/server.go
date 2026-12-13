@@ -125,6 +125,10 @@ type ModelProxy struct {
 	// Precomputed immutable exact configured model lookup index ("provider\x00region\x00model").
 	exactModels map[string]struct{}
 
+	// Lock-free pre-indexed routing snapshot and read-mostly runtime snapshot.
+	routingSnap atomic.Pointer[routingSnapshot]
+	runtimeSnap atomic.Pointer[runtimeSnapshot]
+
 	// Programmatically registered in-process custom endpoints preserved across Reload().
 	customEndpoints []customEndpointRegistration
 
@@ -174,7 +178,8 @@ type ModelProxy struct {
 	accountRRIdx atomic.Uint64
 
 	// Logger for the proxy server.
-	logger *zap.SugaredLogger
+	logger   *zap.SugaredLogger
+	debugLog bool
 
 	// Auth manager for virtual keys
 	authManager auth.Manager
@@ -228,10 +233,11 @@ type ModelProxy struct {
 	monitor *monitoring.MonitoringManager
 
 	// Security subsystems (optional, enabled via config flags)
-	securityManager  *security.SecurityManager
-	piiMasker        *security.PIIMasker
-	rateLimiter      *security.AdvancedRateLimiter
-	tokenRateLimiter *security.AdvancedRateLimiter
+	securityManager        *security.SecurityManager
+	piiMasker              *security.PIIMasker
+	rateLimiter            *security.AdvancedRateLimiter
+	tokenRateLimiter       *security.AdvancedRateLimiter
+	activeTokenRateLimiter *security.AdvancedRateLimiter
 
 	// Intelligent response cache manager and control-plane API (optional, enabled via config.EnableCache)
 	cacheManager *cache.CacheManager
@@ -279,6 +285,7 @@ type ModelProxy struct {
 	responsesWSProxy    *protocol.ResponsesWSProxy
 	requestSpool        *diagnostics.RequestSpool
 	remotePricingSyncer *cost.RemotePricingSyncer
+	gcpBillingSyncer    *cost.GCPBillingSyncer
 	oauthPool           *oauthpool.Pool
 	oauthEndpoints      []provider.AiEndpoint
 
@@ -1434,8 +1441,12 @@ func buildVertexBatchClient(cfg *config.Config, usageCallback *billing.CallbackD
 					ReasoningTokens: clampInt32(summary.ReasoningTokens),
 				}
 			}
+			batchRegion := vb.Region
+			if strings.EqualFold(summary.Kind, "gemini") && strings.TrimSpace(vb.GeminiRegion) != "" {
+				batchRegion = vb.GeminiRegion
+			}
 			// Vertex AI Batch Prediction bills at a 50% discount relative to online token rates.
-			batchCost := cost.CalculateChatCostForProvider("vertex", summary.Model, oaUsage) * 0.5
+			batchCost := cost.CalculateChatCostForProviderRegion("vertex", batchRegion, summary.Model, oaUsage) * 0.5
 			cb.Report(billing.UsageEvent{
 				Cost:         batchCost,
 				Model:        summary.Model,
@@ -2079,6 +2090,17 @@ func buildRemotePricingSyncer(cfg *config.Config) (*cost.RemotePricingSyncer, er
 	return syncer, nil
 }
 
+func buildGCPBillingSyncer(cfg *config.Config) (*cost.GCPBillingSyncer, error) {
+	if cfg == nil || cfg.GCPBillingPricing == nil || !cfg.GCPBillingPricing.Enabled {
+		return nil, nil
+	}
+	syncer, err := cost.NewGCPBillingSyncer(*cfg.GCPBillingPricing)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize GCP billing pricing syncer: %w", err)
+	}
+	return syncer, nil
+}
+
 func buildFallbackPolicy(cfg *config.Config) *routing.FallbackPolicy {
 	if cfg == nil {
 		return nil
@@ -2294,6 +2316,7 @@ func NewProxyServerWithSecrets(
 		payloadEngine       *payload.Engine
 		requestSpool        *diagnostics.RequestSpool
 		remotePricingSyncer *cost.RemotePricingSyncer
+		gcpBillingSyncer    *cost.GCPBillingSyncer
 		oauthPool           *oauthpool.Pool
 		oauthEndpoints      []provider.AiEndpoint
 		monitor             *monitoring.MonitoringManager
@@ -2317,6 +2340,9 @@ func NewProxyServerWithSecrets(
 		}
 		if remotePricingSyncer != nil {
 			remotePricingSyncer.Stop()
+		}
+		if gcpBillingSyncer != nil {
+			gcpBillingSyncer.Stop()
 		}
 		if auditLogger != nil {
 			_ = auditLogger.Close()
@@ -2452,7 +2478,11 @@ func NewProxyServerWithSecrets(
 	if err != nil {
 		return nil, err
 	}
-	cooldownTracker := routing.NewModelCooldownTracker(routing.CooldownConfig{}, stateManager)
+	var cooldownSM state.Manager
+	if isSharedStateManager(stateManager) {
+		cooldownSM = stateManager
+	}
+	cooldownTracker := routing.NewModelCooldownTracker(routing.CooldownConfig{}, cooldownSM)
 	router.SetCooldownTracker(cooldownTracker)
 	router.SetCircuitBreakers(circuitBreakers)
 
@@ -2486,6 +2516,11 @@ func NewProxyServerWithSecrets(
 	}
 
 	remotePricingSyncer, err = buildRemotePricingSyncer(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	gcpBillingSyncer, err = buildGCPBillingSyncer(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -2557,62 +2592,65 @@ func NewProxyServerWithSecrets(
 		setCostResponseHeaders(cfg.CostResponseHeaders)
 	}
 	proxy := &ModelProxy{
-		endpoints:           endpoints,
-		endpointStatus:      endpointStatus,
-		exactModels:         buildExactModelsIndex(endpointStatus),
-		stateManager:        stateManager,
-		cleanup:             cleanup,
-		retryInterval:       retryInterval,
-		pingInterval:        pingInterval,
-		requestTimeout:      requestTimeout,
-		config:              cfg,
-		fallbackModels:      cloneFallbackModels(cfg.FallbackModels),
-		modelAliases:        routing.NewModelAliasResolver(cfg.ModelAliases),
-		presets:             routing.NewPresetRegistry(presetDefs),
-		residencyGroups:     residencyGroups,
-		usageCallback:       usageCallback,
-		alertMonitor:        alertMonitor,
-		vertexBatch:         vertexBatch,
-		passthrough:         passthroughRouterInst,
-		bgCancel:            bgCancel,
-		logger:              logger,
-		authManager:         authManager,
-		authGate:            authGate,
-		oidcAuth:            oidcAuth,
-		jwtManager:          jwtManager,
-		imageDownloader:     imageDownloader,
-		router:              router,
-		hedgeExecutor:       hedgeExecutor,
-		circuitBreakers:     circuitBreakers,
-		guardrails:          guardrailPipeline,
-		guardrailsCloser:    guardrailCloser,
-		mcpGateway:          mcpGateway,
-		responseStore:       responseStore,
-		tenantManager:       tenantManager,
-		monitor:             monitor,
-		securityManager:     securityManager,
-		piiMasker:           piiMasker,
-		rateLimiter:         rateLimiter,
-		tokenRateLimiter:    tokenRateLimiter,
-		cacheManager:        cacheManager,
-		pingUnhealthy:       make(map[string]bool),
-		tpmTracker:          newEndpointTPMTracker(),
-		fileManager:         fileManager,
-		activity:            newActivityRing(defaultActivityRingCapacity),
-		sqlStore:            sqlStore,
-		rbacPolicy:          auth.NewDefaultRBACPolicy(),
-		auditLogger:         auditLogger,
-		contentFilter:       contentFilter,
-		encryptor:           encryptor,
-		fallbackPolicy:      fallbackPolicy,
-		errorClassifier:     errorClassifier,
-		cooldownTracker:     cooldownTracker,
-		payloadEngine:       payloadEngine,
-		requestSpool:        requestSpool,
-		remotePricingSyncer: remotePricingSyncer,
-		oauthPool:           oauthPool,
-		oauthEndpoints:      oauthEndpoints,
-		startedAt:           time.Now(),
+		endpoints:              endpoints,
+		endpointStatus:         endpointStatus,
+		exactModels:            buildExactModelsIndex(endpointStatus),
+		stateManager:           stateManager,
+		cleanup:                cleanup,
+		retryInterval:          retryInterval,
+		pingInterval:           pingInterval,
+		requestTimeout:         requestTimeout,
+		config:                 cfg,
+		fallbackModels:         cloneFallbackModels(cfg.FallbackModels),
+		modelAliases:           routing.NewModelAliasResolver(cfg.ModelAliases),
+		presets:                routing.NewPresetRegistry(presetDefs),
+		residencyGroups:        residencyGroups,
+		usageCallback:          usageCallback,
+		alertMonitor:           alertMonitor,
+		vertexBatch:            vertexBatch,
+		passthrough:            passthroughRouterInst,
+		bgCancel:               bgCancel,
+		logger:                 logger,
+		debugLog:               logger != nil && logger.Desugar().Core().Enabled(zap.DebugLevel),
+		authManager:            authManager,
+		authGate:               authGate,
+		oidcAuth:               oidcAuth,
+		jwtManager:             jwtManager,
+		imageDownloader:        imageDownloader,
+		router:                 router,
+		hedgeExecutor:          hedgeExecutor,
+		circuitBreakers:        circuitBreakers,
+		guardrails:             guardrailPipeline,
+		guardrailsCloser:       guardrailCloser,
+		mcpGateway:             mcpGateway,
+		responseStore:          responseStore,
+		tenantManager:          tenantManager,
+		monitor:                monitor,
+		securityManager:        securityManager,
+		piiMasker:              piiMasker,
+		rateLimiter:            rateLimiter,
+		tokenRateLimiter:       tokenRateLimiter,
+		activeTokenRateLimiter: tokenRateLimiter,
+		cacheManager:           cacheManager,
+		pingUnhealthy:          make(map[string]bool),
+		tpmTracker:             newEndpointTPMTracker(),
+		fileManager:            fileManager,
+		activity:               newActivityRing(defaultActivityRingCapacity),
+		sqlStore:               sqlStore,
+		rbacPolicy:             auth.NewDefaultRBACPolicy(),
+		auditLogger:            auditLogger,
+		contentFilter:          contentFilter,
+		encryptor:              encryptor,
+		fallbackPolicy:         fallbackPolicy,
+		errorClassifier:        errorClassifier,
+		cooldownTracker:        cooldownTracker,
+		payloadEngine:          payloadEngine,
+		requestSpool:           requestSpool,
+		remotePricingSyncer:    remotePricingSyncer,
+		gcpBillingSyncer:       gcpBillingSyncer,
+		oauthPool:              oauthPool,
+		oauthEndpoints:         oauthEndpoints,
+		startedAt:              time.Now(),
 	}
 
 	if cfg.Routing != nil && cfg.Routing.SharedMetrics != nil && cfg.Routing.SharedMetrics.Enabled {
@@ -2624,6 +2662,9 @@ func NewProxyServerWithSecrets(
 	}
 	if remotePricingSyncer != nil {
 		remotePricingSyncer.Start(bgCtx)
+	}
+	if gcpBillingSyncer != nil {
+		gcpBillingSyncer.Start(bgCtx)
 	}
 	if sqlStore != nil {
 		proxy.startSpendLogWriter()
@@ -2675,6 +2716,14 @@ func NewProxyServerWithSecrets(
 	adminServer.SetAccountStatusProvider(proxy)
 	adminServer.SetAuditFunc(proxy.emitControlPlaneAudit)
 	proxy.adminServer = adminServer
+
+	// Publish lock-free routing and runtime snapshots after all subsystems finish initializing.
+	// When no endpoints were built from config (common in tests attaching mock endpoints
+	// immediately after NewProxyServer), leave routingSnap nil for lazy initialization.
+	if len(proxy.endpoints) > 0 {
+		proxy.rebuildRoutingSnapshotLocked()
+	}
+	proxy.runtimeSnap.Store(proxy.buildRuntimeSnapshotLocked(false))
 
 	committed = true
 	return proxy, nil
@@ -2764,17 +2813,19 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	}
 
 	var (
-		newUsageCallback    *billing.CallbackDispatcher
-		newAlertMonitor     *alerting.Monitor
-		newPassthrough      *passthroughRouter
-		newGuardrailsCloser io.Closer
-		newMCPGateway       *mcp.Gateway
-		newRateLimiter      *security.AdvancedRateLimiter
-		newTokenRateLimiter *security.AdvancedRateLimiter
-		newCacheManager     *cache.CacheManager
-		newContentFilter    *security.ContentFilter
-		newSecurityManager  *security.SecurityManager
-		newEndpoints        []provider.AiEndpoint
+		newUsageCallback       *billing.CallbackDispatcher
+		newAlertMonitor        *alerting.Monitor
+		newPassthrough         *passthroughRouter
+		newGuardrailsCloser    io.Closer
+		newMCPGateway          *mcp.Gateway
+		newRateLimiter         *security.AdvancedRateLimiter
+		newTokenRateLimiter    *security.AdvancedRateLimiter
+		newCacheManager        *cache.CacheManager
+		newContentFilter       *security.ContentFilter
+		newSecurityManager     *security.SecurityManager
+		newRemotePricingSyncer *cost.RemotePricingSyncer
+		newGCPBillingSyncer    *cost.GCPBillingSyncer
+		newEndpoints           []provider.AiEndpoint
 	)
 
 	reloadCommitted := false
@@ -2791,6 +2842,12 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		}
 		if newCacheManager != nil {
 			newCacheManager.Stop()
+		}
+		if newRemotePricingSyncer != nil {
+			newRemotePricingSyncer.Stop()
+		}
+		if newGCPBillingSyncer != nil {
+			newGCPBillingSyncer.Stop()
 		}
 		if newRateLimiter != nil {
 			_ = newRateLimiter.Close()
@@ -2911,7 +2968,12 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 		return err
 	}
 
-	newRemotePricingSyncer, err := buildRemotePricingSyncer(newCfg)
+	newRemotePricingSyncer, err = buildRemotePricingSyncer(newCfg)
+	if err != nil {
+		return err
+	}
+
+	newGCPBillingSyncer, err = buildGCPBillingSyncer(newCfg)
 	if err != nil {
 		return err
 	}
@@ -2972,7 +3034,10 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.mutex.Lock()
 	oldEndpoints := s.endpoints
 	oldRateLimiter := s.rateLimiter
-	oldTokenRateLimiter := s.tokenRateLimiter
+	oldTokenRateLimiter := s.activeTokenRateLimiter
+	if oldTokenRateLimiter == nil {
+		oldTokenRateLimiter = s.tokenRateLimiter
+	}
 	oldCacheManager := s.cacheManager
 	oldGuardrailsCloser := s.guardrailsCloser
 	oldMCPGateway := s.mcpGateway
@@ -2982,6 +3047,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	oldContentFilter := s.contentFilter
 	oldSecurityManager := s.securityManager
 	oldRemotePricingSyncer := s.remotePricingSyncer
+	oldGCPBillingSyncer := s.gcpBillingSyncer
 	oldBgCancel := s.bgCancel
 	activeCacheAPI := s.cacheAPI
 	activeSQLStore := s.sqlStore
@@ -3034,7 +3100,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.imageDownloader = newDownloader
 	s.piiMasker = newPIIMasker
 	s.rateLimiter = newRateLimiter
-	s.tokenRateLimiter = newTokenRateLimiter
+	s.activeTokenRateLimiter = newTokenRateLimiter
 	s.cacheManager = newCacheManager
 	s.guardrails = newGuardrails
 	s.guardrailsCloser = newGuardrailsCloser
@@ -3050,6 +3116,7 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	s.payloadEngine = newPayloadEngine
 	s.requestSpool = newRequestSpool
 	s.remotePricingSyncer = newRemotePricingSyncer
+	s.gcpBillingSyncer = newGCPBillingSyncer
 	s.pingUnhealthy = make(map[string]bool)
 	if s.modelAliases == nil {
 		s.modelAliases = routing.NewModelAliasResolver(newCfg.ModelAliases)
@@ -3061,6 +3128,8 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	} else {
 		s.presets.Update(newPresetDefs)
 	}
+	s.rebuildRoutingSnapshotLocked()
+	s.runtimeSnap.Store(s.buildRuntimeSnapshotLocked(true))
 	reloadCommitted = true
 	s.mutex.Unlock()
 
@@ -3069,6 +3138,9 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	}
 	if newRemotePricingSyncer != nil {
 		newRemotePricingSyncer.Start(newBgCtx)
+	}
+	if newGCPBillingSyncer != nil {
+		newGCPBillingSyncer.Start(newBgCtx)
 	}
 	if activeSQLStore != nil {
 		s.startBudgetResetLoop(newBgCtx)
@@ -3097,6 +3169,9 @@ func (s *ModelProxy) Reload(ctx context.Context) error {
 	}
 	if oldRemotePricingSyncer != nil {
 		oldRemotePricingSyncer.Stop()
+	}
+	if oldGCPBillingSyncer != nil {
+		oldGCPBillingSyncer.Stop()
 	}
 	shutdownEndpoints(retireEndpoints, s.logger)
 	if oldSecurityManager != nil {
@@ -3315,6 +3390,9 @@ func (s *ModelProxy) getModelAliases() *routing.ModelAliasResolver {
 	if s == nil {
 		return nil
 	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.modelAliases
+	}
 	s.mutex.RLock()
 	r := s.modelAliases
 	s.mutex.RUnlock()
@@ -3324,6 +3402,9 @@ func (s *ModelProxy) getModelAliases() *routing.ModelAliasResolver {
 func (s *ModelProxy) getPresets() *routing.PresetRegistry {
 	if s == nil {
 		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.presets
 	}
 	s.mutex.RLock()
 	p := s.presets
@@ -3400,7 +3481,11 @@ func (s *ModelProxy) Shutdown() {
 		auditLog := s.auditLogger
 		cf := s.contentFilter
 		rl := s.rateLimiter
-		trl := s.tokenRateLimiter
+		trl := s.activeTokenRateLimiter
+		if trl == nil {
+			trl = s.tokenRateLimiter
+		}
+		origTRL := s.tokenRateLimiter
 		cm := s.cacheManager
 		gCloser := s.guardrailsCloser
 		mcpGW := s.mcpGateway
@@ -3410,6 +3495,7 @@ func (s *ModelProxy) Shutdown() {
 		alertMon := s.alertMonitor
 		pt := s.passthrough
 		pricingSyncer := s.remotePricingSyncer
+		gcpSyncer := s.gcpBillingSyncer
 		oPool := s.oauthPool
 		sqlSt := s.sqlStore
 		policyRouter := s.policyRouter
@@ -3422,6 +3508,9 @@ func (s *ModelProxy) Shutdown() {
 		}
 		if pricingSyncer != nil {
 			pricingSyncer.Stop()
+		}
+		if gcpSyncer != nil {
+			gcpSyncer.Stop()
 		}
 		// Drain pending async spend logs and audit events BEFORE closing sqlStore.
 		s.stopSpendLogWriter()
@@ -3456,6 +3545,9 @@ func (s *ModelProxy) Shutdown() {
 		}
 		if trl != nil {
 			_ = trl.Close()
+		}
+		if origTRL != nil && origTRL != trl {
+			_ = origTRL.Close()
 		}
 		if cm != nil {
 			cm.Stop()
@@ -3737,10 +3829,17 @@ func (s *ModelProxy) TenantManager() *tenancy.TenantManager {
 func (s *ModelProxy) SetTenantManager(tm *tenancy.TenantManager) {
 	s.mutex.Lock()
 	s.tenantManager = tm
+	s.refreshRuntimeSnapshotLocked()
 	s.mutex.Unlock()
 }
 
 func (s *ModelProxy) getTenantManager() *tenancy.TenantManager {
+	if s == nil {
+		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.tenantManager
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.tenantManager
@@ -3754,6 +3853,7 @@ func (s *ModelProxy) SetGuardrails(pipeline *guardrails.Pipeline) {
 	s.guardrails = pipeline
 	cm := s.cacheManager
 	cfg := s.config
+	s.refreshRuntimeSnapshotLocked()
 	s.mutex.Unlock()
 	if cm != nil {
 		cm.SetPolicyVersion(computePolicyVersion(cfg, pipeline != nil, epoch))
@@ -3761,6 +3861,10 @@ func (s *ModelProxy) SetGuardrails(pipeline *guardrails.Pipeline) {
 }
 
 func (s *ModelProxy) policyVersion() string {
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		hasPipeline := snap.guardrails != nil || snap.hasGuardrailPolicies
+		return computePolicyVersion(snap.cfg, hasPipeline, s.policyEpoch.Load())
+	}
 	s.mutex.RLock()
 	cfg := s.config
 	hasPipeline := s.guardrails != nil || (s.policyRouter != nil && len(s.policyRouter.Policies()) > 0)
@@ -3769,6 +3873,12 @@ func (s *ModelProxy) policyVersion() string {
 }
 
 func (s *ModelProxy) isCacheEnabled() bool {
+	if s == nil {
+		return false
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.cacheEnabled
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	if s.cacheManager != nil {
@@ -3783,18 +3893,36 @@ func (s *ModelProxy) CircuitBreakers() *routing.CircuitBreakerRegistry {
 }
 
 func (s *ModelProxy) getGuardrails() *guardrails.Pipeline {
+	if s == nil {
+		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.guardrails
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.guardrails
 }
 
 func (s *ModelProxy) getMCPGateway() *mcp.Gateway {
+	if s == nil {
+		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.mcpGateway
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.mcpGateway
 }
 
 func (s *ModelProxy) getRealtimeProxy() *protocol.RealtimeProxy {
+	if s == nil {
+		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.realtimeProxy
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.realtimeProxy
@@ -3814,9 +3942,14 @@ func (s *ModelProxy) getResponseStore() protocol.ResponseStorage {
 }
 
 func (s *ModelProxy) getAutoRouterConfig() routing.AutoRouterConfig {
-	s.mutex.RLock()
-	cfg := s.config
-	s.mutex.RUnlock()
+	var cfg *config.Config
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		cfg = snap.cfg
+	} else {
+		s.mutex.RLock()
+		cfg = s.config
+		s.mutex.RUnlock()
+	}
 	if cfg == nil || cfg.AutoRouter == nil {
 		return routing.DefaultAutoRouterConfig()
 	}
@@ -3828,18 +3961,34 @@ func (s *ModelProxy) getAutoRouterConfig() routing.AutoRouterConfig {
 }
 
 func (s *ModelProxy) getRateLimiter() *security.AdvancedRateLimiter {
+	if s == nil {
+		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.rateLimiter
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.rateLimiter
 }
 
 func (s *ModelProxy) getTokenRateLimiter() *security.AdvancedRateLimiter {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
+	if s == nil {
+		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil && snap.reloaded {
+		return snap.tokenRateLimiter
+	}
 	return s.tokenRateLimiter
 }
 
 func (s *ModelProxy) getPIIMasker() (*security.PIIMasker, bool, bool) {
+	if s == nil {
+		return nil, false, false
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.piiMasker, snap.enablePIIMasking, snap.enableStreamPIIRedaction
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	if s.config == nil {
@@ -3849,6 +3998,12 @@ func (s *ModelProxy) getPIIMasker() (*security.PIIMasker, bool, bool) {
 }
 
 func (s *ModelProxy) getCacheManager() *cache.CacheManager {
+	if s == nil {
+		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.cacheManager
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.cacheManager
@@ -3857,6 +4012,9 @@ func (s *ModelProxy) getCacheManager() *cache.CacheManager {
 func (s *ModelProxy) getResidencyGroups() *routing.ResidencyRegistry {
 	if s == nil {
 		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.residencyGroups
 	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
@@ -3867,6 +4025,9 @@ func (s *ModelProxy) getUsageCallback() *billing.CallbackDispatcher {
 	if s == nil {
 		return nil
 	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.usageCallback
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.usageCallback
@@ -3875,6 +4036,9 @@ func (s *ModelProxy) getUsageCallback() *billing.CallbackDispatcher {
 func (s *ModelProxy) getAlertMonitor() *alerting.Monitor {
 	if s == nil {
 		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.alertMonitor
 	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
@@ -3885,6 +4049,9 @@ func (s *ModelProxy) getVertexBatch() *vertex.VertexBatchClient {
 	if s == nil {
 		return nil
 	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.vertexBatch
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.vertexBatch
@@ -3893,6 +4060,9 @@ func (s *ModelProxy) getVertexBatch() *vertex.VertexBatchClient {
 func (s *ModelProxy) getPassthrough() *passthroughRouter {
 	if s == nil {
 		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.passthrough
 	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
@@ -3921,6 +4091,7 @@ func (s *ModelProxy) SetVertexBatchClient(client *vertex.VertexBatchClient) {
 	}
 	s.mutex.Lock()
 	s.vertexBatch = client
+	s.refreshRuntimeSnapshotLocked()
 	s.mutex.Unlock()
 }
 
@@ -3933,6 +4104,12 @@ func (s *ModelProxy) SyncRoutingMetrics(ctx context.Context) error {
 }
 
 func (s *ModelProxy) getRequestTimeout() time.Duration {
+	if s == nil {
+		return 0
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.requestTimeout
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.requestTimeout
@@ -3941,10 +4118,10 @@ func (s *ModelProxy) getRequestTimeout() time.Duration {
 func (s *ModelProxy) withRequestTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	timeout := s.getRequestTimeout()
 	if timeout <= 0 {
-		return ctx, func() {}
+		return ctx, noopDeadlineRestore
 	}
-	if _, hasDeadline := ctx.Deadline(); hasDeadline {
-		return ctx, func() {}
+	if parentDeadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(parentDeadline) <= timeout {
+		return ctx, noopDeadlineRestore
 	}
 	return context.WithTimeout(ctx, timeout)
 }
@@ -3954,8 +4131,6 @@ func (s *ModelProxy) SQLStore() *store.Store {
 	if s == nil {
 		return nil
 	}
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
 	return s.sqlStore
 }
 
@@ -3968,8 +4143,6 @@ func (s *ModelProxy) getAuthManager() auth.Manager {
 	if s == nil {
 		return nil
 	}
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
 	return s.authManager
 }
 
@@ -3977,8 +4150,6 @@ func (s *ModelProxy) getMonitor() *monitoring.MonitoringManager {
 	if s == nil {
 		return nil
 	}
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
 	return s.monitor
 }
 
@@ -3986,13 +4157,10 @@ func (s *ModelProxy) getRBACPolicy() *auth.RBACPolicy {
 	if s == nil {
 		return auth.NewDefaultRBACPolicy()
 	}
-	s.mutex.RLock()
-	p := s.rbacPolicy
-	s.mutex.RUnlock()
-	if p == nil {
-		return auth.NewDefaultRBACPolicy()
+	if p := s.rbacPolicy; p != nil {
+		return p
 	}
-	return p
+	return auth.NewDefaultRBACPolicy()
 }
 
 // AuditLogger returns the active security audit logger, or nil when disabled.
@@ -4000,10 +4168,19 @@ func (s *ModelProxy) AuditLogger() *security.AuditLogger {
 	if s == nil {
 		return nil
 	}
-	s.mutex.RLock()
-	al := s.auditLogger
-	secMgr := s.securityManager
-	s.mutex.RUnlock()
+	var (
+		al     *security.AuditLogger
+		secMgr *security.SecurityManager
+	)
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		al = snap.auditLogger
+		secMgr = snap.securityManager
+	} else {
+		s.mutex.RLock()
+		al = s.auditLogger
+		secMgr = s.securityManager
+		s.mutex.RUnlock()
+	}
 	if al != nil {
 		return al
 	}
@@ -4018,6 +4195,9 @@ func (s *ModelProxy) JWTManager() *auth.JWTManager {
 	if s == nil {
 		return nil
 	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.jwtManager
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.jwtManager
@@ -4027,6 +4207,9 @@ func (s *ModelProxy) JWTManager() *auth.JWTManager {
 func (s *ModelProxy) SecurityManager() *security.SecurityManager {
 	if s == nil {
 		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.securityManager
 	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
@@ -4054,6 +4237,9 @@ func (s *ModelProxy) FieldEncryptor() *security.FieldEncryptor {
 	if s == nil {
 		return nil
 	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.encryptor
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.encryptor
@@ -4062,6 +4248,9 @@ func (s *ModelProxy) FieldEncryptor() *security.FieldEncryptor {
 func (s *ModelProxy) getFallbackPolicy() *routing.FallbackPolicy {
 	if s == nil {
 		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.fallbackPolicy
 	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
@@ -4072,9 +4261,14 @@ func (s *ModelProxy) getErrorClassifier() *routing.ErrorClassifier {
 	if s == nil {
 		return nil
 	}
-	s.mutex.RLock()
-	c := s.errorClassifier
-	s.mutex.RUnlock()
+	var c *routing.ErrorClassifier
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		c = snap.errorClassifier
+	} else {
+		s.mutex.RLock()
+		c = s.errorClassifier
+		s.mutex.RUnlock()
+	}
 	if c == nil {
 		fallback, _ := routing.NewErrorClassifier(nil)
 		return fallback
@@ -4087,8 +4281,6 @@ func (s *ModelProxy) CooldownTracker() *routing.ModelCooldownTracker {
 	if s == nil {
 		return nil
 	}
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
 	return s.cooldownTracker
 }
 
@@ -4096,6 +4288,9 @@ func (s *ModelProxy) CooldownTracker() *routing.ModelCooldownTracker {
 func (s *ModelProxy) PayloadEngine() *payload.Engine {
 	if s == nil {
 		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.payloadEngine
 	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
@@ -4107,6 +4302,9 @@ func (s *ModelProxy) RequestSpool() *diagnostics.RequestSpool {
 	if s == nil {
 		return nil
 	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.requestSpool
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.requestSpool
@@ -4117,15 +4315,34 @@ func (s *ModelProxy) RemotePricingSyncer() *cost.RemotePricingSyncer {
 	if s == nil {
 		return nil
 	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.remotePricingSyncer
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.remotePricingSyncer
+}
+
+// GCPBillingSyncer returns the active GCP Cloud Billing pricing syncer, or nil when disabled.
+func (s *ModelProxy) GCPBillingSyncer() *cost.GCPBillingSyncer {
+	if s == nil {
+		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.gcpBillingSyncer
+	}
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	return s.gcpBillingSyncer
 }
 
 // OAuthPool returns the opt-in consumer OAuth pool, or nil when disabled.
 func (s *ModelProxy) OAuthPool() *oauthpool.Pool {
 	if s == nil {
 		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.oauthPool
 	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
@@ -4136,6 +4353,9 @@ func (s *ModelProxy) getOAuthEndpoints() []provider.AiEndpoint {
 	if s == nil {
 		return nil
 	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.oauthEndpoints
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.oauthEndpoints
@@ -4145,6 +4365,9 @@ func (s *ModelProxy) getResponsesWSProxy() *protocol.ResponsesWSProxy {
 	if s == nil {
 		return nil
 	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.responsesWSProxy
+	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	return s.responsesWSProxy
@@ -4153,6 +4376,9 @@ func (s *ModelProxy) getResponsesWSProxy() *protocol.ResponsesWSProxy {
 func (s *ModelProxy) getKeepaliveConfig() *protocol.KeepaliveConfig {
 	if s == nil {
 		return nil
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.keepaliveCfg
 	}
 	s.mutex.RLock()
 	cfg := s.config
@@ -4167,6 +4393,9 @@ func (s *ModelProxy) getKeepaliveConfig() *protocol.KeepaliveConfig {
 func (s *ModelProxy) getStreamBootstrapConfig() (protocol.BootstrapBufferConfig, bool) {
 	if s == nil {
 		return protocol.BootstrapBufferConfig{}, false
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.streamBootstrapCfg, snap.streamBootstrapEnabled
 	}
 	s.mutex.RLock()
 	cfg := s.config

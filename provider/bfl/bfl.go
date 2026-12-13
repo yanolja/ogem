@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
@@ -656,9 +657,7 @@ func (e *Endpoint) Region() string {
 
 // Shutdown releases idle HTTP connections.
 func (e *Endpoint) Shutdown() error {
-	if e.client != nil {
-		e.client.CloseIdleConnections()
-	}
+	provider.CloseIdleConnectionsIfDedicated(e.client)
 	return nil
 }
 

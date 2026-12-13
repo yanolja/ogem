@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goccy/go-json"
@@ -775,16 +777,78 @@ func (s *ModelProxy) findConfiguredModel(modelID string) (openai.ModelObject, bo
 	return matched, found
 }
 
-// anthropicStreamSink translates OpenAI stream chunks into native Anthropic SSE frames.
-// It defers message_start until the first chunk arrives so real upstream ID and initial
-// usage/cache metrics populate message_start, followed by an Anthropic SSE ping event.
+// anthropicStreamSink translates OpenAI stream chunks into native Anthropic SSE frames,
+// or forwards raw Anthropic SSE events directly via writeRawAnthropicEventWithBuf when
+// backed by a provider.RawAnthropicStreamEndpoint.
+// On the typed path it defers message_start until the first chunk arrives so real upstream
+// ID and initial usage/cache metrics populate message_start, followed by an Anthropic ping.
 type anthropicStreamSink struct {
-	w            http.ResponseWriter
-	flusher      http.Flusher
-	translator   *protocol.AnthropicStreamTranslator
-	started      bool
-	keepaliveCfg *protocol.KeepaliveConfig
-	kw           *protocol.KeepaliveWriter
+	w              http.ResponseWriter
+	flusher        http.Flusher
+	translator     *protocol.AnthropicStreamTranslator
+	requestedModel string
+	chatReq        *openai.ChatCompletionRequest
+	estInputTokens int32
+	started        bool
+	keepaliveCfg   *protocol.KeepaliveConfig
+	kw             *protocol.KeepaliveWriter
+}
+
+var anthropicStreamSinkPool = sync.Pool{
+	New: func() any {
+		return &anthropicStreamSink{}
+	},
+}
+
+func acquireAnthropicStreamSink(
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	requestedModel string,
+	chatReq *openai.ChatCompletionRequest,
+	keepaliveCfg *protocol.KeepaliveConfig,
+) *anthropicStreamSink {
+	sink, _ := anthropicStreamSinkPool.Get().(*anthropicStreamSink)
+	if sink == nil {
+		sink = &anthropicStreamSink{}
+	}
+	sink.w = w
+	sink.flusher = flusher
+	sink.translator = nil
+	sink.requestedModel = requestedModel
+	sink.chatReq = chatReq
+	sink.estInputTokens = 0
+	sink.started = false
+	sink.keepaliveCfg = keepaliveCfg
+	sink.kw = nil
+	return sink
+}
+
+func releaseAnthropicStreamSink(sink *anthropicStreamSink) {
+	if sink == nil {
+		return
+	}
+	sink.Close()
+	sink.w = nil
+	sink.flusher = nil
+	sink.translator = nil
+	sink.requestedModel = ""
+	sink.chatReq = nil
+	sink.estInputTokens = 0
+	sink.started = false
+	sink.keepaliveCfg = nil
+	anthropicStreamSinkPool.Put(sink)
+}
+
+func (s *anthropicStreamSink) ensureTranslator() *protocol.AnthropicStreamTranslator {
+	if s.translator == nil {
+		estInput := s.estInputTokens
+		if estInput == 0 && s.chatReq != nil {
+			estInput = clampInt32(int64(protocol.EstimateChatTokens(s.chatReq)))
+			s.estInputTokens = estInput
+		}
+		s.translator = protocol.NewAnthropicStreamTranslator("", s.requestedModel, estInput)
+	}
+	return s.translator
 }
 
 func (s *anthropicStreamSink) Close() {
@@ -796,51 +860,107 @@ func (s *anthropicStreamSink) Close() {
 
 var anthropicPingFrame = []byte("event: ping\ndata: {\"type\":\"ping\"}\n\n")
 
-func (s *anthropicStreamSink) writeFrames(frames [][]byte) error {
-	if s.kw != nil && len(frames) == 1 && len(frames[0]) > 0 {
-		_, err := s.kw.WriteFrame(frames[0])
-		return err
-	}
-	for _, f := range frames {
-		if len(f) == 0 {
-			continue
-		}
-		if s.kw != nil {
-			if _, err := s.kw.Write(f); err != nil {
-				return err
-			}
-		} else {
-			// #nosec G705 -- SSE text/event-stream JSON frames served with X-Content-Type-Options: nosniff
-			if _, err := s.w.Write(f); err != nil {
-				return err
-			}
-		}
-	}
-	if s.kw != nil {
-		s.kw.Flush()
-	} else {
-		s.flusher.Flush()
-	}
-	return nil
-}
-
-func (s *anthropicStreamSink) emitDeferredStart() error {
-	if s.started {
+func writeCoalescedSSEFrames(w http.ResponseWriter, flusher http.Flusher, kw *protocol.KeepaliveWriter, frames [][]byte) error {
+	if len(frames) == 0 {
 		return nil
 	}
-	s.started = true
-	frames := s.translator.StartFrames()
-	if len(frames) > 0 {
-		frames = append(frames, anthropicPingFrame)
+	if len(frames) == 1 {
+		f := frames[0]
+		if len(f) == 0 {
+			return nil
+		}
+		if kw != nil {
+			_, err := kw.WriteFrame(f)
+			return err
+		}
+		// #nosec G705 -- SSE text/event-stream JSON frames served with X-Content-Type-Options: nosniff
+		if _, err := w.Write(f); err != nil {
+			return err
+		}
+		flusher.Flush()
+		return nil
 	}
-	return s.writeFrames(frames)
+	buf, _ := sseFrameBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = bytes.NewBuffer(make([]byte, 0, 512))
+	}
+	buf.Reset()
+	for _, f := range frames {
+		if len(f) > 0 {
+			buf.Write(f)
+		}
+	}
+	var err error
+	if buf.Len() > 0 {
+		if kw != nil {
+			_, err = kw.WriteFrame(buf.Bytes())
+		} else {
+			// #nosec G705 -- SSE text/event-stream JSON frames served with X-Content-Type-Options: nosniff
+			_, err = w.Write(buf.Bytes())
+			if err == nil {
+				flusher.Flush()
+			}
+		}
+	}
+	if buf.Cap() <= maxPooledSSEBufCap {
+		buf.Reset()
+		sseFrameBufPool.Put(buf)
+	}
+	return err
+}
+
+func (s *anthropicStreamSink) writeRawBytes(out []byte) error {
+	if len(out) == 0 {
+		return nil
+	}
+	if s.kw != nil {
+		_, err := s.kw.WriteFrame(out)
+		return err
+	}
+	// #nosec G705 -- SSE text/event-stream JSON frames served with X-Content-Type-Options: nosniff
+	_, err := s.w.Write(out)
+	if err == nil {
+		s.flusher.Flush()
+	}
+	return err
+}
+
+func (s *anthropicStreamSink) writeRawAnthropicEventWithBuf(buf *bytes.Buffer, eventType, data []byte) error {
+	buf.Reset()
+	need := len(data) + 8
+	if len(eventType) > 0 {
+		need += len(eventType) + 8
+	}
+	buf.Grow(need)
+	if len(eventType) > 0 {
+		buf.WriteString("event: ")
+		buf.Write(eventType)
+		buf.WriteByte('\n')
+	}
+	buf.WriteString("data: ")
+	buf.Write(data)
+	buf.WriteString("\n\n")
+	return s.writeRawBytes(buf.Bytes())
+}
+
+// WriteRawEvent writes a single raw Anthropic SSE event ("event: <type>\ndata: <data>\n\n")
+// using a pooled frame buffer without OpenAI struct transcoding.
+func (s *anthropicStreamSink) WriteRawEvent(eventType, data []byte) error {
+	buf, _ := sseFrameBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = bytes.NewBuffer(make([]byte, 0, len(eventType)+len(data)+16))
+	}
+	err := s.writeRawAnthropicEventWithBuf(buf, eventType, data)
+	if buf.Cap() <= maxPooledSSEBufCap {
+		buf.Reset()
+		sseFrameBufPool.Put(buf)
+	}
+	return err
 }
 
 func (s *anthropicStreamSink) WriteStart(meta executionMeta) error {
 	clearStreamDeadlines(s.w)
-	s.w.Header().Set("Content-Type", "text/event-stream")
-	s.w.Header().Set("Cache-Control", "no-cache, no-store")
-	s.w.Header().Set("Connection", "keep-alive")
+	setSSEHeaders(s.w)
 	writeAttributionHeaders(s.w, meta)
 	s.w.WriteHeader(http.StatusOK)
 	s.flusher.Flush()
@@ -851,28 +971,54 @@ func (s *anthropicStreamSink) WriteStart(meta executionMeta) error {
 }
 
 func (s *anthropicStreamSink) WriteChunk(chunk *openai.ChatCompletionStreamResponse) error {
+	tr := s.ensureTranslator()
+	buf, _ := sseFrameBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = bytes.NewBuffer(make([]byte, 0, 512))
+	}
+	buf.Reset()
+	out := buf.Bytes()[:0]
 	if !s.started {
+		s.started = true
 		if chunk != nil {
-			s.translator.SetInitialMessage(chunk.Id, chunk.Usage)
+			tr.SetInitialMessage(chunk.Id, chunk.Usage)
 		}
-		if err := s.emitDeferredStart(); err != nil {
-			return err
+		out = tr.AppendStartFrames(out)
+		if len(out) > 0 {
+			out = append(out, anthropicPingFrame...)
 		}
 	}
-	frames := s.translator.TranslateChunk(chunk)
-	if len(frames) == 0 {
-		return nil
+	out = tr.AppendChunkFrames(out, chunk)
+	err := s.writeRawBytes(out)
+	if buf.Cap() <= maxPooledSSEBufCap {
+		buf.Reset()
+		sseFrameBufPool.Put(buf)
 	}
-	return s.writeFrames(frames)
+	return err
 }
 
 func (s *anthropicStreamSink) WriteFinish() error {
+	tr := s.ensureTranslator()
+	buf, _ := sseFrameBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = bytes.NewBuffer(make([]byte, 0, 512))
+	}
+	buf.Reset()
+	out := buf.Bytes()[:0]
 	if !s.started {
-		if err := s.emitDeferredStart(); err != nil {
-			return err
+		s.started = true
+		out = tr.AppendStartFrames(out)
+		if len(out) > 0 {
+			out = append(out, anthropicPingFrame...)
 		}
 	}
-	return s.writeFrames(s.translator.FinishFrames())
+	out = tr.AppendFinishFrames(out)
+	err := s.writeRawBytes(out)
+	if buf.Cap() <= maxPooledSSEBufCap {
+		buf.Reset()
+		sseFrameBufPool.Put(buf)
+	}
+	return err
 }
 
 func (s *anthropicStreamSink) WriteMidStreamError(err error) {
@@ -888,7 +1034,7 @@ func (s *anthropicStreamSink) WriteMidStreamError(err error) {
 		payload = []byte(`{"type":"error","error":{"type":"api_error","message":"Internal server error"}}`)
 	}
 	frame := []byte(fmt.Sprintf("event: error\ndata: %s\n\n", payload))
-	_ = s.writeFrames([][]byte{frame})
+	_ = s.writeRawBytes(frame)
 }
 
 // HandleMessages implements the native Anthropic Messages API (POST /v1/messages),
@@ -904,12 +1050,13 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 		defer func() { _ = httpRequest.Body.Close() }()
 	}
 
-	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxInferenceBodyBytes)
+	bodyBytes, bodyBuf, err := readBoundedBodyPooled(httpResponse, httpRequest, maxInferenceBodyBytes)
 	if err != nil {
 		s.logger.Warnw("Failed to read Anthropic messages request body", "error", err)
 		writeAnthropicBodyReadError(httpResponse, err)
 		return
 	}
+	defer releaseBodyReadBuf(bodyBuf)
 
 	bodyBytes = s.applyRequestPayloadRules(bodyBytes, "anthropic", httpRequest.Header)
 
@@ -927,15 +1074,15 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 		protocol.WriteAnthropicError(httpResponse, http.StatusBadRequest, "invalid_request_error", sanitizePublicErrorMessage(err.Error(), "Invalid request"))
 		return
 	}
-	chatReq.AnthropicBeta = extractSanitizedHeaderValues(httpRequest, "anthropic-beta", 1024)
-	chatReq.AnthropicVersion = sanitizeAppHeaderValue(httpRequest.Header.Get("anthropic-version"), 64)
+	chatReq.AnthropicBeta = extractSanitizedCanonicalHeaderValues(httpRequest, canonicalAnthropicBetaHeader, 1024)
+	chatReq.AnthropicVersion = sanitizeAppHeaderValue(headerGetCanonical(httpRequest.Header, canonicalAnthropicVersionHeader), 64)
 
 	reqCtx := httpRequest.Context()
 	if rawModel := strings.TrimSpace(anthReq.Model); rawModel != "" {
 		reqCtx = withRequestedModel(reqCtx, rawModel)
 	}
-	if routing.SessionIDFromContext(reqCtx) == "" {
-		if sid := routing.ExtractSessionID(httpRequest.Header, anthReq.Metadata, "", s.sessionAffinityConfig()); sid != "" {
+	if affCfg := s.sessionAffinityConfig(); affCfg != nil && affCfg.Enabled && routing.SessionIDFromContext(reqCtx) == "" {
+		if sid := routing.ExtractSessionID(httpRequest.Header, anthReq.Metadata, "", affCfg); sid != "" {
 			reqCtx = routing.WithSessionID(reqCtx, sid)
 		}
 	}
@@ -946,14 +1093,8 @@ func (s *ModelProxy) HandleMessages(httpResponse http.ResponseWriter, httpReques
 			protocol.WriteAnthropicError(httpResponse, http.StatusInternalServerError, "api_error", "Streaming unsupported")
 			return
 		}
-		estInput := clampInt32(int64(protocol.EstimateChatTokens(chatReq)))
-		sink := &anthropicStreamSink{
-			w:            httpResponse,
-			flusher:      flusher,
-			translator:   protocol.NewAnthropicStreamTranslator("", anthReq.Model, estInput),
-			keepaliveCfg: s.getKeepaliveConfig(),
-		}
-		defer sink.Close()
+		sink := acquireAnthropicStreamSink(httpResponse, flusher, anthReq.Model, chatReq, s.getKeepaliveConfig())
+		defer releaseAnthropicStreamSink(sink)
 		committed, streamErr := s.executeChatStream(reqCtx, chatReq, "/v1/messages", sink)
 		if streamErr != nil {
 			ce := classifyError(streamErr)
@@ -1043,7 +1184,7 @@ func (s *ModelProxy) HandleMessagesCountTokens(httpResponse http.ResponseWriter,
 				if ep.modelStatus != nil && ep.modelStatus.Name != "" && ep.modelStatus.Name != rawModel {
 					upstreamBody = rewriteJSONTopLevelModel(bodyBytes, ep.modelStatus.Name)
 				}
-				betaHeader := extractSanitizedHeaderValues(httpRequest, "anthropic-beta", 1024)
+				betaHeader := extractSanitizedCanonicalHeaderValues(httpRequest, canonicalAnthropicBetaHeader, 1024)
 				execCtx, cancel := s.withRequestTimeout(httpRequest.Context())
 				tokens, countErr := tc.CountAnthropicTokens(execCtx, upstreamBody, betaHeader)
 				cancel()
@@ -1091,39 +1232,13 @@ func (s *responsesStreamSink) Close() {
 }
 
 func (s *responsesStreamSink) writeFrames(frames [][]byte) error {
-	if s.kw != nil && len(frames) == 1 && len(frames[0]) > 0 {
-		_, err := s.kw.WriteFrame(frames[0])
-		return err
-	}
-	for _, f := range frames {
-		if len(f) == 0 {
-			continue
-		}
-		if s.kw != nil {
-			if _, err := s.kw.Write(f); err != nil {
-				return err
-			}
-		} else {
-			// #nosec G705 -- SSE text/event-stream JSON frames served with X-Content-Type-Options: nosniff
-			if _, err := s.w.Write(f); err != nil {
-				return err
-			}
-		}
-	}
-	if s.kw != nil {
-		s.kw.Flush()
-	} else {
-		s.flusher.Flush()
-	}
-	return nil
+	return writeCoalescedSSEFrames(s.w, s.flusher, s.kw, frames)
 }
 
 func (s *responsesStreamSink) WriteStart(meta executionMeta) error {
 	s.startMeta = meta
 	clearStreamDeadlines(s.w)
-	s.w.Header().Set("Content-Type", "text/event-stream")
-	s.w.Header().Set("Cache-Control", "no-cache, no-store")
-	s.w.Header().Set("Connection", "keep-alive")
+	setSSEHeaders(s.w)
 	writeAttributionHeaders(s.w, meta)
 	s.w.WriteHeader(http.StatusOK)
 	s.flusher.Flush()
@@ -1270,8 +1385,8 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 	if rawModel := strings.TrimSpace(respReq.Model); rawModel != "" {
 		reqCtx = withRequestedModel(reqCtx, rawModel)
 	}
-	if routing.SessionIDFromContext(reqCtx) == "" {
-		if sid := routing.ExtractSessionID(httpRequest.Header, sessionMetadataFromStringMap(respReq.Metadata), "", s.sessionAffinityConfig()); sid != "" {
+	if affCfg := s.sessionAffinityConfig(); affCfg != nil && affCfg.Enabled && routing.SessionIDFromContext(reqCtx) == "" {
+		if sid := routing.ExtractSessionID(httpRequest.Header, sessionMetadataFromStringMap(respReq.Metadata), "", affCfg); sid != "" {
 			reqCtx = routing.WithSessionID(reqCtx, sid)
 		}
 	}
@@ -1387,12 +1502,12 @@ func (s *ModelProxy) HandleResponses(httpResponse http.ResponseWriter, httpReque
 						if usage.CompletionTokensDetails != nil {
 							genMeta.ReasoningTokens = int64(usage.CompletionTokensDetails.ReasoningTokens)
 						}
-						genMeta.CostUSD = cost.CalculateChatCostForProvider(genMeta.Provider, genMeta.Model, *usage)
+						genMeta.CostUSD = cost.CalculateChatCostForProviderRegion(genMeta.Provider, genMeta.Region, genMeta.Model, *usage)
 					} else if completed.Usage != nil {
 						genMeta.InputTokens = int64(completed.Usage.InputTokens)
 						genMeta.OutputTokens = int64(completed.Usage.OutputTokens)
 						genMeta.TotalTokens = int64(completed.Usage.TotalTokens)
-						genMeta.CostUSD = cost.CalculateChatCostForProvider(genMeta.Provider, genMeta.Model, openai.Usage{
+						genMeta.CostUSD = cost.CalculateChatCostForProviderRegion(genMeta.Provider, genMeta.Region, genMeta.Model, openai.Usage{
 							PromptTokens:     completed.Usage.InputTokens,
 							CompletionTokens: completed.Usage.OutputTokens,
 							TotalTokens:      completed.Usage.TotalTokens,
@@ -1853,7 +1968,7 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 					InputTokens:  int64(resp.Usage.PromptTokens),
 					OutputTokens: int64(resp.Usage.CompletionTokens),
 					TotalTokens:  totalTokens,
-					CostUSD:      cost.CalculateChatCostForProvider(ep.endpoint.Provider(), resolvedModel, resp.Usage),
+					CostUSD:      cost.CalculateChatCostForProviderRegion(ep.endpoint.Provider(), ep.endpoint.Region(), resolvedModel, resp.Usage),
 				}, nil
 			}
 
@@ -1903,7 +2018,7 @@ func (s *ModelProxy) HandleCompletions(httpResponse http.ResponseWriter, httpReq
 				InputTokens:  int64(adapted.Usage.PromptTokens),
 				OutputTokens: int64(adapted.Usage.CompletionTokens),
 				TotalTokens:  totalTokens,
-				CostUSD:      cost.CalculateChatCostForProvider(ep.endpoint.Provider(), resolvedModel, adapted.Usage),
+				CostUSD:      cost.CalculateChatCostForProviderRegion(ep.endpoint.Provider(), ep.endpoint.Region(), resolvedModel, adapted.Usage),
 			}, nil
 		},
 	})

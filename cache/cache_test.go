@@ -1078,3 +1078,141 @@ func TestCacheManager_PerformCleanupNoDeadlockAndRepeatedStop(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func BenchmarkCacheManager_LookupExact_Hit(b *testing.B) {
+	cfg := DefaultCacheConfig()
+	cfg.CompressionEnabled = false
+	cfg.EnableMetrics = false
+	mgr, err := NewCacheManager(cfg, nil, zap.NewNop().Sugar())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer mgr.Stop()
+
+	ctx := context.Background()
+	req := &openai.ChatCompletionRequest{
+		Model: "gemini-3.8-flash",
+		Messages: []openai.Message{
+			{
+				Role: "user",
+				Content: &openai.MessageContent{
+					String: stringPtr("What is the capital of France?"),
+				},
+			},
+		},
+	}
+	resp := &openai.ChatCompletionResponse{
+		Id:    "chatcmpl-bench",
+		Model: "gemini-3.8-flash",
+	}
+	if err := mgr.Store(ctx, req, resp, "tenant-1"); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := mgr.Lookup(ctx, req, "tenant-1")
+		if err != nil || !res.Found {
+			b.Fatal("expected cache hit")
+		}
+	}
+}
+
+func BenchmarkCacheManager_LookupExact_Miss(b *testing.B) {
+	cfg := DefaultCacheConfig()
+	cfg.CompressionEnabled = false
+	cfg.EnableMetrics = false
+	mgr, err := NewCacheManager(cfg, nil, zap.NewNop().Sugar())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer mgr.Stop()
+
+	ctx := context.Background()
+	req := &openai.ChatCompletionRequest{
+		Model: "gemini-3.8-flash",
+		Messages: []openai.Message{
+			{
+				Role: "user",
+				Content: &openai.MessageContent{
+					String: stringPtr("Uncached query for benchmark"),
+				},
+			},
+		},
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := mgr.Lookup(ctx, req, "tenant-1")
+		if err != nil || res.Found {
+			b.Fatal("expected cache miss")
+		}
+	}
+}
+
+func TestComputeChatCacheKeyHex_ParityAllFields(t *testing.T) {
+	cfg := DefaultCacheConfig()
+	cfg.EnableMetrics = false
+	mgr, err := NewCacheManager(cfg, nil, zap.NewNop().Sugar())
+	require.NoError(t, err)
+	defer mgr.Stop()
+
+	temp := float32(0.7)
+	topP := float32(0.95)
+	freqPen := float32(0.25)
+	presPen := float32(-0.1)
+	maxTok := int32(512)
+	maxComp := int32(256)
+	cand := int32(2)
+	topLog := int32(3)
+	seed := int32(42)
+	budgetTok := int32(1024)
+	logprobs := true
+	parallel := false
+	reasoning := "medium"
+	tier := "default"
+	modalities := []string{"text"}
+
+	req := &openai.ChatCompletionRequest{
+		Model: "gemini-3.8-flash",
+		Messages: []openai.Message{
+			{Role: "system", Content: &openai.MessageContent{String: stringPtr("Be concise.")}},
+			{Role: "user", Content: &openai.MessageContent{String: stringPtr("Hello world")}},
+		},
+		Temperature:         &temp,
+		TopP:                &topP,
+		FrequencyPenalty:    &freqPen,
+		PresencePenalty:     &presPen,
+		MaxTokens:           &maxTok,
+		MaxCompletionTokens: &maxComp,
+		CandidateCount:      &cand,
+		LogitBias:           map[string]float32{"123": 1.5},
+		Logprobs:            &logprobs,
+		TopLogprobs:         &topLog,
+		ParallelToolCalls:   &parallel,
+		ReasoningEffort:     &reasoning,
+		Thinking:            &openai.ThinkingConfig{Type: "enabled", BudgetTokens: &budgetTok},
+		Modalities:          &modalities,
+		Audio:               &openai.Audio{Voice: "alloy", Format: "mp3"},
+		WebSearchOptions:    &openai.WebSearchOptions{SearchContextSize: stringPtr("low")},
+		ServiceTier:         &tier,
+		Models:              []string{"gemini-3.8-flash", "gpt-5.4"},
+		Transforms:          []string{"middle-out"},
+		Seed:                &seed,
+		ResponseFormat:      &openai.ResponseFormat{Type: "json_object"},
+		StopSequences:       &openai.StopSequences{Sequences: []string{"END"}},
+		Provider:            &openai.ProviderRoutingPrefs{Order: []string{"vertex"}},
+	}
+
+	cacheReq := mgr.convertToCacheRequestWithPolicy(req, "v3")
+	var fromCacheReq, fromChatReq [64]byte
+	require.True(t, mgr.computeCacheKeyHex(&fromCacheReq, cacheReq, "tenant-a", true))
+	require.True(t, mgr.computeChatCacheKeyHex(&fromChatReq, req, "v3", "tenant-a", true))
+	assert.Equal(t, string(fromCacheReq[:]), string(fromChatReq[:]), "direct ChatCompletionRequest hash MUST match CacheRequest hash byte-for-byte")
+
+	// Verify float64(0.7) in manual CacheRequest matches float32(0.7) from ChatCompletionRequest.
+	cacheReq.Settings["temperature"] = float64(0.7)
+	var fromFloat64 [64]byte
+	require.True(t, mgr.computeCacheKeyHex(&fromFloat64, cacheReq, "tenant-a", true))
+	assert.Equal(t, string(fromChatReq[:]), string(fromFloat64[:]))
+}

@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 )
 
 type wildcardAliasRule struct {
@@ -33,8 +33,7 @@ type aliasSnapshot struct {
 // preserves OpenRouter variant suffixes (:nitro, :floor, :free, :thinking,
 // :online, :exacto) when the alias target does not specify one.
 type ModelAliasResolver struct {
-	mu    sync.RWMutex
-	state aliasSnapshot
+	state atomic.Pointer[aliasSnapshot]
 }
 
 // NewModelAliasResolver constructs a thread-safe ModelAliasResolver initialized
@@ -53,9 +52,7 @@ func (r *ModelAliasResolver) Update(aliases map[string]string) {
 		return
 	}
 	compiled := compileAliasSnapshot(aliases)
-	r.mu.Lock()
-	r.state = compiled
-	r.mu.Unlock()
+	r.state.Store(&compiled)
 }
 
 // Snapshot returns a defensive copy of the currently active alias map.
@@ -63,12 +60,14 @@ func (r *ModelAliasResolver) Snapshot() map[string]string {
 	if r == nil {
 		return map[string]string{}
 	}
-	r.mu.RLock()
-	out := make(map[string]string, len(r.state.raw))
-	for k, v := range r.state.raw {
+	snap := r.state.Load()
+	if snap == nil {
+		return map[string]string{}
+	}
+	out := make(map[string]string, len(snap.raw))
+	for k, v := range snap.raw {
 		out[k] = v
 	}
-	r.mu.RUnlock()
 	return out
 }
 
@@ -77,10 +76,11 @@ func (r *ModelAliasResolver) Len() int {
 	if r == nil {
 		return 0
 	}
-	r.mu.RLock()
-	n := len(r.state.raw)
-	r.mu.RUnlock()
-	return n
+	snap := r.state.Load()
+	if snap == nil {
+		return 0
+	}
+	return len(snap.raw)
 }
 
 // Resolve rewrites model according to the active alias rules in a single hop,
@@ -89,20 +89,16 @@ func (r *ModelAliasResolver) Resolve(model string) (string, bool) {
 	if r == nil {
 		return model, false
 	}
+	snap := r.state.Load()
+	if snap == nil || (len(snap.exact) == 0 && len(snap.wildcards) == 0) {
+		return model, false
+	}
 	trimmed := strings.TrimSpace(model)
 	if trimmed == "" {
 		return model, false
 	}
 
-	r.mu.RLock()
-	snap := r.state
-	r.mu.RUnlock()
-
-	if len(snap.exact) == 0 && len(snap.wildcards) == 0 {
-		return model, false
-	}
-
-	resolved, ok := resolveOneHop(trimmed, snap)
+	resolved, ok := resolveOneHop(trimmed, *snap)
 	if !ok {
 		return model, false
 	}

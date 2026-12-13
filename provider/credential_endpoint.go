@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 )
@@ -385,7 +386,7 @@ func executeStreamWithFailover[T any](
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	outRespCh := make(chan T, 16)
+	outRespCh := make(chan T, 32)
 	outErrCh := make(chan error, 1)
 
 	go func() {

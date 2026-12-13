@@ -136,17 +136,38 @@ const (
 	minAdaptiveHedgeDelay  = 10 * time.Millisecond
 	maxAdaptiveHedgeDelay  = 5 * time.Second
 	throughputTPSAlpha     = 0.2
+	emaCASMaxAttempts      = 2
+	fiveMinNanos           = int64(5 * time.Minute)
+	oneMinNanos            = int64(time.Minute)
+	oneMsNanos             = int64(time.Millisecond)
+
+	circuitStateClosed   int32 = 0
+	circuitStateOpen     int32 = 1
+	circuitStateHalfOpen int32 = 2
 )
 
-// EndpointMetrics tracks performance metrics for an endpoint
+type usageMinuteBucket struct {
+	minute atomic.Int64 // unix minute = unixNano / oneMinNanos (0 = unused)
+	reqs   atomic.Int64
+	tokens atomic.Int64
+	_      [40]byte // pad to 64 bytes (one cache line)
+}
+
+// EndpointMetrics tracks performance metrics for an endpoint.
+// Hot counters, EMA estimators, rolling latency samples, and usage buckets use
+// lock-free atomics with cache-line padding so RecordRequestResult,
+// RecordTokenUsage, and RecordOutputTokens acquire zero mutexes on hot paths.
 type EndpointMetrics struct {
-	// Basic metrics
+	// Basic metrics (updated atomically directly on the exported fields)
 	TotalRequests      int64 `json:"total_requests"`
 	SuccessfulRequests int64 `json:"successful_requests"`
 	FailedRequests     int64 `json:"failed_requests"`
-	ActiveConnections  int64 `json:"active_connections"`
+	_                  [40]byte
 
-	// Performance metrics
+	ActiveConnections int64 `json:"active_connections"`
+	_                 [56]byte
+
+	// Performance metrics (exported snapshot fields; live values stored in atomics below)
 	AverageLatency time.Duration `json:"average_latency"`
 	AverageCost    float64       `json:"average_cost"`
 	ThroughputRPM  float64       `json:"throughput_rpm"`
@@ -158,7 +179,7 @@ type EndpointMetrics struct {
 	RecentSuccessRate float64       `json:"recent_success_rate"`
 	RecentCost        float64       `json:"recent_cost"`
 
-	// Circuit breaker state
+	// Circuit breaker state (legacy mode when no external CircuitBreakerRegistry is wired)
 	CircuitState         CircuitState `json:"circuit_state"`
 	LastFailureTime      time.Time    `json:"last_failure_time"`
 	ConsecutiveFailures  int          `json:"consecutive_failures"`
@@ -168,33 +189,187 @@ type EndpointMetrics struct {
 	// Used by cold-leg warmup exploration to detect stale legs.
 	LastUsed time.Time `json:"last_used,omitempty"`
 
-	// Rolling TTFT / latency ring buffer (fixed capacity, zero heap growth)
+	// Lock-free hot EMA & window atomics isolated on separate cache lines.
+	_                     [64]byte
+	avgLatencyNS          atomic.Int64
+	avgCostBits           atomic.Uint64
+	recentLatencyNS       atomic.Int64
+	recentCostBits        atomic.Uint64
+	recentSuccessRateBits atomic.Uint64
+	hasRecentStats        atomic.Bool
+	_                     [23]byte
+
+	lastUpdatedNanos    atomic.Int64
+	rpmWindowStartNanos atomic.Int64
+	rpmWindowRequests   atomic.Int64
+	_                   [40]byte
+
+	consecFailures   atomic.Int64
+	consecSuccesses  atomic.Int64
+	lastFailureNanos atomic.Int64
+	circuitStateAtom atomic.Int32
+	legacyNeedsReset atomic.Bool
+	_                [35]byte
+
+	tpsBits atomic.Uint64
+	_       [56]byte
+
+	// Lock-free rolling TTFT / latency ring buffer (1-biased nanoseconds; 0 = empty).
+	// Strided slot indexing ((seq*9)&(latencyRingSize-1)) spreads consecutive writers
+	// across distinct cache lines while visiting all 64 slots bijectively.
+	latencyWriteSeq atomic.Uint64
+	_               [56]byte
+	latencyRing     [latencyRingSize]atomic.Int64
+
+	// Lock-free 1-minute sliding-window usage buckets (rotates once per 60s).
+	usageBuckets  [2]usageMinuteBucket
+	usageRotateMu sync.Mutex
+
+	// Snapshot-only fields populated on copies returned by GetEndpointMetrics
 	latencySamples [latencyRingSize]time.Duration
 	latencyCursor  int
 	latencyCount   int
 
-	// Cross-pod shared metrics state
+	// Cross-pod shared metrics state (protected by mutex; background sync only)
 	sharedP50             time.Duration
 	sharedP95             time.Duration
 	sharedSamples         int64
 	lastPublishedRequests int64
 	lastPublishedAt       time.Time
 
-	// Internal tracking
-	windowStart       time.Time
-	windowRequests    int64
-	usageWindowStart  time.Time
-	usageWindowReqs   int64
-	usageWindowTokens int64
-	prevWindowReqs    int64
-	prevWindowTokens  int64
-	tpsSamples        int64
-	lastUpdated       time.Time
-	mutex             sync.RWMutex
+	// Legacy test-override field (protected by mutex; never written on hot path)
+	lastUpdated time.Time
+	mutex       sync.RWMutex
+}
+
+func updateEMADuration(dst *atomic.Int64, sample time.Duration, alpha float64) {
+	s := int64(sample)
+	for attempt := 0; attempt < emaCASMaxAttempts; attempt++ {
+		cur := dst.Load()
+		next := int64(float64(cur)*(1-alpha) + float64(s)*alpha)
+		if next == cur {
+			return
+		}
+		if dst.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+func updateEMAFloat64(dst *atomic.Uint64, sample, alpha float64) {
+	for attempt := 0; attempt < emaCASMaxAttempts; attempt++ {
+		curBits := dst.Load()
+		cur := math.Float64frombits(curBits)
+		next := cur*(1-alpha) + sample*alpha
+		nextBits := math.Float64bits(next)
+		if nextBits == curBits {
+			return
+		}
+		if dst.CompareAndSwap(curBits, nextBits) {
+			return
+		}
+	}
+}
+
+func (m *EndpointMetrics) loadTotalRequests() int64 {
+	return atomic.LoadInt64(&m.TotalRequests)
+}
+
+func (m *EndpointMetrics) loadSuccessfulRequests() int64 {
+	return atomic.LoadInt64(&m.SuccessfulRequests)
+}
+
+func (m *EndpointMetrics) loadFailedRequests() int64 {
+	return atomic.LoadInt64(&m.FailedRequests)
 }
 
 func (m *EndpointMetrics) loadActiveConnections() int64 {
 	return atomic.LoadInt64(&m.ActiveConnections)
+}
+
+func (m *EndpointMetrics) loadAverageLatency() time.Duration {
+	if m.hasRecentStats.Load() {
+		return time.Duration(m.avgLatencyNS.Load())
+	}
+	if v := m.avgLatencyNS.Load(); v != 0 {
+		return time.Duration(v)
+	}
+	return m.AverageLatency
+}
+
+func (m *EndpointMetrics) loadAverageCost() float64 {
+	if m.hasRecentStats.Load() {
+		return math.Float64frombits(m.avgCostBits.Load())
+	}
+	return m.AverageCost
+}
+
+func (m *EndpointMetrics) loadRecentLatency() time.Duration {
+	if m.hasRecentStats.Load() {
+		return time.Duration(m.recentLatencyNS.Load())
+	}
+	if v := m.recentLatencyNS.Load(); v != 0 {
+		return time.Duration(v)
+	}
+	return m.RecentLatency
+}
+
+func (m *EndpointMetrics) loadRecentCost() float64 {
+	if m.hasRecentStats.Load() {
+		return math.Float64frombits(m.recentCostBits.Load())
+	}
+	return m.RecentCost
+}
+
+func (m *EndpointMetrics) loadRecentSuccessRate() float64 {
+	if m.hasRecentStats.Load() {
+		return math.Float64frombits(m.recentSuccessRateBits.Load())
+	}
+	return m.RecentSuccessRate
+}
+
+func (m *EndpointMetrics) loadThroughputTPS() float64 {
+	if bits := m.tpsBits.Load(); bits != 0 {
+		return math.Float64frombits(bits)
+	}
+	return m.ThroughputTPS
+}
+
+func (m *EndpointMetrics) loadThroughputRPM(nowNano int64) float64 {
+	winStart := m.rpmWindowStartNanos.Load()
+	if winStart == 0 {
+		return m.ThroughputRPM
+	}
+	lastUp := m.lastUpdatedNanos.Load()
+	if lastUp > 0 && nowNano-lastUp > fiveMinNanos {
+		return 0
+	}
+	winReqs := m.rpmWindowRequests.Load()
+	if winReqs <= 1 {
+		return 0
+	}
+	endNano := lastUp
+	if endNano <= winStart {
+		endNano = nowNano
+	}
+	elapsed := endNano - winStart
+	if elapsed <= 0 {
+		return 0
+	}
+	return float64(winReqs) / (float64(elapsed) / float64(oneMinNanos))
+}
+
+func (m *EndpointMetrics) loadLastUsed() time.Time {
+	m.mutex.RLock()
+	override := m.LastUsed
+	m.mutex.RUnlock()
+	if !override.IsZero() {
+		return override
+	}
+	if ns := m.lastUpdatedNanos.Load(); ns > 0 {
+		return time.Unix(0, ns)
+	}
+	return time.Time{}
 }
 
 func (m *EndpointMetrics) incActiveConnections() {
@@ -213,17 +388,47 @@ func (m *EndpointMetrics) decActiveConnections() {
 	}
 }
 
-// recordLatencySample inserts a latency sample into the fixed-size ring buffer.
-// Caller must hold m.mutex.Lock().
-func (m *EndpointMetrics) recordLatencySample(d time.Duration) {
+// recordLatencySampleAtomic inserts a latency sample into the fixed-size lock-free ring buffer.
+func (m *EndpointMetrics) recordLatencySampleAtomic(d time.Duration) {
 	if d < 0 {
 		d = 0
 	}
-	m.latencySamples[m.latencyCursor] = d
-	m.latencyCursor = (m.latencyCursor + 1) % latencyRingSize
-	if m.latencyCount < latencyRingSize {
-		m.latencyCount++
+	seq := m.latencyWriteSeq.Add(1) - 1
+	m.latencyRing[(seq*9)&(latencyRingSize-1)].Store(int64(d) + 1)
+}
+
+func (m *EndpointMetrics) snapshotLatencySamples(dst *[latencyRingSize]time.Duration) (count int, cursor int) {
+	seq := m.latencyWriteSeq.Load()
+	if seq == 0 {
+		m.mutex.RLock()
+		count = m.latencyCount
+		if count > latencyRingSize {
+			count = latencyRingSize
+		}
+		if count > 0 {
+			copy(dst[:count], m.latencySamples[:count])
+		}
+		cursor = m.latencyCursor
+		m.mutex.RUnlock()
+		return count, cursor
 	}
+	if seq < uint64(latencyRingSize) {
+		limit := int(seq) // #nosec G115 -- seq < latencyRingSize (64)
+		for i := 0; i < limit; i++ {
+			if v := m.latencyRing[(uint64(i)*9)&(latencyRingSize-1)].Load(); v > 0 {
+				dst[count] = time.Duration(v - 1)
+				count++
+			}
+		}
+		return count, limit
+	}
+	for i := 0; i < latencyRingSize; i++ {
+		if v := m.latencyRing[i].Load(); v > 0 {
+			dst[count] = time.Duration(v - 1)
+			count++
+		}
+	}
+	return count, int(seq & (latencyRingSize - 1)) // #nosec G115 -- masked to [0, 63]
 }
 
 // P50Latency returns the 50th-percentile (median) latency across the rolling sample window.
@@ -233,11 +438,13 @@ func (m *EndpointMetrics) P50Latency() time.Duration {
 	if m == nil {
 		return 0
 	}
-	m.mutex.RLock()
-	d := m.percentileLatencyLocked(0.50)
-	if d == 0 && m.latencyCount == 0 {
-		d = m.sharedP50
+	var buf [latencyRingSize]time.Duration
+	count, _ := m.snapshotLatencySamples(&buf)
+	if count > 0 {
+		return computePercentile(buf[:count], 0.50)
 	}
+	m.mutex.RLock()
+	d := m.sharedP50
 	m.mutex.RUnlock()
 	return d
 }
@@ -249,26 +456,23 @@ func (m *EndpointMetrics) P95Latency() time.Duration {
 	if m == nil {
 		return 0
 	}
-	m.mutex.RLock()
-	d := m.percentileLatencyLocked(0.95)
-	if d == 0 && m.latencyCount == 0 {
-		d = m.sharedP95
+	var buf [latencyRingSize]time.Duration
+	count, _ := m.snapshotLatencySamples(&buf)
+	if count > 0 {
+		return computePercentile(buf[:count], 0.95)
 	}
+	m.mutex.RLock()
+	d := m.sharedP95
 	m.mutex.RUnlock()
 	return d
 }
 
-// percentileLatencyLocked computes the p-th percentile while caller holds m.mutex.RLock() or Lock().
-func (m *EndpointMetrics) percentileLatencyLocked(p float64) time.Duration {
-	count := m.latencyCount
+func (m *EndpointMetrics) percentileLatency(p float64) time.Duration {
+	var buf [latencyRingSize]time.Duration
+	count, _ := m.snapshotLatencySamples(&buf)
 	if count <= 0 {
 		return 0
 	}
-	if count > latencyRingSize {
-		count = latencyRingSize
-	}
-	var buf [latencyRingSize]time.Duration
-	copy(buf[:count], m.latencySamples[:count])
 	return computePercentile(buf[:count], p)
 }
 
@@ -310,19 +514,41 @@ type UsageSnapshot struct {
 // for (provider, region, model) during StrategyUsageBased endpoint selection.
 type SharedUsageHook func(ctx context.Context, provider, region, model string) (UsageSnapshot, bool)
 
+type routerEndpointKey struct {
+	provider string
+	region   string
+}
+
+type routingMetricLabelKey struct {
+	strategy       RoutingStrategy
+	provider       string
+	region         string
+	totalEndpoints int
+}
+
+const maxCachedMetricLabelSets = 2048
+
 // Router provides intelligent routing capabilities
 type Router struct {
 	config            *RoutingConfig
+	configPtr         atomic.Pointer[RoutingConfig]
 	endpointMetrics   map[string]*EndpointMetrics
-	roundRobinIndex   int
+	metricsSnap       atomic.Pointer[map[routerEndpointKey]*EndpointMetrics]
+	metricLabelsCache sync.Map // map[routingMetricLabelKey]map[string]string
+	metricLabelsCount atomic.Int64
+	roundRobinIdx     atomic.Uint64
 	adaptiveState     *AdaptiveState
+	adaptivePtr       atomic.Pointer[AdaptiveState]
 	podID             string
 	stateManager      state.Manager
 	residencyRegistry *ResidencyRegistry
+	residencyPtr      atomic.Pointer[ResidencyRegistry]
 	affinityRouter    *SessionAffinityRouter
 	cooldownTracker   *ModelCooldownTracker
+	cooldownPtr       atomic.Pointer[ModelCooldownTracker]
 	circuitBreakers   atomic.Pointer[CircuitBreakerRegistry]
 	sharedUsageHook   SharedUsageHook
+	sharedUsagePtr    atomic.Pointer[SharedUsageHook]
 	knownEndpoints    map[string]struct{}
 	lastMergedRemote  map[string]remoteMergeStamp
 	warmupCounter     atomic.Uint64
@@ -471,13 +697,18 @@ func NewRouter(config *RoutingConfig, monitor *monitoring.MonitoringManager, log
 			LastEvaluation:  time.Now(),
 			StrategyHistory: make([]StrategyChange, 0),
 		}
+		router.adaptivePtr.Store(router.adaptiveState)
 	}
+	router.configPtr.Store(cfg)
 
 	return router
 }
 
 // loadConfig returns the current immutable RoutingConfig snapshot.
 func (r *Router) loadConfig() *RoutingConfig {
+	if cfg := r.configPtr.Load(); cfg != nil {
+		return cfg
+	}
 	r.mutex.RLock()
 	cfg := r.config
 	r.mutex.RUnlock()
@@ -486,10 +717,7 @@ func (r *Router) loadConfig() *RoutingConfig {
 
 // loadAdaptiveState returns the adaptive state pointer safely.
 func (r *Router) loadAdaptiveState() *AdaptiveState {
-	r.mutex.RLock()
-	state := r.adaptiveState
-	r.mutex.RUnlock()
-	return state
+	return r.adaptivePtr.Load()
 }
 
 // UpdateConfig validates and atomically applies a ConfigPatch using copy-on-write.
@@ -567,9 +795,11 @@ func (r *Router) UpdateConfig(patch ConfigPatch) (RoutingConfig, error) {
 			LastEvaluation:  time.Now(),
 			StrategyHistory: make([]StrategyChange, 0),
 		}
+		r.adaptivePtr.Store(r.adaptiveState)
 	}
 
 	r.config = next
+	r.configPtr.Store(next)
 	return *cloneRoutingConfig(next), nil
 }
 
@@ -599,6 +829,10 @@ func (r *Router) ResetCircuitBreaker(provider, region string) bool {
 	metrics.CircuitState = CircuitClosed
 	metrics.ConsecutiveFailures = 0
 	metrics.ConsecutiveSuccesses = 0
+	metrics.circuitStateAtom.Store(circuitStateClosed)
+	metrics.consecFailures.Store(0)
+	metrics.consecSuccesses.Store(0)
+	metrics.legacyNeedsReset.Store(false)
 	metrics.mutex.Unlock()
 	return true
 }
@@ -657,6 +891,7 @@ func (r *Router) SetResidencyRegistry(reg *ResidencyRegistry) {
 	}
 	r.mutex.Lock()
 	r.residencyRegistry = reg
+	r.residencyPtr.Store(reg)
 	r.mutex.Unlock()
 }
 
@@ -665,10 +900,7 @@ func (r *Router) ResidencyRegistry() *ResidencyRegistry {
 	if r == nil {
 		return nil
 	}
-	r.mutex.RLock()
-	reg := r.residencyRegistry
-	r.mutex.RUnlock()
-	return reg
+	return r.residencyPtr.Load()
 }
 
 // SetCooldownTracker attaches a model-scoped ModelCooldownTracker to the router.
@@ -678,6 +910,7 @@ func (r *Router) SetCooldownTracker(tracker *ModelCooldownTracker) {
 	}
 	r.mutex.Lock()
 	r.cooldownTracker = tracker
+	r.cooldownPtr.Store(tracker)
 	r.mutex.Unlock()
 }
 
@@ -686,10 +919,7 @@ func (r *Router) CooldownTracker() *ModelCooldownTracker {
 	if r == nil {
 		return nil
 	}
-	r.mutex.RLock()
-	t := r.cooldownTracker
-	r.mutex.RUnlock()
-	return t
+	return r.cooldownPtr.Load()
 }
 
 // SetCircuitBreakers attaches a hardened 3-state CircuitBreakerRegistry to the
@@ -719,6 +949,12 @@ func (r *Router) SetSharedUsageHook(hook SharedUsageHook) {
 	}
 	r.mutex.Lock()
 	r.sharedUsageHook = hook
+	if hook == nil {
+		r.sharedUsagePtr.Store(nil)
+	} else {
+		h := hook
+		r.sharedUsagePtr.Store(&h)
+	}
 	r.mutex.Unlock()
 }
 
@@ -726,10 +962,10 @@ func (r *Router) getSharedUsageHook() SharedUsageHook {
 	if r == nil {
 		return nil
 	}
-	r.mutex.RLock()
-	hook := r.sharedUsageHook
-	r.mutex.RUnlock()
-	return hook
+	if p := r.sharedUsagePtr.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // RouteRequest intelligently routes a request to the best endpoint
@@ -789,7 +1025,7 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 
 	// Filter out endpoints currently in model-scoped cooldown when a tracker is attached.
 	// Lazily allocates a filtered slice only if at least one endpoint is cooled down.
-	if tracker := r.CooldownTracker(); tracker != nil && request != nil && strings.TrimSpace(request.Model) != "" {
+	if tracker := r.CooldownTracker(); tracker != nil && tracker.HasActiveCooldowns() && request != nil && strings.TrimSpace(request.Model) != "" {
 		var nonCooled []*EndpointStatus
 		for i, ep := range availableEndpoints {
 			if ep == nil || ep.Endpoint == nil {
@@ -931,24 +1167,52 @@ func (r *Router) RouteRequest(ctx context.Context, endpoints []*EndpointStatus, 
 	return selectedEndpoint, nil
 }
 
-// getOrCreateEndpointMetrics fetches an existing *EndpointMetrics under RLock
-// and upgrades to Lock only on first-time insertion of a new endpoint key.
-func (r *Router) getOrCreateEndpointMetrics(endpointKey string) *EndpointMetrics {
+// lookupEndpointMetricsPair fetches an existing *EndpointMetrics lock-free via
+// metricsSnap with an RLock fallback to endpointMetrics for white-box test inserts.
+func (r *Router) lookupEndpointMetricsPair(provider, region string) (*EndpointMetrics, bool) {
+	if snap := r.metricsSnap.Load(); snap != nil {
+		if m, ok := (*snap)[routerEndpointKey{provider: provider, region: region}]; ok {
+			return m, true
+		}
+	}
 	r.mutex.RLock()
-	metrics, exists := r.endpointMetrics[endpointKey]
+	metrics, exists := r.endpointMetrics[formatEndpointKey(provider, region)]
 	r.mutex.RUnlock()
-	if exists {
-		return metrics
+	return metrics, exists
+}
+
+// getOrCreateEndpointMetricsPair fetches an existing *EndpointMetrics lock-free
+// via metricsSnap and upgrades to Lock only on first-time insertion of a new key.
+func (r *Router) getOrCreateEndpointMetricsPair(provider, region string) *EndpointMetrics {
+	rk := routerEndpointKey{provider: provider, region: region}
+	if snap := r.metricsSnap.Load(); snap != nil {
+		if m, ok := (*snap)[rk]; ok {
+			return m
+		}
 	}
 
+	endpointKey := formatEndpointKey(provider, region)
 	r.mutex.Lock()
-	metrics, exists = r.endpointMetrics[endpointKey]
+	metrics, exists := r.endpointMetrics[endpointKey]
 	if !exists {
 		metrics = &EndpointMetrics{
 			CircuitState: CircuitClosed,
 		}
 		r.endpointMetrics[endpointKey] = metrics
 	}
+	oldSnap := r.metricsSnap.Load()
+	newLen := 1
+	if oldSnap != nil {
+		newLen = len(*oldSnap) + 1
+	}
+	nextSnap := make(map[routerEndpointKey]*EndpointMetrics, newLen)
+	if oldSnap != nil {
+		for k, v := range *oldSnap {
+			nextSnap[k] = v
+		}
+	}
+	nextSnap[rk] = metrics
+	r.metricsSnap.Store(&nextSnap)
 	r.mutex.Unlock()
 	return metrics
 }
@@ -960,11 +1224,7 @@ func (r *Router) ReleaseConnection(provider, region string) {
 	if r == nil {
 		return
 	}
-	endpointKey := formatEndpointKey(provider, region)
-
-	r.mutex.RLock()
-	metrics, exists := r.endpointMetrics[endpointKey]
-	r.mutex.RUnlock()
+	metrics, exists := r.lookupEndpointMetricsPair(provider, region)
 	if !exists {
 		return
 	}
@@ -979,27 +1239,16 @@ func (r *Router) AdaptiveHedgeDelay(provider, region string, fallback time.Durat
 	if r == nil {
 		return fallback
 	}
-	endpointKey := formatEndpointKey(provider, region)
-
-	r.mutex.RLock()
-	metrics, exists := r.endpointMetrics[endpointKey]
-	r.mutex.RUnlock()
+	metrics, exists := r.lookupEndpointMetricsPair(provider, region)
 	if !exists {
 		return fallback
 	}
 
-	metrics.mutex.RLock()
-	count := metrics.latencyCount
+	var buf [latencyRingSize]time.Duration
+	count, _ := metrics.snapshotLatencySamples(&buf)
 	if count < minAdaptiveHedgeSample {
-		metrics.mutex.RUnlock()
 		return fallback
 	}
-	if count > latencyRingSize {
-		count = latencyRingSize
-	}
-	var buf [latencyRingSize]time.Duration
-	copy(buf[:count], metrics.latencySamples[:count])
-	metrics.mutex.RUnlock()
 
 	p95 := computePercentile(buf[:count], 0.95)
 	if p95 < minAdaptiveHedgeDelay {
@@ -1011,120 +1260,198 @@ func (r *Router) AdaptiveHedgeDelay(provider, region string, fallback time.Durat
 	return p95
 }
 
-// RecordRequestResult updates endpoint metrics based on request outcome
+func (m *EndpointMetrics) rotateUsageBucket(slot *usageMinuteBucket, curMin int64) {
+	m.usageRotateMu.Lock()
+	if slot.minute.Load() != curMin {
+		slot.reqs.Store(0)
+		slot.tokens.Store(0)
+		slot.minute.Store(curMin)
+	}
+	m.usageRotateMu.Unlock()
+}
+
+func (m *EndpointMetrics) recordUsageRequest(nowNano int64) {
+	curMin := nowNano / oneMinNanos
+	slot := &m.usageBuckets[curMin&1]
+	if slot.minute.Load() != curMin {
+		m.rotateUsageBucket(slot, curMin)
+	}
+	slot.reqs.Add(1)
+}
+
+func (m *EndpointMetrics) recordUsageTokens(nowNano int64, tokens int64) {
+	curMin := nowNano / oneMinNanos
+	slot := &m.usageBuckets[curMin&1]
+	if slot.minute.Load() != curMin {
+		m.rotateUsageBucket(slot, curMin)
+	}
+	slot.tokens.Add(tokens)
+}
+
+func (m *EndpointMetrics) currentUsageRates(nowNano int64) (rpm float64, tpm float64) {
+	curMin := nowNano / oneMinNanos
+	curSlot := &m.usageBuckets[curMin&1]
+	prevSlot := &m.usageBuckets[(curMin-1)&1]
+
+	var curReqs, curToks, prevReqs, prevToks int64
+	hasData := false
+	if curSlot.minute.Load() == curMin {
+		curReqs = curSlot.reqs.Load()
+		curToks = curSlot.tokens.Load()
+		hasData = true
+	}
+	if prevSlot.minute.Load() == curMin-1 {
+		prevReqs = prevSlot.reqs.Load()
+		prevToks = prevSlot.tokens.Load()
+		hasData = true
+	}
+	if !hasData {
+		if curSlot.minute.Load() == 0 && prevSlot.minute.Load() == 0 {
+			return m.loadThroughputRPM(nowNano), m.ThroughputTPM
+		}
+		return 0, 0
+	}
+	remNanos := nowNano % oneMinNanos
+	prevWeight := 1.0 - float64(remNanos)/float64(oneMinNanos)
+	if prevWeight < 0 {
+		prevWeight = 0
+	}
+	return float64(curReqs) + prevWeight*float64(prevReqs),
+		float64(curToks) + prevWeight*float64(prevToks)
+}
+
+// RecordRequestResult updates endpoint metrics based on request outcome using
+// lock-free atomics so hot endpoints acquire zero mutexes on normal requests.
 func (r *Router) RecordRequestResult(endpoint *EndpointStatus, latency time.Duration, cost float64, success bool, errorMsg string) {
 	if r == nil || endpoint == nil || endpoint.Endpoint == nil {
 		return
 	}
 
-	endpointKey := r.getEndpointKey(endpoint)
+	prov := endpoint.Endpoint.Provider()
+	reg := endpoint.Endpoint.Region()
 	cfg := r.loadConfig()
-	metrics := r.getOrCreateEndpointMetrics(endpointKey)
+	metrics := r.getOrCreateEndpointMetricsPair(prov, reg)
 	hasExternalBreaker := r.circuitBreakers.Load() != nil
 
 	metrics.decActiveConnections()
 
-	metrics.mutex.Lock()
-	defer metrics.mutex.Unlock()
-
 	now := time.Now()
+	nowNano := now.UnixNano()
 
-	// Update basic metrics
-	metrics.TotalRequests++
+	// Update basic atomic counters
+	total := atomic.AddInt64(&metrics.TotalRequests, 1)
 
 	if success {
-		metrics.SuccessfulRequests++
-		metrics.ConsecutiveSuccesses++
-		metrics.ConsecutiveFailures = 0
+		atomic.AddInt64(&metrics.SuccessfulRequests, 1)
+		cs := metrics.consecSuccesses.Add(1)
+		if metrics.consecFailures.Load() != 0 {
+			metrics.consecFailures.Store(0)
+		}
+
+		// Legacy circuit breaker transition only when no external CircuitBreakerRegistry
+		// is wired AND the endpoint previously recorded failures or entered half-open.
+		if !hasExternalBreaker && (metrics.circuitStateAtom.Load() != circuitStateClosed || metrics.legacyNeedsReset.Load()) {
+			metrics.mutex.Lock()
+			metrics.ConsecutiveFailures = 0
+			metrics.ConsecutiveSuccesses = int(cs)
+			if cfg.CircuitBreaker != nil &&
+				metrics.CircuitState == CircuitHalfOpen &&
+				metrics.ConsecutiveSuccesses >= cfg.CircuitBreaker.SuccessThreshold {
+				metrics.CircuitState = CircuitClosed
+				metrics.circuitStateAtom.Store(circuitStateClosed)
+				metrics.legacyNeedsReset.Store(false)
+				r.logger.Infow("Circuit breaker closed", "endpoint", formatEndpointKey(prov, reg))
+			} else if metrics.CircuitState == CircuitClosed {
+				metrics.legacyNeedsReset.Store(false)
+			}
+			metrics.mutex.Unlock()
+		}
+	} else {
+		atomic.AddInt64(&metrics.FailedRequests, 1)
+		cf := metrics.consecFailures.Add(1)
+		if metrics.consecSuccesses.Load() != 0 {
+			metrics.consecSuccesses.Store(0)
+		}
+		metrics.lastFailureNanos.Store(nowNano)
 
 		// Update legacy circuit breaker state only when no external CircuitBreakerRegistry is wired.
-		if !hasExternalBreaker && cfg.CircuitBreaker != nil &&
-			metrics.CircuitState == CircuitHalfOpen &&
-			metrics.ConsecutiveSuccesses >= cfg.CircuitBreaker.SuccessThreshold {
-			metrics.CircuitState = CircuitClosed
-			r.logger.Infow("Circuit breaker closed", "endpoint", endpointKey)
-		}
-	} else {
-		metrics.FailedRequests++
-		metrics.ConsecutiveFailures++
-		metrics.ConsecutiveSuccesses = 0
-		metrics.LastFailureTime = now
-
-		// Update legacy circuit breaker state only when no external CircuitBreakerRegistry is wired.
-		if !hasExternalBreaker && cfg.CircuitBreaker != nil &&
-			metrics.CircuitState == CircuitClosed &&
-			metrics.ConsecutiveFailures >= cfg.CircuitBreaker.FailureThreshold {
-			metrics.CircuitState = CircuitOpen
-			r.logger.Warnw("Circuit breaker opened", "endpoint", endpointKey, "failures", metrics.ConsecutiveFailures)
+		if !hasExternalBreaker {
+			metrics.mutex.Lock()
+			metrics.ConsecutiveFailures = int(cf)
+			metrics.ConsecutiveSuccesses = 0
+			metrics.LastFailureTime = now
+			metrics.legacyNeedsReset.Store(true)
+			if cfg.CircuitBreaker != nil &&
+				metrics.CircuitState == CircuitClosed &&
+				metrics.ConsecutiveFailures >= cfg.CircuitBreaker.FailureThreshold {
+				metrics.CircuitState = CircuitOpen
+				metrics.circuitStateAtom.Store(circuitStateOpen)
+				r.logger.Warnw("Circuit breaker opened", "endpoint", formatEndpointKey(prov, reg), "failures", metrics.ConsecutiveFailures)
+			}
+			metrics.mutex.Unlock()
 		}
 	}
 
-	// Record rolling latency sample (bounded ring buffer)
-	metrics.recordLatencySample(latency)
+	// Record rolling latency sample into lock-free ring buffer
+	metrics.recordLatencySampleAtomic(latency)
 
-	// Update performance metrics
-	if metrics.TotalRequests == 1 {
-		metrics.AverageLatency = latency
-		metrics.AverageCost = cost
+	// Update overall EWMA performance metrics
+	if total == 1 {
+		metrics.avgLatencyNS.Store(int64(latency))
+		metrics.avgCostBits.Store(math.Float64bits(cost))
 	} else {
-		// Exponentially weighted moving average
-		alpha := 0.1
-		metrics.AverageLatency = time.Duration(float64(metrics.AverageLatency)*(1-alpha) + float64(latency)*alpha)
-		metrics.AverageCost = metrics.AverageCost*(1-alpha) + cost*alpha
+		updateEMADuration(&metrics.avgLatencyNS, latency, 0.1)
+		updateEMAFloat64(&metrics.avgCostBits, cost, 0.1)
 	}
 
-	// Update recent metrics (5-minute window) and throughput before overwriting lastUpdated
-	prevUpdated := metrics.lastUpdated
-	if prevUpdated.IsZero() || now.Sub(prevUpdated) > 5*time.Minute {
-		metrics.RecentLatency = latency
-		metrics.RecentSuccessRate = 1.0
-		if !success {
-			metrics.RecentSuccessRate = 0.0
+	// Update recent metrics (5-minute window); consume rare white-box test timestamp overrides if set.
+	prevUpdated := metrics.lastUpdatedNanos.Load()
+	if !metrics.lastUpdated.IsZero() || !metrics.LastUsed.IsZero() {
+		metrics.mutex.Lock()
+		if !metrics.lastUpdated.IsZero() {
+			prevUpdated = metrics.lastUpdated.UnixNano()
+			metrics.lastUpdated = time.Time{}
 		}
-		metrics.RecentCost = cost
-		if !prevUpdated.IsZero() {
-			metrics.ThroughputRPM = 0
+		if !metrics.LastUsed.IsZero() {
+			metrics.LastUsed = time.Time{}
 		}
-	} else {
-		windowAlpha := 0.2
-		metrics.RecentLatency = time.Duration(float64(metrics.RecentLatency)*(1-windowAlpha) + float64(latency)*windowAlpha)
-		metrics.RecentCost = metrics.RecentCost*(1-windowAlpha) + cost*windowAlpha
-
-		recentSuccessRate := 1.0
-		if !success {
-			recentSuccessRate = 0.0
-		}
-		metrics.RecentSuccessRate = metrics.RecentSuccessRate*(1-windowAlpha) + recentSuccessRate*windowAlpha
+		metrics.mutex.Unlock()
 	}
 
-	// Update rolling 5-minute throughput (requests per minute)
-	if metrics.windowStart.IsZero() {
-		if !prevUpdated.IsZero() && now.Sub(prevUpdated) <= 5*time.Minute {
-			metrics.windowStart = prevUpdated
-			metrics.windowRequests = metrics.TotalRequests
+	recentSR := 1.0
+	if !success {
+		recentSR = 0.0
+	}
+	if prevUpdated == 0 || nowNano-prevUpdated > fiveMinNanos {
+		metrics.recentLatencyNS.Store(int64(latency))
+		metrics.recentCostBits.Store(math.Float64bits(cost))
+		metrics.recentSuccessRateBits.Store(math.Float64bits(recentSR))
+		metrics.hasRecentStats.Store(true)
+	} else {
+		updateEMADuration(&metrics.recentLatencyNS, latency, 0.2)
+		updateEMAFloat64(&metrics.recentCostBits, cost, 0.2)
+		updateEMAFloat64(&metrics.recentSuccessRateBits, recentSR, 0.2)
+	}
+
+	// Update rolling 5-minute RPM window counters lock-free
+	winStart := metrics.rpmWindowStartNanos.Load()
+	if winStart == 0 || nowNano-winStart > fiveMinNanos {
+		if metrics.rpmWindowStartNanos.CompareAndSwap(winStart, nowNano) {
+			metrics.rpmWindowRequests.Store(1)
 		} else {
-			metrics.windowStart = now
-			metrics.windowRequests = 1
+			metrics.rpmWindowRequests.Add(1)
 		}
-	} else if now.Sub(metrics.windowStart) > 5*time.Minute {
-		metrics.windowStart = now
-		metrics.windowRequests = 1
 	} else {
-		metrics.windowRequests++
+		metrics.rpmWindowRequests.Add(1)
 	}
 
-	if metrics.windowRequests > 1 {
-		if minutes := now.Sub(metrics.windowStart).Minutes(); minutes > 0 {
-			metrics.ThroughputRPM = float64(metrics.windowRequests) / minutes
-		}
+	// Update 1-minute sliding-window request usage for StrategyUsageBased lock-free
+	metrics.recordUsageRequest(nowNano)
+
+	// Coalesce lastUpdatedNanos writes to 1ms granularity to avoid unnecessary cache-line dirtying
+	if prevUpdated == 0 || nowNano-prevUpdated >= oneMsNanos {
+		metrics.lastUpdatedNanos.Store(nowNano)
 	}
-
-	// Update 1-minute sliding-window request usage for StrategyUsageBased.
-	metrics.advanceUsageWindowLocked(now)
-	metrics.usageWindowReqs++
-
-	metrics.LastUsed = now
-	metrics.lastUpdated = now
 }
 
 // RecordTokenUsage records observed prompt+completion tokens against (provider, region)
@@ -1133,63 +1460,8 @@ func (r *Router) RecordTokenUsage(provider, region string, tokens int) {
 	if r == nil || tokens <= 0 {
 		return
 	}
-	metrics := r.getOrCreateEndpointMetrics(formatEndpointKey(provider, region))
-
-	now := time.Now()
-	metrics.mutex.Lock()
-	metrics.advanceUsageWindowLocked(now)
-	metrics.usageWindowTokens += int64(tokens)
-	_, tpm := metrics.currentUsageRatesLocked(now)
-	metrics.ThroughputTPM = tpm
-	metrics.mutex.Unlock()
-}
-
-func (m *EndpointMetrics) advanceUsageWindowLocked(now time.Time) {
-	if m.usageWindowStart.IsZero() {
-		m.usageWindowStart = now
-		return
-	}
-	elapsed := now.Sub(m.usageWindowStart)
-	if elapsed >= 2*time.Minute {
-		m.prevWindowReqs = 0
-		m.prevWindowTokens = 0
-		m.usageWindowReqs = 0
-		m.usageWindowTokens = 0
-		m.usageWindowStart = now
-	} else if elapsed >= time.Minute {
-		m.prevWindowReqs = m.usageWindowReqs
-		m.prevWindowTokens = m.usageWindowTokens
-		m.usageWindowReqs = 0
-		m.usageWindowTokens = 0
-		m.usageWindowStart = m.usageWindowStart.Add(time.Minute)
-	}
-}
-
-func (m *EndpointMetrics) currentUsageRatesLocked(now time.Time) (rpm float64, tpm float64) {
-	if m.usageWindowStart.IsZero() {
-		return m.ThroughputRPM, m.ThroughputTPM
-	}
-	elapsed := now.Sub(m.usageWindowStart)
-	if elapsed >= 2*time.Minute {
-		return 0, 0
-	}
-	var curReqs, prevReqs, curToks, prevToks int64
-	if elapsed >= time.Minute {
-		prevReqs = m.usageWindowReqs
-		prevToks = m.usageWindowTokens
-		elapsed -= time.Minute
-	} else {
-		curReqs = m.usageWindowReqs
-		curToks = m.usageWindowTokens
-		prevReqs = m.prevWindowReqs
-		prevToks = m.prevWindowTokens
-	}
-	prevWeight := 1.0 - (elapsed.Seconds() / 60.0)
-	if prevWeight < 0 {
-		prevWeight = 0
-	}
-	return float64(curReqs) + prevWeight*float64(prevReqs),
-		float64(curToks) + prevWeight*float64(prevToks)
+	metrics := r.getOrCreateEndpointMetricsPair(provider, region)
+	metrics.recordUsageTokens(time.Now().UnixNano(), int64(tokens))
 }
 
 // RecordOutputTokens records observed generated output tokens over duration for
@@ -1204,16 +1476,20 @@ func (r *Router) RecordOutputTokens(provider, region string, outputTokens int, d
 		return
 	}
 
-	metrics := r.getOrCreateEndpointMetrics(formatEndpointKey(provider, region))
+	metrics := r.getOrCreateEndpointMetricsPair(provider, region)
 
-	metrics.mutex.Lock()
-	if metrics.tpsSamples == 0 {
-		metrics.ThroughputTPS = sampleTPS
-	} else {
-		metrics.ThroughputTPS = metrics.ThroughputTPS*(1-throughputTPSAlpha) + sampleTPS*throughputTPSAlpha
+	for {
+		oldBits := metrics.tpsBits.Load()
+		var nextTPS float64
+		if oldBits == 0 {
+			nextTPS = sampleTPS
+		} else {
+			nextTPS = math.Float64frombits(oldBits)*(1-throughputTPSAlpha) + sampleTPS*throughputTPSAlpha
+		}
+		if metrics.tpsBits.CompareAndSwap(oldBits, math.Float64bits(nextTPS)) {
+			break
+		}
 	}
-	metrics.tpsSamples++
-	metrics.mutex.Unlock()
 }
 
 // routeByLatency routes to endpoint with lowest latency without mutating the caller's slice.
@@ -1235,18 +1511,15 @@ func (r *Router) routeByLatency(endpoints []*EndpointStatus) (*EndpointStatus, e
 	)
 
 	if useObservedEWMA {
-		r.mutex.RLock()
 		for _, ep := range endpoints {
 			lat := ep.Latency
-			if key := endpointStatusKey(ep); key != "" {
-				if metrics, exists := r.endpointMetrics[key]; exists {
-					metrics.mutex.RLock()
-					if metrics.RecentLatency > 0 {
-						lat = metrics.RecentLatency
-					} else if metrics.AverageLatency > 0 {
-						lat = metrics.AverageLatency
+			if ep != nil && ep.Endpoint != nil {
+				if metrics, exists := r.lookupEndpointMetricsPair(ep.Endpoint.Provider(), ep.Endpoint.Region()); exists {
+					if recent := metrics.loadRecentLatency(); recent > 0 {
+						lat = recent
+					} else if avg := metrics.loadAverageLatency(); avg > 0 {
+						lat = avg
 					}
-					metrics.mutex.RUnlock()
 				}
 			}
 			if lat <= 0 {
@@ -1258,7 +1531,6 @@ func (r *Router) routeByLatency(endpoints []*EndpointStatus) (*EndpointStatus, e
 				hasBest = true
 			}
 		}
-		r.mutex.RUnlock()
 	} else {
 		for _, ep := range endpoints {
 			if !hasBest || ep.Latency < bestLatency {
@@ -1309,11 +1581,9 @@ func (r *Router) routeRoundRobin(endpoints []*EndpointStatus) (*EndpointStatus, 
 		return nil, fmt.Errorf("no endpoints available")
 	}
 
-	r.mutex.Lock()
-	defer r.mutex.Unlock()
-
-	r.roundRobinIndex = (r.roundRobinIndex + 1) % len(endpoints)
-	return endpoints[r.roundRobinIndex], nil
+	idx := r.roundRobinIdx.Add(1)
+	// #nosec G115 -- modulo uint64(len(endpoints)) is bounded by len(endpoints)-1
+	return endpoints[int(idx%uint64(len(endpoints)))], nil
 }
 
 // routeWeightedRoundRobin distributes requests based on weights
@@ -1339,10 +1609,9 @@ func (r *Router) routeWeightedRoundRobin(endpoints []*EndpointStatus, cfg *Routi
 	}
 
 	// Select based on weight distribution
-	r.mutex.Lock()
-	target := float64(r.roundRobinIndex) / float64(len(endpoints)) * totalWeight
-	r.roundRobinIndex = (r.roundRobinIndex + 1) % len(endpoints)
-	r.mutex.Unlock()
+	idx := r.roundRobinIdx.Add(1) - 1
+	// #nosec G115 -- modulo uint64(len(endpoints)) is bounded by len(endpoints)-1
+	target := float64(idx%uint64(len(endpoints))) / float64(len(endpoints)) * totalWeight
 
 	var currentWeight float64
 	for _, endpoint := range endpoints {
@@ -1362,18 +1631,15 @@ func (r *Router) routeLeastConnections(endpoints []*EndpointStatus) (*EndpointSt
 		return nil, fmt.Errorf("no endpoints available")
 	}
 
-	r.mutex.RLock()
-	defer r.mutex.RUnlock()
-
 	minConnections := int64(math.MaxInt64)
 	var selectedEndpoint *EndpointStatus
 
 	for _, endpoint := range endpoints {
-		endpointKey := r.getEndpointKey(endpoint)
-		metrics, exists := r.endpointMetrics[endpointKey]
 		var connections int64
-		if exists {
-			connections = metrics.loadActiveConnections()
+		if endpoint != nil && endpoint.Endpoint != nil {
+			if metrics, exists := r.lookupEndpointMetricsPair(endpoint.Endpoint.Provider(), endpoint.Endpoint.Region()); exists {
+				connections = metrics.loadActiveConnections()
+			}
 		}
 
 		if connections < minConnections {
@@ -1528,7 +1794,7 @@ func (r *Router) routeUsageBased(ctx context.Context, endpoints []*EndpointStatu
 		model = strings.TrimSpace(request.Model)
 	}
 	hook := r.getSharedUsageHook()
-	now := time.Now()
+	nowNano := time.Now().UnixNano()
 
 	var (
 		bestEp       *EndpointStatus
@@ -1543,21 +1809,15 @@ func (r *Router) routeUsageBased(ctx context.Context, endpoints []*EndpointStatu
 		}
 		prov := ep.Endpoint.Provider()
 		reg := ep.Endpoint.Region()
-		endpointKey := formatEndpointKey(prov, reg)
 
 		var (
 			localRPM   float64
 			localTPM   float64
 			activeConn int64
 		)
-		r.mutex.RLock()
-		metrics, exists := r.endpointMetrics[endpointKey]
-		r.mutex.RUnlock()
-		if exists {
+		if metrics, exists := r.lookupEndpointMetricsPair(prov, reg); exists {
 			activeConn = metrics.loadActiveConnections()
-			metrics.mutex.RLock()
-			localRPM, localTPM = metrics.currentUsageRatesLocked(now)
-			metrics.mutex.RUnlock()
+			localRPM, localTPM = metrics.currentUsageRates(nowNano)
 		}
 
 		rpmLimit := ep.RPMLimit
@@ -1700,6 +1960,8 @@ func (r *Router) filterAvailableEndpointsWithConfig(endpoints []*EndpointStatus,
 					// Transition to half-open
 					metrics.mutex.Lock()
 					metrics.CircuitState = CircuitHalfOpen
+					metrics.circuitStateAtom.Store(circuitStateHalfOpen)
+					metrics.legacyNeedsReset.Store(true)
 					metrics.mutex.Unlock()
 					isAvail = true
 					r.logger.Infow("Circuit breaker transitioned to half-open", "endpoint", endpointKey)
@@ -1733,31 +1995,26 @@ func (r *Router) incrementActiveConnections(endpoint *EndpointStatus) {
 	if r == nil || endpoint == nil || endpoint.Endpoint == nil {
 		return
 	}
-	metrics := r.getOrCreateEndpointMetrics(r.getEndpointKey(endpoint))
+	metrics := r.getOrCreateEndpointMetricsPair(endpoint.Endpoint.Provider(), endpoint.Endpoint.Region())
 	metrics.incActiveConnections()
 }
 
 func (r *Router) calculateDynamicWeight(endpoint *EndpointStatus) float64 {
-	endpointKey := r.getEndpointKey(endpoint)
-
-	r.mutex.RLock()
-	metrics, exists := r.endpointMetrics[endpointKey]
-	r.mutex.RUnlock()
-
+	if endpoint == nil || endpoint.Endpoint == nil {
+		return 1.0
+	}
+	metrics, exists := r.lookupEndpointMetricsPair(endpoint.Endpoint.Provider(), endpoint.Endpoint.Region())
 	if !exists {
 		return 1.0 // Default weight for new endpoints
 	}
 
-	metrics.mutex.RLock()
-	defer metrics.mutex.RUnlock()
-
 	// Base weight on success rate and inverse of latency
-	successRate := metrics.RecentSuccessRate
-	if metrics.TotalRequests > 0 {
-		successRate = float64(metrics.SuccessfulRequests) / float64(metrics.TotalRequests)
+	successRate := metrics.loadRecentSuccessRate()
+	if total := metrics.loadTotalRequests(); total > 0 {
+		successRate = float64(metrics.loadSuccessfulRequests()) / float64(total)
 	}
 
-	latencyMs := float64(metrics.RecentLatency.Milliseconds())
+	latencyMs := float64(metrics.loadRecentLatency().Milliseconds())
 	if latencyMs == 0 {
 		latencyMs = 1 // Avoid division by zero
 	}
@@ -1770,22 +2027,17 @@ func (r *Router) calculateDynamicWeight(endpoint *EndpointStatus) float64 {
 }
 
 func (r *Router) calculatePerformanceScoreWithUsage(endpoint *EndpointStatus, model string, usage openai.Usage, cfg *RoutingConfig) float64 {
-	endpointKey := r.getEndpointKey(endpoint)
-
-	r.mutex.RLock()
-	metrics, exists := r.endpointMetrics[endpointKey]
-	r.mutex.RUnlock()
-
+	if endpoint == nil || endpoint.Endpoint == nil {
+		return 0.5
+	}
+	metrics, exists := r.lookupEndpointMetricsPair(endpoint.Endpoint.Provider(), endpoint.Endpoint.Region())
 	if !exists {
 		return 0.5 // Neutral score for new endpoints
 	}
 
 	activeConns := metrics.loadActiveConnections()
-
-	metrics.mutex.RLock()
-	recentLatency := metrics.RecentLatency
-	recentSuccessRate := metrics.RecentSuccessRate
-	metrics.mutex.RUnlock()
+	recentLatency := metrics.loadRecentLatency()
+	recentSuccessRate := metrics.loadRecentSuccessRate()
 
 	// Calculate normalized scores for each factor
 	var costScore, latencyScore, successRateScore, loadScore float64
@@ -1959,12 +2211,10 @@ func (r *Router) evaluateBestStrategy(cfg *RoutingConfig) RoutingStrategy {
 	r.mutex.RLock()
 	for _, metrics := range r.endpointMetrics {
 		activeConns := metrics.loadActiveConnections()
-		metrics.mutex.RLock()
-		avgLatency += metrics.RecentLatency
-		avgCost += metrics.RecentCost
+		avgLatency += metrics.loadRecentLatency()
+		avgCost += metrics.loadRecentCost()
 		avgLoad += float64(activeConns)
 		endpointCount++
-		metrics.mutex.RUnlock()
 	}
 	r.mutex.RUnlock()
 
@@ -1998,11 +2248,28 @@ func (r *Router) recordRoutingMetrics(strategy RoutingStrategy, endpoint *Endpoi
 		return
 	}
 
-	labels := map[string]string{
-		"strategy":        string(strategy),
-		"provider":        endpoint.Endpoint.Provider(),
-		"region":          endpoint.Endpoint.Region(),
-		"total_endpoints": strconv.Itoa(totalEndpoints),
+	key := routingMetricLabelKey{
+		strategy:       strategy,
+		provider:       endpoint.Endpoint.Provider(),
+		region:         endpoint.Endpoint.Region(),
+		totalEndpoints: totalEndpoints,
+	}
+	var labels map[string]string
+	if cached, ok := r.metricLabelsCache.Load(key); ok {
+		labels, _ = cached.(map[string]string)
+	}
+	if labels == nil {
+		labels = map[string]string{
+			"strategy":        string(strategy),
+			"provider":        key.provider,
+			"region":          key.region,
+			"total_endpoints": strconv.Itoa(totalEndpoints),
+		}
+		if r.metricLabelsCount.Load() < maxCachedMetricLabelSets {
+			if _, loaded := r.metricLabelsCache.LoadOrStore(key, labels); !loaded {
+				r.metricLabelsCount.Add(1)
+			}
+		}
 	}
 
 	metric := &monitoring.Metric{
@@ -2023,43 +2290,74 @@ func (r *Router) GetEndpointMetrics(endpoint *EndpointStatus) *EndpointMetrics {
 	if r == nil || endpoint == nil || endpoint.Endpoint == nil {
 		return nil
 	}
-	r.mutex.RLock()
-	defer r.mutex.RUnlock()
-
-	endpointKey := r.getEndpointKey(endpoint)
-	if metrics, exists := r.endpointMetrics[endpointKey]; exists {
+	prov := endpoint.Endpoint.Provider()
+	reg := endpoint.Endpoint.Region()
+	if metrics, exists := r.lookupEndpointMetricsPair(prov, reg); exists {
+		nowNano := time.Now().UnixNano()
 		activeConns := metrics.loadActiveConnections()
-		// Return a copy to avoid race conditions
+		_, tpm := metrics.currentUsageRates(nowNano)
+
+		var samples [latencyRingSize]time.Duration
+		latCount, latCursor := metrics.snapshotLatencySamples(&samples)
+
 		metrics.mutex.RLock()
-		cp := &EndpointMetrics{
-			TotalRequests:        metrics.TotalRequests,
-			SuccessfulRequests:   metrics.SuccessfulRequests,
-			FailedRequests:       metrics.FailedRequests,
-			ActiveConnections:    activeConns,
-			AverageLatency:       metrics.AverageLatency,
-			AverageCost:          metrics.AverageCost,
-			ThroughputRPM:        metrics.ThroughputRPM,
-			ThroughputTPM:        metrics.ThroughputTPM,
-			ThroughputTPS:        metrics.ThroughputTPS,
-			RecentLatency:        metrics.RecentLatency,
-			RecentSuccessRate:    metrics.RecentSuccessRate,
-			RecentCost:           metrics.RecentCost,
-			CircuitState:         metrics.CircuitState,
-			LastFailureTime:      metrics.LastFailureTime,
-			ConsecutiveFailures:  metrics.ConsecutiveFailures,
-			ConsecutiveSuccesses: metrics.ConsecutiveSuccesses,
-			LastUsed:             metrics.LastUsed,
-			latencySamples:       metrics.latencySamples,
-			latencyCursor:        metrics.latencyCursor,
-			latencyCount:         metrics.latencyCount,
-			sharedP50:            metrics.sharedP50,
-			sharedP95:            metrics.sharedP95,
-			sharedSamples:        metrics.sharedSamples,
-		}
+		circuitState := metrics.CircuitState
+		lastFailure := metrics.LastFailureTime
+		consecFail := metrics.ConsecutiveFailures
+		consecSucc := metrics.ConsecutiveSuccesses
+		sharedP50 := metrics.sharedP50
+		sharedP95 := metrics.sharedP95
+		sharedSamples := metrics.sharedSamples
+		overrideLastUsed := metrics.LastUsed
 		metrics.mutex.RUnlock()
 
-		if reg := r.circuitBreakers.Load(); reg != nil {
-			if snap, ok := reg.snapshotEndpoint(endpoint.Endpoint.Provider(), endpoint.Endpoint.Region()); ok {
+		if lastFailure.IsZero() {
+			if failNS := metrics.lastFailureNanos.Load(); failNS > 0 {
+				lastFailure = time.Unix(0, failNS)
+			}
+		}
+		if consecFail == 0 {
+			consecFail = int(metrics.consecFailures.Load())
+		}
+		if consecSucc == 0 {
+			consecSucc = int(metrics.consecSuccesses.Load())
+		}
+		lastUsed := overrideLastUsed
+		if lastUsed.IsZero() {
+			if ns := metrics.lastUpdatedNanos.Load(); ns > 0 {
+				lastUsed = time.Unix(0, ns)
+			}
+		}
+
+		// Return a copy to avoid race conditions
+		cp := &EndpointMetrics{
+			TotalRequests:        metrics.loadTotalRequests(),
+			SuccessfulRequests:   metrics.loadSuccessfulRequests(),
+			FailedRequests:       metrics.loadFailedRequests(),
+			ActiveConnections:    activeConns,
+			AverageLatency:       metrics.loadAverageLatency(),
+			AverageCost:          metrics.loadAverageCost(),
+			ThroughputRPM:        metrics.loadThroughputRPM(nowNano),
+			ThroughputTPM:        tpm,
+			ThroughputTPS:        metrics.loadThroughputTPS(),
+			RecentLatency:        metrics.loadRecentLatency(),
+			RecentSuccessRate:    metrics.loadRecentSuccessRate(),
+			RecentCost:           metrics.loadRecentCost(),
+			CircuitState:         circuitState,
+			LastFailureTime:      lastFailure,
+			ConsecutiveFailures:  consecFail,
+			ConsecutiveSuccesses: consecSucc,
+			LastUsed:             lastUsed,
+			latencySamples:       samples,
+			latencyCursor:        latCursor,
+			latencyCount:         latCount,
+			sharedP50:            sharedP50,
+			sharedP95:            sharedP95,
+			sharedSamples:        sharedSamples,
+		}
+
+		if regCB := r.circuitBreakers.Load(); regCB != nil {
+			if snap, ok := regCB.snapshotEndpoint(prov, reg); ok {
 				cp.CircuitState = snap.State.CircuitState()
 				cp.ConsecutiveFailures = snap.ConsecutiveFailures
 				cp.ConsecutiveSuccesses = snap.ConsecutiveSuccesses

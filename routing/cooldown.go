@@ -2,7 +2,7 @@ package routing
 
 import (
 	"context"
-	"encoding/json"
+	"github.com/goccy/go-json"
 	"math"
 	"sort"
 	"strings"
@@ -99,13 +99,38 @@ type cooldownEntry struct {
 // on one model (e.g. claude-opus-4-6) does NOT cool down other models (e.g. claude-sonnet-4-6)
 // sharing the same provider/key. Supports exponential backoff, Retry-After overrides,
 // optional cross-pod sync via state.Manager (Valkey/Redis), and admin Snapshot().
+type cooldownLookupKey struct {
+	prov   string
+	region string
+	item   string
+}
+
+func normLowerTrimASCII(s string) string {
+	trimmed := strings.TrimSpace(s)
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if (c >= 'A' && c <= 'Z') || c >= 0x80 {
+			return strings.ToLower(trimmed)
+		}
+	}
+	return trimmed
+}
+
+func makeCooldownKey(prov, region, item string) cooldownLookupKey {
+	return cooldownLookupKey{
+		prov:   normLowerTrimASCII(prov),
+		region: normLowerTrimASCII(region),
+		item:   normLowerTrimASCII(item),
+	}
+}
+
 type ModelCooldownTracker struct {
 	mu               sync.RWMutex
 	cfg              CooldownConfig
-	modelEntries     map[string]*cooldownEntry
-	acctEntries      map[string]*cooldownEntry
-	modelMissChecked map[string]time.Time
-	acctMissChecked  map[string]time.Time
+	modelEntries     map[cooldownLookupKey]*cooldownEntry
+	acctEntries      map[cooldownLookupKey]*cooldownEntry
+	modelMissChecked map[cooldownLookupKey]time.Time
+	acctMissChecked  map[cooldownLookupKey]time.Time
 	modelCount       atomic.Int64
 	acctCount        atomic.Int64
 	hasStateManager  atomic.Bool
@@ -113,14 +138,23 @@ type ModelCooldownTracker struct {
 	now              func() time.Time
 }
 
+// HasActiveCooldowns reports whether any local cooldowns exist or a shared
+// cross-pod state manager is attached that must be consulted on checks.
+func (t *ModelCooldownTracker) HasActiveCooldowns() bool {
+	if t == nil {
+		return false
+	}
+	return t.hasStateManager.Load() || t.modelCount.Load() > 0 || t.acctCount.Load() > 0
+}
+
 // NewModelCooldownTracker creates a thread-safe ModelCooldownTracker.
 func NewModelCooldownTracker(cfg CooldownConfig, sm state.Manager) *ModelCooldownTracker {
 	t := &ModelCooldownTracker{
 		cfg:              normalizeCooldownConfig(cfg),
-		modelEntries:     make(map[string]*cooldownEntry),
-		acctEntries:      make(map[string]*cooldownEntry),
-		modelMissChecked: make(map[string]time.Time),
-		acctMissChecked:  make(map[string]time.Time),
+		modelEntries:     make(map[cooldownLookupKey]*cooldownEntry),
+		acctEntries:      make(map[cooldownLookupKey]*cooldownEntry),
+		modelMissChecked: make(map[cooldownLookupKey]time.Time),
+		acctMissChecked:  make(map[cooldownLookupKey]time.Time),
 		stateManager:     sm,
 		now:              time.Now,
 	}
@@ -136,35 +170,23 @@ func (t *ModelCooldownTracker) SetStateManager(sm state.Manager) {
 	t.mu.Lock()
 	t.stateManager = sm
 	t.hasStateManager.Store(sm != nil)
-	t.modelMissChecked = make(map[string]time.Time)
-	t.acctMissChecked = make(map[string]time.Time)
+	t.modelMissChecked = make(map[cooldownLookupKey]time.Time)
+	t.acctMissChecked = make(map[cooldownLookupKey]time.Time)
 	t.mu.Unlock()
-}
-
-func modelCooldownKey(prov, region, model string) string {
-	return strings.ToLower(strings.TrimSpace(prov)) + "\x00" +
-		strings.ToLower(strings.TrimSpace(region)) + "\x00" +
-		strings.ToLower(strings.TrimSpace(model))
-}
-
-func accountCooldownKey(prov, region, accountID string) string {
-	return strings.ToLower(strings.TrimSpace(prov)) + "\x00" +
-		strings.ToLower(strings.TrimSpace(region)) + "\x00" +
-		strings.ToLower(strings.TrimSpace(accountID))
 }
 
 func sharedModelCooldownKey(prov, region, model string) string {
 	return cooldownModelKeyPrefix +
-		strings.ToLower(strings.TrimSpace(prov)) + ":" +
-		strings.ToLower(strings.TrimSpace(region)) + ":" +
-		strings.ToLower(strings.TrimSpace(model))
+		normLowerTrimASCII(prov) + ":" +
+		normLowerTrimASCII(region) + ":" +
+		normLowerTrimASCII(model)
 }
 
 func sharedAccountCooldownKey(prov, region, accountID string) string {
 	return cooldownAccountKeyPrefix +
-		strings.ToLower(strings.TrimSpace(prov)) + ":" +
-		strings.ToLower(strings.TrimSpace(region)) + ":" +
-		strings.ToLower(strings.TrimSpace(accountID))
+		normLowerTrimASCII(prov) + ":" +
+		normLowerTrimASCII(region) + ":" +
+		normLowerTrimASCII(accountID)
 }
 
 func (t *ModelCooldownTracker) currentTime() time.Time {
@@ -207,7 +229,7 @@ func (t *ModelCooldownTracker) RecordModelFailure(
 	if t == nil {
 		return 0
 	}
-	key := modelCooldownKey(prov, region, model)
+	key := makeCooldownKey(prov, region, model)
 	now := t.currentTime()
 
 	t.mu.Lock()
@@ -252,7 +274,7 @@ func (t *ModelCooldownTracker) RecordAccountFailure(
 	if t == nil {
 		return 0
 	}
-	key := accountCooldownKey(prov, region, accountID)
+	key := makeCooldownKey(prov, region, accountID)
 	now := t.currentTime()
 
 	t.mu.Lock()
@@ -292,7 +314,7 @@ func (t *ModelCooldownTracker) RecordSuccess(ctx context.Context, prov, region, 
 	if t == nil || t.modelCount.Load() == 0 {
 		return
 	}
-	key := modelCooldownKey(prov, region, model)
+	key := makeCooldownKey(prov, region, model)
 
 	t.mu.RLock()
 	_, exists := t.modelEntries[key]
@@ -324,7 +346,7 @@ func (t *ModelCooldownTracker) RecordAccountSuccess(ctx context.Context, prov, r
 	if t == nil || t.acctCount.Load() == 0 {
 		return
 	}
-	key := accountCooldownKey(prov, region, accountID)
+	key := makeCooldownKey(prov, region, accountID)
 
 	t.mu.RLock()
 	_, exists := t.acctEntries[key]
@@ -360,7 +382,7 @@ func (t *ModelCooldownTracker) IsModelCooledDown(ctx context.Context, prov, regi
 	if !t.hasStateManager.Load() && t.modelCount.Load() == 0 {
 		return false, 0
 	}
-	key := modelCooldownKey(prov, region, model)
+	key := makeCooldownKey(prov, region, model)
 	now := t.currentTime()
 
 	t.mu.RLock()
@@ -412,7 +434,7 @@ func (t *ModelCooldownTracker) IsAccountCooledDown(ctx context.Context, prov, re
 	if !t.hasStateManager.Load() && t.acctCount.Load() == 0 {
 		return false, 0
 	}
-	key := accountCooldownKey(prov, region, accountID)
+	key := makeCooldownKey(prov, region, accountID)
 	now := t.currentTime()
 
 	t.mu.RLock()
@@ -462,14 +484,14 @@ func (t *ModelCooldownTracker) SyncFromShared(ctx context.Context, prov, region,
 	if t == nil {
 		return true, 0
 	}
-	acctKey := accountCooldownKey(prov, region, accountID)
-	modelKey := ""
+	acctKey := makeCooldownKey(prov, region, accountID)
+	var modelKey cooldownLookupKey
 	if model != "" {
-		modelKey = modelCooldownKey(prov, region, model)
+		modelKey = makeCooldownKey(prov, region, model)
 	}
 	t.mu.Lock()
 	delete(t.acctMissChecked, acctKey)
-	if modelKey != "" {
+	if model != "" {
 		delete(t.modelMissChecked, modelKey)
 	}
 	t.mu.Unlock()
@@ -477,7 +499,7 @@ func (t *ModelCooldownTracker) SyncFromShared(ctx context.Context, prov, region,
 	return t.IsAvailable(ctx, prov, region, model, accountID)
 }
 
-func (t *ModelCooldownTracker) recordMissLocked(m map[string]time.Time, key string, now time.Time, missTTL time.Duration) {
+func (t *ModelCooldownTracker) recordMissLocked(m map[cooldownLookupKey]time.Time, key cooldownLookupKey, now time.Time, missTTL time.Duration) {
 	if len(m) >= maxSharedMissCacheEntries {
 		for k, checkedAt := range m {
 			if now.Sub(checkedAt) >= missTTL {
@@ -518,7 +540,7 @@ func (t *ModelCooldownTracker) Clear(prov, region, model string) {
 	if t == nil {
 		return
 	}
-	key := modelCooldownKey(prov, region, model)
+	key := makeCooldownKey(prov, region, model)
 	t.mu.Lock()
 	delete(t.modelEntries, key)
 	delete(t.modelMissChecked, key)
@@ -532,10 +554,10 @@ func (t *ModelCooldownTracker) ClearAll() {
 		return
 	}
 	t.mu.Lock()
-	t.modelEntries = make(map[string]*cooldownEntry)
-	t.acctEntries = make(map[string]*cooldownEntry)
-	t.modelMissChecked = make(map[string]time.Time)
-	t.acctMissChecked = make(map[string]time.Time)
+	t.modelEntries = make(map[cooldownLookupKey]*cooldownEntry)
+	t.acctEntries = make(map[cooldownLookupKey]*cooldownEntry)
+	t.modelMissChecked = make(map[cooldownLookupKey]time.Time)
+	t.acctMissChecked = make(map[cooldownLookupKey]time.Time)
 	t.modelCount.Store(0)
 	t.acctCount.Store(0)
 	t.mu.Unlock()

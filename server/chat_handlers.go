@@ -231,6 +231,35 @@ type openAIChatStreamSink struct {
 	kw           *protocol.KeepaliveWriter
 }
 
+var openAIStreamSinkPool = sync.Pool{
+	New: func() any {
+		return &openAIChatStreamSink{}
+	},
+}
+
+func acquireOpenAIChatStreamSink(w http.ResponseWriter, flusher http.Flusher, keepaliveCfg *protocol.KeepaliveConfig) *openAIChatStreamSink {
+	sink, _ := openAIStreamSinkPool.Get().(*openAIChatStreamSink)
+	if sink == nil {
+		sink = &openAIChatStreamSink{}
+	}
+	sink.w = w
+	sink.flusher = flusher
+	sink.keepaliveCfg = keepaliveCfg
+	sink.kw = nil
+	return sink
+}
+
+func releaseOpenAIChatStreamSink(sink *openAIChatStreamSink) {
+	if sink == nil {
+		return
+	}
+	sink.Close()
+	sink.w = nil
+	sink.flusher = nil
+	sink.keepaliveCfg = nil
+	openAIStreamSinkPool.Put(sink)
+}
+
 func (s *openAIChatStreamSink) Close() {
 	if s != nil && s.kw != nil {
 		_ = s.kw.Close()
@@ -258,17 +287,29 @@ func (s *openAIChatStreamSink) writeRaw(b []byte) error {
 	return nil
 }
 
-func (s *openAIChatStreamSink) writeSSEDataFrame(payload []byte) error {
-	buf, _ := sseFrameBufPool.Get().(*bytes.Buffer)
-	if buf == nil {
-		buf = bytes.NewBuffer(make([]byte, 0, len(payload)+8))
-	}
+var sseDoneFrame = []byte("data: [DONE]\n\n")
+
+func (s *openAIChatStreamSink) writeRawFrameWithBuf(buf *bytes.Buffer, payload []byte) error {
 	buf.Reset()
 	buf.Grow(len(payload) + 8)
 	buf.WriteString("data: ")
 	buf.Write(payload)
 	buf.WriteString("\n\n")
-	err := s.writeRaw(buf.Bytes())
+	return s.writeRaw(buf.Bytes())
+}
+
+// WriteRawFrame writes a single raw OpenAI SSE JSON data payload ("data: <payload>\n\n")
+// using the pooled frame buffer without JSON struct decoding or re-encoding.
+func (s *openAIChatStreamSink) WriteRawFrame(data []byte) error {
+	return s.writeSSEDataFrame(data)
+}
+
+func (s *openAIChatStreamSink) writeSSEDataFrame(payload []byte) error {
+	buf, _ := sseFrameBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = bytes.NewBuffer(make([]byte, 0, len(payload)+8))
+	}
+	err := s.writeRawFrameWithBuf(buf, payload)
 	if buf.Cap() <= maxPooledSSEBufCap {
 		buf.Reset()
 		sseFrameBufPool.Put(buf)
@@ -278,9 +319,7 @@ func (s *openAIChatStreamSink) writeSSEDataFrame(payload []byte) error {
 
 func (s *openAIChatStreamSink) WriteStart(meta executionMeta) error {
 	clearStreamDeadlines(s.w)
-	s.w.Header().Set("Content-Type", "text/event-stream")
-	s.w.Header().Set("Cache-Control", "no-cache, no-store")
-	s.w.Header().Set("Connection", "keep-alive")
+	setSSEHeaders(s.w)
 	writeAttributionHeaders(s.w, meta)
 	s.w.WriteHeader(http.StatusOK)
 	s.flusher.Flush()
@@ -291,15 +330,41 @@ func (s *openAIChatStreamSink) WriteStart(meta executionMeta) error {
 }
 
 func (s *openAIChatStreamSink) WriteChunk(chunk *openai.ChatCompletionStreamResponse) error {
-	responseData, err := json.Marshal(chunk)
-	if err != nil {
+	buf, _ := sseFrameBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = bytes.NewBuffer(make([]byte, 0, 512))
+	}
+	buf.Reset()
+	raw := append(buf.Bytes()[:0], "data: "...)
+	if fastOut, ok := openai.AppendStreamChunkJSON(raw, chunk); ok {
+		fastOut = append(fastOut, '\n', '\n')
+		err := s.writeRaw(fastOut)
+		if buf.Cap() <= maxPooledSSEBufCap {
+			buf.Reset()
+			sseFrameBufPool.Put(buf)
+		}
 		return err
 	}
-	return s.writeSSEDataFrame(responseData)
+	buf.WriteString("data: ")
+	if err := json.NewEncoder(buf).Encode(chunk); err != nil {
+		if buf.Cap() <= maxPooledSSEBufCap {
+			buf.Reset()
+			sseFrameBufPool.Put(buf)
+		}
+		return err
+	}
+	// json.Encoder.Encode terminates with a single '\n'; add one more '\n' for SSE frame framing.
+	buf.WriteByte('\n')
+	err := s.writeRaw(buf.Bytes())
+	if buf.Cap() <= maxPooledSSEBufCap {
+		buf.Reset()
+		sseFrameBufPool.Put(buf)
+	}
+	return err
 }
 
 func (s *openAIChatStreamSink) WriteFinish() error {
-	return s.writeRaw([]byte("data: [DONE]\n\n"))
+	return s.writeRaw(sseDoneFrame)
 }
 
 func (s *openAIChatStreamSink) WriteMidStreamError(err error) {
@@ -333,12 +398,13 @@ func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, htt
 		defer func() { _ = httpRequest.Body.Close() }()
 	}
 
-	bodyBytes, err := readBoundedBody(httpResponse, httpRequest, maxInferenceBodyBytes)
+	bodyBytes, bodyBuf, err := readBoundedBodyPooled(httpResponse, httpRequest, maxInferenceBodyBytes)
 	if err != nil {
 		s.logger.Warnw("Failed to read request body", "error", err)
 		writeBodyReadError(httpResponse, err)
 		return
 	}
+	defer releaseBodyReadBuf(bodyBuf)
 
 	bodyBytes = s.applyRequestPayloadRules(bodyBytes, "openai", httpRequest.Header)
 
@@ -354,8 +420,8 @@ func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, htt
 	if rawModel := strings.TrimSpace(openAiRequest.Model); rawModel != "" {
 		reqCtx = withRequestedModel(reqCtx, rawModel)
 	}
-	if routing.SessionIDFromContext(reqCtx) == "" {
-		if sid := routing.ExtractSessionID(httpRequest.Header, sessionMetadataFromOrderedMap(openAiRequest.Metadata), "", s.sessionAffinityConfig()); sid != "" {
+	if affCfg := s.sessionAffinityConfig(); affCfg != nil && affCfg.Enabled && routing.SessionIDFromContext(reqCtx) == "" {
+		if sid := routing.ExtractSessionID(httpRequest.Header, sessionMetadataFromOrderedMap(openAiRequest.Metadata), "", affCfg); sid != "" {
 			reqCtx = routing.WithSessionID(reqCtx, sid)
 		}
 	}
@@ -371,12 +437,8 @@ func (s *ModelProxy) HandleChatCompletions(httpResponse http.ResponseWriter, htt
 			protocol.WriteOpenAIError(httpResponse, http.StatusInternalServerError, "server_error", "streaming_unsupported", "Streaming unsupported")
 			return
 		}
-		sink := &openAIChatStreamSink{
-			w:            httpResponse,
-			flusher:      flusher,
-			keepaliveCfg: s.getKeepaliveConfig(),
-		}
-		defer sink.Close()
+		sink := acquireOpenAIChatStreamSink(httpResponse, flusher, s.getKeepaliveConfig())
+		defer releaseOpenAIChatStreamSink(sink)
 		committed, streamErr := s.executeChatStream(reqCtx, &openAiRequest, "/v1/chat/completions", sink)
 		if streamErr != nil {
 			ce := classifyError(streamErr)
@@ -426,7 +488,13 @@ func cloneChatRequestForEndpoint(src *openai.ChatCompletionRequest, ep *endpoint
 		}
 		cp = routing.SanitizeThinkingForTarget(cp, targetProvider)
 	}
-	cp.Model = model
+	if cp.Model != model {
+		if cp == src {
+			copied := *cp
+			cp = &copied
+		}
+		cp.Model = model
+	}
 	return cp
 }
 
@@ -534,27 +602,27 @@ func (s *ModelProxy) availableFreeModelIDs(ctx context.Context) []string {
 func (s *ModelProxy) prepareChatRequest(
 	ctx context.Context,
 	openAiRequest *openai.ChatCompletionRequest,
-) (*preparedChatRequest, error) {
+) (preparedChatRequest, error) {
 	if openAiRequest == nil {
-		return nil, BadRequestError{fmt.Errorf("no messages provided")}
+		return preparedChatRequest{}, BadRequestError{fmt.Errorf("no messages provided")}
 	}
 	if strings.TrimSpace(openAiRequest.PromptID) != "" {
 		resolvedReq, promptErr := s.resolveChatPromptReference(ctx, openAiRequest)
 		if promptErr != nil {
-			return nil, promptErr
+			return preparedChatRequest{}, promptErr
 		}
 		openAiRequest = resolvedReq
 	}
 	if len(openAiRequest.Messages) == 0 {
-		return nil, BadRequestError{fmt.Errorf("no messages provided")}
+		return preparedChatRequest{}, BadRequestError{fmt.Errorf("no messages provided")}
 	}
 	if strings.TrimSpace(openAiRequest.Model) == "" && len(openAiRequest.Models) == 0 {
-		return nil, BadRequestError{fmt.Errorf("model is required")}
+		return preparedChatRequest{}, BadRequestError{fmt.Errorf("model is required")}
 	}
 
 	effectiveReq, resolvedVariant, resolveErr := s.resolveInboundChatRequestDetailed(openAiRequest)
 	if resolveErr != nil {
-		return nil, resolveErr
+		return preparedChatRequest{}, resolveErr
 	}
 
 	var explicitPriceLimit *routing.PriceLimit
@@ -563,7 +631,7 @@ func (s *ModelProxy) prepareChatRequest(
 	}
 	providerPrefs, err := parseProviderPreferencesWithPriceLimit(effectiveReq.Provider, explicitPriceLimit)
 	if err != nil {
-		return nil, err
+		return preparedChatRequest{}, err
 	}
 	if resolvedVariant == routing.VariantFree {
 		var base routing.ProviderPreferences
@@ -581,7 +649,7 @@ func (s *ModelProxy) prepareChatRequest(
 		availableFree := s.availableFreeModelIDs(ctx)
 		decision, autoErr := routing.SelectFreeAutoModel(effectiveReq, availableFree)
 		if autoErr != nil {
-			return nil, UnavailableError{autoErr}
+			return preparedChatRequest{}, UnavailableError{autoErr}
 		}
 		cp := *effectiveReq
 		cp.Model = decision.SelectedModel
@@ -597,7 +665,7 @@ func (s *ModelProxy) prepareChatRequest(
 		available := s.availableModelIDs(ctx)
 		decision, autoErr := routing.SelectAutoModel(effectiveReq, available, s.getAutoRouterConfig())
 		if autoErr != nil {
-			return nil, UnavailableError{autoErr}
+			return preparedChatRequest{}, UnavailableError{autoErr}
 		}
 		cp := *effectiveReq
 		cp.Model = decision.SelectedModel
@@ -623,7 +691,7 @@ func (s *ModelProxy) prepareChatRequest(
 	// Evaluate PhasePreCall content guardrails (including adapted ContentFilter rules, fail-closed on block/error).
 	guardedReq, guardErr := s.applyPreCallGuardrails(ctx, effectiveReq)
 	if guardErr != nil {
-		return nil, guardErr
+		return preparedChatRequest{}, guardErr
 	}
 	effectiveReq = guardedReq
 
@@ -645,14 +713,14 @@ func (s *ModelProxy) prepareChatRequest(
 		}
 		transformed, applied, trErr := protocol.ApplyMiddleOutTransformStrict(effectiveReq, ctxWindow, reserveOutput)
 		if trErr != nil {
-			return nil, BadRequestError{trErr}
+			return preparedChatRequest{}, BadRequestError{trErr}
 		}
 		if applied && transformed != nil {
 			effectiveReq = transformed
 		}
 	}
 
-	return &preparedChatRequest{
+	return preparedChatRequest{
 		req:              effectiveReq,
 		extraModels:      extraModels,
 		providerPrefs:    providerPrefs,
@@ -739,7 +807,7 @@ func (s *ModelProxy) executeChatCompletion(
 		if requestedModelFromContext(ctx) == "" && strings.TrimSpace(openAiRequest.Model) != "" {
 			ctx = withRequestedModel(ctx, openAiRequest.Model)
 		}
-		if routing.SessionIDFromContext(ctx) == "" {
+		if affCfg := s.sessionAffinityConfig(); affCfg != nil && affCfg.Enabled && routing.SessionIDFromContext(ctx) == "" {
 			if sid := extractSessionIDFromChatMetadata(openAiRequest); sid != "" {
 				ctx = routing.WithSessionID(ctx, sid)
 			}
@@ -855,66 +923,6 @@ func (s *ModelProxy) executeChatCompletion(
 		filterRejectErr = BadRequestError{fmt.Errorf("explicit safety_settings require a native Gemini backend (studio or vertex)")}
 	}
 
-	runUpstream := func(execCtx context.Context) (*openai.ChatCompletionResponse, executionMeta, error) {
-		return executeModelOperation(execCtx, s, modelExecOptions[*openai.ChatCompletionResponse]{
-			EndpointPath:    endpointPath,
-			RawModel:        effectiveReq.Model,
-			ExtraModels:     prepared.extraModels,
-			ProviderPrefs:   prepared.providerPrefs,
-			EstimatedTokens: estTokens,
-			FilterEndpoint:  filterEndpoint,
-			FilterRejectErr: filterRejectErr,
-			ChatRequest:     effectiveReq,
-			AllowHedge:      true,
-			Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ChatCompletionResponse], error) {
-				reqCopy := cloneChatRequestForEndpoint(effectiveReq, ep, resolvedModel)
-				callCtx = withOpenRouterAttribution(callCtx, ep)
-				out, callErr := ep.endpoint.GenerateChatCompletion(callCtx, reqCopy)
-				if callErr != nil {
-					return endpointCallResult[*openai.ChatCompletionResponse]{}, callErr
-				}
-				if out == nil {
-					return endpointCallResult[*openai.ChatCompletionResponse]{}, fmt.Errorf("empty chat completion response")
-				}
-
-				// Apply outbound PII masking and OpenRouter reasoning exclusion when enabled.
-				if maskPII && piiMasker != nil {
-					maskChatResponsePII(piiMasker, out)
-				}
-				if prepared.excludeReasoning {
-					stripChatResponseReasoning(out)
-				}
-
-				calculatedCost := cost.CalculateChatCostForProvider(ep.endpoint.Provider(), resolvedModel, out.Usage)
-				if out.Usage.Cost == nil && (calculatedCost > 0 || prepared.includeUsageCost) {
-					c := calculatedCost
-					out.Usage.Cost = &c
-				}
-				totalToks := int64(out.Usage.TotalTokens)
-				if totalToks == 0 {
-					totalToks = int64(out.Usage.PromptTokens + out.Usage.CompletionTokens)
-				}
-				var cachedToks, reasoningToks int64
-				if out.Usage.PromptTokensDetails != nil {
-					cachedToks = int64(out.Usage.PromptTokensDetails.CachedTokens)
-				}
-				if out.Usage.CompletionTokensDetails != nil {
-					reasoningToks = int64(out.Usage.CompletionTokensDetails.ReasoningTokens)
-				}
-				return endpointCallResult[*openai.ChatCompletionResponse]{
-					Value:           out,
-					ResponseID:      out.Id,
-					InputTokens:     int64(out.Usage.PromptTokens),
-					OutputTokens:    int64(out.Usage.CompletionTokens),
-					CachedTokens:    cachedToks,
-					ReasoningTokens: reasoningToks,
-					TotalTokens:     totalToks,
-					CostUSD:         calculatedCost,
-				}, nil
-			},
-		})
-	}
-
 	var (
 		resp *openai.ChatCompletionResponse
 		meta executionMeta
@@ -935,7 +943,7 @@ func (s *ModelProxy) executeChatCompletion(
 				Content:  collectChatRequestPromptText(effectiveReq),
 			},
 			func(upstreamCtx context.Context) (execOutcome, error) {
-				rOut, mOut, eOut := runUpstream(upstreamCtx)
+				rOut, mOut, eOut := s.runChatUpstream(upstreamCtx, endpointPath, effectiveReq, prepared, estTokens, filterEndpoint, filterRejectErr)
 				return execOutcome{resp: rOut, meta: mOut}, eOut
 			},
 		)
@@ -957,7 +965,7 @@ func (s *ModelProxy) executeChatCompletion(
 		meta = outcome.meta
 		err = duringErr
 	} else {
-		resp, meta, err = runUpstream(ctx)
+		resp, meta, err = s.runChatUpstream(ctx, endpointPath, effectiveReq, prepared, estTokens, filterEndpoint, filterRejectErr)
 	}
 	if err != nil {
 		return nil, meta, err
@@ -992,6 +1000,76 @@ func (s *ModelProxy) executeChatCompletion(
 	return resp, meta, nil
 }
 
+func (s *ModelProxy) runChatUpstream(
+	execCtx context.Context,
+	endpointPath string,
+	effectiveReq *openai.ChatCompletionRequest,
+	prepared preparedChatRequest,
+	estTokens int,
+	filterEndpoint func(ep *endpointStatus) bool,
+	filterRejectErr error,
+) (*openai.ChatCompletionResponse, executionMeta, error) {
+	piiMasker := prepared.piiMasker
+	maskPII := prepared.maskPII
+	return executeModelOperation(execCtx, s, modelExecOptions[*openai.ChatCompletionResponse]{
+		EndpointPath:    endpointPath,
+		RawModel:        effectiveReq.Model,
+		ExtraModels:     prepared.extraModels,
+		ProviderPrefs:   prepared.providerPrefs,
+		EstimatedTokens: estTokens,
+		FilterEndpoint:  filterEndpoint,
+		FilterRejectErr: filterRejectErr,
+		ChatRequest:     effectiveReq,
+		AllowHedge:      true,
+		Invoke: func(callCtx context.Context, ep *endpointStatus, resolvedModel string) (endpointCallResult[*openai.ChatCompletionResponse], error) {
+			reqCopy := cloneChatRequestForEndpoint(effectiveReq, ep, resolvedModel)
+			callCtx = withOpenRouterAttribution(callCtx, ep)
+			out, callErr := ep.endpoint.GenerateChatCompletion(callCtx, reqCopy)
+			if callErr != nil {
+				return endpointCallResult[*openai.ChatCompletionResponse]{}, callErr
+			}
+			if out == nil {
+				return endpointCallResult[*openai.ChatCompletionResponse]{}, fmt.Errorf("empty chat completion response")
+			}
+
+			// Apply outbound PII masking and OpenRouter reasoning exclusion when enabled.
+			if maskPII && piiMasker != nil {
+				maskChatResponsePII(piiMasker, out)
+			}
+			if prepared.excludeReasoning {
+				stripChatResponseReasoning(out)
+			}
+
+			calculatedCost := cost.CalculateChatCostForProviderRegion(ep.endpoint.Provider(), ep.endpoint.Region(), resolvedModel, out.Usage)
+			if out.Usage.Cost == nil && (calculatedCost > 0 || prepared.includeUsageCost) {
+				c := calculatedCost
+				out.Usage.Cost = &c
+			}
+			totalToks := int64(out.Usage.TotalTokens)
+			if totalToks == 0 {
+				totalToks = int64(out.Usage.PromptTokens + out.Usage.CompletionTokens)
+			}
+			var cachedToks, reasoningToks int64
+			if out.Usage.PromptTokensDetails != nil {
+				cachedToks = int64(out.Usage.PromptTokensDetails.CachedTokens)
+			}
+			if out.Usage.CompletionTokensDetails != nil {
+				reasoningToks = int64(out.Usage.CompletionTokensDetails.ReasoningTokens)
+			}
+			return endpointCallResult[*openai.ChatCompletionResponse]{
+				Value:           out,
+				ResponseID:      out.Id,
+				InputTokens:     int64(out.Usage.PromptTokens),
+				OutputTokens:    int64(out.Usage.CompletionTokens),
+				CachedTokens:    cachedToks,
+				ReasoningTokens: reasoningToks,
+				TotalTokens:     totalToks,
+				CostUSD:         calculatedCost,
+			}, nil
+		},
+	})
+}
+
 // executeChatStream runs streaming chat completions across OpenAI, Anthropic, and Responses APIs
 // with virtual-key validation, usage accounting, intelligent routing, fallback model chains,
 // RPM/TPM enforcement, safe SSE error marshaling, complete channel draining, and streaming PII redaction.
@@ -1007,7 +1085,7 @@ func (s *ModelProxy) executeChatStream(
 		if requestedModelFromContext(ctx) == "" && strings.TrimSpace(openAiRequest.Model) != "" {
 			ctx = withRequestedModel(ctx, openAiRequest.Model)
 		}
-		if routing.SessionIDFromContext(ctx) == "" {
+		if affCfg := s.sessionAffinityConfig(); affCfg != nil && affCfg.Enabled && routing.SessionIDFromContext(ctx) == "" {
 			if sid := extractSessionIDFromChatMetadata(openAiRequest); sid != "" {
 				ctx = routing.WithSessionID(ctx, sid)
 			}
@@ -1026,17 +1104,18 @@ func (s *ModelProxy) executeChatStream(
 	defer s.activeRequests.Add(-1)
 
 	var residencyGroup *routing.ResidencyGroup
+	var modelChainBuf [4]string
 	var models []string
 	if grp, ok := s.resolveResidencyGroup(strings.TrimSpace(effectiveReq.Model)); ok && grp != nil {
 		residencyGroup = grp
 		if !grp.AllowFallbacks {
 			// Strict data-residency compliance: never expand cross-model or caller-supplied fallbacks.
-			models = []string{grp.Model}
+			models = append(modelChainBuf[:0], grp.Model)
 		} else {
-			models = s.resolveModelChainWithExtra(grp.Model, prepared.extraModels)
+			models = s.resolveModelChainWithExtraBuf(modelChainBuf[:0], grp.Model, prepared.extraModels)
 		}
 	} else {
-		models = s.resolveModelChainWithExtra(effectiveReq.Model, prepared.extraModels)
+		models = s.resolveModelChainWithExtraBuf(modelChainBuf[:0], effectiveReq.Model, prepared.extraModels)
 	}
 	if len(models) == 0 {
 		err := BadRequestError{fmt.Errorf("model is required")}
@@ -1045,7 +1124,12 @@ func (s *ModelProxy) executeChatStream(
 	}
 
 	estInputTokens := protocol.EstimateChatTokens(effectiveReq)
+	origPrimaryModel := models[0]
 	models = s.applyPreCallFallbackSelection(models, estInputTokens, residencyGroup)
+	reqModel := requestedModelFromContext(ctx)
+	if reqModel == "" {
+		reqModel = origPrimaryModel
+	}
 
 	// Check streaming replay cache before upstream dispatch (enforcing virtual-key & tenant admission first).
 	if cacheMgr := s.getCacheManager(); cacheMgr != nil && !streamPIIRedact && len(s.resolvePostCallPipelines(ctx)) == 0 && s.resolveDuringCallPipeline(ctx) == nil {
@@ -1130,10 +1214,7 @@ func (s *ModelProxy) executeChatStream(
 	}
 
 	requireNativeGemini := len(effectiveReq.SafetySettings) > 0
-	seenModels := make(map[string]struct{}, len(models)+4)
-	for _, m := range models {
-		seenModels[strings.TrimSpace(m)] = struct{}{}
-	}
+	var seenModels map[string]struct{}
 
 	var lastError error
 	for modelIdx := 0; modelIdx < len(models); modelIdx++ {
@@ -1190,11 +1271,15 @@ func (s *ModelProxy) executeChatStream(
 			var allEndpoints []*endpointStatus
 			selectedEP, allEndpoints, routerSelected, routeErr = s.intelligentRouteRequestWithResidency(ctx, desiredProvider, desiredRegion, modelOrAlias, effectiveReq, activeResidency)
 			if routeErr == nil && len(allEndpoints) > 0 {
-				endpoints = make([]*endpointStatus, 0, len(allEndpoints))
-				endpoints = append(endpoints, selectedEP)
-				for _, ep := range allEndpoints {
-					if ep != selectedEP {
-						endpoints = append(endpoints, ep)
+				if allEndpoints[0] == selectedEP {
+					endpoints = allEndpoints
+				} else {
+					endpoints = make([]*endpointStatus, 0, len(allEndpoints))
+					endpoints = append(endpoints, selectedEP)
+					for _, ep := range allEndpoints {
+						if ep != selectedEP {
+							endpoints = append(endpoints, ep)
+						}
 					}
 				}
 			}
@@ -1229,12 +1314,15 @@ func (s *ModelProxy) executeChatStream(
 			}
 		}
 
+		usedFallbackModel := modelIdx > 0 || !strings.EqualFold(candidateModel, origPrimaryModel)
 		committed, succeeded, streamErr := s.streamAcrossEndpoints(
 			ctx,
 			endpoints,
 			selectedEP,
 			routerSelected,
 			modelOrAlias,
+			reqModel,
+			usedFallbackModel,
 			modelIdx < len(models)-1,
 			effectiveReq,
 			estInputTokens,
@@ -1244,7 +1332,7 @@ func (s *ModelProxy) executeChatStream(
 			prepared.excludeReasoning,
 			prepared.includeUsageCost,
 			piiMasker,
-			lease,
+			&lease,
 			sink,
 		)
 		if succeeded {
@@ -1266,14 +1354,22 @@ func (s *ModelProxy) executeChatStream(
 			break
 		}
 		// Inject error-class-specific fallback models (context_window, content_policy, rate_limit, etc.) next.
-		if classFallbacks := s.resolveErrorClassFallbacks(candidateModel, streamErr, seenModels, residencyGroup); len(classFallbacks) > 0 {
-			nextIdx := modelIdx + 1
-			expanded := make([]string, 0, len(models)+len(classFallbacks))
-			expanded = append(expanded, models[:nextIdx]...)
-			expanded = append(expanded, classFallbacks...)
-			expanded = append(expanded, models[nextIdx:]...)
-			models = expanded
-			continue
+		if s.getFallbackPolicy() != nil {
+			if seenModels == nil {
+				seenModels = make(map[string]struct{}, len(models)+4)
+				for _, m := range models {
+					seenModels[strings.TrimSpace(m)] = struct{}{}
+				}
+			}
+			if classFallbacks := s.resolveErrorClassFallbacks(candidateModel, streamErr, seenModels, residencyGroup); len(classFallbacks) > 0 {
+				nextIdx := modelIdx + 1
+				expanded := make([]string, 0, len(models)+len(classFallbacks))
+				expanded = append(expanded, models[:nextIdx]...)
+				expanded = append(expanded, classFallbacks...)
+				expanded = append(expanded, models[nextIdx:]...)
+				models = expanded
+				continue
+			}
 		}
 		if isInvalidRequestError(streamErr) {
 			break
@@ -1298,6 +1394,8 @@ func (s *ModelProxy) streamAcrossEndpoints(
 	selectedEP *endpointStatus,
 	routerSelected bool,
 	modelOrAlias string,
+	reqModel string,
+	usedFallbackModel bool,
 	hasFallbackModels bool,
 	effectiveReq *openai.ChatCompletionRequest,
 	estInputTokens int,
@@ -1317,17 +1415,26 @@ func (s *ModelProxy) streamAcrossEndpoints(
 		}
 	}()
 
-	if len(endpoints) > 0 {
-		avail := make([]*endpointStatus, 0, len(endpoints))
-		for _, ep := range endpoints {
-			if s.isEndpointCooldownAvailable(ctx, ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name) {
+	if ct := s.CooldownTracker(); ct != nil && ct.HasActiveCooldowns() && len(endpoints) > 0 {
+		var avail []*endpointStatus
+		for i, ep := range endpoints {
+			if ok, _ := ct.IsAvailable(ctx, ep.endpoint.Provider(), ep.endpoint.Region(), ep.modelStatus.Name, ep.endpoint.Region()); !ok {
+				if avail == nil {
+					avail = make([]*endpointStatus, 0, len(endpoints))
+					avail = append(avail, endpoints[:i]...)
+				}
+				continue
+			}
+			if avail != nil {
 				avail = append(avail, ep)
 			}
 		}
-		if len(avail) > 0 {
-			endpoints = avail
-		} else if hasFallbackModels {
-			return false, false, RateLimitError{fmt.Errorf("all endpoints for model %s are in cooldown", modelOrAlias)}
+		if avail != nil {
+			if len(avail) > 0 {
+				endpoints = avail
+			} else if hasFallbackModels {
+				return false, false, RateLimitError{fmt.Errorf("all endpoints for model %s are in cooldown", modelOrAlias)}
+			}
 		}
 	}
 
@@ -1382,6 +1489,8 @@ func (s *ModelProxy) streamAcrossEndpoints(
 				selectedEP,
 				&routerRecorded,
 				modelOrAlias,
+				reqModel,
+				usedFallbackModel,
 				effectiveReq,
 				estInputTokens,
 				tpmReserved,
@@ -1411,15 +1520,23 @@ func (s *ModelProxy) streamAcrossEndpoints(
 			}
 		}
 
-		if bestEndpoint != nil && shortestWaiting > 0 && waitAttempt < maxLocalRateLimitWaits {
-			waitDur := shortestWaiting
-			if waitDur > maxLocalRateLimitWait {
-				waitDur = maxLocalRateLimitWait
+		if bestEndpoint != nil && shortestWaiting > 0 {
+			if waitAttempt < maxLocalRateLimitWaits {
+				waitDur, shouldWait := boundedLocalRateLimitWait(shortestWaiting, hasFallbackModels, len(endpoints))
+				if !shouldWait {
+					if lastErr == nil {
+						lastErr = RateLimitError{fmt.Errorf("local rate limit wait exceeded for model %s", modelOrAlias)}
+					}
+					break
+				}
+				if sleepErr := sleepWithContext(ctx, waitDur); sleepErr != nil {
+					return false, false, RequestTimeoutError{fmt.Errorf("request canceled")}
+				}
+				continue
 			}
-			if sleepErr := sleepWithContext(ctx, waitDur); sleepErr != nil {
-				return false, false, RequestTimeoutError{fmt.Errorf("request canceled")}
+			if lastErr == nil {
+				lastErr = RateLimitError{fmt.Errorf("local rate limit exceeded for model %s", modelOrAlias)}
 			}
-			continue
 		}
 		break
 	}
@@ -1447,12 +1564,895 @@ func choiceDeltaHasNonContentPayload(c *openai.ChoiceDelta) bool {
 		c.StopSequence != nil
 }
 
+// streamAttemptState holds per-attempt streaming state on the stack of
+// streamFromSingleEndpoint, avoiding heap-escaping nested closures and sync.Once.
+type streamAttemptState struct {
+	s                   *ModelProxy
+	ctx                 context.Context
+	attemptCancel       context.CancelFunc
+	ep                  *endpointStatus
+	prov                string
+	reg                 string
+	modelOrAlias        string
+	reqModel            string
+	usedFallbackModel   bool
+	estInputTokens      int
+	tpmReserved         bool
+	endpointPath        string
+	reqStart            time.Time
+	callStart           time.Time
+	streamPIIRedact     bool
+	excludeReasoning    bool
+	includeUsageCost    bool
+	piiMasker           *security.PIIMasker
+	guardrailPipelines  []*guardrails.Pipeline
+	ownerID             string
+	captureForCache     bool
+	needsChoiceProc     bool
+	canReuseChunk       bool
+	defaultFingerprint  string
+	sink                streamSink
+	choiceStates        map[int]*choiceStreamPolicyState
+	cachedChunks        []*openai.ChatCompletionStreamResponse
+	committed           bool
+	settled             bool
+	receivedAnyChunk    bool
+	usageSeen           bool
+	observedUsage       openai.Usage
+	emittedQuarterUnits int64
+	lastChunkID         string
+	lastCreated         int64
+	reusableChunk       openai.ChatCompletionStreamResponse
+	streamErr           error
+}
+
+func (a *streamAttemptState) getChoiceState(choiceIdx int) *choiceStreamPolicyState {
+	if a.choiceStates == nil {
+		a.choiceStates = make(map[int]*choiceStreamPolicyState, 2)
+	}
+	st, ok := a.choiceStates[choiceIdx]
+	if !ok {
+		var redactor *security.StreamPIIRedactor
+		if a.streamPIIRedact && a.piiMasker != nil {
+			redactor = security.NewStreamPIIRedactor(a.piiMasker, security.DefaultStreamLookaheadBytes)
+		}
+		st = &choiceStreamPolicyState{redactor: redactor}
+		a.choiceStates[choiceIdx] = st
+	}
+	return st
+}
+
+func (a *streamAttemptState) commitStart() error {
+	if a.committed {
+		return nil
+	}
+	a.committed = true
+	return a.sink.WriteStart(executionMeta{
+		Provider:        a.prov,
+		Region:          a.reg,
+		Model:           a.ep.modelStatus.Name,
+		providerHdr:     a.ep.providerHdr,
+		regionHdr:       a.ep.regionHdr,
+		modelHdr:        a.ep.modelHdr,
+		RequestedModel:  a.reqModel,
+		TotalLatency:    time.Since(a.reqStart),
+		UpstreamLatency: time.Since(a.callStart),
+		CostUSD:         0,
+		Cache:           cacheStatusBypass,
+		Hedged:          false,
+		FallbackUsed:    isFallbackServed(a.reqModel, a.ep.modelStatus.Name, a.usedFallbackModel),
+	})
+}
+
+func (a *streamAttemptState) settleConsumedUsage(lease *inferenceQuotaLease, statusCode int, upstreamLatency time.Duration, errMsg string) executionMeta {
+	finalUsage := a.observedUsage
+	if !a.usageSeen {
+		finalUsage.PromptTokens = clampInt32(int64(a.estInputTokens))
+		finalUsage.CompletionTokens = clampInt32(int64(protocol.TokensFromQuarterUnits(a.emittedQuarterUnits)))
+		finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
+	} else {
+		if finalUsage.PromptTokens == 0 && a.estInputTokens > 0 {
+			finalUsage.PromptTokens = clampInt32(int64(a.estInputTokens))
+		}
+		if finalUsage.TotalTokens == 0 || finalUsage.TotalTokens < finalUsage.PromptTokens+finalUsage.CompletionTokens {
+			finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
+		}
+	}
+
+	var cachedToks, reasoningToks int64
+	if finalUsage.PromptTokensDetails != nil {
+		cachedToks = int64(finalUsage.PromptTokensDetails.CachedTokens)
+	}
+	if finalUsage.CompletionTokensDetails != nil {
+		reasoningToks = int64(finalUsage.CompletionTokensDetails.ReasoningTokens)
+	}
+
+	fallbackUsed := isFallbackServed(a.reqModel, a.ep.modelStatus.Name, a.usedFallbackModel)
+	calculatedCost := cost.CalculateChatCostForProviderRegion(a.prov, a.reg, a.ep.modelStatus.Name, finalUsage)
+	streamMeta := executionMeta{
+		Provider:        a.prov,
+		Region:          a.reg,
+		Model:           a.ep.modelStatus.Name,
+		providerHdr:     a.ep.providerHdr,
+		regionHdr:       a.ep.regionHdr,
+		modelHdr:        a.ep.modelHdr,
+		RequestedModel:  a.reqModel,
+		ResponseID:      a.lastChunkID,
+		TotalLatency:    time.Since(a.reqStart),
+		UpstreamLatency: upstreamLatency,
+		CostUSD:         calculatedCost,
+		Cache:           cacheStatusBypass,
+		Hedged:          false,
+		FallbackUsed:    fallbackUsed,
+		Streamed:        true,
+		Stream:          true,
+		InputTokens:     int64(finalUsage.PromptTokens),
+		OutputTokens:    int64(finalUsage.CompletionTokens),
+		CachedTokens:    cachedToks,
+		ReasoningTokens: reasoningToks,
+		TotalTokens:     int64(finalUsage.TotalTokens),
+	}
+
+	if !a.settled {
+		a.settled = true
+		if a.tpmReserved {
+			a.s.getTPMTracker().Reconcile(tpmKeyFor(a.ep, a.modelOrAlias), a.estInputTokens, int(finalUsage.TotalTokens))
+		}
+		lease.Settle(a.ep.modelStatus.Name, int64(finalUsage.TotalTokens), calculatedCost)
+		if a.s.router != nil && finalUsage.CompletionTokens > 0 && upstreamLatency > 0 {
+			a.s.router.RecordOutputTokens(a.prov, a.reg, int(finalUsage.CompletionTokens), upstreamLatency)
+		}
+		a.s.recordInferenceOutcome(a.ctx, a.endpointPath, "POST", statusCode, streamMeta, errMsg)
+		if statusCode < 400 {
+			a.s.recordGeneration(a.ctx, a.lastChunkID, streamMeta)
+		}
+	}
+	return streamMeta
+}
+
+func (a *streamAttemptState) flushChoice(choiceIdx int, st *choiceStreamPolicyState) error {
+	if st == nil || st.redactor == nil || st.flushed {
+		return nil
+	}
+	st.flushed = true
+	remaining := st.redactor.Flush()
+	if remaining == "" {
+		return nil
+	}
+	safeTail, gErr := applyStreamOutputPolicies(a.ctx, a.guardrailPipelines, a.ep.modelStatus.Name, a.ownerID, st, remaining)
+	if gErr != nil {
+		return gErr
+	}
+	if safeTail == "" {
+		return nil
+	}
+	if err := a.commitStart(); err != nil {
+		return err
+	}
+	remCopy := safeTail
+	chunk := openai.FinalizeStreamResponse(a.prov, a.reg, a.ep.modelStatus.Name, &openai.ChatCompletionStreamResponse{
+		Id:      a.lastChunkID,
+		Created: a.lastCreated,
+		Choices: []openai.ChoiceDelta{
+			{
+				Index: clampInt32(int64(choiceIdx)),
+				Delta: openai.MessageDelta{
+					Content: &remCopy,
+				},
+			},
+		},
+	})
+	return a.sink.WriteChunk(chunk)
+}
+
+func (a *streamAttemptState) flushAllChoices() error {
+	if len(a.choiceStates) == 0 {
+		return nil
+	}
+	indices := make([]int, 0, len(a.choiceStates))
+	for idx := range a.choiceStates {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+	for _, idx := range indices {
+		if flushErr := a.flushChoice(idx, a.choiceStates[idx]); flushErr != nil {
+			return flushErr
+		}
+	}
+	return nil
+}
+
+func (a *streamAttemptState) processChunk(chunk *openai.ChatCompletionStreamResponse) bool {
+	if chunk == nil {
+		return true
+	}
+	a.receivedAnyChunk = true
+
+	if chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 || chunk.Usage.TotalTokens > 0) {
+		a.usageSeen = true
+		if chunk.Usage.PromptTokens > 0 {
+			a.observedUsage.PromptTokens = chunk.Usage.PromptTokens
+		}
+		if chunk.Usage.CompletionTokens > 0 {
+			a.observedUsage.CompletionTokens = chunk.Usage.CompletionTokens
+		}
+		if chunk.Usage.TotalTokens > 0 {
+			a.observedUsage.TotalTokens = chunk.Usage.TotalTokens
+		}
+		if chunk.Usage.PromptTokensDetails != nil {
+			a.observedUsage.PromptTokensDetails = chunk.Usage.PromptTokensDetails
+		}
+		if chunk.Usage.CompletionTokensDetails != nil {
+			a.observedUsage.CompletionTokensDetails = chunk.Usage.CompletionTokensDetails
+		}
+		if chunk.Usage.Cost != nil {
+			a.observedUsage.Cost = chunk.Usage.Cost
+		}
+	}
+
+	// Accumulate quarter-token units incrementally (zero allocation) in case upstream omits Usage.
+	if !a.usageSeen && len(chunk.Choices) > 0 {
+		for i := range chunk.Choices {
+			d := &chunk.Choices[i].Delta
+			if d.Content != nil && *d.Content != "" {
+				a.emittedQuarterUnits += protocol.AccumulateTextTokenUnits(*d.Content)
+			}
+			if d.ReasoningContent != nil && *d.ReasoningContent != "" {
+				a.emittedQuarterUnits += protocol.AccumulateTextTokenUnits(*d.ReasoningContent)
+			}
+			for j := range d.ToolCalls {
+				if d.ToolCalls[j].Function != nil && d.ToolCalls[j].Function.Arguments != "" {
+					a.emittedQuarterUnits += protocol.AccumulateTextTokenUnits(d.ToolCalls[j].Function.Arguments)
+				}
+			}
+		}
+	}
+
+	var finalized *openai.ChatCompletionStreamResponse
+	if a.canReuseChunk {
+		a.reusableChunk = *chunk
+		finalized = &a.reusableChunk
+	} else {
+		cp := *chunk
+		finalized = &cp
+	}
+
+	if finalized.Id == "" {
+		if a.lastChunkID != "" {
+			finalized.Id = a.lastChunkID
+		} else {
+			finalized = openai.FinalizeStreamResponse(a.prov, a.reg, a.ep.modelStatus.Name, finalized)
+			if chunk.ServiceTier != nil {
+				stCopy := *chunk.ServiceTier
+				finalized.ServiceTier = &stCopy
+			}
+			if chunk.SystemFingerprint != "" {
+				finalized.SystemFingerprint = chunk.SystemFingerprint
+			}
+		}
+	}
+	if finalized.Created == 0 {
+		finalized.Created = time.Now().Unix()
+	}
+	finalized.Model = a.ep.modelStatus.Name
+	finalized.Object = "chat.completion.chunk"
+	if finalized.SystemFingerprint == "" {
+		finalized.SystemFingerprint = a.defaultFingerprint
+	}
+	if finalized.Usage != nil && finalized.Usage.Cost == nil {
+		chunkCost := cost.CalculateChatCostForProviderRegion(a.prov, a.reg, a.ep.modelStatus.Name, *finalized.Usage)
+		if chunkCost > 0 || a.includeUsageCost {
+			uCopy := *finalized.Usage
+			c := chunkCost
+			uCopy.Cost = &c
+			finalized.Usage = &uCopy
+		}
+	}
+	a.lastChunkID = finalized.Id
+	a.lastCreated = finalized.Created
+
+	if len(finalized.Choices) > 0 {
+		if !a.needsChoiceProc {
+			// Zero-alloc fast path when PII redaction, stream guardrails, and reasoning exclusion are disabled.
+			allKept := true
+			for i := range finalized.Choices {
+				c := &finalized.Choices[i]
+				if (c.Delta.Content == nil || *c.Delta.Content == "") && !choiceDeltaHasNonContentPayload(c) {
+					allKept = false
+					break
+				}
+			}
+			if !allKept {
+				keptChoices := make([]openai.ChoiceDelta, 0, len(finalized.Choices))
+				for i := range finalized.Choices {
+					c := finalized.Choices[i]
+					if (c.Delta.Content != nil && *c.Delta.Content != "") || choiceDeltaHasNonContentPayload(&c) {
+						keptChoices = append(keptChoices, c)
+					}
+				}
+				if len(keptChoices) == 0 && finalized.Usage == nil {
+					return true
+				}
+				finalized.Choices = keptChoices
+			}
+		} else {
+			keptChoices := make([]openai.ChoiceDelta, 0, len(finalized.Choices))
+			for i := range finalized.Choices {
+				c := finalized.Choices[i]
+				if a.excludeReasoning {
+					c.Delta.ReasoningContent = nil
+					c.Delta.ThoughtSignature = nil
+					c.Delta.RedactedThinkingData = nil
+				}
+				choiceIdx := int(c.Index)
+				var st *choiceStreamPolicyState
+				if a.streamPIIRedact || len(a.guardrailPipelines) > 0 {
+					st = a.getChoiceState(choiceIdx)
+				}
+				hasFinish := c.FinishReason != nil && *c.FinishReason != ""
+
+				if c.Delta.Content != nil && *c.Delta.Content != "" {
+					deltaText := *c.Delta.Content
+					if st != nil && st.redactor != nil {
+						deltaText = st.redactor.Push(deltaText)
+					}
+					if deltaText == "" {
+						c.Delta.Content = nil
+					} else if len(a.guardrailPipelines) > 0 {
+						safeText, gErr := applyStreamOutputPolicies(a.ctx, a.guardrailPipelines, a.ep.modelStatus.Name, a.ownerID, st, deltaText)
+						if gErr != nil {
+							a.streamErr = gErr
+							a.attemptCancel()
+							return false
+						}
+						safeCopy := safeText
+						c.Delta.Content = &safeCopy
+					} else if st != nil && st.redactor != nil {
+						safeCopy := deltaText
+						c.Delta.Content = &safeCopy
+					}
+				}
+
+				// Flush buffered lookahead bytes through unified output policy BEFORE emitting finish_reason.
+				if hasFinish && st != nil {
+					if flushErr := a.flushChoice(choiceIdx, st); flushErr != nil {
+						a.streamErr = flushErr
+						a.attemptCancel()
+						return false
+					}
+				}
+
+				if (c.Delta.Content != nil && *c.Delta.Content != "") || choiceDeltaHasNonContentPayload(&c) {
+					keptChoices = append(keptChoices, c)
+				}
+			}
+			if len(keptChoices) == 0 && finalized.Usage == nil {
+				// All choices were buffered in lookahead windows with no other metadata; wait for next delta or flush.
+				return true
+			}
+			finalized.Choices = keptChoices
+		}
+	}
+
+	if startErr := a.commitStart(); startErr != nil {
+		a.streamErr = startErr
+		a.attemptCancel()
+		return false
+	}
+	if writeErr := a.sink.WriteChunk(finalized); writeErr != nil {
+		a.streamErr = writeErr
+		a.attemptCancel()
+		return false
+	}
+	if a.captureForCache && len(a.cachedChunks) < maxCachedStreamChunks {
+		if len(finalized.Choices) > 0 && &finalized.Choices[0] == &chunk.Choices[0] {
+			clonedChoices := make([]openai.ChoiceDelta, len(finalized.Choices))
+			copy(clonedChoices, finalized.Choices)
+			finalized.Choices = clonedChoices
+		}
+		a.cachedChunks = append(a.cachedChunks, finalized)
+	}
+	return true
+}
+
+// rawOpenAIFrameHasSubstantiveContent performs a zero-alloc scan of a raw OpenAI
+// SSE JSON payload to detect whether it carries substantive content (matching
+// protocol.BootstrapChatStream's commit criterion before HTTP 200 headers are flushed).
+func rawOpenAIFrameHasSubstantiveContent(raw []byte) bool {
+	n := len(raw)
+	for i := 0; i < n; {
+		if raw[i] != '"' {
+			i++
+			continue
+		}
+		keyStart := i + 1
+		j := keyStart
+		for j < n {
+			c := raw[j]
+			if c == '"' {
+				break
+			}
+			if c == '\\' {
+				j += 2
+				continue
+			}
+			j++
+		}
+		if j >= n {
+			return false
+		}
+		keyEnd := j
+		pos := j + 1
+		for pos < n && raw[pos] <= ' ' {
+			pos++
+		}
+		if pos >= n || raw[pos] != ':' {
+			i = pos
+			continue
+		}
+		valPos := pos + 1
+		for valPos < n && raw[valPos] <= ' ' {
+			valPos++
+		}
+		if valPos >= n {
+			return false
+		}
+		switch string(raw[keyStart:keyEnd]) {
+		case "content", "reasoning_content", "refusal", "finish_reason":
+			if raw[valPos] == '"' && valPos+1 < n && raw[valPos+1] != '"' {
+				return true
+			}
+		case "tool_calls":
+			if raw[valPos] == '[' {
+				k := valPos + 1
+				for k < n && raw[k] <= ' ' {
+					k++
+				}
+				if k < n && raw[k] != ']' {
+					return true
+				}
+			}
+		case "function_call", "audio":
+			if raw[valPos] == '{' {
+				return true
+			}
+		}
+		i = valPos
+	}
+	return false
+}
+
+const maxPooledBootPendingCap = 16 << 10
+
+// rawStreamAttempt pools per-attempt callback state and frame buffer for the
+// zero-transcode RawOpenAIStreamEndpoint fast path, eliminating closure, bool,
+// slice, and buffer heap allocations on every OpenAI-compatible SSE stream.
+type rawStreamAttempt struct {
+	rawSink           *openAIChatStreamSink
+	frameBuf          bytes.Buffer
+	ep                *endpointStatus
+	prov              string
+	reg               string
+	reqModel          string
+	usedFallbackModel bool
+	reqStart          time.Time
+	callStart         time.Time
+	bootstrapActive   bool
+	bootMaxFrames     int
+	bootMaxBytes      int
+	committed         bool
+	receivedAny       bool
+	bootPendingBuf    []byte
+	bootPendingFrames int
+	onFrameFn         func([]byte) error
+}
+
+var rawStreamAttemptPool = sync.Pool{
+	New: func() any {
+		a := &rawStreamAttempt{}
+		a.frameBuf.Grow(512)
+		a.onFrameFn = a.onFrame
+		return a
+	},
+}
+
+func (a *rawStreamAttempt) commitStart() error {
+	if a.committed {
+		return nil
+	}
+	a.committed = true
+	return a.rawSink.WriteStart(executionMeta{
+		Provider:        a.prov,
+		Region:          a.reg,
+		Model:           a.ep.modelStatus.Name,
+		providerHdr:     a.ep.providerHdr,
+		regionHdr:       a.ep.regionHdr,
+		modelHdr:        a.ep.modelHdr,
+		RequestedModel:  a.reqModel,
+		TotalLatency:    time.Since(a.reqStart),
+		UpstreamLatency: time.Since(a.callStart),
+		CostUSD:         0,
+		Cache:           cacheStatusBypass,
+		Hedged:          false,
+		FallbackUsed:    isFallbackServed(a.reqModel, a.ep.modelStatus.Name, a.usedFallbackModel),
+	})
+}
+
+func (a *rawStreamAttempt) onFrame(data []byte) error {
+	if a.committed {
+		return a.rawSink.writeRawFrameWithBuf(&a.frameBuf, data)
+	}
+	if a.bootstrapActive &&
+		!rawOpenAIFrameHasSubstantiveContent(data) &&
+		a.bootPendingFrames+1 < a.bootMaxFrames &&
+		len(a.bootPendingBuf)+len(data)+8 <= a.bootMaxBytes {
+		a.bootPendingBuf = append(a.bootPendingBuf, "data: "...)
+		a.bootPendingBuf = append(a.bootPendingBuf, data...)
+		a.bootPendingBuf = append(a.bootPendingBuf, '\n', '\n')
+		a.bootPendingFrames++
+		return nil
+	}
+	if startErr := a.commitStart(); startErr != nil {
+		return startErr
+	}
+	a.receivedAny = true
+	if len(a.bootPendingBuf) > 0 {
+		if err := a.rawSink.writeRaw(a.bootPendingBuf); err != nil {
+			return err
+		}
+		a.bootPendingBuf = a.bootPendingBuf[:0]
+	}
+	return a.rawSink.writeRawFrameWithBuf(&a.frameBuf, data)
+}
+
+func releaseRawStreamAttempt(a *rawStreamAttempt) {
+	if a == nil {
+		return
+	}
+	if a.frameBuf.Cap() > maxPooledSSEBufCap {
+		return
+	}
+	a.frameBuf.Reset()
+	a.rawSink = nil
+	a.ep = nil
+	a.prov = ""
+	a.reg = ""
+	a.reqModel = ""
+	a.usedFallbackModel = false
+	a.bootstrapActive = false
+	a.bootMaxFrames = 0
+	a.bootMaxBytes = 0
+	a.committed = false
+	a.receivedAny = false
+	a.bootPendingFrames = 0
+	if cap(a.bootPendingBuf) > maxPooledBootPendingCap {
+		a.bootPendingBuf = nil
+	} else {
+		a.bootPendingBuf = a.bootPendingBuf[:0]
+	}
+	rawStreamAttemptPool.Put(a)
+}
+
+// rawAnthropicStreamAttempt pools per-attempt callback state and frame buffer
+// for the zero-transcode RawAnthropicStreamEndpoint fast path on /v1/messages.
+type rawAnthropicStreamAttempt struct {
+	anthSink          *anthropicStreamSink
+	frameBuf          bytes.Buffer
+	ep                *endpointStatus
+	prov              string
+	reg               string
+	reqModel          string
+	usedFallbackModel bool
+	reqStart          time.Time
+	callStart         time.Time
+	bootstrapActive   bool
+	bootMaxFrames     int
+	bootMaxBytes      int
+	committed         bool
+	receivedAny       bool
+	bootPendingBuf    []byte
+	bootPendingFrames int
+	onEventFn         func(eventType, data []byte) error
+}
+
+var rawAnthropicStreamAttemptPool = sync.Pool{
+	New: func() any {
+		a := &rawAnthropicStreamAttempt{}
+		a.frameBuf.Grow(512)
+		a.onEventFn = a.onEvent
+		return a
+	},
+}
+
+func isSubstantiveAnthropicSSEEvent(eventType []byte) bool {
+	switch string(eventType) {
+	case "content_block_delta", "message_delta", "message_stop":
+		return true
+	default:
+		return false
+	}
+}
+
+func appendRawAnthropicSSEFrame(dst, eventType, data []byte) []byte {
+	if len(eventType) > 0 {
+		dst = append(dst, "event: "...)
+		dst = append(dst, eventType...)
+		dst = append(dst, '\n')
+	}
+	dst = append(dst, "data: "...)
+	dst = append(dst, data...)
+	dst = append(dst, '\n', '\n')
+	return dst
+}
+
+func (a *rawAnthropicStreamAttempt) commitStart() error {
+	if a.committed {
+		return nil
+	}
+	a.committed = true
+	return a.anthSink.WriteStart(executionMeta{
+		Provider:        a.prov,
+		Region:          a.reg,
+		Model:           a.ep.modelStatus.Name,
+		providerHdr:     a.ep.providerHdr,
+		regionHdr:       a.ep.regionHdr,
+		modelHdr:        a.ep.modelHdr,
+		RequestedModel:  a.reqModel,
+		TotalLatency:    time.Since(a.reqStart),
+		UpstreamLatency: time.Since(a.callStart),
+		CostUSD:         0,
+		Cache:           cacheStatusBypass,
+		Hedged:          false,
+		FallbackUsed:    isFallbackServed(a.reqModel, a.ep.modelStatus.Name, a.usedFallbackModel),
+	})
+}
+
+func (a *rawAnthropicStreamAttempt) onEvent(eventType, data []byte) error {
+	if a.committed {
+		return a.anthSink.writeRawAnthropicEventWithBuf(&a.frameBuf, eventType, data)
+	}
+	need := len(data) + 8
+	if len(eventType) > 0 {
+		need += len(eventType) + 8
+	}
+	if a.bootstrapActive &&
+		!isSubstantiveAnthropicSSEEvent(eventType) &&
+		a.bootPendingFrames+1 < a.bootMaxFrames &&
+		len(a.bootPendingBuf)+need <= a.bootMaxBytes {
+		a.bootPendingBuf = appendRawAnthropicSSEFrame(a.bootPendingBuf, eventType, data)
+		a.bootPendingFrames++
+		return nil
+	}
+	if startErr := a.commitStart(); startErr != nil {
+		return startErr
+	}
+	a.receivedAny = true
+	if len(a.bootPendingBuf) > 0 {
+		a.bootPendingBuf = appendRawAnthropicSSEFrame(a.bootPendingBuf, eventType, data)
+		err := a.anthSink.writeRawBytes(a.bootPendingBuf)
+		a.bootPendingBuf = a.bootPendingBuf[:0]
+		return err
+	}
+	return a.anthSink.writeRawAnthropicEventWithBuf(&a.frameBuf, eventType, data)
+}
+
+func releaseRawAnthropicStreamAttempt(a *rawAnthropicStreamAttempt) {
+	if a == nil {
+		return
+	}
+	if a.frameBuf.Cap() > maxPooledSSEBufCap {
+		return
+	}
+	a.frameBuf.Reset()
+	a.anthSink = nil
+	a.ep = nil
+	a.prov = ""
+	a.reg = ""
+	a.reqModel = ""
+	a.usedFallbackModel = false
+	a.bootstrapActive = false
+	a.bootMaxFrames = 0
+	a.bootMaxBytes = 0
+	a.committed = false
+	a.receivedAny = false
+	a.bootPendingFrames = 0
+	if cap(a.bootPendingBuf) > maxPooledBootPendingCap {
+		a.bootPendingBuf = nil
+	} else {
+		a.bootPendingBuf = a.bootPendingBuf[:0]
+	}
+	rawAnthropicStreamAttemptPool.Put(a)
+}
+
+func (s *ModelProxy) tryStreamRawAnthropicEndpoint(
+	ctx context.Context,
+	ep *endpointStatus,
+	selectedEP *endpointStatus,
+	routerRecorded *atomic.Bool,
+	rawAnthropicEP provider.RawAnthropicStreamEndpoint,
+	anthSink *anthropicStreamSink,
+	reqCopy *openai.ChatCompletionRequest,
+	modelOrAlias string,
+	reqModel string,
+	usedFallbackModel bool,
+	estInputTokens int,
+	tpmReserved bool,
+	endpointPath string,
+	reqStart time.Time,
+	bootCfg protocol.BootstrapBufferConfig,
+	bootEnabled bool,
+	lease *inferenceQuotaLease,
+) (handled bool, committed bool, probeSettled bool, err error) {
+	prov, reg := ep.endpoint.Provider(), ep.endpoint.Region()
+	spanCtx, span := monitoring.StartGenAISpan(ctx, operationNameFromEndpointPath(endpointPath), prov, reg, ep.modelStatus.Name)
+	defer span.End()
+
+	callStart := time.Now()
+	ra, _ := rawAnthropicStreamAttemptPool.Get().(*rawAnthropicStreamAttempt)
+	if ra == nil {
+		ra = &rawAnthropicStreamAttempt{}
+		ra.frameBuf.Grow(512)
+		ra.onEventFn = ra.onEvent
+	}
+	defer releaseRawAnthropicStreamAttempt(ra)
+
+	bootMaxBytes := bootCfg.MaxBytes
+	if bootMaxBytes <= 0 {
+		bootMaxBytes = protocol.DefaultBootstrapMaxBytes
+	}
+	ra.anthSink = anthSink
+	ra.ep = ep
+	ra.prov = prov
+	ra.reg = reg
+	ra.reqModel = reqModel
+	ra.usedFallbackModel = usedFallbackModel
+	ra.reqStart = reqStart
+	ra.callStart = callStart
+	ra.bootstrapActive = bootEnabled && bootCfg.MaxFrames > 0
+	ra.bootMaxFrames = bootCfg.MaxFrames
+	ra.bootMaxBytes = bootMaxBytes
+	ra.committed = false
+	ra.receivedAny = false
+	ra.bootPendingBuf = ra.bootPendingBuf[:0]
+	ra.bootPendingFrames = 0
+
+	summary, rawErr := rawAnthropicEP.GenerateRawAnthropicStream(withOpenRouterAttribution(spanCtx, ep), reqCopy, ra.onEventFn)
+	if rawErr != nil && !ra.committed && errors.Is(rawErr, provider.ErrRawStreamUnsupported) {
+		return false, false, false, nil
+	}
+
+	inToks := max(summary.InputTokens, 0)
+	cachedToks := max(summary.CachedInputTokens, 0)
+	cacheCreationToks := max(summary.CacheCreationTokens, 0)
+	outToks := max(summary.OutputTokens, 0)
+	totalPromptToks := inToks + cachedToks + cacheCreationToks
+
+	var promptDetails openai.PromptTokensDetails
+	observedUsage := openai.Usage{
+		PromptTokens:     clampInt32(int64(totalPromptToks)),
+		CompletionTokens: clampInt32(int64(outToks)),
+		TotalTokens:      clampInt32(int64(totalPromptToks + outToks)),
+	}
+	if cachedToks > 0 || cacheCreationToks > 0 {
+		promptDetails.CachedTokens = clampInt32(int64(cachedToks))
+		promptDetails.CacheCreationTokens = clampInt32(int64(cacheCreationToks))
+		observedUsage.PromptTokensDetails = &promptDetails
+	}
+
+	st := streamAttemptState{
+		s:                 s,
+		ctx:               ctx,
+		ep:                ep,
+		prov:              prov,
+		reg:               reg,
+		modelOrAlias:      modelOrAlias,
+		reqModel:          reqModel,
+		usedFallbackModel: usedFallbackModel,
+		estInputTokens:    estInputTokens,
+		tpmReserved:       tpmReserved,
+		endpointPath:      endpointPath,
+		reqStart:          reqStart,
+		callStart:         callStart,
+		sink:              anthSink,
+		committed:         ra.committed,
+		receivedAnyChunk:  ra.receivedAny,
+		lastChunkID:       summary.ID,
+		usageSeen:         totalPromptToks > 0 || outToks > 0,
+		observedUsage:     observedUsage,
+	}
+
+	upstreamLatency := time.Since(callStart)
+	if ep == selectedEP {
+		routerRecorded.Store(true)
+	}
+
+	if rawErr != nil {
+		if ctx.Err() != nil {
+			st.streamErr = RequestTimeoutError{fmt.Errorf("request canceled")}
+		} else {
+			st.streamErr = rawErr
+		}
+		isClientCancel := ctx.Err() != nil
+		if st.receivedAnyChunk || st.committed || isClientCancel {
+			ce := classifyError(st.streamErr)
+			meta := st.settleConsumedUsage(lease, ce.status, upstreamLatency, ce.message)
+			monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, st.streamErr)
+		} else {
+			if tpmReserved {
+				s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), estInputTokens, 0)
+			}
+			monitoring.RecordGenAISpanResult(span, 0, 0, 0, 0, st.streamErr)
+		}
+
+		s.recordRouterOutcome(ep, upstreamLatency, 0, false, st.streamErr.Error())
+		_ = s.recordEndpointFailureHealth(ctx, prov, reg, ep.modelStatus.Name, st.streamErr, true)
+		probeSettled = true
+		if !isClientCancel {
+			s.observeUpstreamFailure(ctx, prov, ep.modelStatus.Name, endpointPath, st.streamErr)
+		}
+
+		if retryAfter, isRL := classifyRateLimitError(st.streamErr); isRL {
+			s.disableRateLimitedEndpointFor(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias), retryAfter)
+			return true, st.committed, probeSettled, mapUpstreamRateLimitError(st.streamErr)
+		}
+		if isClientCancel {
+			return true, st.committed, probeSettled, RequestTimeoutError{fmt.Errorf("request canceled")}
+		}
+		var httpErr *provider.HTTPStatusError
+		if errors.As(st.streamErr, &httpErr) && httpErr != nil && httpErr.IsClientError() {
+			return true, st.committed, probeSettled, mapUpstreamClientError(httpErr)
+		}
+		if errors.Is(st.streamErr, provider.ErrStreamTruncated) || errors.Is(st.streamErr, provider.ErrStreamIdleTimeout) {
+			return true, st.committed, probeSettled, st.streamErr
+		}
+		if s.logger != nil {
+			s.logger.Warnw("Raw Anthropic streaming endpoint failed",
+				"provider", prov,
+				"region", reg,
+				"model", ep.modelStatus.Name,
+				"error", st.streamErr,
+			)
+		}
+		return true, st.committed, probeSettled, mapUpstreamStatusError(st.streamErr, InternalServerError{fmt.Errorf("failed to generate streaming completion")})
+	}
+
+	if !st.committed {
+		if startErr := st.commitStart(); startErr != nil {
+			meta := st.settleConsumedUsage(lease, http.StatusInternalServerError, upstreamLatency, startErr.Error())
+			monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, startErr)
+			s.recordRouterOutcome(ep, upstreamLatency, meta.CostUSD, false, startErr.Error())
+			return true, st.committed, probeSettled, startErr
+		}
+		if len(ra.bootPendingBuf) > 0 {
+			if writeErr := anthSink.writeRawBytes(ra.bootPendingBuf); writeErr != nil {
+				meta := st.settleConsumedUsage(lease, http.StatusInternalServerError, upstreamLatency, writeErr.Error())
+				monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, writeErr)
+				s.recordRouterOutcome(ep, upstreamLatency, meta.CostUSD, false, writeErr.Error())
+				return true, st.committed, probeSettled, writeErr
+			}
+		}
+	}
+
+	if s.circuitBreakers != nil {
+		s.circuitBreakers.RecordSuccess(prov, reg)
+		probeSettled = true
+	}
+	s.recordEndpointSuccessHealth(ctx, prov, reg, ep.modelStatus.Name)
+
+	streamMeta := st.settleConsumedUsage(lease, http.StatusOK, upstreamLatency, "")
+	monitoring.RecordGenAISpanResult(span, clampInt32(streamMeta.InputTokens), clampInt32(streamMeta.OutputTokens), clampInt32(streamMeta.CachedTokens), streamMeta.CostUSD, nil)
+	s.recordRouterOutcome(ep, upstreamLatency, streamMeta.CostUSD, true, "")
+	return true, true, probeSettled, nil
+}
+
 func (s *ModelProxy) streamFromSingleEndpoint(
 	ctx context.Context,
 	ep *endpointStatus,
 	selectedEP *endpointStatus,
 	routerRecorded *atomic.Bool,
 	modelOrAlias string,
+	reqModel string,
+	usedFallbackModel bool,
 	effectiveReq *openai.ChatCompletionRequest,
 	estInputTokens int,
 	tpmReserved bool,
@@ -1476,354 +2476,317 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 		}
 	}()
 
+	reqCopy := cloneChatRequestForEndpoint(effectiveReq, ep, ep.modelStatus.Name)
+	if reqCopy.Stream == nil || !*reqCopy.Stream {
+		if reqCopy == effectiveReq {
+			cp := *reqCopy
+			reqCopy = &cp
+		}
+		streamEnabled := true
+		reqCopy.Stream = &streamEnabled
+	}
+
+	guardrailPipelines := s.resolvePostCallPipelines(ctx)
+	cacheMgr := s.getCacheManager()
+	captureForCache := cacheMgr != nil && !streamPIIRedact && len(guardrailPipelines) == 0
+	bootCfg, bootEnabled := s.getStreamBootstrapConfig()
+	payloadEng := s.PayloadEngine()
+
+	// Zero-transcode raw Anthropic SSE passthrough fast path for /v1/messages when
+	// the endpoint implements provider.RawAnthropicStreamEndpoint and no mutating,
+	// caching, payload-rule, guardrail, or custom-overload-pattern features are active.
+	if rawAnthropicEP, hasRawAnth := ep.endpoint.(provider.RawAnthropicStreamEndpoint); hasRawAnth {
+		if anthSink, isAnthSink := sink.(*anthropicStreamSink); isAnthSink &&
+			anthSink != nil &&
+			(anthSink.keepaliveCfg == nil || anthSink.keepaliveCfg.Interval <= 0) &&
+			!streamPIIRedact &&
+			!excludeReasoning &&
+			len(guardrailPipelines) == 0 &&
+			!captureForCache &&
+			(payloadEng == nil || !payloadEng.Enabled()) &&
+			(!bootEnabled || len(bootCfg.OverloadPatterns) == 0) {
+			handled, rawCommitted, rawProbeSettled, rawErr := s.tryStreamRawAnthropicEndpoint(
+				ctx,
+				ep,
+				selectedEP,
+				routerRecorded,
+				rawAnthropicEP,
+				anthSink,
+				reqCopy,
+				modelOrAlias,
+				reqModel,
+				usedFallbackModel,
+				estInputTokens,
+				tpmReserved,
+				endpointPath,
+				reqStart,
+				bootCfg,
+				bootEnabled,
+				lease,
+			)
+			if handled {
+				probeSettled = rawProbeSettled
+				return rawCommitted, rawErr
+			}
+		}
+	}
+
+	// Zero-transcode raw OpenAI SSE passthrough fast path: eligible only when the
+	// endpoint implements provider.RawOpenAIStreamEndpoint, the downstream sink is
+	// *openAIChatStreamSink with keepalive disabled, and no stream-mutating, caching,
+	// payload-rule, guardrail, or custom-overload-pattern features are active.
+	rawEP, hasRawEP := ep.endpoint.(provider.RawOpenAIStreamEndpoint)
+	rawSink, isOpenAISink := sink.(*openAIChatStreamSink)
+	useRawPassthrough := hasRawEP &&
+		isOpenAISink &&
+		rawSink != nil &&
+		(rawSink.keepaliveCfg == nil || rawSink.keepaliveCfg.Interval <= 0) &&
+		!streamPIIRedact &&
+		!excludeReasoning &&
+		!includeUsageCost &&
+		len(guardrailPipelines) == 0 &&
+		!captureForCache &&
+		(payloadEng == nil || !payloadEng.Enabled()) &&
+		(!bootEnabled || len(bootCfg.OverloadPatterns) == 0)
+
+	if useRawPassthrough {
+		spanCtx, span := monitoring.StartGenAISpan(ctx, operationNameFromEndpointPath(endpointPath), prov, reg, ep.modelStatus.Name)
+		defer span.End()
+
+		callStart := time.Now()
+		ra, _ := rawStreamAttemptPool.Get().(*rawStreamAttempt)
+		if ra == nil {
+			ra = &rawStreamAttempt{}
+			ra.frameBuf.Grow(512)
+			ra.onFrameFn = ra.onFrame
+		}
+		defer releaseRawStreamAttempt(ra)
+
+		bootMaxBytes := bootCfg.MaxBytes
+		if bootMaxBytes <= 0 {
+			bootMaxBytes = protocol.DefaultBootstrapMaxBytes
+		}
+		ra.rawSink = rawSink
+		ra.ep = ep
+		ra.prov = prov
+		ra.reg = reg
+		ra.reqModel = reqModel
+		ra.usedFallbackModel = usedFallbackModel
+		ra.reqStart = reqStart
+		ra.callStart = callStart
+		ra.bootstrapActive = bootEnabled && bootCfg.MaxFrames > 0
+		ra.bootMaxFrames = bootCfg.MaxFrames
+		ra.bootMaxBytes = bootMaxBytes
+		ra.committed = false
+		ra.receivedAny = false
+		ra.bootPendingBuf = ra.bootPendingBuf[:0]
+		ra.bootPendingFrames = 0
+
+		summary, rawErr := rawEP.GenerateRawOpenAIStream(withOpenRouterAttribution(spanCtx, ep), reqCopy, ra.onFrameFn)
+
+		st := streamAttemptState{
+			s:                 s,
+			ctx:               ctx,
+			ep:                ep,
+			prov:              prov,
+			reg:               reg,
+			modelOrAlias:      modelOrAlias,
+			reqModel:          reqModel,
+			usedFallbackModel: usedFallbackModel,
+			estInputTokens:    estInputTokens,
+			tpmReserved:       tpmReserved,
+			endpointPath:      endpointPath,
+			reqStart:          reqStart,
+			callStart:         callStart,
+			sink:              sink,
+			committed:         ra.committed,
+			receivedAnyChunk:  ra.receivedAny,
+			lastChunkID:       summary.ID,
+		}
+		if summary.Usage != nil {
+			st.usageSeen = true
+			st.observedUsage = *summary.Usage
+		} else if summary.EstimatedOutput > 0 {
+			st.emittedQuarterUnits = int64(summary.EstimatedOutput) * 4
+		}
+
+		upstreamLatency := time.Since(callStart)
+		if ep == selectedEP {
+			routerRecorded.Store(true)
+		}
+
+		if rawErr != nil {
+			if ctx.Err() != nil {
+				st.streamErr = RequestTimeoutError{fmt.Errorf("request canceled")}
+			} else {
+				st.streamErr = rawErr
+			}
+			isClientCancel := ctx.Err() != nil
+			if st.receivedAnyChunk || st.committed || isClientCancel {
+				ce := classifyError(st.streamErr)
+				meta := st.settleConsumedUsage(lease, ce.status, upstreamLatency, ce.message)
+				monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, st.streamErr)
+			} else {
+				if tpmReserved {
+					s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), estInputTokens, 0)
+				}
+				monitoring.RecordGenAISpanResult(span, 0, 0, 0, 0, st.streamErr)
+			}
+
+			s.recordRouterOutcome(ep, upstreamLatency, 0, false, st.streamErr.Error())
+			_ = s.recordEndpointFailureHealth(ctx, prov, reg, ep.modelStatus.Name, st.streamErr, true)
+			probeSettled = true
+			if !isClientCancel {
+				s.observeUpstreamFailure(ctx, prov, ep.modelStatus.Name, endpointPath, st.streamErr)
+			}
+
+			if retryAfter, isRL := classifyRateLimitError(st.streamErr); isRL {
+				s.disableRateLimitedEndpointFor(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias), retryAfter)
+				return st.committed, mapUpstreamRateLimitError(st.streamErr)
+			}
+			if isClientCancel {
+				return st.committed, RequestTimeoutError{fmt.Errorf("request canceled")}
+			}
+			var httpErr *provider.HTTPStatusError
+			if errors.As(st.streamErr, &httpErr) && httpErr != nil && httpErr.IsClientError() {
+				return st.committed, mapUpstreamClientError(httpErr)
+			}
+			if errors.Is(st.streamErr, provider.ErrStreamTruncated) || errors.Is(st.streamErr, provider.ErrStreamIdleTimeout) {
+				return st.committed, st.streamErr
+			}
+			if s.logger != nil {
+				s.logger.Warnw("Raw streaming endpoint failed",
+					"provider", prov,
+					"region", reg,
+					"model", ep.modelStatus.Name,
+					"error", st.streamErr,
+				)
+			}
+			return st.committed, mapUpstreamStatusError(st.streamErr, InternalServerError{fmt.Errorf("failed to generate streaming completion")})
+		}
+
+		if !st.committed {
+			if startErr := st.commitStart(); startErr != nil {
+				meta := st.settleConsumedUsage(lease, http.StatusInternalServerError, upstreamLatency, startErr.Error())
+				monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, startErr)
+				s.recordRouterOutcome(ep, upstreamLatency, meta.CostUSD, false, startErr.Error())
+				return st.committed, startErr
+			}
+			if len(ra.bootPendingBuf) > 0 {
+				if writeErr := rawSink.writeRaw(ra.bootPendingBuf); writeErr != nil {
+					meta := st.settleConsumedUsage(lease, http.StatusInternalServerError, upstreamLatency, writeErr.Error())
+					monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, writeErr)
+					s.recordRouterOutcome(ep, upstreamLatency, meta.CostUSD, false, writeErr.Error())
+					return st.committed, writeErr
+				}
+			}
+		}
+
+		if finishErr := sink.WriteFinish(); finishErr != nil {
+			meta := st.settleConsumedUsage(lease, http.StatusInternalServerError, upstreamLatency, finishErr.Error())
+			monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, finishErr)
+			s.recordRouterOutcome(ep, upstreamLatency, meta.CostUSD, false, finishErr.Error())
+			return st.committed, finishErr
+		}
+
+		if s.circuitBreakers != nil {
+			s.circuitBreakers.RecordSuccess(prov, reg)
+			probeSettled = true
+		}
+		s.recordEndpointSuccessHealth(ctx, prov, reg, ep.modelStatus.Name)
+
+		streamMeta := st.settleConsumedUsage(lease, http.StatusOK, upstreamLatency, "")
+		monitoring.RecordGenAISpanResult(span, clampInt32(streamMeta.InputTokens), clampInt32(streamMeta.OutputTokens), clampInt32(streamMeta.CachedTokens), streamMeta.CostUSD, nil)
+		s.recordRouterOutcome(ep, upstreamLatency, streamMeta.CostUSD, true, "")
+		return true, nil
+	}
+
 	attemptCtx, attemptCancel := context.WithCancel(ctx)
 	defer attemptCancel()
 
 	spanCtx, span := monitoring.StartGenAISpan(attemptCtx, operationNameFromEndpointPath(endpointPath), prov, reg, ep.modelStatus.Name)
 	defer span.End()
 
-	reqCopy := cloneChatRequestForEndpoint(effectiveReq, ep, ep.modelStatus.Name)
-	streamEnabled := true
-	reqCopy.Stream = &streamEnabled
-
 	callStart := time.Now()
 	responseCh, errorCh := ep.endpoint.GenerateChatCompletionStream(withOpenRouterAttribution(spanCtx, ep), reqCopy)
 
 	var (
 		streamErr      error
+		bootBuf        [4]*openai.ChatCompletionStreamResponse
 		bufferedChunks []*openai.ChatCompletionStreamResponse
 	)
 	// StreamBootstrapBuffering: buffer initial stream frames BEFORE committing HTTP 200 SSE
 	// headers so retryable overload/rate-limit errors returned on an HTTP-200 stream fail over
-	// transparently to the next healthy endpoint. Consume Buffered directly without spawning
-	// an extra Replay relay goroutine.
-	if bootCfg, bootEnabled := s.getStreamBootstrapConfig(); bootEnabled {
-		bootstrapped, bootErr := protocol.BootstrapChatStream(attemptCtx, responseCh, errorCh, bootCfg.MaxFrames)
+	// transparently to the next healthy endpoint. Uses stack bootBuf for zero-alloc bootstrap.
+	if bootEnabled && bootCfg.MaxFrames > 0 {
+		var bootErr error
+		bufferedChunks, responseCh, errorCh, _, bootErr = protocol.BootstrapChatStreamInto(attemptCtx, responseCh, errorCh, bootCfg.MaxFrames, bootBuf[:0])
 		if bootErr != nil {
 			responseCh = nil
 			errorCh = nil
 			if !errors.Is(bootErr, protocol.ErrBootstrapEmpty) {
 				streamErr = bootErr
 			}
-		} else if bootstrapped != nil {
-			bufferedChunks = bootstrapped.Buffered
-			responseCh = bootstrapped.Chunks
-			errorCh = bootstrapped.Errs
 		}
 	}
 
-	guardrailPipelines := s.resolvePostCallPipelines(ctx)
-	ownerID := cacheTenantPrefix(ctx)
-	cacheMgr := s.getCacheManager()
-	captureForCache := cacheMgr != nil && !streamPIIRedact && len(guardrailPipelines) == 0
-	var cachedChunks []*openai.ChatCompletionStreamResponse
-
-	choiceStates := make(map[int]*choiceStreamPolicyState)
-	getChoiceState := func(choiceIdx int) *choiceStreamPolicyState {
-		st, ok := choiceStates[choiceIdx]
-		if !ok {
-			var redactor *security.StreamPIIRedactor
-			if streamPIIRedact && piiMasker != nil {
-				redactor = security.NewStreamPIIRedactor(piiMasker, security.DefaultStreamLookaheadBytes)
-			}
-			st = &choiceStreamPolicyState{redactor: redactor}
-			choiceStates[choiceIdx] = st
-		}
-		return st
+	ownerID := ""
+	if captureForCache || len(guardrailPipelines) > 0 {
+		ownerID = cacheTenantPrefix(ctx)
 	}
 
-	var (
-		receivedAnyChunk bool
-		usageSeen        bool
-		observedUsage    openai.Usage
-		emittedText      strings.Builder
-		lastChunkID      string
-		lastCreated      int64
-	)
-
-	// Settle usage ONCE for any stream that performed upstream work (normal completion,
-	// client disconnect, mid-stream error, or post-generation guardrail abort).
-	var settleOnce sync.Once
-	settleConsumedUsage := func(statusCode int, upstreamLatency time.Duration, errMsg string) executionMeta {
-		finalUsage := observedUsage
-		if !usageSeen {
-			finalUsage.PromptTokens = clampInt32(int64(estInputTokens))
-			finalUsage.CompletionTokens = clampInt32(int64(protocol.EstimateTextTokens(emittedText.String())))
-			finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
-		} else {
-			if finalUsage.PromptTokens == 0 && estInputTokens > 0 {
-				finalUsage.PromptTokens = clampInt32(int64(estInputTokens))
-			}
-			if finalUsage.TotalTokens == 0 || finalUsage.TotalTokens < finalUsage.PromptTokens+finalUsage.CompletionTokens {
-				finalUsage.TotalTokens = finalUsage.PromptTokens + finalUsage.CompletionTokens
-			}
-		}
-
-		var cachedToks, reasoningToks int64
-		if finalUsage.PromptTokensDetails != nil {
-			cachedToks = int64(finalUsage.PromptTokensDetails.CachedTokens)
-		}
-		if finalUsage.CompletionTokensDetails != nil {
-			reasoningToks = int64(finalUsage.CompletionTokensDetails.ReasoningTokens)
-		}
-
-		calculatedCost := cost.CalculateChatCostForProvider(prov, ep.modelStatus.Name, finalUsage)
-		streamMeta := executionMeta{
-			Provider:        prov,
-			Region:          reg,
-			Model:           ep.modelStatus.Name,
-			RequestedModel:  requestedModelFromContext(ctx),
-			ResponseID:      lastChunkID,
-			TotalLatency:    time.Since(reqStart),
-			UpstreamLatency: upstreamLatency,
-			CostUSD:         calculatedCost,
-			Cache:           cacheStatusBypass,
-			Hedged:          false,
-			Streamed:        true,
-			Stream:          true,
-			InputTokens:     int64(finalUsage.PromptTokens),
-			OutputTokens:    int64(finalUsage.CompletionTokens),
-			CachedTokens:    cachedToks,
-			ReasoningTokens: reasoningToks,
-			TotalTokens:     int64(finalUsage.TotalTokens),
-		}
-
-		settleOnce.Do(func() {
-			if tpmReserved {
-				s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), estInputTokens, int(finalUsage.TotalTokens))
-			}
-			lease.Settle(ep.modelStatus.Name, int64(finalUsage.TotalTokens), calculatedCost)
-			if s.router != nil && finalUsage.CompletionTokens > 0 && upstreamLatency > 0 {
-				s.router.RecordOutputTokens(prov, reg, int(finalUsage.CompletionTokens), upstreamLatency)
-			}
-			s.recordInferenceOutcome(ctx, endpointPath, "POST", statusCode, streamMeta, errMsg)
-			if statusCode < 400 {
-				s.recordGeneration(ctx, lastChunkID, streamMeta)
-			}
-		})
-		return streamMeta
+	defaultFingerprint := ep.defaultFingerprint
+	if defaultFingerprint == "" {
+		defaultFingerprint = "open-gemini/" + prov + "/" + reg + "/" + ep.modelStatus.Name
 	}
 
-	commitStart := func() error {
-		if committed {
-			return nil
+	var canReuseChunk bool
+	if !captureForCache {
+		switch sink.(type) {
+		case *openAIChatStreamSink, *anthropicStreamSink, *responsesStreamSink, *geminiStreamSink:
+			canReuseChunk = true
 		}
-		committed = true
-		return sink.WriteStart(executionMeta{
-			Provider:        prov,
-			Region:          reg,
-			Model:           ep.modelStatus.Name,
-			TotalLatency:    time.Since(reqStart),
-			UpstreamLatency: time.Since(callStart),
-			CostUSD:         0,
-			Cache:           cacheStatusBypass,
-			Hedged:          false,
-		})
 	}
 
-	// flushChoice flushes a single choice's redactor lookahead buffer and routes the
-	// flushed tail through the exact same unified applyStreamOutputPolicy guardrail check
-	// BEFORE committing headers or emitting bytes to the client.
-	flushChoice := func(choiceIdx int, st *choiceStreamPolicyState) error {
-		if st == nil || st.redactor == nil || st.flushed {
-			return nil
-		}
-		st.flushed = true
-		remaining := st.redactor.Flush()
-		if remaining == "" {
-			return nil
-		}
-		safeTail, gErr := applyStreamOutputPolicies(ctx, guardrailPipelines, ep.modelStatus.Name, ownerID, st, remaining)
-		if gErr != nil {
-			return gErr
-		}
-		if safeTail == "" {
-			return nil
-		}
-		if err := commitStart(); err != nil {
-			return err
-		}
-		remCopy := safeTail
-		chunk := openai.FinalizeStreamResponse(prov, reg, ep.modelStatus.Name, &openai.ChatCompletionStreamResponse{
-			Id:      lastChunkID,
-			Created: lastCreated,
-			Choices: []openai.ChoiceDelta{
-				{
-					Index: clampInt32(int64(choiceIdx)),
-					Delta: openai.MessageDelta{
-						Content: &remCopy,
-					},
-				},
-			},
-		})
-		return sink.WriteChunk(chunk)
-	}
-
-	flushAllChoices := func() error {
-		if len(choiceStates) == 0 {
-			return nil
-		}
-		indices := make([]int, 0, len(choiceStates))
-		for idx := range choiceStates {
-			indices = append(indices, idx)
-		}
-		sort.Ints(indices)
-		for _, idx := range indices {
-			if flushErr := flushChoice(idx, choiceStates[idx]); flushErr != nil {
-				return flushErr
-			}
-		}
-		return nil
-	}
-
-	processChunk := func(chunk *openai.ChatCompletionStreamResponse) bool {
-		if chunk == nil {
-			return true
-		}
-		receivedAnyChunk = true
-
-		if chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 || chunk.Usage.TotalTokens > 0) {
-			usageSeen = true
-			if chunk.Usage.PromptTokens > 0 {
-				observedUsage.PromptTokens = chunk.Usage.PromptTokens
-			}
-			if chunk.Usage.CompletionTokens > 0 {
-				observedUsage.CompletionTokens = chunk.Usage.CompletionTokens
-			}
-			if chunk.Usage.TotalTokens > 0 {
-				observedUsage.TotalTokens = chunk.Usage.TotalTokens
-			}
-			if chunk.Usage.PromptTokensDetails != nil {
-				observedUsage.PromptTokensDetails = chunk.Usage.PromptTokensDetails
-			}
-			if chunk.Usage.CompletionTokensDetails != nil {
-				observedUsage.CompletionTokensDetails = chunk.Usage.CompletionTokensDetails
-			}
-			if chunk.Usage.Cost != nil {
-				observedUsage.Cost = chunk.Usage.Cost
-			}
-		}
-
-		// Shallow-copy chunk and Choices slice before finalizing/redacting.
-		chunkCopy := *chunk
-		if len(chunk.Choices) > 0 {
-			chunkCopy.Choices = make([]openai.ChoiceDelta, len(chunk.Choices))
-			copy(chunkCopy.Choices, chunk.Choices)
-			for i := range chunkCopy.Choices {
-				if chunkCopy.Choices[i].Delta.Content != nil && *chunkCopy.Choices[i].Delta.Content != "" {
-					emittedText.WriteString(*chunkCopy.Choices[i].Delta.Content)
-				}
-				if chunkCopy.Choices[i].Delta.ReasoningContent != nil && *chunkCopy.Choices[i].Delta.ReasoningContent != "" {
-					emittedText.WriteString(*chunkCopy.Choices[i].Delta.ReasoningContent)
-				}
-				for _, tc := range chunkCopy.Choices[i].Delta.ToolCalls {
-					if tc.Function != nil && tc.Function.Arguments != "" {
-						emittedText.WriteString(tc.Function.Arguments)
-					}
-				}
-			}
-		}
-
-		origServiceTier := chunk.ServiceTier
-		origFingerprint := chunk.SystemFingerprint
-		finalized := openai.FinalizeStreamResponse(prov, reg, ep.modelStatus.Name, &chunkCopy)
-		if origServiceTier != nil {
-			stCopy := *origServiceTier
-			finalized.ServiceTier = &stCopy
-		}
-		if origFingerprint != "" {
-			finalized.SystemFingerprint = origFingerprint
-		}
-		if finalized.Usage != nil && finalized.Usage.Cost == nil {
-			chunkCost := cost.CalculateChatCostForProvider(prov, ep.modelStatus.Name, *finalized.Usage)
-			if chunkCost > 0 || includeUsageCost {
-				uCopy := *finalized.Usage
-				c := chunkCost
-				uCopy.Cost = &c
-				finalized.Usage = &uCopy
-			}
-		}
-		lastChunkID = finalized.Id
-		lastCreated = finalized.Created
-
-		if len(finalized.Choices) > 0 {
-			keptChoices := make([]openai.ChoiceDelta, 0, len(finalized.Choices))
-			for i := range finalized.Choices {
-				c := finalized.Choices[i]
-				if excludeReasoning {
-					c.Delta.ReasoningContent = nil
-					c.Delta.ThoughtSignature = nil
-					c.Delta.RedactedThinkingData = nil
-				}
-				choiceIdx := int(c.Index)
-				st := getChoiceState(choiceIdx)
-				hasFinish := c.FinishReason != nil && *c.FinishReason != ""
-
-				if c.Delta.Content != nil && *c.Delta.Content != "" {
-					deltaText := *c.Delta.Content
-					if st.redactor != nil {
-						deltaText = st.redactor.Push(deltaText)
-					}
-					if deltaText == "" {
-						c.Delta.Content = nil
-					} else {
-						safeText, gErr := applyStreamOutputPolicies(ctx, guardrailPipelines, ep.modelStatus.Name, ownerID, st, deltaText)
-						if gErr != nil {
-							streamErr = gErr
-							attemptCancel()
-							return false
-						}
-						safeCopy := safeText
-						c.Delta.Content = &safeCopy
-					}
-				}
-
-				// Flush buffered lookahead bytes through unified output policy BEFORE emitting finish_reason.
-				if hasFinish {
-					if flushErr := flushChoice(choiceIdx, st); flushErr != nil {
-						streamErr = flushErr
-						attemptCancel()
-						return false
-					}
-				}
-
-				if (c.Delta.Content != nil && *c.Delta.Content != "") || choiceDeltaHasNonContentPayload(&c) {
-					keptChoices = append(keptChoices, c)
-				}
-			}
-			if len(keptChoices) == 0 && finalized.Usage == nil {
-				// All choices were buffered in lookahead windows with no other metadata; wait for next delta or flush.
-				return true
-			}
-			finalized.Choices = keptChoices
-		}
-
-		if startErr := commitStart(); startErr != nil {
-			streamErr = startErr
-			attemptCancel()
-			return false
-		}
-		if writeErr := sink.WriteChunk(finalized); writeErr != nil {
-			streamErr = writeErr
-			attemptCancel()
-			return false
-		}
-		if captureForCache && len(cachedChunks) < maxCachedStreamChunks {
-			cachedChunks = append(cachedChunks, finalized)
-		}
-		return true
+	st := streamAttemptState{
+		s:                  s,
+		ctx:                ctx,
+		attemptCancel:      attemptCancel,
+		ep:                 ep,
+		prov:               prov,
+		reg:                reg,
+		modelOrAlias:       modelOrAlias,
+		reqModel:           reqModel,
+		usedFallbackModel:  usedFallbackModel,
+		estInputTokens:     estInputTokens,
+		tpmReserved:        tpmReserved,
+		endpointPath:       endpointPath,
+		reqStart:           reqStart,
+		callStart:          callStart,
+		streamPIIRedact:    streamPIIRedact,
+		excludeReasoning:   excludeReasoning,
+		includeUsageCost:   includeUsageCost,
+		piiMasker:          piiMasker,
+		guardrailPipelines: guardrailPipelines,
+		ownerID:            ownerID,
+		captureForCache:    captureForCache,
+		needsChoiceProc:    streamPIIRedact || len(guardrailPipelines) > 0 || excludeReasoning,
+		canReuseChunk:      canReuseChunk,
+		defaultFingerprint: defaultFingerprint,
+		sink:               sink,
+		streamErr:          streamErr,
 	}
 
 	for _, chunk := range bufferedChunks {
-		if streamErr != nil {
+		if st.streamErr != nil {
 			break
 		}
 		if ctx.Err() != nil {
-			streamErr = RequestTimeoutError{fmt.Errorf("request canceled")}
+			st.streamErr = RequestTimeoutError{fmt.Errorf("request canceled")}
 			attemptCancel()
 			break
 		}
-		if !processChunk(chunk) {
+		if !st.processChunk(chunk) {
 			break
 		}
 	}
@@ -1832,14 +2795,14 @@ func (s *ModelProxy) streamFromSingleEndpoint(
 	// deferred close(errorCh) often runs before close(responseCh)), set errorCh = nil and keep
 	// draining responseCh until it closes so final chunks and usage frames are NEVER dropped.
 streamLoop:
-	for streamErr == nil && (responseCh != nil || errorCh != nil) {
+	for st.streamErr == nil && (responseCh != nil || errorCh != nil) {
 		select {
 		case chunk, ok := <-responseCh:
 			if !ok {
 				responseCh = nil
 				continue
 			}
-			if !processChunk(chunk) {
+			if !st.processChunk(chunk) {
 				break streamLoop
 			}
 
@@ -1855,20 +2818,20 @@ streamLoop:
 					case chunk, ok := <-responseCh:
 						if !ok {
 							responseCh = nil
-						} else if !processChunk(chunk) {
+						} else if !st.processChunk(chunk) {
 							break streamLoop
 						}
 					default:
 						responseCh = nil
 					}
 				}
-				streamErr = errVal
+				st.streamErr = errVal
 				attemptCancel()
 				break streamLoop
 			}
 
 		case <-ctx.Done():
-			streamErr = RequestTimeoutError{fmt.Errorf("request canceled")}
+			st.streamErr = RequestTimeoutError{fmt.Errorf("request canceled")}
 			attemptCancel()
 			break streamLoop
 		}
@@ -1879,88 +2842,88 @@ streamLoop:
 		routerRecorded.Store(true)
 	}
 
-	if streamErr != nil {
+	if st.streamErr != nil {
 		var gbErr GuardrailBlockedError
-		isGuardrailBlock := errors.As(streamErr, &gbErr)
+		isGuardrailBlock := errors.As(st.streamErr, &gbErr)
 		isClientCancel := ctx.Err() != nil
 
 		// Always settle consumed usage if upstream work started (chunks received, bytes committed,
 		// guardrail abort, or client disconnect after upstream dispatch). Only skip settlement on
 		// pre-commit upstream failure when failing over to another candidate endpoint/model.
-		if receivedAnyChunk || committed || isGuardrailBlock || isClientCancel {
-			ce := classifyError(streamErr)
-			meta := settleConsumedUsage(ce.status, upstreamLatency, ce.message)
-			monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, streamErr)
+		if st.receivedAnyChunk || st.committed || isGuardrailBlock || isClientCancel {
+			ce := classifyError(st.streamErr)
+			meta := st.settleConsumedUsage(lease, ce.status, upstreamLatency, ce.message)
+			monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, st.streamErr)
 		} else {
 			if tpmReserved {
 				s.getTPMTracker().Reconcile(tpmKeyFor(ep, modelOrAlias), estInputTokens, 0)
 			}
-			monitoring.RecordGenAISpanResult(span, 0, 0, 0, 0, streamErr)
+			monitoring.RecordGenAISpanResult(span, 0, 0, 0, 0, st.streamErr)
 		}
 
 		if isGuardrailBlock {
-			return committed, streamErr
+			return st.committed, st.streamErr
 		}
 
-		s.recordRouterOutcome(ep, upstreamLatency, 0, false, streamErr.Error())
-		_ = s.recordEndpointFailureHealth(ctx, prov, reg, ep.modelStatus.Name, streamErr, true)
+		s.recordRouterOutcome(ep, upstreamLatency, 0, false, st.streamErr.Error())
+		_ = s.recordEndpointFailureHealth(ctx, prov, reg, ep.modelStatus.Name, st.streamErr, true)
 		probeSettled = true
 		if !isClientCancel {
-			s.observeUpstreamFailure(ctx, prov, ep.modelStatus.Name, endpointPath, streamErr)
+			s.observeUpstreamFailure(ctx, prov, ep.modelStatus.Name, endpointPath, st.streamErr)
 		}
 
-		if retryAfter, isRL := classifyRateLimitError(streamErr); isRL {
+		if retryAfter, isRL := classifyRateLimitError(st.streamErr); isRL {
 			s.disableRateLimitedEndpointFor(ctx, ep, effectiveRateKey(ep.modelStatus, modelOrAlias), retryAfter)
-			return committed, mapUpstreamRateLimitError(streamErr)
+			return st.committed, mapUpstreamRateLimitError(st.streamErr)
 		}
 		if isClientCancel {
-			return committed, RequestTimeoutError{fmt.Errorf("request canceled")}
+			return st.committed, RequestTimeoutError{fmt.Errorf("request canceled")}
 		}
 		var httpErr *provider.HTTPStatusError
-		if errors.As(streamErr, &httpErr) && httpErr != nil && httpErr.IsClientError() {
-			return committed, mapUpstreamClientError(httpErr)
+		if errors.As(st.streamErr, &httpErr) && httpErr != nil && httpErr.IsClientError() {
+			return st.committed, mapUpstreamClientError(httpErr)
 		}
-		if errors.Is(streamErr, provider.ErrStreamTruncated) || errors.Is(streamErr, provider.ErrStreamIdleTimeout) {
-			return committed, streamErr
+		if errors.Is(st.streamErr, provider.ErrStreamTruncated) || errors.Is(st.streamErr, provider.ErrStreamIdleTimeout) {
+			return st.committed, st.streamErr
 		}
 		if s.logger != nil {
 			s.logger.Warnw("Streaming endpoint failed",
 				"provider", prov,
 				"region", reg,
 				"model", ep.modelStatus.Name,
-				"error", streamErr,
+				"error", st.streamErr,
 			)
 		}
-		return committed, mapUpstreamStatusError(streamErr, InternalServerError{fmt.Errorf("failed to generate streaming completion")})
+		return st.committed, mapUpstreamStatusError(st.streamErr, InternalServerError{fmt.Errorf("failed to generate streaming completion")})
 	}
 
 	// Flush all remaining buffered text across all choices through unified output policy before terminating.
-	if flushErr := flushAllChoices(); flushErr != nil {
+	if flushErr := st.flushAllChoices(); flushErr != nil {
 		ce := classifyError(flushErr)
-		meta := settleConsumedUsage(ce.status, upstreamLatency, ce.message)
+		meta := st.settleConsumedUsage(lease, ce.status, upstreamLatency, ce.message)
 		monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, flushErr)
 		var gbErr GuardrailBlockedError
 		if errors.As(flushErr, &gbErr) {
-			return committed, flushErr
+			return st.committed, flushErr
 		}
 		s.recordRouterOutcome(ep, upstreamLatency, meta.CostUSD, false, flushErr.Error())
-		return committed, InternalServerError{fmt.Errorf("failed to flush streaming response")}
+		return st.committed, InternalServerError{fmt.Errorf("failed to flush streaming response")}
 	}
 
-	if !committed {
-		if startErr := commitStart(); startErr != nil {
-			meta := settleConsumedUsage(http.StatusInternalServerError, upstreamLatency, startErr.Error())
+	if !st.committed {
+		if startErr := st.commitStart(); startErr != nil {
+			meta := st.settleConsumedUsage(lease, http.StatusInternalServerError, upstreamLatency, startErr.Error())
 			monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, startErr)
 			s.recordRouterOutcome(ep, upstreamLatency, meta.CostUSD, false, startErr.Error())
-			return committed, startErr
+			return st.committed, startErr
 		}
 	}
 
 	if finishErr := sink.WriteFinish(); finishErr != nil {
-		meta := settleConsumedUsage(http.StatusInternalServerError, upstreamLatency, finishErr.Error())
+		meta := st.settleConsumedUsage(lease, http.StatusInternalServerError, upstreamLatency, finishErr.Error())
 		monitoring.RecordGenAISpanResult(span, clampInt32(meta.InputTokens), clampInt32(meta.OutputTokens), clampInt32(meta.CachedTokens), meta.CostUSD, finishErr)
 		s.recordRouterOutcome(ep, upstreamLatency, meta.CostUSD, false, finishErr.Error())
-		return committed, finishErr
+		return st.committed, finishErr
 	}
 
 	if s.circuitBreakers != nil {
@@ -1969,18 +2932,18 @@ streamLoop:
 	}
 	s.recordEndpointSuccessHealth(ctx, prov, reg, ep.modelStatus.Name)
 
-	if captureForCache && len(cachedChunks) > 0 && len(cachedChunks) < maxCachedStreamChunks {
+	if captureForCache && len(st.cachedChunks) > 0 && len(st.cachedChunks) < maxCachedStreamChunks {
 		cacheCtx, cacheCancel := context.WithTimeout(
 			auth.WithIdentity(context.Background(), auth.IdentityFromContext(ctx)),
 			cacheStoreTimeout,
 		)
-		if err := cacheMgr.SetStream(cacheCtx, effectiveReq, cachedChunks, ownerID, 0); err != nil && s.logger != nil {
+		if err := cacheMgr.SetStream(cacheCtx, effectiveReq, st.cachedChunks, ownerID, 0); err != nil && s.logger != nil {
 			s.logger.Warnw("Failed to store streaming response in cache", "error", err)
 		}
 		cacheCancel()
 	}
 
-	streamMeta := settleConsumedUsage(http.StatusOK, upstreamLatency, "")
+	streamMeta := st.settleConsumedUsage(lease, http.StatusOK, upstreamLatency, "")
 	monitoring.RecordGenAISpanResult(span, clampInt32(streamMeta.InputTokens), clampInt32(streamMeta.OutputTokens), clampInt32(streamMeta.CachedTokens), streamMeta.CostUSD, nil)
 	s.recordRouterOutcome(ep, upstreamLatency, streamMeta.CostUSD, true, "")
 

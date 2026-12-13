@@ -558,8 +558,8 @@ func TestVertexVClaudeLegacyAliasingAndBackwardsCompatibility(t *testing.T) {
 					Regions: map[string]*ogem.RegionStatus{
 						"us-east5": {
 							Models: []*ogem.SupportedModel{
-								{Name: "claude-sonnet-5-5", MaxRequestsPerMinute: 600000},
-								{Name: "gemini-3.8-flash", MaxRequestsPerMinute: 600000},
+								{Name: "claude-sonnet-5-5", MaxRequestsPerMinute: 60000000},
+								{Name: "gemini-3.8-flash", MaxRequestsPerMinute: 60000000},
 							},
 						},
 					},
@@ -568,7 +568,7 @@ func TestVertexVClaudeLegacyAliasingAndBackwardsCompatibility(t *testing.T) {
 					Regions: map[string]*ogem.RegionStatus{
 						"claude": {
 							Models: []*ogem.SupportedModel{
-								{Name: "claude-sonnet-5-5", MaxRequestsPerMinute: 600000},
+								{Name: "claude-sonnet-5-5", MaxRequestsPerMinute: 60000000},
 							},
 						},
 					},

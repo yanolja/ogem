@@ -2,8 +2,8 @@ package routing
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"github.com/goccy/go-json"
 	"net/http"
 	"strings"
 	"sync/atomic"

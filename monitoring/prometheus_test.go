@@ -860,3 +860,80 @@ func TestPrometheusMonitor_IncludeUserLabelDefaultAggregate(t *testing.T) {
 		assert.NotContains(t, body, `user_id="user-gamma"`)
 	})
 }
+
+func BenchmarkPrometheusRecordRequestMetrics(b *testing.B) {
+	monitor, err := NewPrometheusMonitor(&PrometheusConfig{
+		Enabled:   true,
+		Namespace: "ogem",
+		Subsystem: "bench",
+	}, zaptest.NewLogger(b).Sugar())
+	if err != nil {
+		b.Fatal(err)
+	}
+	rm := &RequestMetrics{
+		Provider:     "vertex",
+		Model:        "gemini-3.8-flash",
+		Endpoint:     "/v1/chat/completions",
+		Method:       http.MethodPost,
+		StatusCode:   http.StatusOK,
+		Duration:     150 * time.Millisecond,
+		InputTokens:  1200,
+		OutputTokens: 350,
+		TotalTokens:  1550,
+		Cost:         0.0024,
+		TeamID:       "team-core",
+		CacheHit:     false,
+	}
+	// Warm series once.
+	_ = monitor.RecordRequestMetrics(rm)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = monitor.RecordRequestMetrics(rm)
+	}
+}
+
+func BenchmarkPrometheusRecordRequestMetrics_Parallel(b *testing.B) {
+	monitor, err := NewPrometheusMonitor(&PrometheusConfig{
+		Enabled:   true,
+		Namespace: "ogem",
+		Subsystem: "benchp",
+	}, zaptest.NewLogger(b).Sugar())
+	if err != nil {
+		b.Fatal(err)
+	}
+	rm := &RequestMetrics{
+		Provider:     "vertex",
+		Model:        "gemini-3.8-flash",
+		Endpoint:     "/v1/chat/completions",
+		Method:       http.MethodPost,
+		StatusCode:   http.StatusOK,
+		Duration:     150 * time.Millisecond,
+		InputTokens:  1200,
+		OutputTokens: 350,
+		TotalTokens:  1550,
+		Cost:         0.0024,
+		TeamID:       "team-core",
+		CacheHit:     false,
+	}
+	_ = monitor.RecordRequestMetrics(rm)
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = monitor.RecordRequestMetrics(rm)
+		}
+	})
+}
+
+func BenchmarkNormalizeEndpointPath_Static(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_ = normalizeEndpointPath("/v1/chat/completions")
+	}
+}
+
+func BenchmarkNormalizeEndpointPath_Dynamic(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_ = normalizeEndpointPath("/v1/files/file-abc123/content?raw=1")
+	}
+}

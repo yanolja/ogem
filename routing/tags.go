@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -87,13 +88,20 @@ func ParseTagHeader(values ...string) []string {
 // ParseTagsFromHeaders extracts and normalizes routing tags from X-Ogem-Tags and
 // x-litellm-tags HTTP request headers.
 func ParseTagsFromHeaders(headers http.Header) []string {
-	if headers == nil {
+	if len(headers) == 0 {
 		return nil
 	}
-	ogemVals := headers.Values(HeaderOgemTags)
-	litellmVals := headers.Values(HeaderLiteLLMTags)
+	// Look up pre-canonicalized keys directly to avoid per-request textproto.CanonicalMIMEHeaderKey allocations.
+	ogemVals := headers["X-Ogem-Tags"]
+	litellmVals := headers["X-Litellm-Tags"]
 	if len(ogemVals) == 0 && len(litellmVals) == 0 {
 		return nil
+	}
+	if len(litellmVals) == 0 {
+		return ParseTagHeader(ogemVals...)
+	}
+	if len(ogemVals) == 0 {
+		return ParseTagHeader(litellmVals...)
 	}
 	combined := make([]string, 0, len(ogemVals)+len(litellmVals))
 	combined = append(combined, ogemVals...)
@@ -395,6 +403,7 @@ func endpointMatchesAnyRegion(endpointRegion string, patterns []string) bool {
 type ResidencyRegistry struct {
 	mu     sync.RWMutex
 	groups map[string]ResidencyGroup
+	snap   atomic.Pointer[map[string]ResidencyGroup]
 }
 
 // NewResidencyRegistry constructs a ResidencyRegistry preloaded with groups.
@@ -433,6 +442,11 @@ func (r *ResidencyRegistry) Register(group ResidencyGroup) error {
 		r.groups = make(map[string]ResidencyGroup)
 	}
 	r.groups[key] = stored
+	cp := make(map[string]ResidencyGroup, len(r.groups))
+	for k, v := range r.groups {
+		cp[k] = v
+	}
+	r.snap.Store(&cp)
 	r.mu.Unlock()
 	return nil
 }
@@ -443,14 +457,15 @@ func (r *ResidencyRegistry) Resolve(model string) (*ResidencyGroup, bool) {
 	if r == nil {
 		return nil, false
 	}
-	key := strings.ToLower(strings.TrimSpace(model))
+	m := r.snap.Load()
+	if m == nil || len(*m) == 0 {
+		return nil, false
+	}
+	key := normLowerTrimASCII(model)
 	if key == "" {
 		return nil, false
 	}
-
-	r.mu.RLock()
-	g, ok := r.groups[key]
-	r.mu.RUnlock()
+	g, ok := (*m)[key]
 	if !ok {
 		return nil, false
 	}

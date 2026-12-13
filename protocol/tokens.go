@@ -1,11 +1,13 @@
 package protocol
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+
+	"github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/cost"
 	"github.com/yanolja/ogem/openai"
@@ -65,26 +67,65 @@ type OpenAIErrorDetail struct {
 	Code    *string `json:"code"`
 }
 
+// asciiTokenUnitTable maps ASCII byte values (0..127) to their quarter-token units.
+var asciiTokenUnitTable = [128]uint8{
+	// 0..31: control chars; '\t'(9)=1, '\n'(10)=3, '\r'(13)=1, others=2
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 3, 2, 2, 1, 2, 2,
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	// 32..47: ' '(32)=1, punct=2
+	1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	// 48..63: '0'..'9'(48..57)=2, punct=2
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	// 64..79: '@'(64)=2, 'A'..'O'(65..79)=1
+	2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	// 80..95: 'P'..'Z'(80..90)=1, punct(91..95)=2
+	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2,
+	// 96..111: '`'(96)=2, 'a'..'o'(97..111)=1
+	2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	// 112..127: 'p'..'z'(112..122)=1, punct(123..127)=2
+	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2,
+}
+
+// AccumulateTextTokenUnits computes additive quarter-token units for text without
+// allocating. Summing AccumulateTextTokenUnits across chunks and passing the sum
+// to TokensFromQuarterUnits produces the exact same result as EstimateTextTokens
+// on the concatenated string.
+func AccumulateTextTokenUnits(text string) int64 {
+	var units int64
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < 0x80 {
+			units += int64(asciiTokenUnitTable[b])
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		units += runeTokenUnits(r)
+		i += size
+	}
+	return units
+}
+
+// TokensFromQuarterUnits converts accumulated quarter-token units to an estimated
+// BPE token count matching EstimateTextTokens.
+func TokensFromQuarterUnits(units int64) int {
+	if units <= 0 {
+		return 0
+	}
+	tokens := (units + quarterTokensPerToken - 1) / quarterTokensPerToken
+	if tokens < 1 {
+		return 1
+	}
+	return int(tokens)
+}
+
 // EstimateTextTokens estimates the BPE token count of text deterministically
 // without external dependencies or network fetches.
 func EstimateTextTokens(text string) int {
 	if text == "" {
 		return 0
 	}
-
-	var units int64
-	for _, r := range text {
-		units += runeTokenUnits(r)
-	}
-	if units <= 0 {
-		return 0
-	}
-
-	tokens := (units + quarterTokensPerToken - 1) / quarterTokensPerToken
-	if tokens < 1 {
-		return 1
-	}
-	return int(tokens)
+	return TokensFromQuarterUnits(AccumulateTextTokenUnits(text))
 }
 
 func runeTokenUnits(r rune) int64 {

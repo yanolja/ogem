@@ -3,17 +3,18 @@ package compat
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
@@ -38,10 +39,14 @@ type KeyPoolEntryStatus struct {
 }
 
 var (
-	_ provider.AiEndpoint             = (*Endpoint)(nil)
-	_ provider.RerankEndpoint         = (*Endpoint)(nil)
-	_ provider.TextCompletionEndpoint = (*Endpoint)(nil)
-	_ provider.HTTPClientConfigurable = (*Endpoint)(nil)
+	_ provider.AiEndpoint              = (*Endpoint)(nil)
+	_ provider.RerankEndpoint          = (*Endpoint)(nil)
+	_ provider.TextCompletionEndpoint  = (*Endpoint)(nil)
+	_ provider.HTTPClientConfigurable  = (*Endpoint)(nil)
+	_ provider.RawOpenAIStreamEndpoint = (*Endpoint)(nil)
+
+	compatBoolTrue  = true
+	compatBoolFalse = false
 )
 
 // Config configures a unified OpenAI-compatible multi-account Endpoint.
@@ -72,6 +77,40 @@ type Config struct {
 // provider.TextCompletionEndpoint for any OpenAI-compatible inference provider,
 // backed by provider.CredentialPool for multi-account rotation, model-scoped
 // rate-limit cooldowns, and account-level auth-failure isolation.
+// compatStaticHeaders holds immutable pre-canonicalized http.Header maps shared
+// read-only across concurrent requests for one credential key (or keyless mode).
+// RoundTripper implementations must never mutate req.Header in place; DoHTTPRequest
+// clones req.Header when client.Jar != nil.
+type compatStaticHeaders struct {
+	jsonHeaders http.Header
+	sseHeaders  http.Header
+	bareHeaders http.Header
+}
+
+func buildCompatStaticHeaders(canonicalCustom map[string][]string, authHeaderKey string, authVals []string) *compatStaticHeaders {
+	build := func(ct, accept []string) http.Header {
+		h := make(http.Header, len(canonicalCustom)+3)
+		if len(ct) > 0 {
+			h["Content-Type"] = ct
+		}
+		if len(accept) > 0 {
+			h["Accept"] = accept
+		}
+		for k, vals := range canonicalCustom {
+			h[k] = vals
+		}
+		if len(authVals) > 0 {
+			h[authHeaderKey] = authVals
+		}
+		return h
+	}
+	return &compatStaticHeaders{
+		jsonHeaders: build(provider.HeaderContentTypeJSON, nil),
+		sseHeaders:  build(provider.HeaderContentTypeJSON, provider.HeaderAcceptSSE),
+		bareHeaders: build(nil, nil),
+	}
+}
+
 type Endpoint struct {
 	providerName                   string
 	region                         string
@@ -79,10 +118,18 @@ type Endpoint struct {
 	credPool                       *provider.CredentialPool
 	ownsCredPool                   bool
 	headers                        map[string]string
+	canonicalHeaders               map[string][]string
 	authHeader                     string
+	authHeaderKey                  string
 	authPrefix                     string
+	authHeaderPrefix               string
+	authHeaderValues               map[string][]string
+	staticHeadersByKey             map[string]*compatStaticHeaders
+	staticNoKeyHeaders             *compatStaticHeaders
 	noAuthPrefix                   bool
 	chatPath                       string
+	chatURL                        string
+	chatParsedURL                  *url.URL
 	pingModel                      string
 	requiresAPIKey                 bool
 	zeroDataRetention              bool
@@ -121,13 +168,7 @@ func enabledCredentialCount(pool *provider.CredentialPool) int {
 	if pool == nil {
 		return 0
 	}
-	count := 0
-	for _, snap := range pool.Snapshot() {
-		if snap.Enabled {
-			count++
-		}
-	}
-	return count
+	return pool.EnabledCount()
 }
 
 // NewEndpoint validates cfg and constructs a ready-to-use OpenAI-compatible Endpoint.
@@ -165,13 +206,49 @@ func NewEndpoint(cfg Config) (*Endpoint, error) {
 	}
 
 	headers := make(map[string]string, len(cfg.Headers))
+	var canonicalHeaders map[string][]string
+	if len(cfg.Headers) > 0 {
+		canonicalHeaders = make(map[string][]string, len(cfg.Headers))
+	}
 	for k, v := range cfg.Headers {
 		trimmedKey := strings.TrimSpace(k)
 		if trimmedKey == "" {
 			continue
 		}
 		headers[trimmedKey] = v
+		canonicalHeaders[http.CanonicalHeaderKey(trimmedKey)] = []string{v}
 	}
+
+	trimmedAuthHeader := strings.TrimSpace(cfg.AuthHeader)
+	authHeaderKey := "Authorization"
+	if trimmedAuthHeader != "" {
+		authHeaderKey = http.CanonicalHeaderKey(trimmedAuthHeader)
+	}
+	authHeaderPrefix := ""
+	if !cfg.NoAuthPrefix {
+		authHeaderPrefix = cfg.AuthPrefix
+		if authHeaderPrefix == "" {
+			authHeaderPrefix = "Bearer "
+		}
+	}
+	var authHeaderValues map[string][]string
+	var staticHeadersByKey map[string]*compatStaticHeaders
+	if len(cfg.APIKeys) > 0 {
+		authHeaderValues = make(map[string][]string, len(cfg.APIKeys))
+		staticHeadersByKey = make(map[string]*compatStaticHeaders, len(cfg.APIKeys))
+		for _, raw := range cfg.APIKeys {
+			k := strings.TrimSpace(raw)
+			if k == "" {
+				continue
+			}
+			if _, exists := authHeaderValues[k]; !exists {
+				vals := []string{authHeaderPrefix + k}
+				authHeaderValues[k] = vals
+				staticHeadersByKey[k] = buildCompatStaticHeaders(canonicalHeaders, authHeaderKey, vals)
+			}
+		}
+	}
+	staticNoKeyHeaders := buildCompatStaticHeaders(canonicalHeaders, authHeaderKey, nil)
 
 	httpClient := cfg.HTTPClient
 	ownsHTTP := false
@@ -187,15 +264,21 @@ func NewEndpoint(cfg Config) (*Endpoint, error) {
 		ownsStream = true
 	}
 
-	return &Endpoint{
+	ep := &Endpoint{
 		providerName:                   providerName,
 		region:                         region,
 		baseURL:                        parsedBase,
 		credPool:                       pool,
 		ownsCredPool:                   ownsPool,
 		headers:                        headers,
-		authHeader:                     strings.TrimSpace(cfg.AuthHeader),
+		canonicalHeaders:               canonicalHeaders,
+		authHeader:                     trimmedAuthHeader,
+		authHeaderKey:                  authHeaderKey,
 		authPrefix:                     cfg.AuthPrefix,
+		authHeaderPrefix:               authHeaderPrefix,
+		authHeaderValues:               authHeaderValues,
+		staticHeadersByKey:             staticHeadersByKey,
+		staticNoKeyHeaders:             staticNoKeyHeaders,
 		noAuthPrefix:                   cfg.NoAuthPrefix,
 		chatPath:                       strings.TrimSpace(cfg.ChatPath),
 		pingModel:                      strings.TrimSpace(cfg.PingModel),
@@ -210,7 +293,10 @@ func NewEndpoint(cfg Config) (*Endpoint, error) {
 		streamClient:                   streamClient,
 		ownsHTTPClient:                 ownsHTTP,
 		ownsStreamClient:               ownsStream,
-	}, nil
+	}
+	ep.chatParsedURL = ep.endpointParsedURL(ep.resolvedChatPath(), nil)
+	ep.chatURL = ep.chatParsedURL.String()
+	return ep, nil
 }
 
 // NewPresetEndpoint constructs an Endpoint from a built-in preset name.
@@ -529,10 +615,11 @@ func (e *Endpoint) GenerateChatCompletion(
 		return nil, fmt.Errorf("chat completion request is required")
 	}
 
-	reqCopy := e.prepareChatRequest(request, false)
+	outbound, pooled := e.prepareChatRequestPooled(request, false)
+	defer releaseCompatChatReq(pooled)
 
 	var response openai.ChatCompletionResponse
-	if err := e.postJSON(ctx, request.Model, e.resolvedChatPath(), &reqCopy, &response); err != nil {
+	if err := e.postJSON(ctx, request.Model, e.resolvedChatPath(), outbound, &response); err != nil {
 		return nil, err
 	}
 	if response.Object == "" {
@@ -549,7 +636,7 @@ func (e *Endpoint) GenerateChatCompletionStream(
 	ctx context.Context,
 	request *openai.ChatCompletionRequest,
 ) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
-	respCh := make(chan *openai.ChatCompletionStreamResponse, 16)
+	respCh := make(chan *openai.ChatCompletionStreamResponse, 32)
 	errCh := make(chan error, 1)
 
 	if request == nil {
@@ -559,31 +646,39 @@ func (e *Endpoint) GenerateChatCompletionStream(
 		return respCh, errCh
 	}
 
-	reqCopy := e.prepareChatRequest(request, true)
+	outbound, pooled := e.prepareChatRequestPooled(request, true)
 
-	payload, err := json.Marshal(&reqCopy)
+	jb := provider.AcquireJSONBuffer()
+	payload, err := jb.Encode(outbound)
+	releaseCompatChatReq(pooled)
 	if err != nil {
+		jb.Release()
 		errCh <- fmt.Errorf("failed to marshal streaming chat request: %w", err)
 		close(respCh)
 		close(errCh)
 		return respCh, errCh
 	}
 
-	targetURL := e.endpointURL(e.resolvedChatPath(), nil)
+	targetURL := e.chatParsedURL
+	if targetURL == nil {
+		targetURL = e.endpointParsedURL(e.resolvedChatPath(), nil)
+	}
 
 	go func() {
 		defer close(respCh)
 		defer close(errCh)
 
-		resp, err := e.doWithFailover(ctx, request.Model, true, func(reqCtx context.Context) (*http.Request, error) {
-			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
-			if reqErr != nil {
-				return nil, fmt.Errorf("failed to build streaming chat request: %w", reqErr)
-			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Accept", "text/event-stream")
-			return req, nil
-		})
+		resp, err := e.doRequestWithFailover(
+			ctx,
+			request.Model,
+			true,
+			http.MethodPost,
+			targetURL,
+			payload,
+			provider.HeaderContentTypeJSON,
+			provider.HeaderAcceptSSE,
+		)
+		jb.Release()
 		if err != nil {
 			errCh <- err
 			return
@@ -596,28 +691,143 @@ func (e *Endpoint) GenerateChatCompletionStream(
 	return respCh, errCh
 }
 
-func (e *Endpoint) prepareChatRequest(request *openai.ChatCompletionRequest, stream bool) openai.ChatCompletionRequest {
-	reqCopy := *request.StripGatewayExtensions()
+// GenerateRawOpenAIStream implements provider.RawOpenAIStreamEndpoint, forwarding
+// upstream OpenAI-compatible SSE data payloads directly to onFrame without struct transcoding.
+func (e *Endpoint) GenerateRawOpenAIStream(
+	ctx context.Context,
+	request *openai.ChatCompletionRequest,
+	onFrame func(data []byte) error,
+) (provider.RawStreamSummary, error) {
+	if request == nil {
+		return provider.RawStreamSummary{}, fmt.Errorf("chat completion request is required")
+	}
+	if onFrame == nil {
+		return provider.RawStreamSummary{}, fmt.Errorf("stream frame callback is required")
+	}
+
+	outbound, pooled := e.prepareChatRequestPooled(request, true)
+
+	jb := provider.AcquireJSONBuffer()
+	payload, err := jb.Encode(outbound)
+	releaseCompatChatReq(pooled)
+	if err != nil {
+		jb.Release()
+		return provider.RawStreamSummary{}, fmt.Errorf("failed to marshal streaming chat request: %w", err)
+	}
+
+	targetURL := e.chatParsedURL
+	if targetURL == nil {
+		targetURL = e.endpointParsedURL(e.resolvedChatPath(), nil)
+	}
+
+	resp, err := e.doRequestWithFailover(
+		ctx,
+		request.Model,
+		true,
+		http.MethodPost,
+		targetURL,
+		payload,
+		provider.HeaderContentTypeJSON,
+		provider.HeaderAcceptSSE,
+	)
+	jb.Release()
+	if err != nil {
+		return provider.RawStreamSummary{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	return provider.StreamRawOpenAICompatibleSSEWithModel(ctx, resp.Body, request.Model, onFrame)
+}
+
+var compatOutboundReqPool = sync.Pool{
+	New: func() any {
+		return new(openai.ChatCompletionRequest)
+	},
+}
+
+func acquireCompatChatReq(src *openai.ChatCompletionRequest) *openai.ChatCompletionRequest {
+	dst, ok := compatOutboundReqPool.Get().(*openai.ChatCompletionRequest)
+	if !ok || dst == nil {
+		dst = new(openai.ChatCompletionRequest)
+	}
+	*dst = *src
+	return dst
+}
+
+func releaseCompatChatReq(req *openai.ChatCompletionRequest) {
+	if req == nil {
+		return
+	}
+	*req = openai.ChatCompletionRequest{}
+	compatOutboundReqPool.Put(req)
+}
+
+func (e *Endpoint) prepareChatRequest(request *openai.ChatCompletionRequest, stream bool) *openai.ChatCompletionRequest {
+	out, _ := e.prepareChatRequestInternal(request, stream, false)
+	return out
+}
+
+func (e *Endpoint) prepareChatRequestPooled(request *openai.ChatCompletionRequest, stream bool) (outbound *openai.ChatCompletionRequest, pooled *openai.ChatCompletionRequest) {
+	return e.prepareChatRequestInternal(request, stream, true)
+}
+
+func (e *Endpoint) prepareChatRequestInternal(request *openai.ChatCompletionRequest, stream bool, usePool bool) (outbound *openai.ChatCompletionRequest, pooled *openai.ChatCompletionRequest) {
+	stripped := request.StripGatewayExtensions()
+	needClearThinking := stripped.Thinking != nil
+	needClearCache := stripped.CacheControl != nil
+	needClearWebSearch := !e.supportsWebSearchOptions && stripped.WebSearchOptions != nil
+	needStripParts := messagesHaveNonOpenAIPartExtensions(stripped.Messages)
+	needSetStream := (stream && (stripped.Stream == nil || !*stripped.Stream)) || (!stream && stripped.Stream != nil && *stripped.Stream)
+	needRemapMaxTok := e.maxCompletionTokensAsMaxTokens && stripped.MaxCompletionTokens != nil && stripped.MaxTokens == nil
+
+	if !needClearThinking && !needClearCache && !needClearWebSearch && !needStripParts && !needSetStream && !needRemapMaxTok {
+		return stripped, nil
+	}
+
+	reqCopy := stripped
+	if reqCopy == request {
+		if usePool {
+			pooled = acquireCompatChatReq(stripped)
+			reqCopy = pooled
+		} else {
+			cp := *stripped
+			reqCopy = &cp
+		}
+	}
 	reqCopy.Thinking = nil
 	reqCopy.CacheControl = nil
 	if !e.supportsWebSearchOptions {
 		reqCopy.WebSearchOptions = nil
 	}
-	reqCopy.Messages = stripNonOpenAIMessagePartExtensions(reqCopy.Messages)
+	if needStripParts {
+		reqCopy.Messages = stripNonOpenAIMessagePartExtensions(reqCopy.Messages)
+	}
 
 	if stream {
-		streamTrue := true
-		reqCopy.Stream = &streamTrue
+		reqCopy.Stream = &compatBoolTrue
 	} else if reqCopy.Stream != nil && *reqCopy.Stream {
-		streamFalse := false
-		reqCopy.Stream = &streamFalse
+		reqCopy.Stream = &compatBoolFalse
 	}
-	if e.maxCompletionTokensAsMaxTokens && reqCopy.MaxCompletionTokens != nil && reqCopy.MaxTokens == nil {
-		v := *reqCopy.MaxCompletionTokens
-		reqCopy.MaxTokens = &v
+	if needRemapMaxTok {
+		reqCopy.MaxTokens = reqCopy.MaxCompletionTokens
 		reqCopy.MaxCompletionTokens = nil
 	}
-	return reqCopy
+	return reqCopy, pooled
+}
+
+func messagesHaveNonOpenAIPartExtensions(messages []openai.Message) bool {
+	for i := range messages {
+		if messages[i].Content == nil || len(messages[i].Content.Parts) == 0 {
+			continue
+		}
+		for j := range messages[i].Content.Parts {
+			p := &messages[i].Content.Parts[j]
+			if p.CacheControl != nil || p.ThoughtSignature != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func stripNonOpenAIMessagePartExtensions(messages []openai.Message) []openai.Message {
@@ -984,20 +1194,13 @@ func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 
 	var (
-		buildReq  func(context.Context) (*http.Request, error)
-		pingModel string
+		resp *http.Response
+		err  error
 	)
 	if e.usesModelsPing() {
-		targetURL := e.endpointURL("/models", nil)
-		buildReq = func(reqCtx context.Context) (*http.Request, error) {
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
-			if err != nil {
-				return nil, fmt.Errorf("failed to build models ping request: %w", err)
-			}
-			return req, nil
-		}
+		targetURL := e.endpointParsedURL("/models", nil)
+		resp, err = e.doRequestWithFailover(ctx, "", false, http.MethodGet, targetURL, nil, nil, nil)
 	} else {
-		pingModel = e.pingModel
 		pingText := "ping"
 		maxTokens := int32(1)
 		pingReq := e.prepareChatRequest(&openai.ChatCompletionRequest{
@@ -1012,22 +1215,19 @@ func (e *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 			},
 			MaxCompletionTokens: &maxTokens,
 		}, false)
-		payload, err := json.Marshal(&pingReq)
-		if err != nil {
-			return 0, fmt.Errorf("failed to marshal ping request: %w", err)
+		jb := provider.AcquireJSONBuffer()
+		payload, mErr := jb.Encode(pingReq)
+		if mErr != nil {
+			jb.Release()
+			return 0, fmt.Errorf("failed to marshal ping request: %w", mErr)
 		}
-		targetURL := e.endpointURL(e.resolvedChatPath(), nil)
-		buildReq = func(reqCtx context.Context) (*http.Request, error) {
-			req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
-			if reqErr != nil {
-				return nil, fmt.Errorf("failed to build chat ping request: %w", reqErr)
-			}
-			req.Header.Set("Content-Type", "application/json")
-			return req, nil
+		targetURL := e.chatParsedURL
+		if targetURL == nil {
+			targetURL = e.endpointParsedURL(e.resolvedChatPath(), nil)
 		}
+		resp, err = e.doRequestWithFailover(ctx, e.pingModel, false, http.MethodPost, targetURL, payload, provider.HeaderContentTypeJSON, nil)
+		jb.Release()
 	}
-
-	resp, err := e.doWithFailover(ctx, pingModel, false, buildReq)
 	if err != nil {
 		return 0, err
 	}
@@ -1047,49 +1247,55 @@ func (e *Endpoint) usesModelsPing() bool {
 }
 
 func (e *Endpoint) getJSON(ctx context.Context, model string, relPath string, query url.Values, dst any) error {
-	targetURL := e.endpointURL(relPath, query)
-	resp, err := e.doWithFailover(ctx, model, false, func(reqCtx context.Context) (*http.Request, error) {
-		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
-		if reqErr != nil {
-			return nil, fmt.Errorf("failed to build GET request: %w", reqErr)
-		}
-		return req, nil
-	})
+	targetURL := e.endpointParsedURL(relPath, query)
+	resp, err := e.doRequestWithFailover(ctx, model, false, http.MethodGet, targetURL, nil, nil, nil)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		provider.DrainAndClose(resp.Body)
+		_ = resp.Body.Close()
 	}()
 
-	data, err := provider.ReadBoundedBody(resp.Body, provider.MaxResponseBodyBytes)
-	if err != nil {
-		return fmt.Errorf("failed to read upstream response: %w", err)
-	}
-	if err := json.Unmarshal(data, dst); err != nil {
-		return fmt.Errorf("failed to decode upstream response: %w", err)
+	if err := provider.DecodeBoundedJSON(resp.Body, provider.MaxResponseBodyBytes, dst); err != nil {
+		return err
 	}
 	return nil
 }
 
 func (e *Endpoint) postJSON(ctx context.Context, model string, relPath string, body any, dst any) error {
-	var payload []byte
+	var (
+		jb      *provider.JSONBuffer
+		payload []byte
+	)
 	if body != nil {
+		jb = provider.AcquireJSONBuffer()
 		var err error
-		payload, err = json.Marshal(body)
+		payload, err = jb.Encode(body)
 		if err != nil {
+			jb.Release()
 			return fmt.Errorf("failed to marshal request payload: %w", err)
 		}
 	}
 
-	data, _, err := e.postRaw(ctx, model, relPath, "application/json", payload)
+	var targetURL *url.URL
+	if relPath == e.resolvedChatPath() && e.chatParsedURL != nil {
+		targetURL = e.chatParsedURL
+	} else {
+		targetURL = e.endpointParsedURL(relPath, nil)
+	}
+
+	resp, err := e.doRequestWithFailover(ctx, model, false, http.MethodPost, targetURL, payload, provider.HeaderContentTypeJSON, nil)
+	jb.Release()
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(data, dst); err != nil {
-		return fmt.Errorf("failed to decode upstream response: %w", err)
-	}
-	return nil
+	defer func() {
+		provider.DrainAndClose(resp.Body)
+		_ = resp.Body.Close()
+	}()
+
+	return provider.DecodeBoundedJSON(resp.Body, provider.MaxResponseBodyBytes, dst)
 }
 
 func (e *Endpoint) postRaw(
@@ -1099,26 +1305,20 @@ func (e *Endpoint) postRaw(
 	contentType string,
 	payload []byte,
 ) ([]byte, string, error) {
-	targetURL := e.endpointURL(relPath, nil)
-	resp, err := e.doWithFailover(ctx, model, false, func(reqCtx context.Context) (*http.Request, error) {
-		var reader io.Reader
-		if len(payload) > 0 {
-			reader = bytes.NewReader(payload)
-		}
-		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, reader)
-		if reqErr != nil {
-			return nil, fmt.Errorf("failed to build POST request: %w", reqErr)
-		}
-		if contentType != "" {
-			req.Header.Set("Content-Type", contentType)
-		}
-		return req, nil
-	})
+	targetURL := e.endpointParsedURL(relPath, nil)
+	var ctSlice []string
+	if contentType == "application/json" {
+		ctSlice = provider.HeaderContentTypeJSON
+	} else if contentType != "" {
+		ctSlice = []string{contentType}
+	}
+	resp, err := e.doRequestWithFailover(ctx, model, false, http.MethodPost, targetURL, payload, ctSlice, nil)
 	if err != nil {
 		return nil, "", err
 	}
 	defer func() {
 		provider.DrainAndClose(resp.Body)
+		_ = resp.Body.Close()
 	}()
 
 	data, err := provider.ReadBoundedBody(resp.Body, provider.MaxResponseBodyBytes)
@@ -1151,43 +1351,41 @@ func (e *Endpoint) earliestCooldownRemaining(model string) time.Duration {
 	return earliest
 }
 
-func (e *Endpoint) resolveHTTPClient(entry *provider.CredentialEntry, streaming bool) *http.Client {
+func (e *Endpoint) resolveHTTPClientDirect(credHTTP, credStream *http.Client, streaming bool) *http.Client {
 	if streaming {
-		if e.ownsStreamClient && entry != nil && entry.StreamHTTPClient != nil {
-			return entry.StreamHTTPClient
+		if e.ownsStreamClient && credStream != nil {
+			return credStream
 		}
 		return e.streamClient
 	}
-	if e.ownsHTTPClient && entry != nil && entry.HTTPClient != nil {
-		return entry.HTTPClient
+	if e.ownsHTTPClient && credHTTP != nil {
+		return credHTTP
 	}
 	return e.httpClient
 }
 
-// doWithFailover executes an HTTP request using credentials from provider.CredentialPool.
+// doRequestWithFailover executes an HTTP request using credentials from provider.CredentialPool.
 // When multiple credentials exist and upstream responds with 429, only (credential, model)
 // enters cooldown so other models remain unaffected; 401/403 places the full credential
 // into account-level cooldown. Failing requests transparently rotate to the next eligible
 // credential (up to min(enabledCreds, 3) attempts).
-func (e *Endpoint) doWithFailover(
+func (e *Endpoint) doRequestWithFailover(
 	ctx context.Context,
 	model string,
 	streaming bool,
-	buildReq func(context.Context) (*http.Request, error),
+	method string,
+	targetURL *url.URL,
+	payload []byte,
+	contentTypeSlice []string,
+	acceptSlice []string,
 ) (*http.Response, error) {
-	poolLen := enabledCredentialCount(e.credPool)
 	maxAttempts := 1
-	if poolLen > 1 {
-		maxAttempts = min(poolLen, maxFailoverAttempts)
-	}
 
 	var (
-		tried   map[string]struct{}
-		lastErr error
+		tried      [maxFailoverAttempts]string
+		triedCount int
+		lastErr    error
 	)
-	if maxAttempts > 1 {
-		tried = make(map[string]struct{}, maxAttempts)
-	}
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -1195,18 +1393,23 @@ func (e *Endpoint) doWithFailover(
 		}
 
 		var (
-			entry  *provider.CredentialEntry
-			credID string
-			apiKey string
-			hasKey bool
+			credID     string
+			apiKey     string
+			credHTTP   *http.Client
+			credStream *http.Client
+			hasKey     bool
 		)
 		if e.credPool != nil {
-			sel, selErr := e.credPool.Select(model)
+			var (
+				poolLen int
+				selErr  error
+			)
+			credID, apiKey, credHTTP, credStream, poolLen, selErr = e.credPool.SelectFast(model)
+			if attempt == 0 && poolLen > 1 {
+				maxAttempts = min(poolLen, maxFailoverAttempts)
+			}
 			switch {
 			case selErr == nil:
-				entry = sel
-				credID = sel.Config.ID
-				apiKey = sel.Config.APIKey
 				hasKey = strings.TrimSpace(apiKey) != ""
 			case errors.Is(selErr, provider.ErrAllCredentialsCooledDown):
 				if lastErr != nil {
@@ -1229,23 +1432,31 @@ func (e *Endpoint) doWithFailover(
 			return nil, fmt.Errorf("provider %q has no available credentials", e.providerName)
 		}
 
-		if hasKey && tried != nil {
-			if _, seen := tried[credID]; seen {
+		if hasKey && maxAttempts > 1 {
+			seen := false
+			for i := 0; i < triedCount; i++ {
+				if tried[i] == credID {
+					seen = true
+					break
+				}
+			}
+			if seen {
 				break
 			}
-			tried[credID] = struct{}{}
+			if triedCount < len(tried) {
+				tried[triedCount] = credID
+				triedCount++
+			}
 		}
 
-		req, err := buildReq(ctx)
+		headers := e.buildHeaders(contentTypeSlice, acceptSlice, apiKey, hasKey)
+		req, err := provider.NewDirectHTTPRequestWithURL(ctx, method, targetURL, payload, headers)
 		if err != nil {
 			return nil, err
 		}
-		e.applyHeaders(req, apiKey, hasKey)
 
-		client := e.resolveHTTPClient(entry, streaming)
-		// #nosec G704 -- Base URL is validated at endpoint construction (http/https + non-empty host)
-		// and every dynamic path segment is checked with provider.ValidatePathSegmentID.
-		resp, err := client.Do(req)
+		client := e.resolveHTTPClientDirect(credHTTP, credStream, streaming)
+		resp, err := provider.DoHTTPRequest(client, req, payload)
 		if err != nil {
 			return nil, err
 		}
@@ -1291,28 +1502,75 @@ func (e *Endpoint) doWithFailover(
 	return nil, fmt.Errorf("request failed with no available credentials")
 }
 
-func (e *Endpoint) applyHeaders(req *http.Request, apiKey string, hasKey bool) {
-	for k, v := range e.headers {
-		req.Header.Set(k, v)
+func (e *Endpoint) buildHeaders(contentTypeSlice, acceptSlice []string, apiKey string, hasKey bool) http.Header {
+	var sh *compatStaticHeaders
+	if hasKey {
+		sh = e.staticHeadersByKey[apiKey]
+	} else {
+		sh = e.staticNoKeyHeaders
+	}
+	if sh != nil {
+		isJSONCT := len(contentTypeSlice) == 1 && &contentTypeSlice[0] == &provider.HeaderContentTypeJSON[0]
+		isSSEAccept := len(acceptSlice) == 1 && &acceptSlice[0] == &provider.HeaderAcceptSSE[0]
+		if isJSONCT && isSSEAccept {
+			return sh.sseHeaders
+		}
+		if isJSONCT && len(acceptSlice) == 0 {
+			return sh.jsonHeaders
+		}
+		if len(contentTypeSlice) == 0 && len(acceptSlice) == 0 {
+			return sh.bareHeaders
+		}
+	}
+
+	capHint := len(e.canonicalHeaders) + 3
+	if len(e.canonicalHeaders) == 0 && len(e.headers) > 0 {
+		capHint = len(e.headers) + 3
+	}
+	headers := make(http.Header, capHint)
+	if len(contentTypeSlice) > 0 {
+		headers["Content-Type"] = contentTypeSlice
+	}
+	if len(acceptSlice) > 0 {
+		headers["Accept"] = acceptSlice
+	}
+	if len(e.canonicalHeaders) > 0 {
+		for k, vals := range e.canonicalHeaders {
+			headers[k] = vals
+		}
+	} else if len(e.headers) > 0 {
+		for k, v := range e.headers {
+			headers.Set(k, v)
+		}
 	}
 	if hasKey {
-		headerName := e.authHeader
+		headerName := e.authHeaderKey
 		if headerName == "" {
-			headerName = "Authorization"
-		}
-		if e.noAuthPrefix {
-			req.Header.Set(headerName, apiKey)
-		} else {
-			prefix := e.authPrefix
-			if prefix == "" {
-				prefix = "Bearer "
+			if e.authHeader != "" {
+				headerName = http.CanonicalHeaderKey(e.authHeader)
+			} else {
+				headerName = "Authorization"
 			}
-			req.Header.Set(headerName, prefix+apiKey)
+		}
+		if vals, ok := e.authHeaderValues[apiKey]; ok {
+			headers[headerName] = vals
+		} else if e.noAuthPrefix {
+			headers[headerName] = []string{apiKey}
+		} else {
+			prefix := e.authHeaderPrefix
+			if prefix == "" {
+				prefix = e.authPrefix
+				if prefix == "" {
+					prefix = "Bearer "
+				}
+			}
+			headers[headerName] = []string{prefix + apiKey}
 		}
 	}
+	return headers
 }
 
-func (e *Endpoint) endpointURL(relPath string, extraQuery url.Values) string {
+func (e *Endpoint) endpointParsedURL(relPath string, extraQuery url.Values) *url.URL {
 	u := *e.baseURL
 
 	if !strings.HasPrefix(relPath, "/") {
@@ -1334,7 +1592,11 @@ func (e *Endpoint) endpointURL(relPath string, extraQuery url.Values) string {
 		u.RawQuery = q.Encode()
 	}
 
-	return u.String()
+	return &u
+}
+
+func (e *Endpoint) endpointURL(relPath string, extraQuery url.Values) string {
+	return e.endpointParsedURL(relPath, extraQuery).String()
 }
 
 func normalizeBaseURL(raw string) (*url.URL, error) {

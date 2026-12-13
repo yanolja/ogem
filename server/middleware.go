@@ -4,13 +4,14 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/http"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -29,15 +30,25 @@ import (
 )
 
 const (
-	requestIDHeader             = "X-Request-ID"
+	canonicalRequestIDHeader    = "X-Request-Id"
 	maxRequestIDLength          = 128
-	appRefererHeader            = "HTTP-Referer"
+	canonicalAppRefererHeader   = "Http-Referer"
 	appTitleHeader              = "X-Title"
-	appOpenRouterTitleHeader    = "X-OpenRouter-Title"
-	appOpenRouterCategoryHeader = "X-OpenRouter-Categories"
+	canonicalOpenRouterTitleHdr = "X-Openrouter-Title"
+	canonicalOpenRouterCatHdr   = "X-Openrouter-Categories"
 	maxAppAttributionLength     = 256
 	maxAlertCallerIDLength      = 128
 )
+
+func headerGetCanonical(h http.Header, canonicalKey string) string {
+	if len(h) == 0 {
+		return ""
+	}
+	if vals := h[canonicalKey]; len(vals) > 0 {
+		return vals[0]
+	}
+	return ""
+}
 
 type requestIDContextKey struct{}
 type appAttributionContextKey struct{}
@@ -56,12 +67,19 @@ func withCallerProjectID(ctx context.Context, projectID string) context.Context 
 	if trimmed == "" {
 		return ctx
 	}
+	if bag := requestBagFromContext(ctx); bag != nil {
+		bag.callerProjectID = trimmed
+		return ctx
+	}
 	return context.WithValue(ctx, callerProjectIDContextKey{}, trimmed)
 }
 
 func callerProjectIDFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
+	}
+	if bag := requestBagFromContext(ctx); bag != nil {
+		return bag.callerProjectID
 	}
 	id, _ := ctx.Value(callerProjectIDContextKey{}).(string)
 	return id
@@ -117,6 +135,11 @@ func withAlertCallerID(ctx context.Context, id string) context.Context {
 	if trimmed == "" {
 		return ctx
 	}
+	if bag := requestBagFromContext(ctx); bag != nil {
+		bag.hasAlertCaller = true
+		bag.alertCaller = alertCallerEntry{id: trimmed, explicit: true}
+		return ctx
+	}
 	return context.WithValue(ctx, alertCallerIDContextKey{}, alertCallerEntry{
 		id:       trimmed,
 		explicit: true,
@@ -129,6 +152,11 @@ func withAlertCallerIDFallback(ctx context.Context, id string) context.Context {
 	}
 	trimmed := strings.TrimSpace(id)
 	if trimmed == "" {
+		return ctx
+	}
+	if bag := requestBagFromContext(ctx); bag != nil {
+		bag.hasAlertCaller = true
+		bag.alertCaller = alertCallerEntry{id: trimmed, explicit: false}
 		return ctx
 	}
 	return context.WithValue(ctx, alertCallerIDContextKey{}, alertCallerEntry{
@@ -145,7 +173,13 @@ func alertCallerIDFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	entry, hasEntry := ctx.Value(alertCallerIDContextKey{}).(alertCallerEntry)
+	var entry alertCallerEntry
+	var hasEntry bool
+	if bag := requestBagFromContext(ctx); bag != nil {
+		entry, hasEntry = bag.alertCaller, bag.hasAlertCaller
+	} else {
+		entry, hasEntry = ctx.Value(alertCallerIDContextKey{}).(alertCallerEntry)
+	}
 	if hasEntry && entry.explicit && entry.id != "" {
 		return entry.id
 	}
@@ -162,6 +196,129 @@ func (s *ModelProxy) alertCallerID(ctx context.Context) string {
 	return alertCallerIDFromContext(ctx)
 }
 
+type requestBagContextKey struct{}
+
+// requestBagContext consolidates per-request gateway context values into a
+// single context.Context wrapper created once in WrapHTTPHandler, eliminating
+// repeated context.WithValue allocations and 300-byte http.Request clones
+// across authentication and handler layers.
+type requestBagContext struct {
+	parent           context.Context
+	requestID        string
+	reqIDHdr         [1]string
+	requestedModel   string
+	identityCtx      context.Context
+	hasAppAttr       bool
+	appAttr          AppAttribution
+	callerProjectID  string
+	hasAlertCaller   bool
+	alertCaller      alertCallerEntry
+	openRouterPrefix bool
+}
+
+func (b *requestBagContext) Deadline() (time.Time, bool) { return b.parent.Deadline() }
+func (b *requestBagContext) Done() <-chan struct{}       { return b.parent.Done() }
+func (b *requestBagContext) Err() error                  { return b.parent.Err() }
+
+func (b *requestBagContext) Value(key any) any {
+	switch key.(type) {
+	case requestBagContextKey:
+		return b
+	case requestIDContextKey:
+		if b.requestID != "" {
+			return b.requestID
+		}
+	case requestedModelContextKey:
+		if b.requestedModel != "" {
+			return b.requestedModel
+		}
+	case appAttributionContextKey:
+		if b.hasAppAttr {
+			return b.appAttr
+		}
+	case callerProjectIDContextKey:
+		if b.callerProjectID != "" {
+			return b.callerProjectID
+		}
+	case alertCallerIDContextKey:
+		if b.hasAlertCaller {
+			return b.alertCaller
+		}
+	case openRouterPrefixContextKey:
+		if b.openRouterPrefix {
+			return true
+		}
+	default:
+		if b.identityCtx != nil {
+			if v := b.identityCtx.Value(key); v != nil {
+				return v
+			}
+		}
+	}
+	return b.parent.Value(key)
+}
+
+func requestBagFromContext(ctx context.Context) *requestBagContext {
+	if ctx == nil {
+		return nil
+	}
+	if b, ok := ctx.(*requestBagContext); ok {
+		return b
+	}
+	if b, ok := ctx.Value(requestBagContextKey{}).(*requestBagContext); ok {
+		return b
+	}
+	return nil
+}
+
+var (
+	masterIdentityCtx  = auth.WithIdentity(context.Background(), auth.MasterIdentity())
+	anonIdentityCtx    = auth.WithIdentity(context.Background(), auth.AnonymousIdentity())
+	vkIdentityCtxCache sync.Map // map[*auth.VirtualKey]context.Context
+	vkIdentityCtxCount atomic.Int64
+)
+
+const maxCachedVKIdentityCtx = 4096
+
+func cachedIdentityContext(id auth.Identity) context.Context {
+	switch id.Role() {
+	case auth.RoleMaster:
+		return masterIdentityCtx
+	case auth.RoleAnonymous:
+		return anonIdentityCtx
+	case auth.RoleVirtualKey:
+		if vk, ok := id.VirtualKeyReadOnly(); ok && vk != nil {
+			if cached, found := vkIdentityCtxCache.Load(vk); found {
+				if c, valid := cached.(context.Context); valid {
+					return c
+				}
+			}
+			c := auth.WithIdentity(context.Background(), id)
+			if vkIdentityCtxCount.Load() < maxCachedVKIdentityCtx {
+				if _, loaded := vkIdentityCtxCache.LoadOrStore(vk, c); !loaded {
+					vkIdentityCtxCount.Add(1)
+				}
+			}
+			return c
+		}
+	}
+	return auth.WithIdentity(context.Background(), id)
+}
+
+func (s *ModelProxy) attachAuthenticatedIdentity(r *http.Request, id auth.Identity) *http.Request {
+	ctx := r.Context()
+	if bag := requestBagFromContext(ctx); bag != nil {
+		bag.identityCtx = cachedIdentityContext(id)
+		tenantCtx := s.withCallerTenantContext(ctx)
+		if tenantCtx == ctx {
+			return r
+		}
+		return r.WithContext(tenantCtx)
+	}
+	newCtx := s.withCallerTenantContext(auth.WithIdentity(ctx, id))
+	return r.WithContext(newCtx)
+}
+
 func withRequestedModel(ctx context.Context, model string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -170,12 +327,19 @@ func withRequestedModel(ctx context.Context, model string) context.Context {
 	if trimmed == "" {
 		return ctx
 	}
+	if bag := requestBagFromContext(ctx); bag != nil {
+		bag.requestedModel = trimmed
+		return ctx
+	}
 	return context.WithValue(ctx, requestedModelContextKey{}, trimmed)
 }
 
 func requestedModelFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
+	}
+	if bag := requestBagFromContext(ctx); bag != nil {
+		return bag.requestedModel
 	}
 	model, _ := ctx.Value(requestedModelContextKey{}).(string)
 	return model
@@ -189,6 +353,9 @@ func (s *ModelProxy) sessionAffinityConfig() *routing.SessionAffinityConfig {
 	if s == nil {
 		return nil
 	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.sessionAffinityCfg
+	}
 	s.mutex.RLock()
 	cfg := s.config
 	s.mutex.RUnlock()
@@ -198,22 +365,54 @@ func (s *ModelProxy) sessionAffinityConfig() *routing.SessionAffinityConfig {
 	return cfg.Routing.SessionAffinity
 }
 
-// callerIDHeaders are the request headers that name the calling project (config caller_id_headers).
-func (s *ModelProxy) callerIDHeaders() []string {
+// callerIDHeadersCanon returns pre-canonicalized request header names for caller_id_headers.
+func (s *ModelProxy) callerIDHeadersCanon() ([]string, bool) {
 	if s == nil {
-		return nil
+		return nil, true
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.callerIDHeadersCanon, true
 	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	if s.config == nil {
-		return nil
+		return nil, true
 	}
-	return s.config.CallerIDHeaders
+	return s.config.CallerIDHeaders, false
+}
+
+func (s *ModelProxy) billingMetadataHeadersCanon() ([]string, bool) {
+	if s == nil {
+		return defaultBillingMetaHdrsCanon, true
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.billingMetadataHeadersCanon, true
+	}
+	return nil, false
+}
+
+var defaultBillingMetaHdrsCanon = []string{http.CanonicalHeaderKey(billing.DefaultMetadataHeader)}
+
+func extractCanonicalHeaderValue(h http.Header, canonNames []string) string {
+	if len(h) == 0 {
+		return ""
+	}
+	for _, name := range canonNames {
+		if vals := h[name]; len(vals) > 0 {
+			if v := strings.TrimSpace(vals[0]); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
 }
 
 func (s *ModelProxy) billingMetadataHeaderName() string {
 	if s == nil {
 		return billing.DefaultMetadataHeader
+	}
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		return snap.billingMetadataHeader
 	}
 	if cb := s.getUsageCallback(); cb != nil {
 		return cb.MetadataHeader()
@@ -227,54 +426,73 @@ func (s *ModelProxy) billingMetadataHeaderName() string {
 	return billing.DefaultMetadataHeader
 }
 
-func (s *ModelProxy) requestMetadataMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		changed := false
+func (s *ModelProxy) attachRequestMetadata(ctx context.Context, r *http.Request) (context.Context, bool) {
+	changed := false
 
-		if tags := routing.ParseTagsFromHeaders(r.Header); len(tags) > 0 {
-			ctx = routing.WithRequestTags(ctx, tags)
-			changed = true
-		}
+	if tags := routing.ParseTagsFromHeaders(r.Header); len(tags) > 0 {
+		ctx = routing.WithRequestTags(ctx, tags)
+		changed = true
+	}
 
-		if sid := routing.ExtractSessionID(r.Header, nil, "", s.sessionAffinityConfig()); sid != "" {
+	if affCfg := s.sessionAffinityConfig(); affCfg != nil && affCfg.Enabled {
+		if sid := routing.ExtractSessionID(r.Header, nil, "", affCfg); sid != "" {
 			ctx = routing.WithSessionID(ctx, sid)
 			changed = true
 		}
+	}
 
-		rawMeta := billing.ExtractMetadataHeader(r.Header, s.billingMetadataHeaderName())
-		if rawMeta != "" {
-			ctx = withBillingMetadata(ctx, rawMeta)
-			changed = true
-		}
+	var rawMeta string
+	if metaHdrs, isCanon := s.billingMetadataHeadersCanon(); isCanon {
+		rawMeta = extractCanonicalHeaderValue(r.Header, metaHdrs)
+	} else {
+		rawMeta = billing.ExtractMetadataHeader(r.Header, s.billingMetadataHeaderName())
+	}
+	if rawMeta != "" {
+		ctx = withBillingMetadata(ctx, rawMeta)
+		changed = true
+	}
 
-		projectID := ""
-		for _, name := range s.callerIDHeaders() {
-			if projectID = sanitizeAppHeaderValue(r.Header.Get(name), maxAlertCallerIDLength); projectID != "" {
-				break
+	projectID := ""
+	if callerHdrs, isCanon := s.callerIDHeadersCanon(); len(callerHdrs) > 0 {
+		if isCanon {
+			for _, canonName := range callerHdrs {
+				if raw := headerGetCanonical(r.Header, canonName); raw != "" {
+					if projectID = sanitizeAppHeaderValue(raw, maxAlertCallerIDLength); projectID != "" {
+						break
+					}
+				}
+			}
+		} else {
+			for _, name := range callerHdrs {
+				if projectID = sanitizeAppHeaderValue(r.Header.Get(name), maxAlertCallerIDLength); projectID != "" {
+					break
+				}
 			}
 		}
-		if projectID == "" && rawMeta != "" {
-			projectID = extractProjectIDFromBillingMetadata(rawMeta)
-		}
-		if projectID != "" {
-			ctx = withCallerProjectID(ctx, projectID)
-			ctx = withAlertCallerID(ctx, projectID)
-			changed = true
-		} else if ip := clientIPFromRequest(r); ip != "" {
+	}
+	if projectID == "" && rawMeta != "" {
+		projectID = extractProjectIDFromBillingMetadata(rawMeta)
+	}
+	if projectID != "" {
+		ctx = withCallerProjectID(ctx, projectID)
+		ctx = withAlertCallerID(ctx, projectID)
+		changed = true
+	} else if s != nil && s.getAlertMonitor() != nil {
+		if ip := clientIPFromRequest(r); ip != "" {
 			ctx = withAlertCallerIDFallback(ctx, ip)
 			changed = true
 		}
+	}
 
-		if changed {
-			r = r.WithContext(ctx)
-		}
-		next.ServeHTTP(w, r)
-	})
+	return ctx, changed
 }
 
 // WithOpenRouterPrefix marks ctx as originating from an OpenRouter /api/v1/* drop-in route.
 func WithOpenRouterPrefix(ctx context.Context) context.Context {
+	if bag := requestBagFromContext(ctx); bag != nil {
+		bag.openRouterPrefix = true
+		return ctx
+	}
 	return context.WithValue(ctx, openRouterPrefixContextKey{}, true)
 }
 
@@ -282,6 +500,9 @@ func WithOpenRouterPrefix(ctx context.Context) context.Context {
 func IsOpenRouterPrefix(ctx context.Context) bool {
 	if ctx == nil {
 		return false
+	}
+	if bag := requestBagFromContext(ctx); bag != nil {
+		return bag.openRouterPrefix
 	}
 	v, _ := ctx.Value(openRouterPrefixContextKey{}).(bool)
 	return v
@@ -299,6 +520,12 @@ type AppAttribution struct {
 // AppAttributionFromContext returns any sanitized AppAttribution attached to ctx.
 func AppAttributionFromContext(ctx context.Context) AppAttribution {
 	if ctx == nil {
+		return AppAttribution{}
+	}
+	if bag := requestBagFromContext(ctx); bag != nil {
+		if bag.hasAppAttr {
+			return bag.appAttr
+		}
 		return AppAttribution{}
 	}
 	if attr, ok := ctx.Value(appAttributionContextKey{}).(AppAttribution); ok {
@@ -326,50 +553,89 @@ func sanitizeAppHeaderValue(raw string, maxBytes int) string {
 	return strings.TrimSpace(b.String())
 }
 
+func attachAppAttribution(ctx context.Context, r *http.Request) (context.Context, bool) {
+	referer := sanitizeAppHeaderValue(headerGetCanonical(r.Header, canonicalAppRefererHeader), maxAppAttributionLength)
+	title := sanitizeAppHeaderValue(headerGetCanonical(r.Header, canonicalOpenRouterTitleHdr), maxAppAttributionLength)
+	if title == "" {
+		title = sanitizeAppHeaderValue(headerGetCanonical(r.Header, appTitleHeader), maxAppAttributionLength)
+	}
+	categories := sanitizeAppHeaderValue(headerGetCanonical(r.Header, canonicalOpenRouterCatHdr), maxAppAttributionLength)
+	if referer == "" && title == "" && categories == "" {
+		return ctx, false
+	}
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		attrs := make([]attribute.KeyValue, 0, 3)
+		if referer != "" {
+			attrs = append(attrs, attribute.String("ogem.app.referer", referer))
+		}
+		if title != "" {
+			attrs = append(attrs, attribute.String("ogem.app.title", title))
+		}
+		if categories != "" {
+			attrs = append(attrs, attribute.String("ogem.app.categories", categories))
+		}
+		span.SetAttributes(attrs...)
+	}
+	if bag := requestBagFromContext(ctx); bag != nil {
+		bag.hasAppAttr = true
+		bag.appAttr = AppAttribution{
+			Referer:    referer,
+			Title:      title,
+			Categories: categories,
+		}
+		return ctx, false
+	}
+	return context.WithValue(ctx, appAttributionContextKey{}, AppAttribution{
+		Referer:    referer,
+		Title:      title,
+		Categories: categories,
+	}), true
+}
+
 // AppAttributionMiddleware captures sanitized HTTP-Referer, X-OpenRouter-Title (fallback X-Title),
 // and X-OpenRouter-Categories headers (bounded length, no control chars) onto the active OTel trace
 // span as ogem.app.referer / ogem.app.title / ogem.app.categories and attaches them to request context.
 func AppAttributionMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		referer := sanitizeAppHeaderValue(r.Header.Get(appRefererHeader), maxAppAttributionLength)
-		title := sanitizeAppHeaderValue(r.Header.Get(appOpenRouterTitleHeader), maxAppAttributionLength)
-		if title == "" {
-			title = sanitizeAppHeaderValue(r.Header.Get(appTitleHeader), maxAppAttributionLength)
-		}
-		categories := sanitizeAppHeaderValue(r.Header.Get(appOpenRouterCategoryHeader), maxAppAttributionLength)
-		if referer == "" && title == "" && categories == "" {
+		ctx, changed := attachAppAttribution(r.Context(), r)
+		if !changed {
 			next.ServeHTTP(w, r)
 			return
 		}
-		ctx := r.Context()
-		if span := trace.SpanFromContext(ctx); span.IsRecording() {
-			attrs := make([]attribute.KeyValue, 0, 3)
-			if referer != "" {
-				attrs = append(attrs, attribute.String("ogem.app.referer", referer))
-			}
-			if title != "" {
-				attrs = append(attrs, attribute.String("ogem.app.title", title))
-			}
-			if categories != "" {
-				attrs = append(attrs, attribute.String("ogem.app.categories", categories))
-			}
-			span.SetAttributes(attrs...)
-		}
-		ctx = context.WithValue(ctx, appAttributionContextKey{}, AppAttribution{
-			Referer:    referer,
-			Title:      title,
-			Categories: categories,
-		})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
-var fallbackReqIDSeq atomic.Uint64
+const reqIDHexDigits = "0123456789abcdef"
+
+var (
+	reqIDPrefixOnce sync.Once
+	reqIDPrefix     [16]byte // "req_" + 12 hex chars (6 random seed bytes)
+	reqIDSeq        atomic.Uint64
+)
+
+func initReqIDPrefix() {
+	copy(reqIDPrefix[:4], "req_")
+	var seed [6]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		var fallback [8]byte
+		// #nosec G115 -- wall-clock nanoseconds used only as fallback entropy when crypto/rand fails
+		binary.BigEndian.PutUint64(fallback[:], uint64(time.Now().UnixNano()))
+		copy(seed[:], fallback[2:])
+	}
+	for i, b := range seed {
+		reqIDPrefix[4+i*2] = reqIDHexDigits[b>>4]
+		reqIDPrefix[4+i*2+1] = reqIDHexDigits[b&0x0f]
+	}
+}
 
 // RequestIDFromContext returns the sanitized request ID attached to ctx, or empty if unset.
 func RequestIDFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
+	}
+	if bag := requestBagFromContext(ctx); bag != nil {
+		return bag.requestID
 	}
 	if id, ok := ctx.Value(requestIDContextKey{}).(string); ok {
 		return id
@@ -397,34 +663,50 @@ func sanitizeInboundRequestID(raw string) string {
 }
 
 func generateRequestID() string {
-	var buf [12]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return fmt.Sprintf("req_%024x", fallbackReqIDSeq.Add(1))
+	reqIDPrefixOnce.Do(initReqIDPrefix)
+	var seqBytes [8]byte
+	binary.BigEndian.PutUint64(seqBytes[:], reqIDSeq.Add(1))
+	var out [28]byte
+	copy(out[:16], reqIDPrefix[:])
+	for i := 0; i < 6; i++ {
+		b := seqBytes[2+i]
+		out[16+i*2] = reqIDHexDigits[b>>4]
+		out[16+i*2+1] = reqIDHexDigits[b&0x0f]
 	}
-	return "req_" + hex.EncodeToString(buf[:])
+	return string(out[:])
 }
 
 // RequestIDMiddleware preserves a valid inbound X-Request-ID (<= 128 printable ASCII)
 // or generates a new req_<hex> identifier, attaching it to both context and response headers.
 func RequestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqID := sanitizeInboundRequestID(r.Header.Get(requestIDHeader))
+		reqID := sanitizeInboundRequestID(headerGetCanonical(r.Header, canonicalRequestIDHeader))
 		if reqID == "" {
 			reqID = generateRequestID()
 		}
-		w.Header().Set(requestIDHeader, reqID)
+		w.Header()[canonicalRequestIDHeader] = []string{reqID}
 		next.ServeHTTP(w, r.WithContext(WithRequestID(r.Context(), reqID)))
 	})
+}
+
+var (
+	hdrNoSniff    = []string{"nosniff"}
+	hdrFrameDeny  = []string{"DENY"}
+	hdrNoReferrer = []string{"no-referrer"}
+	hdrNoStore    = []string{"no-store"}
+)
+
+func setSecurityHeaders(h http.Header) {
+	h["X-Content-Type-Options"] = hdrNoSniff
+	h["X-Frame-Options"] = hdrFrameDeny
+	h["Referrer-Policy"] = hdrNoReferrer
+	h["Cache-Control"] = hdrNoStore
 }
 
 // SecurityHeadersMiddleware attaches defense-in-depth HTTP security response headers.
 func SecurityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := w.Header()
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("X-Frame-Options", "DENY")
-		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Cache-Control", "no-store")
+		setSecurityHeaders(w.Header())
 		next.ServeHTTP(w, r)
 	})
 }
@@ -475,34 +757,54 @@ func (w *trackingResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+var trackingWriterPool = sync.Pool{
+	New: func() any {
+		return &trackingResponseWriter{}
+	},
+}
+
+func handleRecoveredPanic(logger *zap.SugaredLogger, tw *trackingResponseWriter, r *http.Request, rec any) {
+	if logger != nil {
+		logger.Errorw("Recovered from HTTP handler panic",
+			"request_id", RequestIDFromContext(r.Context()),
+			"method", r.Method,
+			"path", r.URL.Path,
+			"panic", fmt.Sprint(rec),
+			"stack", string(debug.Stack()),
+		)
+	}
+	if !tw.wroteHeader {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1/messages") || strings.HasPrefix(r.URL.Path, "/api/v1/messages"):
+			protocol.WriteAnthropicError(tw, http.StatusInternalServerError, "api_error", "Internal server error")
+		case strings.HasPrefix(r.URL.Path, "/v1beta/models") || (r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/models/") && strings.Contains(r.URL.Path, ":")):
+			protocol.WriteGeminiError(tw, http.StatusInternalServerError, "INTERNAL", "Internal server error")
+		default:
+			protocol.WriteOpenAIError(tw, http.StatusInternalServerError, "server_error", "internal_error", "Internal server error")
+		}
+	}
+}
+
 // RecoveryMiddleware recovers from handler panics, logs stack traces safely without
 // exposing secrets or request bodies, and writes a JSON error envelope when uncommitted.
 func RecoveryMiddleware(logger *zap.SugaredLogger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			tw := &trackingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+			tw, _ := trackingWriterPool.Get().(*trackingResponseWriter)
+			if tw == nil {
+				tw = &trackingResponseWriter{}
+			}
+			tw.ResponseWriter = w
+			tw.wroteHeader = false
+			tw.statusCode = http.StatusOK
 			defer func() {
 				if rec := recover(); rec != nil {
-					if logger != nil {
-						logger.Errorw("Recovered from HTTP handler panic",
-							"request_id", RequestIDFromContext(r.Context()),
-							"method", r.Method,
-							"path", r.URL.Path,
-							"panic", fmt.Sprint(rec),
-							"stack", string(debug.Stack()),
-						)
-					}
-					if !tw.wroteHeader {
-						switch {
-						case strings.HasPrefix(r.URL.Path, "/v1/messages") || strings.HasPrefix(r.URL.Path, "/api/v1/messages"):
-							protocol.WriteAnthropicError(tw, http.StatusInternalServerError, "api_error", "Internal server error")
-						case strings.HasPrefix(r.URL.Path, "/v1beta/models") || (r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/models/") && strings.Contains(r.URL.Path, ":")):
-							protocol.WriteGeminiError(tw, http.StatusInternalServerError, "INTERNAL", "Internal server error")
-						default:
-							protocol.WriteOpenAIError(tw, http.StatusInternalServerError, "server_error", "internal_error", "Internal server error")
-						}
-					}
+					handleRecoveredPanic(logger, tw, r, rec)
 				}
+				tw.ResponseWriter = nil
+				tw.wroteHeader = false
+				tw.statusCode = 0
+				trackingWriterPool.Put(tw)
 			}()
 			next.ServeHTTP(tw, r)
 		})
@@ -727,19 +1029,51 @@ func (s *ModelProxy) RateLimitMiddleware(next http.Handler) http.Handler {
 }
 
 // WrapHTTPHandler applies the standard production middleware stack (RequestID ->
-// AppAttribution -> RequestMetadata -> SecurityHeaders -> Recovery) around rootHandler.
+// AppAttribution -> RequestMetadata -> SecurityHeaders -> Recovery) around rootHandler,
+// fusing context attachments and panic recovery into a single middleware frame with
+// pooled trackingResponseWriter and a single http.Request clone per request.
 func (s *ModelProxy) WrapHTTPHandler(rootHandler http.Handler) http.Handler {
 	var logger *zap.SugaredLogger
 	if s != nil {
 		logger = s.logger
 	}
-	return RequestIDMiddleware(
-		AppAttributionMiddleware(
-			s.requestMetadataMiddleware(
-				SecurityHeadersMiddleware(
-					RecoveryMiddleware(logger)(rootHandler),
-				),
-			),
-		),
-	)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := sanitizeInboundRequestID(headerGetCanonical(r.Header, canonicalRequestIDHeader))
+		if reqID == "" {
+			reqID = generateRequestID()
+		}
+		bag := &requestBagContext{
+			parent:    r.Context(),
+			requestID: reqID,
+			reqIDHdr:  [1]string{reqID},
+		}
+		h := w.Header()
+		h[canonicalRequestIDHeader] = bag.reqIDHdr[:1:1]
+		setSecurityHeaders(h)
+
+		var ctx context.Context = bag
+		ctx, _ = attachAppAttribution(ctx, r)
+		if s != nil {
+			ctx, _ = s.attachRequestMetadata(ctx, r)
+		}
+		reqWithCtx := r.WithContext(ctx)
+
+		tw, _ := trackingWriterPool.Get().(*trackingResponseWriter)
+		if tw == nil {
+			tw = &trackingResponseWriter{}
+		}
+		tw.ResponseWriter = w
+		tw.wroteHeader = false
+		tw.statusCode = http.StatusOK
+		defer func() {
+			if rec := recover(); rec != nil {
+				handleRecoveredPanic(logger, tw, reqWithCtx, rec)
+			}
+			tw.ResponseWriter = nil
+			tw.wroteHeader = false
+			tw.statusCode = 0
+			trackingWriterPool.Put(tw)
+		}()
+		rootHandler.ServeHTTP(tw, reqWithCtx)
+	})
 }

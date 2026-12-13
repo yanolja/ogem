@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"go.uber.org/zap"
-
 	"github.com/yanolja/ogem"
 	"github.com/yanolja/ogem/auth"
 	"github.com/yanolja/ogem/cost"
@@ -37,6 +35,30 @@ type endpointStatus struct {
 
 	// Combined deduplicated region + model routing tags.
 	tags []string
+
+	// Precomputed immutable routing/telemetry fields populated by routingSnapshot.
+	routingEP          *routing.EndpointStatus
+	defaultFingerprint string
+	rateKey            string
+	tpmKey             string
+	providerHdr        []string
+	regionHdr          []string
+	modelHdr           []string
+}
+
+func (e *endpointStatus) asRoutingEndpoint() *routing.EndpointStatus {
+	if e == nil {
+		return nil
+	}
+	if e.routingEP != nil {
+		return e.routingEP
+	}
+	return &routing.EndpointStatus{
+		Endpoint:    e.endpoint,
+		Latency:     e.latency,
+		ModelStatus: e.modelStatus,
+		Tags:        e.tags,
+	}
 }
 
 func combineEndpointTags(regionTags, modelTags []string) []string {
@@ -80,34 +102,15 @@ func (s *ModelProxy) hasExactConfiguredModel(desiredProvider, desiredRegion, mod
 	if s == nil || model == "" {
 		return false
 	}
-	s.mutex.RLock()
-	if s.exactModels != nil {
-		_, found := s.exactModels[desiredProvider+"\x00"+desiredRegion+"\x00"+model]
-		s.mutex.RUnlock()
+	if snap := s.getRoutingSnapshot(); snap != nil {
+		_, found := snap.exactModels[exactModelKey{
+			provider: desiredProvider,
+			region:   desiredRegion,
+			model:    model,
+		}]
 		return found
 	}
-
-	found := false
-	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
-		if desiredProvider != "" && desiredProvider != providerName {
-			return false
-		}
-		if desiredRegion != "" && desiredRegion != region {
-			return false
-		}
-		for _, m := range models {
-			if m == nil {
-				continue
-			}
-			if m.Name == model || array.Contains(m.OtherNames, model) {
-				found = true
-				return true
-			}
-		}
-		return false
-	})
-	s.mutex.RUnlock()
-	return found
+	return false
 }
 
 // hasConfiguredProviderLocked reports whether providerName has at least one
@@ -127,8 +130,12 @@ func (s *ModelProxy) hasConfiguredProviderLocked(providerName string) bool {
 // hasConfiguredProvider reports whether providerName has at least one live
 // endpoint registered in s.endpoints.
 func (s *ModelProxy) hasConfiguredProvider(providerName string) bool {
-	if s == nil {
+	if s == nil || providerName == "" {
 		return false
+	}
+	if snap := s.getRoutingSnapshot(); snap != nil {
+		_, ok := snap.configuredProviders[toLowerASCIIFast(providerName)]
+		return ok
 	}
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
@@ -146,7 +153,16 @@ func (s *ModelProxy) resolveLegacyProviderAliasLocked(providerName string) strin
 }
 
 func (s *ModelProxy) resolveLegacyProviderAlias(providerName string) string {
-	if s == nil {
+	if s == nil || providerName == "" {
+		return providerName
+	}
+	if !strings.EqualFold(strings.TrimSpace(providerName), "vclaude") {
+		return providerName
+	}
+	if snap := s.getRoutingSnapshot(); snap != nil {
+		if !snap.hasVClaude {
+			return "vertex"
+		}
 		return providerName
 	}
 	s.mutex.RLock()
@@ -255,9 +271,75 @@ func (s *ModelProxy) resolveModelChain(rawModel string) []string {
 // (e.g. OpenRouter `models: [...]` or `ogem/auto` fallbacks), and server-configured
 // fallback chains in priority order without duplicates.
 func (s *ModelProxy) resolveModelChainWithExtra(rawModel string, extraModels []string) []string {
+	return s.resolveModelChainWithExtraBuf(nil, rawModel, extraModels)
+}
+
+// resolveModelChainWithExtraBuf appends the expanded, deduplicated model fallback
+// chain into dst[:0], allowing hot-path callers to pass a stack-allocated backing
+// array (e.g. var buf [4]string) for zero heap allocations in the common case.
+func (s *ModelProxy) resolveModelChainWithExtraBuf(dst []string, rawModel string, extraModels []string) []string {
+	var fallbacks map[string][]string
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		fallbacks = snap.fallbackModels
+		if len(fallbacks) == 0 && snap.cfg != nil {
+			fallbacks = snap.cfg.FallbackModels
+		}
+	} else {
+		s.mutex.RLock()
+		fallbacks = s.fallbackModels
+		if len(fallbacks) == 0 && s.config != nil {
+			fallbacks = s.config.FallbackModels
+		}
+		s.mutex.RUnlock()
+	}
+
+	// Zero-alloc fast path for a single model with no caller-supplied extraModels.
+	if len(extraModels) == 0 && strings.IndexByte(rawModel, ',') < 0 {
+		m := strings.TrimSpace(rawModel)
+		if m == "" || routing.IsAutoModel(m) || routing.IsFreeAutoModel(m) {
+			return nil
+		}
+		chain := append(dst[:0], m)
+		if len(fallbacks) == 0 {
+			return chain
+		}
+		fbDirect := fallbacks[m]
+		var fbBare []string
+		if strings.IndexByte(m, '/') >= 0 {
+			if _, _, bareModel, err := parseModelIdentifier(m); err == nil && bareModel != m {
+				fbBare = fallbacks[bareModel]
+			}
+		}
+		if len(fbDirect) == 0 && len(fbBare) == 0 {
+			return chain
+		}
+		for _, list := range [2][]string{fbDirect, fbBare} {
+			for _, raw := range list {
+				cand := strings.TrimSpace(raw)
+				if cand == "" || routing.IsAutoModel(cand) || routing.IsFreeAutoModel(cand) {
+					continue
+				}
+				dup := false
+				for _, existing := range chain {
+					if existing == cand {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					chain = append(chain, cand)
+				}
+			}
+		}
+		return chain
+	}
+
 	parts := strings.Split(rawModel, ",")
 	seen := make(map[string]struct{}, (len(parts)+len(extraModels))*2)
-	chain := make([]string, 0, (len(parts)+len(extraModels))*2)
+	chain := dst[:0]
+	if cap(chain) < (len(parts)+len(extraModels))*2 {
+		chain = make([]string, 0, (len(parts)+len(extraModels))*2)
+	}
 
 	addUnique := func(m string) {
 		m = strings.TrimSpace(m)
@@ -278,29 +360,26 @@ func (s *ModelProxy) resolveModelChainWithExtra(rawModel string, extraModels []s
 		addUnique(extra)
 	}
 
-	s.mutex.RLock()
-	fallbacks := s.fallbackModels
-	if len(fallbacks) == 0 && s.config != nil {
-		fallbacks = s.config.FallbackModels
-	}
-	// Expand configured fallback chains for each initially requested model.
-	initial := make([]string, len(chain))
-	copy(initial, chain)
-	for _, m := range initial {
-		if fbList, ok := fallbacks[m]; ok {
-			for _, fb := range fbList {
-				addUnique(fb)
-			}
-		}
-		if _, _, bareModel, err := parseModelIdentifier(m); err == nil && bareModel != m {
-			if fbList, ok := fallbacks[bareModel]; ok {
+	if len(fallbacks) > 0 {
+		initialCount := len(chain)
+		for i := 0; i < initialCount; i++ {
+			m := chain[i]
+			if fbList, ok := fallbacks[m]; ok {
 				for _, fb := range fbList {
 					addUnique(fb)
 				}
 			}
+			if strings.IndexByte(m, '/') >= 0 {
+				if _, _, bareModel, err := parseModelIdentifier(m); err == nil && bareModel != m {
+					if fbList, ok := fallbacks[bareModel]; ok {
+						for _, fb := range fbList {
+							addUnique(fb)
+						}
+					}
+				}
+			}
 		}
 	}
-	s.mutex.RUnlock()
 
 	return chain
 }
@@ -499,12 +578,7 @@ func (s *ModelProxy) applyProviderPreferences(endpoints []*endpointStatus, prefs
 		latency := ep.latency
 		throughputTPS := 0.0
 		if s.router != nil {
-			if metrics := s.router.GetEndpointMetrics(&routing.EndpointStatus{
-				Endpoint:    ep.endpoint,
-				Latency:     ep.latency,
-				ModelStatus: ep.modelStatus,
-				Tags:        ep.tags,
-			}); metrics != nil {
+			if metrics := s.router.GetEndpointMetrics(ep.asRoutingEndpoint()); metrics != nil {
 				if metrics.RecentLatency > 0 {
 					latency = metrics.RecentLatency
 				} else if latency <= 0 && metrics.AverageLatency > 0 {
@@ -615,7 +689,17 @@ func operationNameFromEndpointPath(endpointPath string) string {
 }
 
 func (s *ModelProxy) sortedEndpoints(desiredProvider string, desiredRegion string, model string) ([]*endpointStatus, error) {
-	return s.sortedEndpointsWithContext(context.Background(), desiredProvider, desiredRegion, model, nil)
+	eps, err := s.sortedEndpointsWithContext(context.Background(), desiredProvider, desiredRegion, model, nil)
+	if err != nil || len(eps) == 0 {
+		return eps, err
+	}
+	// Return shallow-cloned entries for legacy callers/tests that may mutate fields like latency.
+	cloned := make([]*endpointStatus, len(eps))
+	for i, ep := range eps {
+		cp := *ep
+		cloned[i] = &cp
+	}
+	return cloned, nil
 }
 
 func (s *ModelProxy) sortedEndpointsWithContext(
@@ -625,134 +709,263 @@ func (s *ModelProxy) sortedEndpointsWithContext(
 	model string,
 	residencyGroup *routing.ResidencyGroup,
 ) ([]*endpointStatus, error) {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
+	eps, _, err := s.sortedEndpointsWithRouting(ctx, desiredProvider, desiredRegion, model, residencyGroup)
+	return eps, err
+}
 
-	rawDesiredProvider := desiredProvider
-	desiredProvider = s.resolveLegacyProviderAliasLocked(desiredProvider)
-
-	// Also support exact slash-qualified model names (e.g. "openai/gpt-oss-120b" on Groq or OpenRouter)
-	// when parseModelIdentifier split on "/".
-	fullModel := model
-	if rawDesiredProvider != "" && desiredRegion == "" {
-		fullModel = rawDesiredProvider + "/" + model
+func (s *ModelProxy) lookupBucketFromSnapshot(
+	snap *routingSnapshot,
+	rawDesiredProvider string,
+	desiredProvider string,
+	desiredRegion string,
+	model string,
+) (*routingBucket, []*endpointStatus) {
+	if snap == nil {
+		return nil, nil
 	}
 
-	desiredBaseRegion := baseRegionName(desiredRegion)
-	endpoints := []*endpointStatus{}
-	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, regionStatus ogem.RegionStatus, models []*ogem.SupportedModel) bool {
-		// Try exact provider/region filter first (supporting both base regions and explicit region#acct-N).
-		matchByFilter := (desiredProvider == "" || desiredProvider == providerName) &&
-			(desiredRegion == "" || desiredRegion == region || desiredBaseRegion == region)
-
-		var modelStatus *ogem.SupportedModel
-		var found bool
-		if matchByFilter {
-			modelStatus, found = array.Find(models, func(m *ogem.SupportedModel) bool {
-				return m.Name == model || array.Contains(m.OtherNames, model)
-			})
-		}
+	var primary *routingBucket
+	switch {
+	case desiredProvider == "" && desiredRegion == "":
+		primary = snap.byModel[model]
+	case desiredProvider != "" && desiredRegion == "":
+		primary = snap.byProvModel[provModelKey{provider: desiredProvider, model: model}]
 		// Fallback match for providers hosting slash-qualified model names (e.g. "openai/gpt-oss-120b").
-		if !found && desiredProvider != "" && desiredRegion == "" {
-			modelStatus, found = array.Find(models, func(m *ogem.SupportedModel) bool {
-				return m.Name == fullModel || array.Contains(m.OtherNames, fullModel)
-			})
-		}
-		if !found {
-			return false
-		}
-
-		matchedEndpoints, err := s.endpointsForRegionLocked(providerName, region, desiredRegion)
-		if err != nil {
-			if s.logger != nil {
-				s.logger.Warnw("Failed to get endpoint", "provider", providerName, "region", region, "error", err)
+		if snap.hasSlashModels {
+			fullModel := rawDesiredProvider + "/" + model
+			if slashBucket := snap.byModel[fullModel]; slashBucket != nil && len(slashBucket.all) > 0 {
+				if primary == nil || len(primary.all) == 0 {
+					return slashBucket, nil
+				}
+				merged := make([]*endpointStatus, 0, len(primary.all)+len(slashBucket.all))
+				merged = append(merged, primary.all...)
+				for _, ep := range slashBucket.all {
+					dup := false
+					for _, existing := range primary.all {
+						if existing.endpoint == ep.endpoint {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						merged = append(merged, ep)
+					}
+				}
+				mb := &routingBucket{all: merged}
+				sortAndFinalizeBucket(mb)
+				return mb, nil
 			}
-			return false
 		}
-		epTags := combineEndpointTags(regionStatus.Tags, modelStatus.Tags)
-		for _, endpoint := range matchedEndpoints {
-			endpoints = append(endpoints, &endpointStatus{
-				endpoint:    endpoint,
-				latency:     regionStatus.Latency,
-				modelStatus: modelStatus,
-				tags:        epTags,
-			})
-		}
-		return false
-	})
+	default:
+		primary = snap.byProvRegModel[provRegModelKey{provider: desiredProvider, region: desiredRegion, model: model}]
+	}
+
+	if primary != nil && len(primary.all) > 0 {
+		return primary, nil
+	}
 
 	// Fallback match for opt-in OAuth pool endpoints (oauth-claude, oauth-codex, oauth-copilot, oauth-gemini)
 	// when explicitly targeted by provider prefix even if cfg.Providers did not enumerate models under oauth-*.
-	if len(endpoints) == 0 && strings.HasPrefix(desiredProvider, "oauth-") && model != "" {
-		for _, ep := range s.endpoints {
-			if ep == nil || ep.Provider() != desiredProvider {
-				continue
+	if strings.HasPrefix(desiredProvider, "oauth-") && model != "" && len(snap.oauthByProvider) > 0 {
+		if oauthEPs := snap.oauthByProvider[desiredProvider]; len(oauthEPs) > 0 {
+			desiredBaseRegion := baseRegionName(desiredRegion)
+			out := make([]*endpointStatus, 0, len(oauthEPs))
+			for _, ep := range oauthEPs {
+				if desiredRegion != "" && ep.Region() != desiredRegion && baseRegionName(ep.Region()) != desiredBaseRegion {
+					continue
+				}
+				ms := &ogem.SupportedModel{Name: model}
+				prov := ep.Provider()
+				reg := ep.Region()
+				rk := effectiveRateKey(ms, model)
+				rep := &routing.EndpointStatus{
+					Endpoint:    ep,
+					ModelStatus: ms,
+				}
+				out = append(out, &endpointStatus{
+					endpoint:           ep,
+					modelStatus:        ms,
+					routingEP:          rep,
+					defaultFingerprint: "open-gemini/" + prov + "/" + reg + "/" + model,
+					rateKey:            rk,
+					tpmKey:             prov + "/" + reg + "/" + rk,
+				})
 			}
-			if desiredRegion != "" && ep.Region() != desiredRegion && baseRegionName(ep.Region()) != desiredBaseRegion {
-				continue
+			if len(out) > 0 {
+				return nil, out
 			}
-			endpoints = append(endpoints, &endpointStatus{
-				endpoint:    ep,
-				modelStatus: &ogem.SupportedModel{Name: model},
-			})
 		}
 	}
 
-	// Apply residency group and/or routing tag constraints strictly before sorting.
-	if len(endpoints) > 0 {
-		routingEps := make([]*routing.EndpointStatus, len(endpoints))
-		byRouting := make(map[*routing.EndpointStatus]*endpointStatus, len(endpoints))
-		for i, ep := range endpoints {
-			rep := &routing.EndpointStatus{
-				Endpoint:    ep.endpoint,
-				Latency:     ep.latency,
-				ModelStatus: ep.modelStatus,
-				Tags:        ep.tags,
-			}
-			routingEps[i] = rep
-			byRouting[rep] = ep
-		}
+	return nil, nil
+}
 
-		reqTags := routing.RequestTagsFromContext(ctx)
-		var filtered []*routing.EndpointStatus
-		if residencyGroup != nil {
-			filtered = residencyGroup.FilterEndpoints(routingEps)
-			if len(reqTags) > 0 {
-				filtered = routing.FilterByTags(filtered, reqTags)
+// sortedEndpointsWithRouting resolves and returns pre-sorted live endpoints
+// together with their aligned *routing.EndpointStatus slice using the lock-free
+// routingSnapshot. The returned slices are read-only on the hot path.
+func (s *ModelProxy) sortedEndpointsWithRouting(
+	ctx context.Context,
+	desiredProvider string,
+	desiredRegion string,
+	model string,
+	residencyGroup *routing.ResidencyGroup,
+) ([]*endpointStatus, []*routing.EndpointStatus, error) {
+	snap := s.getRoutingSnapshot()
+
+	// Ultra-fast path for direct model lookups with no provider/region pin:
+	// avoids strings.TrimSpace, strings.EqualFold, and lookupBucketFromSnapshot dispatch.
+	if desiredProvider == "" && desiredRegion == "" && snap != nil {
+		if bucket := snap.byModel[model]; bucket != nil && len(bucket.all) > 0 &&
+			residencyGroup == nil && len(routing.RequestTagsFromContext(ctx)) == 0 &&
+			len(bucket.nonExclAcctSpans) == 0 && (s == nil || !s.debugLog) {
+			return bucket.nonExclusive, bucket.nonExclusiveRouting, nil
+		}
+	}
+
+	rawDesiredProvider := desiredProvider
+	if desiredProvider != "" && strings.EqualFold(strings.TrimSpace(desiredProvider), "vclaude") && (snap == nil || !snap.hasVClaude) {
+		desiredProvider = "vertex"
+	}
+
+	bucket, oauthEPs := s.lookupBucketFromSnapshot(snap, rawDesiredProvider, desiredProvider, desiredRegion, model)
+
+	// Slow-path fallback ONLY on cache miss: handles tests that append models to
+	// s.endpointStatus directly after earlier requests populated routingSnap.
+	if bucket == nil && len(oauthEPs) == 0 && s != nil {
+		s.mutex.RLock()
+		hasLive := len(s.endpoints) > 0
+		var refreshed *routingSnapshot
+		if hasLive {
+			refreshed = buildRoutingSnapshot(s.endpoints, s.endpointStatus)
+		}
+		s.mutex.RUnlock()
+		if refreshed != nil {
+			b2, o2 := s.lookupBucketFromSnapshot(refreshed, rawDesiredProvider, desiredProvider, desiredRegion, model)
+			if b2 != nil || len(o2) > 0 {
+				s.routingSnap.Store(refreshed)
+				bucket = b2
+				oauthEPs = o2
+			}
+		}
+	}
+
+	if bucket == nil && len(oauthEPs) == 0 {
+		return nil, nil, nil
+	}
+
+	reqTags := routing.RequestTagsFromContext(ctx)
+
+	var (
+		endpoints  []*endpointStatus
+		routingEPs []*routing.EndpointStatus
+	)
+
+	if bucket != nil {
+		// Fast path (no residency group, no request tags): zero filtering, zero sorting,
+		// and zero allocations unless multi-account #acct-N round-robin spans exist.
+		if residencyGroup == nil && len(reqTags) == 0 {
+			endpoints = bucket.nonExclusive
+			routingEPs = bucket.nonExclusiveRouting
+			if len(bucket.nonExclAcctSpans) > 0 {
+				endpoints, routingEPs = s.rotateMultiAccountSpans(endpoints, routingEPs, bucket.nonExclAcctSpans)
 			}
 		} else {
-			filtered = routing.FilterByTags(routingEps, reqTags)
-		}
+			baseEPs := bucket.all
+			baseREPs := bucket.allRouting
+			if len(bucket.acctSpans) > 0 {
+				baseEPs, baseREPs = s.rotateMultiAccountSpans(baseEPs, baseREPs, bucket.acctSpans)
+			}
 
-		rebuilt := make([]*endpointStatus, 0, len(filtered))
-		for _, rep := range filtered {
-			if orig, ok := byRouting[rep]; ok {
-				rebuilt = append(rebuilt, orig)
+			var filtered []*routing.EndpointStatus
+			if residencyGroup != nil {
+				filtered = residencyGroup.FilterEndpoints(baseREPs)
+				if len(reqTags) > 0 {
+					filtered = routing.FilterByTags(filtered, reqTags)
+				}
+			} else {
+				filtered = routing.FilterByTags(baseREPs, reqTags)
+			}
+
+			if len(filtered) > 0 {
+				endpoints = make([]*endpointStatus, 0, len(filtered))
+				routingEPs = filtered
+				// Preserve exact order of filtered while mapping back to *endpointStatus.
+				if len(baseEPs) == len(baseREPs) {
+					cursor := 0
+					for _, rep := range filtered {
+						matched := false
+						for j := cursor; j < len(baseREPs); j++ {
+							if baseREPs[j] == rep {
+								endpoints = append(endpoints, baseEPs[j])
+								cursor = j + 1
+								matched = true
+								break
+							}
+						}
+						if !matched {
+							for j := 0; j < cursor && j < len(baseREPs); j++ {
+								if baseREPs[j] == rep {
+									endpoints = append(endpoints, baseEPs[j])
+									break
+								}
+							}
+						}
+					}
+				}
 			}
 		}
-		endpoints = rebuilt
+	} else {
+		// OAuth pool fallback endpoints.
+		endpoints = oauthEPs
+		routingEPs = make([]*routing.EndpointStatus, len(endpoints))
+		for i, ep := range endpoints {
+			routingEPs[i] = ep.asRoutingEndpoint()
+		}
+		if residencyGroup != nil || len(reqTags) > 0 {
+			var filtered []*routing.EndpointStatus
+			if residencyGroup != nil {
+				filtered = residencyGroup.FilterEndpoints(routingEPs)
+				if len(reqTags) > 0 {
+					filtered = routing.FilterByTags(filtered, reqTags)
+				}
+			} else {
+				filtered = routing.FilterByTags(routingEPs, reqTags)
+			}
+			rebuilt := make([]*endpointStatus, 0, len(filtered))
+			for _, rep := range filtered {
+				for i, origREP := range routingEPs {
+					if origREP == rep {
+						rebuilt = append(rebuilt, endpoints[i])
+						break
+					}
+				}
+			}
+			endpoints = rebuilt
+			routingEPs = filtered
+		}
+		if len(endpoints) > 1 {
+			sort.SliceStable(endpoints, func(i, j int) bool {
+				if endpoints[i].latency != endpoints[j].latency {
+					return endpoints[i].latency < endpoints[j].latency
+				}
+				pi, pj := endpoints[i].endpoint.Provider(), endpoints[j].endpoint.Provider()
+				if pi != pj {
+					return pi < pj
+				}
+				return baseRegionName(endpoints[i].endpoint.Region()) < baseRegionName(endpoints[j].endpoint.Region())
+			})
+			for i, ep := range endpoints {
+				routingEPs[i] = ep.asRoutingEndpoint()
+			}
+		}
 	}
 
-	// Sort by measured latency, tie-breaking deterministically across distinct (provider, baseRegion)
-	// pairs so Go map iteration order never scrambles round-robin routing, while preserving
-	// multi-account (#acct-N) rotation order within the same base region.
-	sort.SliceStable(endpoints, func(i, j int) bool {
-		if endpoints[i].latency != endpoints[j].latency {
-			return endpoints[i].latency < endpoints[j].latency
-		}
-		pi, pj := endpoints[i].endpoint.Provider(), endpoints[j].endpoint.Provider()
-		if pi != pj {
-			return pi < pj
-		}
-		return baseRegionName(endpoints[i].endpoint.Region()) < baseRegionName(endpoints[j].endpoint.Region())
-	})
-
-	if s.logger != nil && s.logger.Desugar().Core().Enabled(zap.DebugLevel) {
+	if s != nil && s.debugLog && s.logger != nil {
 		s.logger.Debugw("Selected endpoint", "endpoints", array.Map(endpoints, func(e *endpointStatus) string {
 			return fmt.Sprintf("%s/%s/%s", e.endpoint.Provider(), e.endpoint.Region(), e.modelStatus.Name)
 		}), "model", model)
 	}
-	return endpoints, nil
+	return endpoints, routingEPs, nil
 }
 
 // prioritizeSessionAffinity promotes the sticky endpoint selected by the router's
@@ -767,11 +980,13 @@ func (s *ModelProxy) prioritizeSessionAffinity(
 	if s == nil || s.router == nil || len(endpoints) <= 1 {
 		return endpoints
 	}
+	affCfg := s.sessionAffinityConfig()
+	if affCfg == nil || !affCfg.Enabled {
+		return endpoints
+	}
 	sid := routing.SessionIDFromContext(ctx)
-	if sid == "" && chatReq != nil && chatReq.User != nil {
-		if affCfg := s.sessionAffinityConfig(); affCfg != nil && affCfg.Enabled && affCfg.FallbackToUser {
-			sid = strings.TrimSpace(*chatReq.User)
-		}
+	if sid == "" && chatReq != nil && chatReq.User != nil && affCfg.FallbackToUser {
+		sid = strings.TrimSpace(*chatReq.User)
 	}
 	if sid == "" {
 		return endpoints
@@ -779,12 +994,7 @@ func (s *ModelProxy) prioritizeSessionAffinity(
 
 	routingEPs := make([]*routing.EndpointStatus, len(endpoints))
 	for i, ep := range endpoints {
-		routingEPs[i] = &routing.EndpointStatus{
-			Endpoint:    ep.endpoint,
-			Latency:     ep.latency,
-			ModelStatus: ep.modelStatus,
-			Tags:        ep.tags,
-		}
+		routingEPs[i] = ep.asRoutingEndpoint()
 	}
 	sticky, ok := s.router.SelectWithSessionAffinity(ctx, routingEPs, model, sid)
 	if !ok || sticky == nil {
@@ -819,23 +1029,13 @@ func (s *ModelProxy) intelligentRouteRequestWithResidency(
 	request *openai.ChatCompletionRequest,
 	residencyGroup *routing.ResidencyGroup,
 ) (*endpointStatus, []*endpointStatus, bool, error) {
-	allEndpoints, err := s.sortedEndpointsWithContext(ctx, desiredProvider, desiredRegion, model, residencyGroup)
+	allEndpoints, routingEndpoints, err := s.sortedEndpointsWithRouting(ctx, desiredProvider, desiredRegion, model, residencyGroup)
 	if err != nil || len(allEndpoints) == 0 {
 		return nil, allEndpoints, false, fmt.Errorf("no available endpoints")
 	}
 
 	if s.router == nil {
 		return allEndpoints[0], allEndpoints, false, nil
-	}
-
-	routingEndpoints := make([]*routing.EndpointStatus, 0, len(allEndpoints))
-	for _, ep := range allEndpoints {
-		routingEndpoints = append(routingEndpoints, &routing.EndpointStatus{
-			Endpoint:    ep.endpoint,
-			Latency:     ep.latency,
-			ModelStatus: ep.modelStatus,
-			Tags:        ep.tags,
-		})
 	}
 
 	// When routing a residency group, preserve the group name on a shallow copy of request
@@ -868,83 +1068,15 @@ func (s *ModelProxy) intelligentRouteRequestWithResidency(
 	return allEndpoints[0], allEndpoints, false, nil
 }
 
-// endpointLocked locates a registered endpoint; caller must hold s.mutex.RLock or Lock.
-func (s *ModelProxy) endpointLocked(providerName string, region string) (provider.AiEndpoint, error) {
-	for _, endpoint := range s.endpoints {
-		if endpoint.Provider() == providerName && endpoint.Region() == region {
-			return endpoint, nil
-		}
-	}
-	return nil, fmt.Errorf("endpoint not found for provider: %s, region: %s", providerName, region)
-}
-
-// endpointsForRegionLocked returns all live endpoints backing (providerName, baseRegion),
-// including multi-account region#acct-N siblings rotated in round-robin order.
-// Caller must hold s.mutex.RLock or Lock.
-func (s *ModelProxy) endpointsForRegionLocked(providerName, baseRegion, desiredRegion string) ([]provider.AiEndpoint, error) {
-	if desiredRegion != "" && strings.Contains(desiredRegion, "#acct-") {
-		ep, err := s.endpointLocked(providerName, desiredRegion)
-		if err != nil {
-			return nil, err
-		}
-		return []provider.AiEndpoint{ep}, nil
-	}
-
-	acctPrefix := baseRegion + "#acct-"
-	matched := make([]provider.AiEndpoint, 0, 1)
-	for _, endpoint := range s.endpoints {
-		if endpoint == nil || endpoint.Provider() != providerName {
-			continue
-		}
-		reg := endpoint.Region()
-		if reg == baseRegion || strings.HasPrefix(reg, acctPrefix) {
-			matched = append(matched, endpoint)
-		}
-	}
-	if len(matched) == 0 {
-		return nil, fmt.Errorf("endpoint not found for provider: %s, region: %s", providerName, baseRegion)
-	}
-	if len(matched) > 1 {
-		idx := s.accountRRIdx.Add(1) - 1
-		// #nosec G115 -- modulo uint64(len(matched)) is strictly bounded by len(matched)-1
-		offset := int(idx % uint64(len(matched)))
-		if offset > 0 {
-			rotated := make([]provider.AiEndpoint, len(matched))
-			copy(rotated, matched[offset:])
-			copy(rotated[len(matched)-offset:], matched[:offset])
-			matched = rotated
-		}
-	}
-	return matched, nil
-}
-
 func (s *ModelProxy) hasLiveConfiguredModel(model string) bool {
 	if s == nil || strings.TrimSpace(model) == "" {
 		return false
 	}
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	found := false
-	s.endpointStatus.ForEach(func(providerName string, _ ogem.ProviderStatus, region string, _ ogem.RegionStatus, models []*ogem.SupportedModel) bool {
-		for _, m := range models {
-			if m == nil {
-				continue
-			}
-			if m.Name != model && !array.Contains(m.OtherNames, model) {
-				continue
-			}
-			acctPrefix := region + "#acct-"
-			for _, ep := range s.endpoints {
-				if ep != nil && ep.Provider() == providerName && (ep.Region() == region || strings.HasPrefix(ep.Region(), acctPrefix)) {
-					found = true
-					return true
-				}
-			}
-		}
-		return false
-	})
-	return found
+	if snap := s.getRoutingSnapshot(); snap != nil {
+		_, found := snap.liveModels[model]
+		return found
+	}
+	return false
 }
 
 func (s *ModelProxy) resolveModelAlias(model string) string {
@@ -1168,6 +1300,35 @@ func (s *ModelProxy) resolveInboundChatRequest(req *openai.ChatCompletionRequest
 func (s *ModelProxy) resolveInboundChatRequestDetailed(req *openai.ChatCompletionRequest) (*openai.ChatCompletionRequest, routing.VariantKind, error) {
 	if req == nil {
 		return nil, routing.VariantNone, BadRequestError{fmt.Errorf("request is required")}
+	}
+
+	// Zero-allocation fast path for the 99% common case: direct model name with
+	// no fallback list, transforms, plugins, provider prefs, reasoning override,
+	// alias rewrite, inline thinking suffix, preset, or variant suffix.
+	if len(req.Models) == 0 && len(req.Transforms) == 0 && len(req.Plugins) == 0 && req.Provider == nil && req.Reasoning == nil {
+		rawModel := req.Model
+		model := strings.TrimSpace(rawModel)
+		if model == "" {
+			return nil, routing.VariantNone, BadRequestError{fmt.Errorf("model is required")}
+		}
+		aliasMatched := false
+		if aliases := s.getModelAliases(); aliases != nil {
+			if resolved, matched := aliases.Resolve(model); matched {
+				model = resolved
+				aliasMatched = true
+			}
+		}
+		if !aliasMatched && model == rawModel {
+			if _, _, _, thinkMatched := routing.ParseThinkingSuffix(model); !thinkMatched {
+				var v routing.ParsedModelVariant
+				if _, isResidency := s.resolveResidencyGroup(model); !isResidency {
+					v = routing.ParseModelVariant(model)
+				}
+				if v.Variant == routing.VariantNone {
+					return req, routing.VariantNone, nil
+				}
+			}
+		}
 	}
 
 	out := *req
@@ -1453,8 +1614,14 @@ func (s *ModelProxy) updateEndpointStatus(providerName string, region string, la
 		regionStatus.Latency = latency
 		regionStatus.LastChecked = time.Now()
 		return nil
-	}); err != nil && s.logger != nil {
-		s.logger.Warnw("Failed to update endpoint status", "provider", providerName, "region", region, "error", err)
+	}); err != nil {
+		if s.logger != nil {
+			s.logger.Warnw("Failed to update endpoint status", "provider", providerName, "region", region, "error", err)
+		}
+		return
+	}
+	if s.routingSnap.Load() != nil {
+		s.rebuildRoutingSnapshotLocked()
 	}
 }
 
@@ -1501,8 +1668,8 @@ func (s *ModelProxy) disableRateLimitedEndpointFor(ctx context.Context, endpoint
 }
 
 func requestInterval(modelStatus *ogem.SupportedModel) time.Duration {
-	if modelStatus == nil || modelStatus.MaxRequestsPerMinute == 0 {
-		return time.Millisecond
+	if modelStatus == nil || modelStatus.MaxRequestsPerMinute <= 0 {
+		return 0
 	}
 	return time.Duration(time.Minute.Nanoseconds() / int64(modelStatus.MaxRequestsPerMinute))
 }

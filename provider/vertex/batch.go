@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	json "github.com/goccy/go-json"
 	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -255,10 +255,7 @@ func (c *VertexBatchClient) vertexBaseURL(location string) string {
 	if loc == "" {
 		loc = c.cfg.Region
 	}
-	if strings.EqualFold(loc, "global") {
-		return "https://aiplatform.googleapis.com/v1"
-	}
-	return fmt.Sprintf("https://%s-aiplatform.googleapis.com/v1", loc)
+	return provider.VertexAIBaseURL(loc) + "/v1"
 }
 
 func (c *VertexBatchClient) storageBaseURL() string {
@@ -272,9 +269,13 @@ func (c *VertexBatchClient) bearerToken(ctx context.Context) (string, error) {
 	c.tokenMu.Lock()
 	ts := c.tokenSource
 	if ts == nil {
-		authCtx := context.WithValue(context.Background(), oauth2.HTTPClient, c.httpClient)
 		var err error
-		ts, err = google.DefaultTokenSource(authCtx, cloudPlatformOAuthScope)
+		if c.cfg.HTTPClient == nil {
+			ts, err = provider.SharedGoogleTokenSource(context.Background(), cloudPlatformOAuthScope)
+		} else {
+			authCtx := context.WithValue(context.Background(), oauth2.HTTPClient, c.httpClient)
+			ts, err = google.DefaultTokenSource(authCtx, cloudPlatformOAuthScope)
+		}
 		if err != nil {
 			c.tokenMu.Unlock()
 			return "", fmt.Errorf("failed to initialize GCP default token source: %w", err)
@@ -769,11 +770,12 @@ func (c *VertexBatchClient) doVertexJSONRequest(ctx context.Context, method stri
 }
 
 func (c *VertexBatchClient) createVertexBatchJob(ctx context.Context, location string, reqPayload vertexBatchJobRequest) (*vertexBatchJob, error) {
+	normLoc := provider.NormalizeVertexRegion(location)
 	endpoint := fmt.Sprintf(
 		"%s/projects/%s/locations/%s/batchPredictionJobs",
-		c.vertexBaseURL(location),
+		c.vertexBaseURL(normLoc),
 		url.PathEscape(c.cfg.Project),
-		url.PathEscape(location),
+		url.PathEscape(normLoc),
 	)
 	raw, err := c.doVertexJSONRequest(ctx, http.MethodPost, endpoint, reqPayload)
 	if err != nil {

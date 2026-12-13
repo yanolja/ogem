@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/valkey-io/valkey-go"
@@ -31,8 +32,12 @@ func durationToPositiveMillis(d time.Duration) int64 {
 	return ms
 }
 
+func valkeyDisabledKey(provider, region, model string) string {
+	return "ogem:disabled:" + provider + ":" + region + ":" + model
+}
+
 func (r *ValkeyManager) Allow(ctx context.Context, provider string, region string, model string, interval time.Duration) (bool, time.Duration, error) {
-	key := fmt.Sprintf("ogem:disabled:%s:%s:%s", provider, region, model)
+	key := valkeyDisabledKey(provider, region, model)
 
 	script := `
 		local current_time_micro = redis.call('TIME')[1] * 1000000 + redis.call('TIME')[2]
@@ -49,7 +54,7 @@ func (r *ValkeyManager) Allow(ctx context.Context, provider string, region strin
 	`
 
 	resp := r.client.Do(ctx, r.client.B().Eval().Script(script).Numkeys(1).Key(key).Arg(
-		fmt.Sprintf("%d", durationToPositiveMillis(interval)),
+		strconv.FormatInt(durationToPositiveMillis(interval), 10),
 	).Build())
 
 	result, err := resp.AsIntSlice()
@@ -81,7 +86,7 @@ func (r *ValkeyManager) CanAllow(ctx context.Context, provider string, region st
 		return false, fmt.Errorf("valkey client is not initialized")
 	}
 
-	key := fmt.Sprintf("ogem:disabled:%s:%s:%s", provider, region, model)
+	key := valkeyDisabledKey(provider, region, model)
 
 	script := `
 		local t = redis.call('TIME')
@@ -117,7 +122,7 @@ func (r *ValkeyManager) CanAllow(ctx context.Context, provider string, region st
 }
 
 func (r *ValkeyManager) Disable(ctx context.Context, provider string, region string, model string, duration time.Duration) error {
-	key := fmt.Sprintf("ogem:disabled:%s:%s:%s", provider, region, model)
+	key := valkeyDisabledKey(provider, region, model)
 
 	script := `
 		local current_time_micro = redis.call('TIME')[1] * 1000000 + redis.call('TIME')[2]
@@ -128,7 +133,7 @@ func (r *ValkeyManager) Disable(ctx context.Context, provider string, region str
 	`
 
 	resp := r.client.Do(ctx, r.client.B().Eval().Script(script).Numkeys(1).Key(key).Arg(
-		fmt.Sprintf("%d", durationToPositiveMillis(duration)),
+		strconv.FormatInt(durationToPositiveMillis(duration), 10),
 	).Build())
 
 	return resp.Error()
@@ -144,7 +149,7 @@ func (r *ValkeyManager) Enable(ctx context.Context, provider string, region stri
 	if r == nil || r.client == nil {
 		return fmt.Errorf("valkey client is not initialized")
 	}
-	key := fmt.Sprintf("ogem:disabled:%s:%s:%s", provider, region, model)
+	key := valkeyDisabledKey(provider, region, model)
 	return r.client.Do(ctx, r.client.B().Del().Key(key).Build()).Error()
 }
 

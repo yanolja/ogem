@@ -494,7 +494,7 @@ func TestDefaultConfigYAML_Dec2026FrontierModels(t *testing.T) {
 	require.NotNil(t, cfg.HedgeConfig)
 	assert.Equal(t, "150ms", cfg.HedgeConfig.Delay)
 	assert.InDelta(t, 0.10, cfg.HedgeConfig.MaxHedgeRate, 1e-9)
-	assert.Contains(t, cfg.FallbackModels, "gpt-6.2-sol")
+	assert.Empty(t, cfg.FallbackModels, "cross-family fallback_models must be opt-in and disabled by default")
 
 	expectedProviders := []string{
 		"openai", "vertex", "studio", "claude",
@@ -504,13 +504,50 @@ func TestDefaultConfigYAML_Dec2026FrontierModels(t *testing.T) {
 		assert.Contains(t, cfg.Providers, p, "config.yaml must declare provider %q", p)
 	}
 	assert.NotContains(t, cfg.Providers, "vclaude", "vclaude models must be merged into vertex")
-	require.Contains(t, cfg.Providers["vertex"].Regions, "us-east5")
-	vertexEast5Models := make([]string, 0, len(cfg.Providers["vertex"].Regions["us-east5"].Models))
-	for _, m := range cfg.Providers["vertex"].Regions["us-east5"].Models {
+
+	vertexRegions := cfg.Providers["vertex"].Regions
+	require.Contains(t, vertexRegions, "default")
+	require.Contains(t, vertexRegions, "global")
+	assert.NotContains(t, vertexRegions["global"].Tags, "exclusive", "vertex global must accept default untagged traffic")
+
+	vertexDefaultModels := make([]string, 0, len(vertexRegions["default"].Models))
+	for _, m := range vertexRegions["default"].Models {
+		vertexDefaultModels = append(vertexDefaultModels, m.Name)
+	}
+	for _, expectedGemini := range []string{"gemini-4-carbon", "gemini-3.8-flash", "gemini-3.5-flash-lite"} {
+		assert.Contains(t, vertexDefaultModels, expectedGemini, "vertex default must include %q", expectedGemini)
+	}
+
+	expectedVertexClaude := []string{
+		"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+		"claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5",
+	}
+	vertexGlobalModels := make([]string, 0, len(vertexRegions["global"].Models))
+	for _, m := range vertexRegions["global"].Models {
+		vertexGlobalModels = append(vertexGlobalModels, m.Name)
+	}
+	for _, expectedClaude := range expectedVertexClaude {
+		assert.Contains(t, vertexGlobalModels, expectedClaude, "vertex global must include %q", expectedClaude)
+	}
+
+	require.Contains(t, vertexRegions, "us-east5")
+	vertexEast5Models := make([]string, 0, len(vertexRegions["us-east5"].Models))
+	for _, m := range vertexRegions["us-east5"].Models {
 		vertexEast5Models = append(vertexEast5Models, m.Name)
 	}
-	for _, expectedClaude := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"} {
+	for _, expectedClaude := range expectedVertexClaude {
 		assert.Contains(t, vertexEast5Models, expectedClaude, "vertex us-east5 must include %q", expectedClaude)
+	}
+
+	// All regional Vertex endpoints must be opt-in ("regional", "exclusive") so default
+	// untagged requests stay on vertex/global without +10% regional surcharges.
+	for regionName, regStatus := range vertexRegions {
+		if regionName == "default" || regionName == "global" {
+			continue
+		}
+		require.NotNil(t, regStatus, "regional vertex entry %q must configure tags", regionName)
+		assert.Contains(t, regStatus.Tags, "regional", "vertex region %q must carry regional tag", regionName)
+		assert.Contains(t, regStatus.Tags, "exclusive", "vertex region %q must carry exclusive tag", regionName)
 	}
 }
 

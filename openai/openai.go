@@ -2,16 +2,21 @@ package openai
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
-	"github.com/google/uuid"
+	"github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/utils/orderedmap"
 )
@@ -194,12 +199,29 @@ type SafetySetting struct {
 	Method    string `json:"method,omitempty"`
 }
 
-// StripGatewayExtensionsPreserveSafety returns a shallow copy of the request with
-// gateway-only routing, transform, and OpenRouter extension fields cleared while
-// preserving SafetySettings for native Gemini upstreams (studio/vertex).
+func (r *ChatCompletionRequest) hasGatewayExtensionsPreserveSafety() bool {
+	return len(r.Models) > 0 ||
+		r.Provider != nil ||
+		len(r.Transforms) > 0 ||
+		r.Reasoning != nil ||
+		len(r.Plugins) > 0 ||
+		r.Route != "" ||
+		r.Usage != nil ||
+		r.PromptID != "" ||
+		r.PromptVersion != 0 ||
+		len(r.PromptVariables) > 0
+}
+
+// StripGatewayExtensionsPreserveSafety returns a request with gateway-only
+// routing, transform, and OpenRouter extension fields cleared while preserving
+// SafetySettings for native Gemini upstreams (studio/vertex). Returns r directly
+// without allocation when no gateway extension fields are set.
 func (r *ChatCompletionRequest) StripGatewayExtensionsPreserveSafety() *ChatCompletionRequest {
 	if r == nil {
 		return nil
+	}
+	if !r.hasGatewayExtensionsPreserveSafety() {
+		return r
 	}
 	cp := *r
 	cp.Models = nil
@@ -215,61 +237,150 @@ func (r *ChatCompletionRequest) StripGatewayExtensionsPreserveSafety() *ChatComp
 	return &cp
 }
 
-// StripGatewayExtensions returns a shallow copy of the request with gateway-only
-// routing, transform, and provider-specific extension fields cleared so upstream
-// providers that reject unknown JSON keys never receive them.
+// StripGatewayExtensions returns a request with gateway-only routing, transform,
+// and provider-specific extension fields cleared so upstream providers that
+// reject unknown JSON keys never receive them. Returns r directly without
+// allocation when no extension fields are set.
 func (r *ChatCompletionRequest) StripGatewayExtensions() *ChatCompletionRequest {
 	if r == nil {
 		return nil
 	}
-	cp := r.StripGatewayExtensionsPreserveSafety()
+	if !r.hasGatewayExtensionsPreserveSafety() && len(r.SafetySettings) == 0 {
+		return r
+	}
+	cp := *r
+	cp.Models = nil
+	cp.Provider = nil
+	cp.Transforms = nil
+	cp.Reasoning = nil
+	cp.Plugins = nil
+	cp.Route = ""
+	cp.Usage = nil
+	cp.PromptID = ""
+	cp.PromptVersion = 0
+	cp.PromptVariables = nil
 	cp.SafetySettings = nil
-	return cp
+	return &cp
 }
 
-// StripOpenAIIncompatibleFields returns a copy of the request with gateway-only
-// and non-OpenAI provider extension fields stripped across top-level fields,
+func (r *ChatCompletionRequest) messagesNeedOpenAIStrip() bool {
+	for i := range r.Messages {
+		m := &r.Messages[i]
+		if m.ReasoningContent != nil || m.CacheControl != nil {
+			return true
+		}
+		if m.Content != nil && len(m.Content.Parts) > 0 {
+			for j := range m.Content.Parts {
+				if m.Content.Parts[j].CacheControl != nil || m.Content.Parts[j].ThoughtSignature != "" {
+					return true
+				}
+			}
+		}
+		if len(m.ToolCalls) > 0 {
+			for j := range m.ToolCalls {
+				if m.ToolCalls[j].ThoughtSignature != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (r *ChatCompletionRequest) toolsNeedOpenAIStrip() bool {
+	for i := range r.Tools {
+		if r.Tools[i].CacheControl != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// StripOpenAIIncompatibleFields returns a request with gateway-only and
+// non-OpenAI provider extension fields stripped across top-level fields,
 // messages, parts, tool calls, and tools without mutating the original request.
+// Returns r directly without allocation when no incompatible fields are present.
 func (r *ChatCompletionRequest) StripOpenAIIncompatibleFields() *ChatCompletionRequest {
 	if r == nil {
 		return nil
 	}
-	cp := r.StripGatewayExtensions()
+	hasTop := r.hasGatewayExtensionsPreserveSafety() ||
+		len(r.SafetySettings) > 0 ||
+		r.CacheControl != nil ||
+		r.Thinking != nil ||
+		r.TopK != nil ||
+		len(r.ResponseModalities) > 0
+	needMsgs := r.messagesNeedOpenAIStrip()
+	needTools := r.toolsNeedOpenAIStrip()
+	if !hasTop && !needMsgs && !needTools {
+		return r
+	}
+
+	cp := *r
+	cp.Models = nil
+	cp.Provider = nil
+	cp.Transforms = nil
+	cp.Reasoning = nil
+	cp.Plugins = nil
+	cp.Route = ""
+	cp.Usage = nil
+	cp.PromptID = ""
+	cp.PromptVersion = 0
+	cp.PromptVariables = nil
+	cp.SafetySettings = nil
 	cp.CacheControl = nil
 	cp.Thinking = nil
 	cp.TopK = nil
 	cp.ResponseModalities = nil
 
-	if len(r.Messages) > 0 {
+	if needMsgs {
 		msgs := make([]Message, len(r.Messages))
 		for i, msg := range r.Messages {
 			msg.ReasoningContent = nil
 			msg.CacheControl = nil
 			if msg.Content != nil && len(msg.Content.Parts) > 0 {
-				contentCopy := *msg.Content
-				parts := make([]Part, len(msg.Content.Parts))
-				for j, part := range msg.Content.Parts {
-					part.CacheControl = nil
-					part.ThoughtSignature = ""
-					parts[j] = part
+				partNeedsStrip := false
+				for j := range msg.Content.Parts {
+					if msg.Content.Parts[j].CacheControl != nil || msg.Content.Parts[j].ThoughtSignature != "" {
+						partNeedsStrip = true
+						break
+					}
 				}
-				contentCopy.Parts = parts
-				msg.Content = &contentCopy
+				if partNeedsStrip {
+					contentCopy := *msg.Content
+					parts := make([]Part, len(msg.Content.Parts))
+					for j, part := range msg.Content.Parts {
+						part.CacheControl = nil
+						part.ThoughtSignature = ""
+						parts[j] = part
+					}
+					contentCopy.Parts = parts
+					msg.Content = &contentCopy
+				}
 			}
 			if len(msg.ToolCalls) > 0 {
-				tcs := make([]ToolCall, len(msg.ToolCalls))
-				for j, tc := range msg.ToolCalls {
-					tc.ThoughtSignature = ""
-					tcs[j] = tc
+				tcNeedsStrip := false
+				for j := range msg.ToolCalls {
+					if msg.ToolCalls[j].ThoughtSignature != "" {
+						tcNeedsStrip = true
+						break
+					}
 				}
-				msg.ToolCalls = tcs
+				if tcNeedsStrip {
+					tcs := make([]ToolCall, len(msg.ToolCalls))
+					for j, tc := range msg.ToolCalls {
+						tc.ThoughtSignature = ""
+						tcs[j] = tc
+					}
+					msg.ToolCalls = tcs
+				}
 			}
 			msgs[i] = msg
 		}
 		cp.Messages = msgs
 	}
 
-	if len(r.Tools) > 0 {
+	if needTools {
 		tools := make([]Tool, len(r.Tools))
 		for i, tool := range r.Tools {
 			tool.CacheControl = nil
@@ -278,7 +389,7 @@ func (r *ChatCompletionRequest) StripOpenAIIncompatibleFields() *ChatCompletionR
 		cp.Tools = tools
 	}
 
-	return cp
+	return &cp
 }
 
 // CacheControl configures prompt caching hints on requests or content parts.
@@ -574,8 +685,177 @@ type Message struct {
 	Audio            *AudioResponse  `json:"audio,omitempty"`
 }
 
+var reasoningJSONKey = []byte(`"reasoning"`)
+
+func trimJSONSpace(b []byte) []byte {
+	start := 0
+	for start < len(b) {
+		c := b[start]
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			break
+		}
+		start++
+	}
+	end := len(b)
+	for end > start {
+		c := b[end-1]
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			break
+		}
+		end--
+	}
+	return b[start:end]
+}
+
+// scanSimpleJSONStringBytes scans an unescaped printable ASCII JSON string
+// starting at b[pos] == '"' without allocating a Go string copy.
+func scanSimpleJSONStringBytes(b []byte, pos int) ([]byte, int, bool) {
+	if pos >= len(b) || b[pos] != '"' {
+		return nil, 0, false
+	}
+	start := pos + 1
+	i := start
+	for i < len(b) {
+		c := b[i]
+		if c == '"' {
+			return b[start:i], i + 1, true
+		}
+		if c < 0x20 || c >= 0x7f || c == '\\' {
+			return nil, 0, false
+		}
+		i++
+	}
+	return nil, 0, false
+}
+
+func internMessageRoleBytes(b []byte) string {
+	switch string(b) {
+	case "user":
+		return "user"
+	case "assistant":
+		return "assistant"
+	case "system":
+		return "system"
+	case "developer":
+		return "developer"
+	case "tool":
+		return "tool"
+	default:
+		return string(b)
+	}
+}
+
+type messageContentStringHolder struct {
+	mc MessageContent
+	s  string
+}
+
+func skipJSONWS(b []byte, pos int) int {
+	for pos < len(b) {
+		c := b[pos]
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			break
+		}
+		pos++
+	}
+	return pos
+}
+
+// tryFastUnmarshalSimpleMessage decodes common {"role":"...","content":"..."}
+// messages with unescaped ASCII strings in a single pass without nested JSON
+// decoder state allocations. Falls back to full json.Unmarshal for any other shape.
+func tryFastUnmarshalSimpleMessage(data []byte, m *Message) bool {
+	pos := skipJSONWS(data, 0)
+	if pos >= len(data) || data[pos] != '{' {
+		return false
+	}
+	pos = skipJSONWS(data, pos+1)
+	if pos >= len(data) {
+		return false
+	}
+
+	var (
+		roleBytes    []byte
+		contentBytes []byte
+		hasContent   bool
+		hasRole      bool
+	)
+	if data[pos] == '}' {
+		pos = skipJSONWS(data, pos+1)
+		if pos != len(data) {
+			return false
+		}
+		*m = Message{}
+		return true
+	}
+
+	for {
+		keyBytes, nextPos, ok := scanSimpleJSONStringBytes(data, pos)
+		if !ok {
+			return false
+		}
+		pos = skipJSONWS(data, nextPos)
+		if pos >= len(data) || data[pos] != ':' {
+			return false
+		}
+		pos = skipJSONWS(data, pos+1)
+		valBytes, afterVal, ok := scanSimpleJSONStringBytes(data, pos)
+		if !ok {
+			return false
+		}
+		switch string(keyBytes) {
+		case "role":
+			roleBytes = valBytes
+			hasRole = true
+		case "content":
+			contentBytes = valBytes
+			hasContent = true
+		default:
+			return false
+		}
+		pos = skipJSONWS(data, afterVal)
+		if pos >= len(data) {
+			return false
+		}
+		if data[pos] == ',' {
+			pos = skipJSONWS(data, pos+1)
+			continue
+		}
+		if data[pos] == '}' {
+			pos = skipJSONWS(data, pos+1)
+			if pos != len(data) {
+				return false
+			}
+			break
+		}
+		return false
+	}
+
+	*m = Message{}
+	if hasRole {
+		m.Role = internMessageRoleBytes(roleBytes)
+	}
+	if hasContent {
+		holder := &messageContentStringHolder{s: string(contentBytes)}
+		holder.mc.String = &holder.s
+		m.Content = &holder.mc
+	}
+	return true
+}
+
 func (m *Message) UnmarshalJSON(data []byte) error {
+	if tryFastUnmarshalSimpleMessage(data, m) {
+		return nil
+	}
 	type messageAlias Message
+	if !bytes.Contains(data, reasoningJSONKey) {
+		var alias messageAlias
+		if err := json.Unmarshal(data, &alias); err != nil {
+			return err
+		}
+		*m = Message(alias)
+		return nil
+	}
 	var raw struct {
 		messageAlias
 		Reasoning *string `json:"reasoning,omitempty"`
@@ -624,15 +904,36 @@ func (sop *MessageContent) MarshalJSON() ([]byte, error) {
 }
 
 func (sop *MessageContent) UnmarshalJSON(data []byte) error {
-	var stringValue string
-	if err := json.Unmarshal(data, &stringValue); err == nil {
-		sop.String = &stringValue
-		return nil
+	trimmed := trimJSONSpace(data)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("invalid message content: expected string or array of parts")
 	}
-	var parts []Part
-	if err := json.Unmarshal(data, &parts); err == nil {
-		sop.Parts = parts
-		return nil
+	switch trimmed[0] {
+	case '"':
+		if rawBytes, end, ok := scanSimpleJSONStringBytes(trimmed, 0); ok && end == len(trimmed) {
+			s := string(rawBytes)
+			sop.String = &s
+			return nil
+		}
+		var stringValue string
+		if err := json.Unmarshal(trimmed, &stringValue); err == nil {
+			sop.String = &stringValue
+			return nil
+		}
+		return fmt.Errorf("invalid message content: expected string or array of parts")
+	case '[':
+		var parts []Part
+		if err := json.Unmarshal(trimmed, &parts); err == nil {
+			sop.Parts = parts
+			return nil
+		}
+		return fmt.Errorf("invalid message content: expected string or array of parts")
+	case 'n':
+		if len(trimmed) == 4 && string(trimmed) == "null" {
+			var empty string
+			sop.String = &empty
+			return nil
+		}
 	}
 	return fmt.Errorf("invalid message content: expected string or array of parts")
 }
@@ -1253,26 +1554,172 @@ type ToolCallDelta struct {
 	ThoughtSignature string        `json:"thought_signature,omitempty"`
 }
 
+const openAIHexDigits = "0123456789abcdef"
+
+var (
+	chatcmplSeedOnce sync.Once
+	chatcmplSeed     [8]byte
+	chatcmplSeq      atomic.Uint64
+)
+
+func nextChatCompletionID() string {
+	chatcmplSeedOnce.Do(func() {
+		if _, err := rand.Read(chatcmplSeed[:]); err != nil {
+			binary.LittleEndian.PutUint64(chatcmplSeed[:], uint64(time.Now().UnixNano())) // #nosec G115 -- fallback non-crypto seed
+		}
+	})
+	var buf [41]byte
+	copy(buf[:9], "chatcmpl-")
+	for i := 0; i < 8; i++ {
+		b := chatcmplSeed[i]
+		buf[9+i*2] = openAIHexDigits[b>>4]
+		buf[10+i*2] = openAIHexDigits[b&0x0f]
+	}
+	var seqBuf [8]byte
+	binary.BigEndian.PutUint64(seqBuf[:], chatcmplSeq.Add(1))
+	for i := 0; i < 8; i++ {
+		b := seqBuf[i]
+		buf[25+i*2] = openAIHexDigits[b>>4]
+		buf[26+i*2] = openAIHexDigits[b&0x0f]
+	}
+	return string(buf[:])
+}
+
+func appendOpenAIJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b >= 0x20 && b != '\\' && b != '"' && b != '<' && b != '>' && b != '&' {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '\\', '"':
+				dst = append(dst, '\\', b)
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', openAIHexDigits[b>>4], openAIHexDigits[b&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\ufffd`...)
+			i += size
+			start = i
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, '\\', 'u', '2', '0', '2', openAIHexDigits[r&0x0f])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+// AppendStreamChunkJSON encodes common single-choice text/reasoning streaming
+// chunks directly onto dst without reflection or json.Encoder allocations.
+// Returns (dst, false) for chunks with complex fields (usage, tool_calls,
+// function_call, logprobs, audio, refusal, service_tier, multiple choices) so
+// callers can fall back to standard JSON encoding.
+func AppendStreamChunkJSON(dst []byte, chunk *ChatCompletionStreamResponse) ([]byte, bool) {
+	if chunk == nil || chunk.ServiceTier != nil || chunk.Usage != nil || len(chunk.Choices) != 1 {
+		return dst, false
+	}
+	c := &chunk.Choices[0]
+	d := &c.Delta
+	if c.Logprobs != nil || d.ThoughtSignature != nil || d.Refusal != nil ||
+		len(d.ToolCalls) > 0 || d.FunctionCall != nil || d.Audio != nil {
+		return dst, false
+	}
+
+	dst = append(dst, `{"id":`...)
+	dst = appendOpenAIJSONString(dst, chunk.Id)
+	dst = append(dst, `,"object":`...)
+	dst = appendOpenAIJSONString(dst, chunk.Object)
+	dst = append(dst, `,"created":`...)
+	dst = strconv.AppendInt(dst, chunk.Created, 10)
+	dst = append(dst, `,"model":`...)
+	dst = appendOpenAIJSONString(dst, chunk.Model)
+	dst = append(dst, `,"system_fingerprint":`...)
+	dst = appendOpenAIJSONString(dst, chunk.SystemFingerprint)
+	dst = append(dst, `,"choices":[{"index":`...)
+	dst = strconv.AppendInt(dst, int64(c.Index), 10)
+	dst = append(dst, `,"delta":{`...)
+	needComma := false
+	if d.Role != nil {
+		dst = append(dst, `"role":`...)
+		dst = appendOpenAIJSONString(dst, *d.Role)
+		needComma = true
+	}
+	if d.Content != nil {
+		if needComma {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, `"content":`...)
+		dst = appendOpenAIJSONString(dst, *d.Content)
+		needComma = true
+	}
+	if d.ReasoningContent != nil {
+		if needComma {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, `"reasoning_content":`...)
+		dst = appendOpenAIJSONString(dst, *d.ReasoningContent)
+	}
+	dst = append(dst, `},"finish_reason":`...)
+	if c.FinishReason != nil {
+		dst = appendOpenAIJSONString(dst, *c.FinishReason)
+	} else {
+		dst = append(dst, "null"...)
+	}
+	dst = append(dst, `}]}`...)
+	return dst, true
+}
+
 func FinalizeResponse(provider string, region string, model string, response *ChatCompletionResponse) *ChatCompletionResponse {
-	response.Id = "chatcmpl-" + strings.ReplaceAll(uuid.New().String(), "-", "")
+	response.Id = nextChatCompletionID()
 	response.Created = time.Now().Unix()
 	response.Model = model
 	response.ServiceTier = nil
-	response.SystemFingerprint = fmt.Sprintf("open-gemini/%s/%s/%s", provider, region, model)
+	response.SystemFingerprint = "open-gemini/" + provider + "/" + region + "/" + model
 	response.Object = "chat.completion"
 	return response
 }
 
 func FinalizeStreamResponse(provider string, region string, model string, response *ChatCompletionStreamResponse) *ChatCompletionStreamResponse {
 	if response.Id == "" {
-		response.Id = "chatcmpl-" + strings.ReplaceAll(uuid.New().String(), "-", "")
+		response.Id = nextChatCompletionID()
 	}
 	if response.Created == 0 {
 		response.Created = time.Now().Unix()
 	}
 	response.Model = model
 	response.ServiceTier = nil
-	response.SystemFingerprint = fmt.Sprintf("open-gemini/%s/%s/%s", provider, region, model)
+	response.SystemFingerprint = "open-gemini/" + provider + "/" + region + "/" + model
 	response.Object = "chat.completion.chunk"
 	return response
 }
@@ -1916,7 +2363,7 @@ func (v *HyperparameterValue) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("invalid hyperparameter value: expected string or number")
 	}
 	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return fmt.Errorf("invalid hyperparameter value: expected string or number")
 	}
 	rawStr := num.String()

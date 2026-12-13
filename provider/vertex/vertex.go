@@ -3,9 +3,11 @@ package vertex
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
+	"golang.org/x/oauth2/google"
 	"google.golang.org/genai"
 
 	"github.com/yanolja/ogem/image"
@@ -16,8 +18,9 @@ import (
 )
 
 var (
-	_ provider.AiEndpoint   = (*Endpoint)(nil)
-	_ gemini.ClaudeDelegate = (*claude.Endpoint)(nil)
+	_ provider.AiEndpoint                 = (*Endpoint)(nil)
+	_ provider.RawAnthropicStreamEndpoint = (*Endpoint)(nil)
+	_ gemini.ClaudeDelegate               = (*claude.Endpoint)(nil)
 
 	// Shared Gemini helpers referenced by batch.go in this package.
 	isSystemRole             = gemini.IsSystemRole
@@ -35,8 +38,10 @@ var (
 // Gemini and Imagen models via the shared GenAI core and delegating Claude-on-Vertex
 // models to provider/claude's Vertex backend.
 type Endpoint struct {
-	region string
-	core   *gemini.Endpoint
+	projectID  string
+	region     string
+	httpClient *http.Client
+	core       *gemini.Endpoint
 }
 
 func isVertexClaudeModel(model string) bool {
@@ -77,34 +82,64 @@ func (ep *Endpoint) ensureCore() *gemini.Endpoint {
 }
 
 func NewEndpoint(projectId string, region string) (*Endpoint, error) {
-	if strings.TrimSpace(projectId) == "" {
+	trimmedProject := strings.TrimSpace(projectId)
+	if trimmedProject == "" {
 		return nil, fmt.Errorf("vertex project ID is required")
 	}
-	if strings.TrimSpace(region) == "" {
+	normRegion := provider.NormalizeVertexRegion(region)
+	if normRegion == "" {
 		return nil, fmt.Errorf("vertex region is required")
 	}
 
 	ctx := context.Background()
-	cc := &genai.ClientConfig{
-		Project:    projectId,
-		Location:   region,
-		Backend:    genai.BackendVertexAI,
-		HTTPClient: provider.NewHTTPClient(),
-	}
-	if err := cc.UseDefaultCredentials(); err != nil {
+	creds, err := provider.SharedGoogleCredentials(ctx)
+	if err != nil {
 		return nil, err
+	}
+	return NewEndpointWithCredentials(trimmedProject, normRegion, creds, nil)
+}
+
+// NewEndpointWithCredentials constructs a Google Vertex AI endpoint backed by creds and
+// an optional custom HTTP client. When httpClient is nil, both the Gemini GenAI client and
+// the delegated Claude-on-Vertex backend share the process-wide cached OAuth2 transport and
+// provider.SharedDefaultTransport().
+func NewEndpointWithCredentials(projectId string, region string, creds *google.Credentials, httpClient *http.Client) (*Endpoint, error) {
+	trimmedProject := strings.TrimSpace(projectId)
+	if trimmedProject == "" {
+		return nil, fmt.Errorf("vertex project ID is required")
+	}
+	normRegion := provider.NormalizeVertexRegion(region)
+	if normRegion == "" {
+		return nil, fmt.Errorf("vertex region is required")
+	}
+	if creds == nil || creds.TokenSource == nil {
+		return nil, fmt.Errorf("vertex google credentials are required")
+	}
+
+	ctx := context.Background()
+	authedClient := provider.WrapHTTPClientWithGoogleCredentials(httpClient, creds)
+	cc := &genai.ClientConfig{
+		Project:    trimmedProject,
+		Location:   normRegion,
+		Backend:    genai.BackendVertexAI,
+		HTTPClient: authedClient,
 	}
 	client, err := genai.NewClient(ctx, cc)
 	if err != nil {
 		return nil, err
 	}
-	claudeEp, err := claude.NewVertexEndpoint(projectId, region)
+	claudeEp, err := claude.NewVertexEndpointWithCredentials(trimmedProject, normRegion, creds)
 	if err != nil {
 		return nil, err
 	}
+	if httpClient != nil {
+		claudeEp.SetHTTPClients(httpClient, httpClient)
+	}
 	return &Endpoint{
-		region: region,
-		core:   newCore(region, client, client.Models, claudeEp),
+		projectID:  trimmedProject,
+		region:     normRegion,
+		httpClient: authedClient,
+		core:       newCore(normRegion, client, client.Models, claudeEp),
 	}, nil
 }
 
@@ -118,6 +153,17 @@ func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *o
 
 func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
 	return ep.geminiCore().GenerateChatCompletionStream(ctx, openaiRequest)
+}
+
+// GenerateRawAnthropicStream implements provider.RawAnthropicStreamEndpoint by delegating
+// Claude-on-Vertex requests to the underlying Claude backend and returning
+// provider.ErrRawStreamUnsupported for non-Claude (Gemini) models.
+func (ep *Endpoint) GenerateRawAnthropicStream(
+	ctx context.Context,
+	openaiRequest *openai.ChatCompletionRequest,
+	onEvent func(eventType, data []byte) error,
+) (provider.RawAnthropicStreamSummary, error) {
+	return ep.geminiCore().GenerateRawAnthropicStream(ctx, openaiRequest, onEvent)
 }
 
 func (ep *Endpoint) GenerateEmbedding(ctx context.Context, embeddingRequest *openai.EmbeddingRequest) (*openai.EmbeddingResponse, error) {
@@ -173,5 +219,8 @@ func (ep *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 }
 
 func (ep *Endpoint) Shutdown() error {
+	if ep != nil {
+		provider.CloseIdleConnectionsIfDedicated(ep.httpClient)
+	}
 	return ep.geminiCore().Shutdown()
 }

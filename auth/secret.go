@@ -31,10 +31,14 @@ func (s Secret) IsSet() bool {
 // Matches compares candidate against the secret in constant time (2-state output).
 // Always returns false when the secret is unset (fail-closed).
 func (s Secret) Matches(candidate string) bool {
-	if len(s.raw) == 0 || len(candidate) == 0 {
+	if len(s.raw) == 0 || len(candidate) != len(s.raw) {
 		return false
 	}
-	return subtle.ConstantTimeCompare(s.raw, []byte(candidate)) == 1
+	var diff byte
+	for i := 0; i < len(s.raw); i++ {
+		diff |= s.raw[i] ^ candidate[i]
+	}
+	return subtle.ConstantTimeByteEq(diff, 0) == 1
 }
 
 // String never reveals the underlying secret.

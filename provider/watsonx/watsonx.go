@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
@@ -570,7 +571,7 @@ func (e *Endpoint) GenerateChatCompletion(ctx context.Context, request *openai.C
 
 // GenerateChatCompletionStream calls POST /ml/v1/text/chat_stream?version={apiVersion} over SSE.
 func (e *Endpoint) GenerateChatCompletionStream(ctx context.Context, request *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
-	respCh := make(chan *openai.ChatCompletionStreamResponse, 16)
+	respCh := make(chan *openai.ChatCompletionStreamResponse, 32)
 	errCh := make(chan error, 1)
 
 	if request == nil {
@@ -737,11 +738,11 @@ func (e *Endpoint) Region() string {
 
 // Shutdown releases idle connections on HTTP clients owned by this endpoint.
 func (e *Endpoint) Shutdown() error {
-	if e.ownsHTTPClient && e.httpClient != nil {
-		e.httpClient.CloseIdleConnections()
+	if e.ownsHTTPClient {
+		provider.CloseIdleConnectionsIfDedicated(e.httpClient)
 	}
-	if e.ownsStreamClient && e.streamClient != nil {
-		e.streamClient.CloseIdleConnections()
+	if e.ownsStreamClient {
+		provider.CloseIdleConnectionsIfDedicated(e.streamClient)
 	}
 	return nil
 }

@@ -22,6 +22,7 @@ import (
 
 	json "github.com/goccy/go-json"
 	"golang.org/x/net/proxy"
+	"golang.org/x/oauth2"
 
 	"github.com/yanolja/ogem/openai"
 )
@@ -149,12 +150,15 @@ func SharedDefaultTransport() *http.Transport {
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
 			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          512,
-			MaxIdleConnsPerHost:   128,
+			MaxIdleConns:          1024,
+			MaxIdleConnsPerHost:   256,
+			MaxConnsPerHost:       0,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
 			ResponseHeaderTimeout: 120 * time.Second,
+			WriteBufferSize:       64 << 10,
+			ReadBufferSize:        64 << 10,
 			TLSClientConfig: &tls.Config{
 				MinVersion: tls.VersionTLS12,
 			},
@@ -175,11 +179,20 @@ func isSharedDefaultTransport(rt http.RoundTripper) bool {
 		if rt == shared {
 			return true
 		}
-		if hrt, ok := rt.(*headerInjectingRoundTripper); ok && hrt != nil {
-			rt = hrt.base
-			continue
+		switch wrapped := rt.(type) {
+		case *headerInjectingRoundTripper:
+			if wrapped == nil {
+				return false
+			}
+			rt = wrapped.base
+		case *oauth2.Transport:
+			if wrapped == nil {
+				return false
+			}
+			rt = wrapped.Base
+		default:
+			return false
 		}
-		return false
 	}
 }
 
@@ -202,12 +215,15 @@ func NewTransport(responseHeaderTimeout time.Duration) *http.Transport {
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   64,
+		MaxIdleConns:          1024,
+		MaxIdleConnsPerHost:   256,
+		MaxConnsPerHost:       0,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: responseHeaderTimeout,
+		WriteBufferSize:       64 << 10,
+		ReadBufferSize:        64 << 10,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 		},
@@ -306,10 +322,13 @@ func NewTransportWithProxy(responseHeaderTimeout time.Duration, proxyURL string)
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   64,
+		MaxConnsPerHost:       0,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: responseHeaderTimeout,
+		WriteBufferSize:       64 << 10,
+		ReadBufferSize:        64 << 10,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 		},
@@ -364,9 +383,253 @@ type HTTPClientConfigurable interface {
 	SetHTTPClients(client, streamClient *http.Client)
 }
 
+// Pre-allocated read-only HTTP header value slices to avoid per-request slice allocations
+// and textproto.CanonicalMIMEHeaderKey calls on hot provider paths.
+var (
+	HeaderContentTypeJSON = []string{"application/json"}
+	HeaderAcceptJSON      = []string{"application/json"}
+	HeaderAcceptSSE       = []string{"text/event-stream"}
+)
+
+type fastReqBody struct {
+	u   url.URL
+	r   bytes.Reader
+	raw []byte
+}
+
+func (f *fastReqBody) Read(p []byte) (int, error) { return f.r.Read(p) }
+func (f *fastReqBody) Close() error               { return nil }
+func (f *fastReqBody) getBody() (io.ReadCloser, error) {
+	return &fastReqBody{r: *bytes.NewReader(f.raw), raw: f.raw}, nil
+}
+
+func isValidHTTPMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodGet, http.MethodDelete, http.MethodPut, http.MethodPatch, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	if len(method) == 0 {
+		return false
+	}
+	for i := 0; i < len(method); i++ {
+		c := method[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		if isAlpha || isDigit {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// NewHTTPRequestWithURL constructs an *http.Request directly from a pre-parsed *url.URL
+// without calling url.Parse on every request. Callers must pass a fresh headers map with
+// pre-canonicalized keys (or nil) and must not mutate body bytes while the request is in flight.
+func NewHTTPRequestWithURL(ctx context.Context, method string, parsedURL *url.URL, body []byte, headers http.Header) (*http.Request, error) {
+	return newFastHTTPRequestWithURL(ctx, method, parsedURL, body, headers, true)
+}
+
+// NewDirectHTTPRequestWithURL constructs an *http.Request directly from a pre-parsed *url.URL
+// without allocating a GetBody closure, intended for use with DoHTTPRequest (which supplies
+// replay bytes if a 307/308 redirect occurs).
+func NewDirectHTTPRequestWithURL(ctx context.Context, method string, parsedURL *url.URL, body []byte, headers http.Header) (*http.Request, error) {
+	return newFastHTTPRequestWithURL(ctx, method, parsedURL, body, headers, false)
+}
+
+func newFastHTTPRequestWithURL(
+	ctx context.Context,
+	method string,
+	parsedURL *url.URL,
+	body []byte,
+	headers http.Header,
+	withGetBody bool,
+) (*http.Request, error) {
+	if ctx == nil {
+		return nil, errors.New("net/http: nil Context")
+	}
+	if method == "" {
+		method = http.MethodGet
+	}
+	if !isValidHTTPMethod(method) {
+		return nil, fmt.Errorf("net/http: invalid method %q", method)
+	}
+	if parsedURL == nil {
+		return nil, errors.New("nil request URL")
+	}
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	var req http.Request
+	if len(body) > 0 {
+		fb := &fastReqBody{u: *parsedURL, raw: body}
+		fb.r.Reset(body)
+		req = http.Request{
+			Method:        method,
+			URL:           &fb.u,
+			Proto:         "HTTP/1.1",
+			ProtoMajor:    1,
+			ProtoMinor:    1,
+			Header:        headers,
+			Body:          fb,
+			ContentLength: int64(len(body)),
+			Host:          fb.u.Host,
+		}
+		if withGetBody {
+			req.GetBody = fb.getBody
+		}
+	} else {
+		u := *parsedURL
+		req = http.Request{
+			Method:     method,
+			URL:        &u,
+			Proto:      "HTTP/1.1",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Header:     headers,
+			Host:       u.Host,
+		}
+	}
+	return req.WithContext(ctx), nil
+}
+
+func isHTTPRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+// DoHTTPRequest executes req using client. When client uses no cookie jar and no flat
+// Timeout (the standard configuration for provider HTTP clients, which enforce deadlines
+// via ctx), it invokes client.Transport.RoundTrip directly to avoid http.Client.Do's
+// unconditional req.Header.Clone and makeHeadersCopier allocations while still enforcing
+// redirect policies (including RejectCrossOriginRedirects) if a 3xx Location response arrives.
+func DoHTTPRequest(client *http.Client, req *http.Request, replayBody []byte) (*http.Response, error) {
+	if req == nil {
+		return nil, errors.New("nil HTTP request")
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	if client.Jar != nil || client.Timeout > 0 {
+		if client.Jar != nil && req.Header != nil {
+			// Clone shared read-only headers before http.Client.Do attaches Cookie headers.
+			req.Header = req.Header.Clone()
+		}
+		if len(replayBody) > 0 && req.GetBody == nil {
+			if fb, ok := req.Body.(*fastReqBody); ok && fb != nil {
+				req.GetBody = fb.getBody
+			}
+		}
+		// #nosec G704 -- Callers construct req from validated provider endpoint URLs.
+		return client.Do(req)
+	}
+
+	rt := client.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	resp, err := rt.RoundTrip(req)
+	if err != nil || resp == nil || !isHTTPRedirectStatus(resp.StatusCode) {
+		return resp, err
+	}
+	if resp.Header == nil || resp.Header.Get("Location") == "" {
+		return resp, nil
+	}
+	return followHTTPRedirects(client, rt, req, resp, replayBody)
+}
+
+func followHTTPRedirects(
+	client *http.Client,
+	rt http.RoundTripper,
+	origReq *http.Request,
+	resp *http.Response,
+	replayBody []byte,
+) (*http.Response, error) {
+	via := []*http.Request{origReq}
+	curReq := origReq
+	ctx := origReq.Context()
+
+	for {
+		loc := ""
+		if resp.Header != nil {
+			loc = resp.Header.Get("Location")
+		}
+		if loc == "" {
+			return resp, nil
+		}
+		nextURL, err := curReq.URL.Parse(loc)
+		if err != nil {
+			DrainAndClose(resp.Body)
+			return nil, err
+		}
+
+		nextMethod := curReq.Method
+		var nextBody []byte
+		switch resp.StatusCode {
+		case http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+			nextBody = replayBody
+		case http.StatusSeeOther:
+			if nextMethod != http.MethodHead {
+				nextMethod = http.MethodGet
+			}
+		default: // 301, 302
+			if nextMethod != http.MethodGet && nextMethod != http.MethodHead {
+				nextMethod = http.MethodGet
+			}
+		}
+
+		nextHeaders := origReq.Header.Clone()
+		if !SameOrigin(origReq.URL, nextURL) {
+			nextHeaders.Del("Authorization")
+			nextHeaders.Del("Www-Authenticate")
+			nextHeaders.Del("Cookie")
+			nextHeaders.Del("Cookie2")
+			nextHeaders.Del("Proxy-Authorization")
+			nextHeaders.Del("Api-Key")
+			nextHeaders.Del("X-Api-Key")
+		}
+		nextReq, err := newFastHTTPRequestWithURL(ctx, nextMethod, nextURL, nextBody, nextHeaders, false)
+		if err != nil {
+			DrainAndClose(resp.Body)
+			return nil, err
+		}
+
+		if client.CheckRedirect != nil {
+			if checkErr := client.CheckRedirect(nextReq, via); checkErr != nil {
+				if errors.Is(checkErr, http.ErrUseLastResponse) {
+					return resp, nil
+				}
+				DrainAndClose(resp.Body)
+				return nil, checkErr
+			}
+		} else if len(via) >= 10 {
+			DrainAndClose(resp.Body)
+			return nil, errors.New("stopped after 10 redirects")
+		}
+
+		DrainAndClose(resp.Body)
+		via = append(via, nextReq)
+		curReq = nextReq
+
+		resp, err = rt.RoundTrip(nextReq)
+		if err != nil || resp == nil || !isHTTPRedirectStatus(resp.StatusCode) {
+			return resp, err
+		}
+	}
+}
+
 type headerInjectingRoundTripper struct {
 	base    http.RoundTripper
-	headers map[string]string
+	headers map[string][]string
 }
 
 // NewHeaderInjectingRoundTripper wraps base so every outbound request receives a
@@ -382,18 +645,18 @@ func NewHeaderInjectingRoundTripper(base http.RoundTripper, headers map[string]s
 	if len(headers) == 0 {
 		return base
 	}
-	sanitized := make(map[string]string, len(headers))
+	sanitized := make(map[string][]string, len(headers))
 	for k, v := range headers {
 		trimmedKey := strings.TrimSpace(k)
 		if trimmedKey == "" || strings.ContainsAny(trimmedKey, "\r\n: \t") {
 			continue
 		}
 		canonicalKey := http.CanonicalHeaderKey(trimmedKey)
-		cleanVal := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(v))
+		cleanVal := strings.TrimSpace(headerValueSanitizer.Replace(v))
 		if cleanVal == "" {
 			continue
 		}
-		sanitized[canonicalKey] = cleanVal
+		sanitized[canonicalKey] = []string{cleanVal}
 	}
 	if len(sanitized) == 0 {
 		return base
@@ -408,13 +671,16 @@ func (rt *headerInjectingRoundTripper) RoundTrip(req *http.Request) (*http.Respo
 	if req == nil {
 		return nil, fmt.Errorf("nil HTTP request")
 	}
+	if len(rt.headers) == 0 {
+		return rt.base.RoundTrip(req)
+	}
 	clone := req.Clone(req.Context())
 	if clone.Header == nil {
 		clone.Header = make(http.Header, len(rt.headers))
 	}
-	for k, v := range rt.headers {
-		if clone.Header.Get(k) == "" {
-			clone.Header.Set(k, v)
+	for k, vals := range rt.headers {
+		if existing := clone.Header[k]; len(existing) == 0 || existing[0] == "" {
+			clone.Header[k] = vals
 		}
 	}
 	return rt.base.RoundTrip(clone)
@@ -505,6 +771,155 @@ func NewStreamHTTPClient() *http.Client {
 	}
 }
 
+const (
+	defaultPooledBufferCap = 4 << 10
+	maxPooledBufferCap     = 256 << 10
+)
+
+var (
+	headerValueSanitizer = strings.NewReplacer("\r", "", "\n", "")
+	headerParamSanitizer = strings.NewReplacer(`\`, "_", `"`, "_", "\r", "", "\n", "")
+
+	sharedBufferPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, defaultPooledBufferCap))
+		},
+	}
+
+	sharedJSONBufferPool = sync.Pool{
+		New: func() any {
+			jb := &JSONBuffer{}
+			jb.buf.Grow(defaultPooledBufferCap)
+			jb.enc = json.NewEncoder(&jb.buf)
+			jb.enc.SetEscapeHTML(false)
+			return jb
+		},
+	}
+
+	drainScratchPool = sync.Pool{
+		New: func() any {
+			return new([512]byte)
+		},
+	}
+)
+
+// JSONBuffer pairs a pooled bytes.Buffer with a pre-bound goccy/go-json Encoder
+// (with HTML escaping disabled) so hot JSON request marshaling avoids allocating
+// a new *json.Encoder on every call.
+type JSONBuffer struct {
+	buf bytes.Buffer
+	enc *json.Encoder
+}
+
+// AcquireJSONBuffer returns a reset *JSONBuffer from the process-wide pool.
+func AcquireJSONBuffer() *JSONBuffer {
+	if jb, ok := sharedJSONBufferPool.Get().(*JSONBuffer); ok && jb != nil {
+		jb.buf.Reset()
+		return jb
+	}
+	jb := &JSONBuffer{}
+	jb.buf.Grow(defaultPooledBufferCap)
+	jb.enc = json.NewEncoder(&jb.buf)
+	jb.enc.SetEscapeHTML(false)
+	return jb
+}
+
+// Encode marshals v into jb without HTML escaping, strips the trailing newline,
+// and returns the encoded byte slice aliased to jb's internal buffer.
+func (jb *JSONBuffer) Encode(v any) ([]byte, error) {
+	jb.buf.Reset()
+	if err := jb.enc.Encode(v); err != nil {
+		return nil, err
+	}
+	b := jb.buf.Bytes()
+	if len(b) > 0 && b[len(b)-1] == '\n' {
+		jb.buf.Truncate(len(b) - 1)
+		b = jb.buf.Bytes()
+	}
+	return b, nil
+}
+
+// Buffer returns the underlying *bytes.Buffer for callers that append extra JSON fields.
+func (jb *JSONBuffer) Buffer() *bytes.Buffer {
+	return &jb.buf
+}
+
+// Bytes returns the current encoded bytes stored in jb.
+func (jb *JSONBuffer) Bytes() []byte {
+	return jb.buf.Bytes()
+}
+
+// Release resets jb and returns it to the pool unless its backing array exceeds maxPooledBufferCap.
+func (jb *JSONBuffer) Release() {
+	if jb == nil {
+		return
+	}
+	if jb.buf.Cap() > maxPooledBufferCap {
+		return
+	}
+	jb.buf.Reset()
+	sharedJSONBufferPool.Put(jb)
+}
+
+// AcquireBuffer returns a reset *bytes.Buffer from a process-wide pool.
+func AcquireBuffer() *bytes.Buffer {
+	if buf, ok := sharedBufferPool.Get().(*bytes.Buffer); ok && buf != nil {
+		buf.Reset()
+		return buf
+	}
+	return bytes.NewBuffer(make([]byte, 0, defaultPooledBufferCap))
+}
+
+// ReleaseBuffer returns buf to the process-wide pool unless its backing array exceeds maxPooledBufferCap.
+func ReleaseBuffer(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.Cap() > maxPooledBufferCap {
+		return
+	}
+	buf.Reset()
+	sharedBufferPool.Put(buf)
+}
+
+func readBoundedIntoBuffer(buf *bytes.Buffer, r io.Reader, maxBytes int64) error {
+	emptyReads := 0
+	for {
+		if buf.Cap()-buf.Len() < 512 {
+			buf.Grow(512)
+		}
+		avail := buf.AvailableBuffer()
+		remaining := maxBytes + 1 - int64(buf.Len())
+		if remaining <= 0 {
+			return fmt.Errorf("response body exceeded limit of %d bytes", maxBytes)
+		}
+		if int64(cap(avail)) > remaining {
+			avail = avail[:remaining]
+		} else {
+			avail = avail[:cap(avail)]
+		}
+		n, err := r.Read(avail)
+		if n > 0 {
+			emptyReads = 0
+			_, _ = buf.Write(avail[:n])
+			if int64(buf.Len()) > maxBytes {
+				return fmt.Errorf("response body exceeded limit of %d bytes", maxBytes)
+			}
+		} else if err == nil {
+			emptyReads++
+			if emptyReads >= 100 {
+				return io.ErrNoProgress
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
 // ReadBoundedBody reads at most maxBytes from r. If maxBytes <= 0, MaxResponseBodyBytes is used.
 // If the stream exceeds maxBytes, an error is returned (fail-closed).
 func ReadBoundedBody(r io.Reader, maxBytes int64) ([]byte, error) {
@@ -514,15 +929,36 @@ func ReadBoundedBody(r io.Reader, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = MaxResponseBodyBytes
 	}
-	limited := io.LimitReader(r, maxBytes+1)
-	data, err := io.ReadAll(limited)
-	if err != nil {
+	buf := AcquireBuffer()
+	defer ReleaseBuffer(buf)
+
+	if err := readBoundedIntoBuffer(buf, r, maxBytes); err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("response body exceeded limit of %d bytes", maxBytes)
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	return out, nil
+}
+
+// DecodeBoundedJSON reads at most maxBytes from r into a pooled buffer and unmarshals JSON
+// directly into dst using goccy/go-json, avoiding intermediate slice copies on sync responses.
+func DecodeBoundedJSON(r io.Reader, maxBytes int64, dst any) error {
+	if r == nil {
+		return fmt.Errorf("response reader is nil")
 	}
-	return data, nil
+	if maxBytes <= 0 {
+		maxBytes = MaxResponseBodyBytes
+	}
+	buf := AcquireBuffer()
+	defer ReleaseBuffer(buf)
+
+	if err := readBoundedIntoBuffer(buf, r, maxBytes); err != nil {
+		return fmt.Errorf("failed to read response body: %w", err)
+	}
+	if err := json.Unmarshal(buf.Bytes(), dst); err != nil {
+		return fmt.Errorf("failed to decode response: %w", err)
+	}
+	return nil
 }
 
 // DrainAndClose drains a bounded remainder of body and closes it so HTTP keep-alive connections can be reused.
@@ -530,7 +966,23 @@ func DrainAndClose(body io.ReadCloser) {
 	if body == nil {
 		return
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(body, MaxErrorBodyBytes))
+	scratchPtr, _ := drainScratchPool.Get().(*[512]byte)
+	if scratchPtr == nil {
+		scratchPtr = new([512]byte)
+	}
+	var drained int64
+	for drained < MaxErrorBodyBytes {
+		chunk := scratchPtr[:]
+		if rem := MaxErrorBodyBytes - drained; int64(len(chunk)) > rem {
+			chunk = chunk[:rem]
+		}
+		n, err := body.Read(chunk)
+		drained += int64(n)
+		if err != nil || n == 0 {
+			break
+		}
+	}
+	drainScratchPool.Put(scratchPtr)
 	_ = body.Close()
 }
 
@@ -806,12 +1258,106 @@ var (
 		},
 	}
 
+	sseReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, InitialSSEScannerBytes)
+		},
+	}
+
 	sseDataPrefixSpace = []byte("data: ")
 	sseDataPrefix      = []byte("data:")
 	sseDoneMarker      = []byte("[DONE]")
 	sseNullLiteral     = []byte("null")
 	sseErrorKeyNeedle  = []byte(`"error"`)
 )
+
+func acquireSSEReader(r io.Reader) *bufio.Reader {
+	br, ok := sseReaderPool.Get().(*bufio.Reader)
+	if !ok || br == nil {
+		return bufio.NewReaderSize(r, InitialSSEScannerBytes)
+	}
+	br.Reset(r)
+	return br
+}
+
+func releaseSSEReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	br.Reset(nil)
+	sseReaderPool.Put(br)
+}
+
+// AcquireSSEReader returns a pooled 64 KiB *bufio.Reader bound to r and an idempotent release func.
+func AcquireSSEReader(r io.Reader) (*bufio.Reader, func()) {
+	br := acquireSSEReader(r)
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			releaseSSEReader(br)
+		})
+	}
+	return br, release
+}
+
+func trimSSELineEnding(b []byte) []byte {
+	n := len(b)
+	if n > 0 && b[n-1] == '\n' {
+		n--
+	}
+	if n > 0 && b[n-1] == '\r' {
+		n--
+	}
+	return b[:n]
+}
+
+func trimASCIIWhitespace(b []byte) []byte {
+	start := 0
+	for start < len(b) && (b[start] == ' ' || b[start] == '\t' || b[start] == '\r' || b[start] == '\n') {
+		start++
+	}
+	end := len(b)
+	for end > start && (b[end-1] == ' ' || b[end-1] == '\t' || b[end-1] == '\r' || b[end-1] == '\n') {
+		end--
+	}
+	return b[start:end]
+}
+
+// ReadSSELine reads a single CR/LF-terminated line from br without allocating when the line
+// fits within br's 64 KiB buffer. Lines longer than 64 KiB spill into overflow up to MaxSSEScannerBytes.
+// The returned slice aliases br's internal buffer or overflow and is valid until the next ReadSSELine call.
+func ReadSSELine(br *bufio.Reader, overflow *bytes.Buffer) (line []byte, hasLine bool, err error) {
+	frag, readErr := br.ReadSlice('\n')
+	if readErr == nil {
+		return trimSSELineEnding(frag), true, nil
+	}
+	if errors.Is(readErr, io.EOF) {
+		if len(frag) == 0 {
+			return nil, false, io.EOF
+		}
+		return trimSSELineEnding(frag), true, io.EOF
+	}
+	if !errors.Is(readErr, bufio.ErrBufferFull) {
+		return nil, false, readErr
+	}
+
+	overflow.Reset()
+	if len(frag) > MaxSSEScannerBytes {
+		return nil, false, bufio.ErrTooLong
+	}
+	_, _ = overflow.Write(frag)
+	for errors.Is(readErr, bufio.ErrBufferFull) {
+		frag, readErr = br.ReadSlice('\n')
+		if overflow.Len()+len(frag) > MaxSSEScannerBytes {
+			return nil, false, bufio.ErrTooLong
+		}
+		_, _ = overflow.Write(frag)
+	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return nil, false, readErr
+	}
+	return trimSSELineEnding(overflow.Bytes()), true, readErr
+}
 
 // NewSSEScanner returns a *bufio.Scanner configured with a 4 MiB maximum token size
 // so large JSON or tool-call SSE events do not fail with bufio.ErrTooLong.
@@ -845,22 +1391,69 @@ func NewPooledSSEScanner(r io.Reader) (*bufio.Scanner, func()) {
 	return scanner, release
 }
 
-const idleTimerDisarmedDelay = 24 * 365 * time.Hour
-
 type idleTimeoutReadCloser struct {
-	ctx       context.Context
-	rc        io.ReadCloser
-	timeout   time.Duration
-	closeOnce sync.Once
-	closeErr  error
-	timedOut  atomic.Bool
+	ctx              context.Context
+	rc               io.ReadCloser
+	timeout          time.Duration
+	closeMu          sync.Mutex
+	underlyingClosed bool
+	closeErr         error
+	timedOut         atomic.Bool
+	closed           atomic.Bool
+	inRead           atomic.Bool
+	activity         atomic.Uint64
 
-	mu       sync.Mutex
-	inRead   bool
-	closed   bool
-	deadline time.Time
-	timer    *time.Timer
-	stopCtx  func() bool
+	mu      sync.Mutex
+	lastSeq uint64
+	timer   *time.Timer
+	stopCtx func() bool
+}
+
+var idleReaderPool = sync.Pool{}
+
+// NewIdleTimeoutReadCloser wraps rc so silently stalled reads fail closed with
+// ErrStreamIdleTimeout after timeout while actively streaming reads avoid per-read
+// mutex locks, time.Now syscalls, and timer heap resets.
+func NewIdleTimeoutReadCloser(ctx context.Context, rc io.ReadCloser, timeout time.Duration) io.ReadCloser {
+	return newIdleTimeoutReadCloser(ctx, rc, timeout)
+}
+
+// AcquireIdleTimeoutReadCloser returns a pooled idle-timeout reader wrapping rc along with
+// an idempotent release function that closes rc and recycles the reader and timer when safe.
+func AcquireIdleTimeoutReadCloser(ctx context.Context, rc io.ReadCloser, timeout time.Duration) (io.ReadCloser, func()) {
+	r := acquireIdleTimeoutReadCloser(ctx, rc, timeout)
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			r.closeAndRecycle()
+		})
+	}
+	return r, release
+}
+
+func acquireIdleTimeoutReadCloser(ctx context.Context, rc io.ReadCloser, timeout time.Duration) *idleTimeoutReadCloser {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if pooled, ok := idleReaderPool.Get().(*idleTimeoutReadCloser); ok && pooled != nil {
+		pooled.ctx = ctx
+		pooled.rc = rc
+		pooled.timeout = timeout
+		pooled.underlyingClosed = false
+		pooled.closeErr = nil
+		pooled.timedOut.Store(false)
+		pooled.closed.Store(false)
+		pooled.inRead.Store(false)
+		pooled.activity.Store(0)
+		pooled.lastSeq = 0
+		pooled.stopCtx = nil
+		pooled.timer.Reset(timeout)
+		if ctx.Done() != nil && ctx.Err() == nil {
+			pooled.stopCtx = context.AfterFunc(ctx, pooled.onContextDone)
+		}
+		return pooled
+	}
+	return newIdleTimeoutReadCloser(ctx, rc, timeout)
 }
 
 func newIdleTimeoutReadCloser(ctx context.Context, rc io.ReadCloser, timeout time.Duration) *idleTimeoutReadCloser {
@@ -872,10 +1465,7 @@ func newIdleTimeoutReadCloser(ctx context.Context, rc io.ReadCloser, timeout tim
 		rc:      rc,
 		timeout: timeout,
 	}
-	// Pre-allocate a single disarmed timer and register context cancellation ONCE
-	// at construction so each Read() performs zero heap allocations.
-	r.timer = time.AfterFunc(idleTimerDisarmedDelay, r.onIdleTimeout)
-	r.timer.Stop()
+	r.timer = time.AfterFunc(timeout, r.onIdleTimeout)
 	if ctx.Done() != nil && ctx.Err() == nil {
 		r.stopCtx = context.AfterFunc(ctx, r.onContextDone)
 	}
@@ -884,7 +1474,14 @@ func newIdleTimeoutReadCloser(ctx context.Context, rc io.ReadCloser, timeout tim
 
 func (r *idleTimeoutReadCloser) onIdleTimeout() {
 	r.mu.Lock()
-	if r.closed || !r.inRead || time.Now().Before(r.deadline) || r.ctx.Err() != nil {
+	if r.closed.Load() || r.ctx.Err() != nil {
+		r.mu.Unlock()
+		return
+	}
+	cur := r.activity.Load()
+	if cur != r.lastSeq || !r.inRead.Load() {
+		r.lastSeq = cur
+		r.timer.Reset(r.timeout)
 		r.mu.Unlock()
 		return
 	}
@@ -898,26 +1495,49 @@ func (r *idleTimeoutReadCloser) onContextDone() {
 }
 
 func (r *idleTimeoutReadCloser) closeUnderlying() error {
-	r.closeOnce.Do(func() {
-		r.closeErr = r.rc.Close()
-	})
-	return r.closeErr
+	r.closeMu.Lock()
+	if !r.underlyingClosed {
+		r.underlyingClosed = true
+		if r.rc != nil {
+			r.closeErr = r.rc.Close()
+		}
+	}
+	err := r.closeErr
+	r.closeMu.Unlock()
+	return err
 }
 
-func (r *idleTimeoutReadCloser) Close() error {
+func (r *idleTimeoutReadCloser) closeInternal() (timerStopped bool, ctxStopped bool, err error) {
+	r.closed.Store(true)
 	r.mu.Lock()
-	r.closed = true
 	if r.timer != nil {
-		r.timer.Stop()
+		timerStopped = r.timer.Stop()
 	}
 	stopCtx := r.stopCtx
 	r.stopCtx = nil
 	r.mu.Unlock()
 
+	ctxStopped = true
 	if stopCtx != nil {
-		stopCtx()
+		ctxStopped = stopCtx()
 	}
-	return r.closeUnderlying()
+	err = r.closeUnderlying()
+	return timerStopped, ctxStopped, err
+}
+
+func (r *idleTimeoutReadCloser) closeAndRecycle() {
+	timerStopped, ctxStopped, _ := r.closeInternal()
+	if timerStopped && ctxStopped && !r.timedOut.Load() && r.timer != nil {
+		r.ctx = nil
+		r.rc = nil
+		r.closeErr = nil
+		idleReaderPool.Put(r)
+	}
+}
+
+func (r *idleTimeoutReadCloser) Close() error {
+	_, _, err := r.closeInternal()
+	return err
 }
 
 func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
@@ -928,31 +1548,64 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 		_ = r.Close()
 		return 0, err
 	}
-
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
+	if r.closed.Load() {
 		if r.timedOut.Load() {
 			return 0, ErrStreamIdleTimeout
 		}
 		return 0, io.ErrClosedPipe
 	}
-	r.inRead = true
-	r.deadline = time.Now().Add(r.timeout)
-	r.timer.Reset(r.timeout)
-	r.mu.Unlock()
+
+	r.inRead.Store(true)
+	if r.closed.Load() {
+		r.inRead.Store(false)
+		if r.timedOut.Load() {
+			return 0, ErrStreamIdleTimeout
+		}
+		return 0, io.ErrClosedPipe
+	}
 
 	n, err := r.rc.Read(p)
-
-	r.mu.Lock()
-	r.inRead = false
-	r.timer.Stop()
-	r.mu.Unlock()
+	r.inRead.Store(false)
+	if n > 0 {
+		r.activity.Add(1)
+	}
 
 	if r.timedOut.Load() && (err != nil || n == 0) {
 		return n, ErrStreamIdleTimeout
 	}
 	return n, err
+}
+
+// sseStreamResponseWire mirrors openai.ChatCompletionStreamResponse without openai.MessageDelta's
+// custom encoding/json UnmarshalJSON hook so goccy/go-json decodes every SSE chunk in a single pass.
+type sseStreamResponseWire struct {
+	Id                string                 `json:"id"`
+	Object            string                 `json:"object"`
+	Created           int64                  `json:"created"`
+	Model             string                 `json:"model"`
+	ServiceTier       *string                `json:"service_tier,omitempty"`
+	SystemFingerprint string                 `json:"system_fingerprint"`
+	Choices           []sseStreamChoiceDelta `json:"choices"`
+	Usage             *openai.Usage          `json:"usage,omitempty"`
+}
+
+type sseStreamChoiceDelta struct {
+	Index        int32                 `json:"index"`
+	Delta        sseStreamMessageDelta `json:"delta"`
+	Logprobs     *openai.Logprobs      `json:"logprobs,omitempty"`
+	FinishReason *string               `json:"finish_reason"`
+}
+
+type sseStreamMessageDelta struct {
+	Role             *string                `json:"role,omitempty"`
+	Content          *string                `json:"content,omitempty"`
+	ReasoningContent *string                `json:"reasoning_content,omitempty"`
+	Reasoning        *string                `json:"reasoning,omitempty"`
+	ThoughtSignature *string                `json:"thought_signature,omitempty"`
+	Refusal          *string                `json:"refusal,omitempty"`
+	ToolCalls        []openai.ToolCallDelta `json:"tool_calls,omitempty"`
+	FunctionCall     *openai.FunctionCall   `json:"function_call,omitempty"`
+	Audio            *openai.AudioResponse  `json:"audio,omitempty"`
 }
 
 // StreamOpenAICompatibleSSE reads an OpenAI-compatible Server-Sent Events stream from body
@@ -989,94 +1642,204 @@ func StreamOpenAICompatibleSSEWithIdleTimeout(
 		idleTimeout = DefaultStreamIdleTimeout
 	}
 
-	idleReader := newIdleTimeoutReadCloser(ctx, body, idleTimeout)
-	defer func() { _ = idleReader.Close() }()
+	idleReader := acquireIdleTimeoutReadCloser(ctx, body, idleTimeout)
+	defer idleReader.closeAndRecycle()
 
-	scanner, releaseScanner := NewPooledSSEScanner(idleReader)
-	defer releaseScanner()
+	br := acquireSSEReader(idleReader)
+	defer releaseSSEReader(br)
+
 	var (
-		sawDone     bool
-		sawFinish   bool
-		sawAnyChunk bool
+		overflow       bytes.Buffer
+		unescapeBuf    []byte
+		intern         sseStringInterner
+		slab           *sseChunkSlab
+		wireChoicesBuf [4]sseStreamChoiceDelta
+		wire           sseStreamResponseWire
+		sawDone        bool
+		sawFinish      bool
+		sawAnyChunk    bool
+		readErr        error
 	)
 
-	for scanner.Scan() {
-		if ctx.Err() != nil {
-			return
+	for {
+		line, hasLine, err := ReadSSELine(br, &overflow)
+		if hasLine {
+			if ctx.Err() != nil {
+				return
+			}
+			if len(line) > 0 && line[0] != ':' {
+				var data []byte
+				hasData := false
+				switch {
+				case bytes.HasPrefix(line, sseDataPrefixSpace):
+					data = line[len(sseDataPrefixSpace):]
+					hasData = true
+				case bytes.HasPrefix(line, sseDataPrefix):
+					data = line[len(sseDataPrefix):]
+					hasData = true
+				}
+				if hasData {
+					raw := trimASCIIWhitespace(data)
+					if len(raw) > 0 {
+						if bytes.Equal(raw, sseDoneMarker) {
+							sawDone = true
+							break
+						}
+
+						// 1. Error-first probe: emit and abort immediately on any non-null top-level "error" field,
+						// even if id/choices/usage are also present (e.g., OpenRouter mid-stream errors).
+						// Gated behind bytes.Contains so normal chunks decode in a single JSON pass.
+						if bytes.Contains(raw, sseErrorKeyNeedle) {
+							var errProbe struct {
+								Error json.RawMessage `json:"error"`
+							}
+							if uErr := json.Unmarshal(raw, &errProbe); uErr != nil {
+								sendStreamErr(errCh, fmt.Errorf("upstream stream decode error: %w", uErr))
+								return
+							}
+							if trimmedErr := trimASCIIWhitespace(errProbe.Error); len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, sseNullLiteral) {
+								sendStreamErr(errCh, buildSSEInlineError(raw, trimmedErr))
+								return
+							}
+						} else if fastResp, fastFinish, ok := fastParseOpenAISSEChunk(raw, &intern, &slab, &unescapeBuf); ok {
+							// 2a. Zero-reflection fast path for single-choice text/reasoning chunks with string interning and batch-16 slabbing.
+							if fastFinish {
+								sawFinish = true
+							}
+							sawAnyChunk = true
+							select {
+							case respCh <- fastResp:
+							case <-ctx.Done():
+								return
+							}
+							if err != nil {
+								if !errors.Is(err, io.EOF) {
+									readErr = err
+								}
+								break
+							}
+							continue
+						}
+
+						// 2b. Full goccy/go-json decode for complex chunks (usage, tool_calls, logprobs, multi-choice, \u escapes)
+						// and strict fail-closed rejection of corrupt or schema-mismatched frames.
+						wire = sseStreamResponseWire{Choices: wireChoicesBuf[:0]}
+						if uErr := json.Unmarshal(raw, &wire); uErr != nil {
+							sendStreamErr(errCh, fmt.Errorf("upstream stream decode error: %w", uErr))
+							return
+						}
+
+						var streamResponse *openai.ChatCompletionStreamResponse
+						if len(wire.Choices) == 1 {
+							slot := nextSSEChunkSlot(&slab)
+							slot.resp = openai.ChatCompletionStreamResponse{
+								Id:                intern.internIDStr(wire.Id),
+								Object:            intern.internObjectStr(wire.Object),
+								Created:           wire.Created,
+								Model:             intern.internModelStr(wire.Model),
+								ServiceTier:       wire.ServiceTier,
+								SystemFingerprint: intern.internFingerprintStr(wire.SystemFingerprint),
+								Usage:             wire.Usage,
+							}
+							wc := &wire.Choices[0]
+							rc := wc.Delta.ReasoningContent
+							if (rc == nil || *rc == "") && wc.Delta.Reasoning != nil {
+								if rc == nil || *wc.Delta.Reasoning != "" {
+									rc = wc.Delta.Reasoning
+								}
+							}
+							slot.choice[0] = openai.ChoiceDelta{
+								Index: wc.Index,
+								Delta: openai.MessageDelta{
+									Role:             wc.Delta.Role,
+									Content:          wc.Delta.Content,
+									ReasoningContent: rc,
+									ThoughtSignature: wc.Delta.ThoughtSignature,
+									Refusal:          wc.Delta.Refusal,
+									ToolCalls:        wc.Delta.ToolCalls,
+									FunctionCall:     wc.Delta.FunctionCall,
+									Audio:            wc.Delta.Audio,
+								},
+								Logprobs:     wc.Logprobs,
+								FinishReason: wc.FinishReason,
+							}
+							if !sawFinish && wc.FinishReason != nil && strings.TrimSpace(*wc.FinishReason) != "" {
+								sawFinish = true
+							}
+							slot.resp.Choices = slot.choice[:]
+							streamResponse = &slot.resp
+							wireChoicesBuf[0] = sseStreamChoiceDelta{}
+						} else {
+							streamResponse = &openai.ChatCompletionStreamResponse{
+								Id:                intern.internIDStr(wire.Id),
+								Object:            intern.internObjectStr(wire.Object),
+								Created:           wire.Created,
+								Model:             intern.internModelStr(wire.Model),
+								ServiceTier:       wire.ServiceTier,
+								SystemFingerprint: intern.internFingerprintStr(wire.SystemFingerprint),
+								Usage:             wire.Usage,
+							}
+							if len(wire.Choices) > 0 {
+								choices := make([]openai.ChoiceDelta, len(wire.Choices))
+								for i := range wire.Choices {
+									wc := &wire.Choices[i]
+									rc := wc.Delta.ReasoningContent
+									if (rc == nil || *rc == "") && wc.Delta.Reasoning != nil {
+										if rc == nil || *wc.Delta.Reasoning != "" {
+											rc = wc.Delta.Reasoning
+										}
+									}
+									choices[i] = openai.ChoiceDelta{
+										Index: wc.Index,
+										Delta: openai.MessageDelta{
+											Role:             wc.Delta.Role,
+											Content:          wc.Delta.Content,
+											ReasoningContent: rc,
+											ThoughtSignature: wc.Delta.ThoughtSignature,
+											Refusal:          wc.Delta.Refusal,
+											ToolCalls:        wc.Delta.ToolCalls,
+											FunctionCall:     wc.Delta.FunctionCall,
+											Audio:            wc.Delta.Audio,
+										},
+										Logprobs:     wc.Logprobs,
+										FinishReason: wc.FinishReason,
+									}
+									if !sawFinish && wc.FinishReason != nil && strings.TrimSpace(*wc.FinishReason) != "" {
+										sawFinish = true
+									}
+								}
+								streamResponse.Choices = choices
+								clear(wireChoicesBuf[:min(len(wire.Choices), len(wireChoicesBuf))])
+							}
+						}
+
+						sawAnyChunk = true
+						select {
+						case respCh <- streamResponse:
+						case <-ctx.Done():
+							return
+						}
+					}
+				}
+			}
 		}
 
-		line := bytes.TrimRight(scanner.Bytes(), "\r")
-		if len(line) == 0 || line[0] == ':' {
-			continue
-		}
-
-		var data []byte
-		switch {
-		case bytes.HasPrefix(line, sseDataPrefixSpace):
-			data = line[len(sseDataPrefixSpace):]
-		case bytes.HasPrefix(line, sseDataPrefix):
-			data = line[len(sseDataPrefix):]
-		default:
-			// Ignore SSE control fields (event:, id:, retry:).
-			continue
-		}
-
-		raw := bytes.TrimSpace(data)
-		if len(raw) == 0 {
-			continue
-		}
-		if bytes.Equal(raw, sseDoneMarker) {
-			sawDone = true
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				readErr = err
+			}
 			break
-		}
-
-		// 1. Error-first probe: emit and abort immediately on any non-null top-level "error" field,
-		// even if id/choices/usage are also present (e.g., OpenRouter mid-stream errors).
-		// Gated behind bytes.Contains so normal chunks decode in a single JSON pass.
-		if bytes.Contains(raw, sseErrorKeyNeedle) {
-			var errProbe struct {
-				Error json.RawMessage `json:"error"`
-			}
-			if err := json.Unmarshal(raw, &errProbe); err != nil {
-				sendStreamErr(errCh, fmt.Errorf("upstream stream decode error: %w", err))
-				return
-			}
-			if trimmedErr := bytes.TrimSpace(errProbe.Error); len(trimmedErr) > 0 && !bytes.Equal(trimmedErr, sseNullLiteral) {
-				sendStreamErr(errCh, buildSSEInlineError(raw, trimmedErr))
-				return
-			}
-		}
-
-		// 2. Strict JSON decode: fail closed on corrupt or schema-mismatched frames.
-		var streamResponse openai.ChatCompletionStreamResponse
-		if err := json.Unmarshal(raw, &streamResponse); err != nil {
-			sendStreamErr(errCh, fmt.Errorf("upstream stream decode error: %w", err))
-			return
-		}
-
-		sawAnyChunk = true
-		for i := range streamResponse.Choices {
-			if fr := streamResponse.Choices[i].FinishReason; fr != nil && strings.TrimSpace(*fr) != "" {
-				sawFinish = true
-				break
-			}
-		}
-
-		select {
-		case respCh <- &streamResponse:
-		case <-ctx.Done():
-			return
 		}
 	}
 
 	if ctx.Err() != nil {
 		return
 	}
-	if err := scanner.Err(); err != nil {
-		if errors.Is(err, ErrStreamIdleTimeout) {
+	if readErr != nil {
+		if errors.Is(readErr, ErrStreamIdleTimeout) {
 			sendStreamErr(errCh, fmt.Errorf("%w: no data received for %s", ErrStreamIdleTimeout, idleTimeout))
 		} else {
-			sendStreamErr(errCh, fmt.Errorf("error reading stream: %w", err))
+			sendStreamErr(errCh, fmt.Errorf("error reading stream: %w", readErr))
 		}
 		return
 	}
@@ -1165,8 +1928,7 @@ func WriteAudioFormFile(
 }
 
 func sanitizeHeaderParam(s string) string {
-	replacer := strings.NewReplacer(`\`, "_", `"`, "_", "\r", "", "\n", "")
-	return replacer.Replace(s)
+	return headerParamSanitizer.Replace(s)
 }
 
 // ValidatePathSegmentID ensures an identifier used in URL paths is non-empty and safe from traversal.

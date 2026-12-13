@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -127,14 +128,15 @@ type RequestMetrics struct {
 
 // MonitoringManager handles all monitoring integrations
 type MonitoringManager struct {
-	config      *MonitoringConfig
-	prometheus  *PrometheusMonitor
-	datadog     *DatadogMonitor
-	otel        *OpenTelemetryMonitor
-	custom      *CustomMonitor
-	exportersMu sync.RWMutex
-	exporters   []ExportSink
-	logger      *zap.SugaredLogger
+	config       *MonitoringConfig
+	prometheus   *PrometheusMonitor
+	datadog      *DatadogMonitor
+	otel         *OpenTelemetryMonitor
+	custom       *CustomMonitor
+	exportersMu  sync.RWMutex
+	exporters    []ExportSink
+	hasExporters atomic.Bool
+	logger       *zap.SugaredLogger
 }
 
 // Monitor interface for different monitoring backends
@@ -278,6 +280,7 @@ func NewMonitoringManager(config *MonitoringConfig, logger *zap.SugaredLogger) (
 		}
 		manager.exporters = append(manager.exporters, exp)
 	}
+	manager.hasExporters.Store(len(manager.exporters) > 0)
 
 	return manager, nil
 }
@@ -295,12 +298,14 @@ func (m *MonitoringManager) Exporters() []ExportSink {
 
 // ExportRecord fans out an ExportRecord non-blockingly to every registered ExportSink.
 func (m *MonitoringManager) ExportRecord(rec ExportRecord) {
-	if m == nil || m.config == nil || !m.config.Enabled {
+	if m == nil || m.config == nil || !m.config.Enabled || !m.hasExporters.Load() {
 		return
 	}
-	for _, sink := range m.Exporters() {
+	m.exportersMu.RLock()
+	for _, sink := range m.exporters {
 		sink.Enqueue(rec)
 	}
+	m.exportersMu.RUnlock()
 }
 
 // RecordMetric records a metric across all enabled monitors
@@ -374,11 +379,13 @@ func (m *MonitoringManager) RecordRequestMetrics(metrics *RequestMetrics) error 
 		}
 	}
 
-	if sinks := m.Exporters(); len(sinks) > 0 {
+	if m.hasExporters.Load() {
 		rec := ExportRecordFromRequestMetrics(metrics)
-		for _, sink := range sinks {
+		m.exportersMu.RLock()
+		for _, sink := range m.exporters {
 			sink.Enqueue(rec)
 		}
+		m.exportersMu.RUnlock()
 	}
 
 	if len(errs) > 0 {
@@ -430,38 +437,60 @@ func (m *MonitoringManager) RecordError(errorMsg string, labels map[string]strin
 // StartRequest starts request tracing across all enabled monitors
 func (m *MonitoringManager) StartRequest(ctx context.Context, operation string) (context.Context, func()) {
 	if !m.config.Enabled {
-		return ctx, func() {}
+		return ctx, noopFinish
 	}
 
-	var finishFuncs []func()
+	// Fast path when only Prometheus is active (common production configuration).
+	if m.datadog == nil && m.otel == nil && m.custom == nil {
+		if m.prometheus != nil {
+			return m.prometheus.StartRequest(ctx, operation)
+		}
+		return ctx, noopFinish
+	}
+
+	var finishFuncs [4]func()
+	n := 0
 
 	if m.prometheus != nil {
 		newCtx, finish := m.prometheus.StartRequest(ctx, operation)
 		ctx = newCtx
-		finishFuncs = append(finishFuncs, finish)
+		finishFuncs[n] = finish
+		n++
 	}
 
 	if m.datadog != nil {
 		newCtx, finish := m.datadog.StartRequest(ctx, operation)
 		ctx = newCtx
-		finishFuncs = append(finishFuncs, finish)
+		finishFuncs[n] = finish
+		n++
 	}
 
 	if m.otel != nil {
 		newCtx, finish := m.otel.StartRequest(ctx, operation)
 		ctx = newCtx
-		finishFuncs = append(finishFuncs, finish)
+		finishFuncs[n] = finish
+		n++
 	}
 
 	if m.custom != nil {
 		newCtx, finish := m.custom.StartRequest(ctx, operation)
 		ctx = newCtx
-		finishFuncs = append(finishFuncs, finish)
+		finishFuncs[n] = finish
+		n++
 	}
 
+	if n == 0 {
+		return ctx, noopFinish
+	}
+	if n == 1 {
+		return ctx, finishFuncs[0]
+	}
+
+	fns := finishFuncs
+	count := n
 	return ctx, func() {
-		for _, finish := range finishFuncs {
-			finish()
+		for i := 0; i < count; i++ {
+			fns[i]()
 		}
 	}
 }

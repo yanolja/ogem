@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	json "github.com/goccy/go-json"
 	"go.uber.org/zap"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -386,11 +386,11 @@ func (u *vertexExtractedUsage) merge(other vertexExtractedUsage) {
 	}
 }
 
-func (h *VertexHandler) computeVertexCost(model string, u vertexExtractedUsage) float64 {
+func (h *VertexHandler) computeVertexCost(region, model string, u vertexExtractedUsage) float64 {
 	if u.inputTokens <= 0 && u.outputTokens <= 0 && u.cachedTokens <= 0 && u.reasoningTokens <= 0 {
 		return 0
 	}
-	return cost.RoundUSD(cost.CalculateDetailedCost("vertex", model, u.inputTokens, u.cachedTokens, u.outputTokens, u.reasoningTokens))
+	return cost.RoundUSD(cost.CalculateDetailedCostForRegion("vertex", region, model, u.inputTokens, u.cachedTokens, u.outputTokens, u.reasoningTokens))
 }
 
 func (h *VertexHandler) emitUsage(ctx context.Context, r *http.Request, route vertexRoute, u vertexExtractedUsage, costUSD float64, statusCode int, streaming bool, start time.Time) {
@@ -424,10 +424,11 @@ func (h *VertexHandler) handleJSONResponse(w http.ResponseWriter, r *http.Reques
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		usage = extractVertexJSONUsage(respBody)
 	}
-	costUSD := h.computeVertexCost(route.model, usage)
+	costUSD := h.computeVertexCost(route.location, route.model, usage)
 
 	copyForwardResponseHeaders(w.Header(), resp.Header, false)
 	w.Header().Set("X-Ogem-Provider", "vertex")
+	w.Header().Set("X-Ogem-Region", route.location)
 	w.Header().Set("X-Ogem-Model", route.model)
 	w.Header().Set("X-Ogem-Cost-USD", formatCostUSD(costUSD))
 	w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
@@ -440,6 +441,7 @@ func (h *VertexHandler) handleJSONResponse(w http.ResponseWriter, r *http.Reques
 func (h *VertexHandler) handleStreamingResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, route vertexRoute, contentType string, start time.Time) {
 	copyForwardResponseHeaders(w.Header(), resp.Header, true)
 	w.Header().Set("X-Ogem-Provider", "vertex")
+	w.Header().Set("X-Ogem-Region", route.location)
 	w.Header().Set("X-Ogem-Model", route.model)
 	w.Header().Add("Trailer", "X-Ogem-Cost-USD")
 	w.WriteHeader(resp.StatusCode)
@@ -489,7 +491,7 @@ func (h *VertexHandler) handleStreamingResponse(w http.ResponseWriter, r *http.R
 	_ = pw.Close()
 	decodeWG.Wait()
 
-	costUSD := h.computeVertexCost(route.model, usage)
+	costUSD := h.computeVertexCost(route.location, route.model, usage)
 	w.Header().Set("X-Ogem-Cost-USD", formatCostUSD(costUSD))
 	if canFlush {
 		flusher.Flush()
@@ -565,7 +567,18 @@ func parseVertexJSONArrayStreamUsage(r io.Reader) vertexExtractedUsage {
 	return total
 }
 
+var (
+	vertexUsageMetaNeedle  = []byte(`"usageMetadata"`)
+	vertexUsageFieldNeedle = []byte(`"usage"`)
+	vertexTotalTokNeedle   = []byte(`"totalTokens"`)
+)
+
 func extractVertexJSONUsage(data []byte) vertexExtractedUsage {
+	if !bytes.Contains(data, vertexUsageMetaNeedle) &&
+		!bytes.Contains(data, vertexUsageFieldNeedle) &&
+		!bytes.Contains(data, vertexTotalTokNeedle) {
+		return vertexExtractedUsage{}
+	}
 	var parsed struct {
 		UsageMetadata *struct {
 			PromptTokenCount        int `json:"promptTokenCount"`

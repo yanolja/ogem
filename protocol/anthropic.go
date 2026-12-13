@@ -2,10 +2,12 @@ package protocol
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+
+	"github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 )
@@ -81,17 +83,55 @@ func (s AnthropicSystem) MarshalJSON() ([]byte, error) {
 	return []byte("null"), nil
 }
 
+func trimAnthropicJSONSpace(b []byte) []byte {
+	start := 0
+	for start < len(b) {
+		c := b[start]
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			break
+		}
+		start++
+	}
+	end := len(b)
+	for end > start {
+		c := b[end-1]
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			break
+		}
+		end--
+	}
+	return b[start:end]
+}
+
+func unquoteSimpleAnthropicJSONString(b []byte) (string, bool) {
+	if len(b) < 2 || b[0] != '"' || b[len(b)-1] != '"' {
+		return "", false
+	}
+	for i := 1; i < len(b)-1; i++ {
+		c := b[i]
+		if c < 0x20 || c >= 0x7f || c == '\\' || c == '"' {
+			return "", false
+		}
+	}
+	return string(b[1 : len(b)-1]), true
+}
+
 // UnmarshalJSON decodes either a plain JSON string, an array of content blocks,
 // or null into AnthropicSystem.
 func (s *AnthropicSystem) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	trimmed := trimAnthropicJSONSpace(data)
+	if len(trimmed) == 0 || (len(trimmed) == 4 && string(trimmed) == "null") {
 		s.Text = ""
 		s.Blocks = nil
 		return nil
 	}
 	switch trimmed[0] {
 	case '"':
+		if text, ok := unquoteSimpleAnthropicJSONString(trimmed); ok {
+			s.Text = text
+			s.Blocks = nil
+			return nil
+		}
 		var text string
 		if err := json.Unmarshal(trimmed, &text); err != nil {
 			return fmt.Errorf("invalid anthropic system string: %w", err)
@@ -168,8 +208,8 @@ func (c AnthropicContent) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON decodes either a JSON string, a content block array, or null.
 func (c *AnthropicContent) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	trimmed := trimAnthropicJSONSpace(data)
+	if len(trimmed) == 0 || (len(trimmed) == 4 && string(trimmed) == "null") {
 		c.Text = ""
 		c.Blocks = nil
 		c.IsText = false
@@ -177,6 +217,12 @@ func (c *AnthropicContent) UnmarshalJSON(data []byte) error {
 	}
 	switch trimmed[0] {
 	case '"':
+		if text, ok := unquoteSimpleAnthropicJSONString(trimmed); ok {
+			c.Text = text
+			c.Blocks = nil
+			c.IsText = true
+			return nil
+		}
 		var text string
 		if err := json.Unmarshal(trimmed, &text); err != nil {
 			return fmt.Errorf("invalid anthropic content string: %w", err)
@@ -1460,18 +1506,18 @@ type AnthropicStreamTranslator struct {
 	cacheCreation1hTokens int32
 	usageSeen             bool
 
-	started         bool
-	finished        bool
-	activeKind      anthropicBlockKind
-	activeIndex     int
-	nextIndex       int
-	activeToolIdx   int32
-	nextAutoToolIdx int32
-	hasToolUse      bool
-	finishReason    string
-	rawStopReason   string
-	stopSequence    *string
-	emittedText     strings.Builder
+	started             bool
+	finished            bool
+	activeKind          anthropicBlockKind
+	activeIndex         int
+	nextIndex           int
+	activeToolIdx       int32
+	nextAutoToolIdx     int32
+	hasToolUse          bool
+	finishReason        string
+	rawStopReason       string
+	stopSequence        *string
+	emittedQuarterUnits int64
 }
 
 // NewAnthropicStreamTranslator creates a stateful SSE translator for a single
@@ -1566,54 +1612,127 @@ func (t *AnthropicStreamTranslator) cacheCreationBreakdown() *AnthropicCacheCrea
 	return nil
 }
 
+// AppendStartFrames appends the initial Anthropic message_start SSE frame
+// directly onto dst without intermediate JSON marshal or slice allocations.
+// It is idempotent if called more than once.
+func (t *AnthropicStreamTranslator) AppendStartFrames(dst []byte) []byte {
+	if t.started {
+		return dst
+	}
+	t.started = true
+
+	dst = append(dst, `event: message_start`+"\n"+`data: {"type":"message_start","message":{"id":`...)
+	dst = appendJSONString(dst, t.messageID)
+	dst = append(dst, `,"type":"message","role":"assistant","model":`...)
+	dst = appendJSONString(dst, t.model)
+	dst = append(dst, `,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":`...)
+	dst = strconv.AppendInt(dst, int64(t.uncachedInputTokens()), 10)
+	dst = append(dst, `,"output_tokens":0`...)
+	if t.cacheCreationTokens != 0 {
+		dst = append(dst, `,"cache_creation_input_tokens":`...)
+		dst = strconv.AppendInt(dst, int64(t.cacheCreationTokens), 10)
+	}
+	if t.cacheReadTokens != 0 {
+		dst = append(dst, `,"cache_read_input_tokens":`...)
+		dst = strconv.AppendInt(dst, int64(t.cacheReadTokens), 10)
+	}
+	if t.cacheCreation5mTokens > 0 || t.cacheCreation1hTokens > 0 {
+		dst = append(dst, `,"cache_creation":{`...)
+		needComma := false
+		if t.cacheCreation5mTokens != 0 {
+			dst = append(dst, `"ephemeral_5m_input_tokens":`...)
+			dst = strconv.AppendInt(dst, int64(t.cacheCreation5mTokens), 10)
+			needComma = true
+		}
+		if t.cacheCreation1hTokens != 0 {
+			if needComma {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, `"ephemeral_1h_input_tokens":`...)
+			dst = strconv.AppendInt(dst, int64(t.cacheCreation1hTokens), 10)
+		}
+		dst = append(dst, '}')
+	}
+	dst = append(dst, "}}}\n\n"...)
+	return dst
+}
+
 // StartFrames emits the initial Anthropic message_start SSE frame. It is
 // idempotent if called more than once.
 func (t *AnthropicStreamTranslator) StartFrames() [][]byte {
 	if t.started {
 		return nil
 	}
-	t.started = true
-
-	type startMessage struct {
-		ID           string                  `json:"id"`
-		Type         string                  `json:"type"`
-		Role         string                  `json:"role"`
-		Model        string                  `json:"model"`
-		Content      []AnthropicContentBlock `json:"content"`
-		StopReason   *string                 `json:"stop_reason"`
-		StopSequence *string                 `json:"stop_sequence"`
-		Usage        AnthropicUsage          `json:"usage"`
-	}
-	type startEvent struct {
-		Type    string       `json:"type"`
-		Message startMessage `json:"message"`
-	}
-
-	startUsage := AnthropicUsage{
-		InputTokens:              t.uncachedInputTokens(),
-		OutputTokens:             0,
-		CacheCreationInputTokens: t.cacheCreationTokens,
-		CacheReadInputTokens:     t.cacheReadTokens,
-		CacheCreation:            t.cacheCreationBreakdown(),
-	}
-
-	frame := formatSSEFrame("message_start", startEvent{
-		Type: "message_start",
-		Message: startMessage{
-			ID:           t.messageID,
-			Type:         "message",
-			Role:         "assistant",
-			Model:        t.model,
-			Content:      make([]AnthropicContentBlock, 0),
-			StopReason:   nil,
-			StopSequence: nil,
-			Usage:        startUsage,
-		},
-	})
-	if frame == nil {
+	frame := t.AppendStartFrames(make([]byte, 0, 256))
+	if len(frame) == 0 {
 		return nil
 	}
 	return [][]byte{frame}
+}
+
+// AppendChunkFrames appends the Anthropic SSE frame bytes for chunk directly
+// onto dst, avoiding intermediate per-chunk slice and frame allocations on the
+// hot streaming text-delta path.
+func (t *AnthropicStreamTranslator) AppendChunkFrames(dst []byte, chunk *openai.ChatCompletionStreamResponse) []byte {
+	if chunk == nil || t.finished {
+		return dst
+	}
+
+	if !t.started && !t.explicitID && strings.TrimSpace(chunk.Id) != "" {
+		t.messageID = normalizeAnthropicMessageID(chunk.Id)
+	}
+
+	if chunk.Usage != nil {
+		t.recordUsage(chunk.Usage)
+	}
+
+	if len(chunk.Choices) == 0 {
+		return dst
+	}
+
+	choice := chunk.Choices[0]
+	if choice.FinishReason != nil && *choice.FinishReason != "" {
+		t.finishReason = *choice.FinishReason
+	}
+	if strings.TrimSpace(choice.RawStopReason) != "" {
+		t.rawStopReason = strings.TrimSpace(choice.RawStopReason)
+	}
+	if choice.StopSequence != nil {
+		t.stopSequence = cloneStringPtr(choice.StopSequence)
+	}
+
+	delta := choice.Delta
+
+	// Zero-allocation fast path for the common streaming text chunk (including opening the first text block).
+	if delta.Content != nil && *delta.Content != "" &&
+		(delta.ReasoningContent == nil || *delta.ReasoningContent == "") &&
+		(delta.ThoughtSignature == nil || *delta.ThoughtSignature == "") &&
+		(delta.RedactedThinkingData == nil || *delta.RedactedThinkingData == "") &&
+		(delta.Refusal == nil || *delta.Refusal == "") &&
+		len(delta.ToolCalls) == 0 && delta.FunctionCall == nil {
+		if t.activeKind != anthropicBlockText {
+			dst = t.appendEnsureBlock(dst, anthropicBlockText, -1, "", "")
+		}
+		if !t.usageSeen {
+			t.emittedQuarterUnits += AccumulateTextTokenUnits(*delta.Content)
+		}
+		return t.appendTextDelta(dst, *delta.Content)
+	}
+
+	// Zero-allocation fast path for pure finish/usage chunk with empty delta.
+	if (delta.Content == nil || *delta.Content == "") &&
+		(delta.ReasoningContent == nil || *delta.ReasoningContent == "") &&
+		(delta.ThoughtSignature == nil || *delta.ThoughtSignature == "") &&
+		(delta.RedactedThinkingData == nil || *delta.RedactedThinkingData == "") &&
+		(delta.Refusal == nil || *delta.Refusal == "") &&
+		len(delta.ToolCalls) == 0 && delta.FunctionCall == nil {
+		return dst
+	}
+
+	for _, f := range t.translateDeltaLocked(delta) {
+		dst = append(dst, f...)
+	}
+	return dst
 }
 
 // TranslateChunk converts one OpenAI stream chunk into zero or more Anthropic
@@ -1648,12 +1767,33 @@ func (t *AnthropicStreamTranslator) TranslateChunk(chunk *openai.ChatCompletionS
 	}
 
 	delta := choice.Delta
+
+	// Fast path for the common streaming text chunk when a text block is already open.
+	if t.activeKind == anthropicBlockText &&
+		delta.Content != nil && *delta.Content != "" &&
+		(delta.ReasoningContent == nil || *delta.ReasoningContent == "") &&
+		(delta.ThoughtSignature == nil || *delta.ThoughtSignature == "") &&
+		(delta.RedactedThinkingData == nil || *delta.RedactedThinkingData == "") &&
+		(delta.Refusal == nil || *delta.Refusal == "") &&
+		len(delta.ToolCalls) == 0 && delta.FunctionCall == nil {
+		if !t.usageSeen {
+			t.emittedQuarterUnits += AccumulateTextTokenUnits(*delta.Content)
+		}
+		return [][]byte{t.emitTextDelta(*delta.Content)}
+	}
+
+	return t.translateDeltaLocked(delta)
+}
+
+func (t *AnthropicStreamTranslator) translateDeltaLocked(delta openai.MessageDelta) [][]byte {
 	var frames [][]byte
 
 	if delta.ReasoningContent != nil && *delta.ReasoningContent != "" {
 		frames = append(frames, t.ensureBlock(anthropicBlockThinking, -1, "", "")...)
 		frames = append(frames, t.emitThinkingDelta(*delta.ReasoningContent))
-		t.emittedText.WriteString(*delta.ReasoningContent)
+		if !t.usageSeen {
+			t.emittedQuarterUnits += AccumulateTextTokenUnits(*delta.ReasoningContent)
+		}
 	}
 
 	if delta.ThoughtSignature != nil && *delta.ThoughtSignature != "" {
@@ -1672,13 +1812,17 @@ func (t *AnthropicStreamTranslator) TranslateChunk(chunk *openai.ChatCompletionS
 	if delta.Content != nil && *delta.Content != "" {
 		frames = append(frames, t.ensureBlock(anthropicBlockText, -1, "", "")...)
 		frames = append(frames, t.emitTextDelta(*delta.Content))
-		t.emittedText.WriteString(*delta.Content)
+		if !t.usageSeen {
+			t.emittedQuarterUnits += AccumulateTextTokenUnits(*delta.Content)
+		}
 	}
 
 	if delta.Refusal != nil && *delta.Refusal != "" {
 		frames = append(frames, t.ensureBlock(anthropicBlockText, -1, "", "")...)
 		frames = append(frames, t.emitTextDelta(*delta.Refusal))
-		t.emittedText.WriteString(*delta.Refusal)
+		if !t.usageSeen {
+			t.emittedQuarterUnits += AccumulateTextTokenUnits(*delta.Refusal)
+		}
 	}
 
 	for _, tc := range delta.ToolCalls {
@@ -1696,7 +1840,9 @@ func (t *AnthropicStreamTranslator) TranslateChunk(chunk *openai.ChatCompletionS
 		frames = append(frames, t.ensureBlock(anthropicBlockToolUse, callIdx, toolID, toolName)...)
 		if toolArgs != "" {
 			frames = append(frames, t.emitInputJSONDelta(toolArgs))
-			t.emittedText.WriteString(toolArgs)
+			if !t.usageSeen {
+				t.emittedQuarterUnits += AccumulateTextTokenUnits(toolArgs)
+			}
 		}
 	}
 
@@ -1709,11 +1855,75 @@ func (t *AnthropicStreamTranslator) TranslateChunk(chunk *openai.ChatCompletionS
 		frames = append(frames, t.ensureBlock(anthropicBlockToolUse, callIdx, "", delta.FunctionCall.Name)...)
 		if delta.FunctionCall.Arguments != "" {
 			frames = append(frames, t.emitInputJSONDelta(delta.FunctionCall.Arguments))
-			t.emittedText.WriteString(delta.FunctionCall.Arguments)
+			if !t.usageSeen {
+				t.emittedQuarterUnits += AccumulateTextTokenUnits(delta.FunctionCall.Arguments)
+			}
 		}
 	}
 
 	return frames
+}
+
+// AppendFinishFrames closes any open content block and appends message_delta
+// and message_stop SSE frames directly onto dst without intermediate allocations.
+// Calling AppendFinishFrames multiple times is a safe no-op.
+func (t *AnthropicStreamTranslator) AppendFinishFrames(dst []byte) []byte {
+	if t.finished {
+		return dst
+	}
+	t.finished = true
+
+	dst = t.appendCloseActiveBlock(dst)
+
+	outTokens := t.outputTokens
+	if !t.usageSeen && outTokens == 0 && t.emittedQuarterUnits > 0 {
+		outTokens = clampInt32(TokensFromQuarterUnits(t.emittedQuarterUnits))
+	}
+
+	dst = append(dst, `event: message_delta`+"\n"+`data: {"type":"message_delta","delta":{"stop_reason":`...)
+	dst = appendJSONString(dst, resolveAnthropicStopReason(t.rawStopReason, t.finishReason, t.hasToolUse))
+	dst = append(dst, `,"stop_sequence":`...)
+	if t.stopSequence != nil {
+		dst = appendJSONString(dst, *t.stopSequence)
+	} else {
+		dst = append(dst, "null"...)
+	}
+	dst = append(dst, `},"usage":{"output_tokens":`...)
+	dst = strconv.AppendInt(dst, int64(outTokens), 10)
+	if t.usageSeen {
+		if uncached := t.uncachedInputTokens(); uncached > 0 {
+			dst = append(dst, `,"input_tokens":`...)
+			dst = strconv.AppendInt(dst, int64(uncached), 10)
+		}
+	}
+	if t.cacheCreationTokens != 0 {
+		dst = append(dst, `,"cache_creation_input_tokens":`...)
+		dst = strconv.AppendInt(dst, int64(t.cacheCreationTokens), 10)
+	}
+	if t.cacheReadTokens != 0 {
+		dst = append(dst, `,"cache_read_input_tokens":`...)
+		dst = strconv.AppendInt(dst, int64(t.cacheReadTokens), 10)
+	}
+	if t.cacheCreation5mTokens > 0 || t.cacheCreation1hTokens > 0 {
+		dst = append(dst, `,"cache_creation":{`...)
+		needComma := false
+		if t.cacheCreation5mTokens != 0 {
+			dst = append(dst, `"ephemeral_5m_input_tokens":`...)
+			dst = strconv.AppendInt(dst, int64(t.cacheCreation5mTokens), 10)
+			needComma = true
+		}
+		if t.cacheCreation1hTokens != 0 {
+			if needComma {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, `"ephemeral_1h_input_tokens":`...)
+			dst = strconv.AppendInt(dst, int64(t.cacheCreation1hTokens), 10)
+		}
+		dst = append(dst, '}')
+	}
+	dst = append(dst, "}}\n\n"...)
+	dst = append(dst, anthropicMessageStopFrame...)
+	return dst
 }
 
 // FinishFrames closes any open content block and emits message_delta and
@@ -1730,8 +1940,8 @@ func (t *AnthropicStreamTranslator) FinishFrames() [][]byte {
 	}
 
 	outTokens := t.outputTokens
-	if !t.usageSeen && outTokens == 0 && t.emittedText.Len() > 0 {
-		outTokens = clampInt32(EstimateTextTokens(t.emittedText.String()))
+	if !t.usageSeen && outTokens == 0 && t.emittedQuarterUnits > 0 {
+		outTokens = clampInt32(TokensFromQuarterUnits(t.emittedQuarterUnits))
 	}
 
 	type messageDeltaBody struct {
@@ -1774,15 +1984,12 @@ func (t *AnthropicStreamTranslator) FinishFrames() [][]byte {
 		frames = append(frames, deltaFrame)
 	}
 
-	type messageStopEvent struct {
-		Type string `json:"type"`
-	}
-	if stopFrame := formatSSEFrame("message_stop", messageStopEvent{Type: "message_stop"}); stopFrame != nil {
-		frames = append(frames, stopFrame)
-	}
+	frames = append(frames, anthropicMessageStopFrame)
 
 	return frames
 }
+
+var anthropicMessageStopFrame = []byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 
 func (t *AnthropicStreamTranslator) resolveToolIndex(tc openai.ToolCallDelta) int32 {
 	if tc.Index != nil {
@@ -1798,6 +2005,56 @@ func (t *AnthropicStreamTranslator) resolveToolIndex(tc openai.ToolCallDelta) in
 		return idx
 	}
 	return t.activeToolIdx
+}
+
+func (t *AnthropicStreamTranslator) appendCloseActiveBlock(dst []byte) []byte {
+	if t.activeKind == anthropicBlockNone {
+		return dst
+	}
+	idx := t.activeIndex
+	t.activeKind = anthropicBlockNone
+	t.activeIndex = -1
+	t.activeToolIdx = -1
+
+	dst = append(dst, `event: content_block_stop`+"\n"+`data: {"type":"content_block_stop","index":`...)
+	dst = strconv.AppendInt(dst, int64(idx), 10)
+	dst = append(dst, "}\n\n"...)
+	return dst
+}
+
+func (t *AnthropicStreamTranslator) appendEnsureBlock(dst []byte, kind anthropicBlockKind, toolIdx int32, toolID, toolName string) []byte {
+	if t.activeKind == kind && (kind != anthropicBlockToolUse || t.activeToolIdx == toolIdx) {
+		return dst
+	}
+	dst = t.appendCloseActiveBlock(dst)
+
+	idx := t.nextIndex
+	t.nextIndex++
+	t.activeKind = kind
+	t.activeIndex = idx
+
+	dst = append(dst, `event: content_block_start`+"\n"+`data: {"type":"content_block_start","index":`...)
+	dst = strconv.AppendInt(dst, int64(idx), 10)
+	switch kind {
+	case anthropicBlockThinking:
+		t.activeToolIdx = -1
+		dst = append(dst, `,"content_block":{"type":"thinking","thinking":"","signature":""}}`+"\n\n"...)
+	case anthropicBlockText:
+		t.activeToolIdx = -1
+		dst = append(dst, `,"content_block":{"type":"text","text":""}}`+"\n\n"...)
+	case anthropicBlockToolUse:
+		t.activeToolIdx = toolIdx
+		t.hasToolUse = true
+		if toolID == "" {
+			toolID = generateID("toolu_")
+		}
+		dst = append(dst, `,"content_block":{"type":"tool_use","id":`...)
+		dst = appendJSONString(dst, toolID)
+		dst = append(dst, `,"name":`...)
+		dst = appendJSONString(dst, toolName)
+		dst = append(dst, `,"input":{}}}`+"\n\n"...)
+	}
+	return dst
 }
 
 func (t *AnthropicStreamTranslator) ensureBlock(kind anthropicBlockKind, toolIdx int32, toolID, toolName string) [][]byte {
@@ -1915,71 +2172,46 @@ func (t *AnthropicStreamTranslator) closeActiveBlock() []byte {
 }
 
 func (t *AnthropicStreamTranslator) emitThinkingDelta(thinking string) []byte {
-	type thinkingDelta struct {
-		Type     string `json:"type"`
-		Thinking string `json:"thinking"`
-	}
-	type deltaEvent struct {
-		Type  string        `json:"type"`
-		Index int           `json:"index"`
-		Delta thinkingDelta `json:"delta"`
-	}
-	return formatSSEFrame("content_block_delta", deltaEvent{
-		Type:  "content_block_delta",
-		Index: t.activeIndex,
-		Delta: thinkingDelta{Type: "thinking_delta", Thinking: thinking},
-	})
+	out := make([]byte, 0, len(thinking)+128)
+	out = append(out, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"...)
+	out = strconv.AppendInt(out, int64(t.activeIndex), 10)
+	out = append(out, ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":"...)
+	out = appendJSONString(out, thinking)
+	out = append(out, "}}\n\n"...)
+	return out
 }
 
 func (t *AnthropicStreamTranslator) emitSignatureDelta(signature string) []byte {
-	type signatureDelta struct {
-		Type      string `json:"type"`
-		Signature string `json:"signature"`
-	}
-	type deltaEvent struct {
-		Type  string         `json:"type"`
-		Index int            `json:"index"`
-		Delta signatureDelta `json:"delta"`
-	}
-	return formatSSEFrame("content_block_delta", deltaEvent{
-		Type:  "content_block_delta",
-		Index: t.activeIndex,
-		Delta: signatureDelta{Type: "signature_delta", Signature: signature},
-	})
+	out := make([]byte, 0, len(signature)+128)
+	out = append(out, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"...)
+	out = strconv.AppendInt(out, int64(t.activeIndex), 10)
+	out = append(out, ",\"delta\":{\"type\":\"signature_delta\",\"signature\":"...)
+	out = appendJSONString(out, signature)
+	out = append(out, "}}\n\n"...)
+	return out
+}
+
+func (t *AnthropicStreamTranslator) appendTextDelta(dst []byte, text string) []byte {
+	dst = append(dst, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"...)
+	dst = strconv.AppendInt(dst, int64(t.activeIndex), 10)
+	dst = append(dst, ",\"delta\":{\"type\":\"text_delta\",\"text\":"...)
+	dst = appendJSONString(dst, text)
+	dst = append(dst, "}}\n\n"...)
+	return dst
 }
 
 func (t *AnthropicStreamTranslator) emitTextDelta(text string) []byte {
-	type textDelta struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	type deltaEvent struct {
-		Type  string    `json:"type"`
-		Index int       `json:"index"`
-		Delta textDelta `json:"delta"`
-	}
-	return formatSSEFrame("content_block_delta", deltaEvent{
-		Type:  "content_block_delta",
-		Index: t.activeIndex,
-		Delta: textDelta{Type: "text_delta", Text: text},
-	})
+	return t.appendTextDelta(make([]byte, 0, len(text)+112), text)
 }
 
 func (t *AnthropicStreamTranslator) emitInputJSONDelta(partialJSON string) []byte {
-	type inputJSONDelta struct {
-		Type        string `json:"type"`
-		PartialJSON string `json:"partial_json"`
-	}
-	type deltaEvent struct {
-		Type  string         `json:"type"`
-		Index int            `json:"index"`
-		Delta inputJSONDelta `json:"delta"`
-	}
-	return formatSSEFrame("content_block_delta", deltaEvent{
-		Type:  "content_block_delta",
-		Index: t.activeIndex,
-		Delta: inputJSONDelta{Type: "input_json_delta", PartialJSON: partialJSON},
-	})
+	out := make([]byte, 0, len(partialJSON)+128)
+	out = append(out, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"...)
+	out = strconv.AppendInt(out, int64(t.activeIndex), 10)
+	out = append(out, ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":"...)
+	out = appendJSONString(out, partialJSON)
+	out = append(out, "}}\n\n"...)
+	return out
 }
 
 // WriteAnthropicError writes a standard Anthropic JSON error envelope to w.

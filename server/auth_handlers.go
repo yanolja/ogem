@@ -20,6 +20,15 @@ import (
 )
 
 func (s *ModelProxy) getAuthGate() *auth.Gate {
+	if snap := s.runtimeSnap.Load(); snap != nil {
+		if snap.authGate != nil {
+			return snap.authGate
+		}
+		if snap.oidcAuth != nil || snap.jwtManager != nil {
+			return buildAuthGateWithOptions(snap.cfg, s.authManager, snap.oidcAuth, snap.jwtManager)
+		}
+		return buildAuthGate(snap.cfg, s.authManager)
+	}
 	s.mutex.RLock()
 	gate := s.authGate
 	cfg := s.config
@@ -68,11 +77,11 @@ func hasAuthCredentials(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	if strings.TrimSpace(r.Header.Get("Authorization")) != "" ||
-		strings.TrimSpace(r.Header.Get("x-api-key")) != "" ||
-		strings.TrimSpace(r.Header.Get("API-KEY")) != "" ||
-		strings.TrimSpace(r.Header.Get("x-litellm-api-key")) != "" ||
-		strings.TrimSpace(r.Header.Get("x-goog-api-key")) != "" {
+	if strings.TrimSpace(headerGetCanonical(r.Header, "Authorization")) != "" ||
+		strings.TrimSpace(headerGetCanonical(r.Header, "X-Api-Key")) != "" ||
+		strings.TrimSpace(headerGetCanonical(r.Header, "Api-Key")) != "" ||
+		strings.TrimSpace(headerGetCanonical(r.Header, "X-Litellm-Api-Key")) != "" ||
+		strings.TrimSpace(headerGetCanonical(r.Header, "X-Goog-Api-Key")) != "" {
 		return true
 	}
 	return r.URL != nil && strings.TrimSpace(r.URL.Query().Get("key")) != ""
@@ -111,8 +120,7 @@ func (s *ModelProxy) HandleAuthentication(handler http.HandlerFunc) http.Handler
 		if !decision.WriteRejection(w) {
 			return
 		}
-		ctx := s.withCallerTenantContext(auth.WithIdentity(r.Context(), id))
-		authedReq := r.WithContext(ctx)
+		authedReq := s.attachAuthenticatedIdentity(r, id)
 		if !s.enforceInboundRateLimit(w, authedReq, false) {
 			return
 		}
@@ -133,8 +141,7 @@ func (s *ModelProxy) HandleAnthropicAuthentication(handler http.HandlerFunc) htt
 			}
 			return
 		}
-		ctx := s.withCallerTenantContext(auth.WithIdentity(r.Context(), id))
-		authedReq := r.WithContext(ctx)
+		authedReq := s.attachAuthenticatedIdentity(r, id)
 		if !s.enforceInboundRateLimit(w, authedReq, true) {
 			return
 		}
@@ -148,8 +155,8 @@ func (s *ModelProxy) HandleAnthropicAuthentication(handler http.HandlerFunc) htt
 func (s *ModelProxy) HandleGeminiAuthentication(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		authReq := r
-		if strings.TrimSpace(r.Header.Get("Authorization")) == "" && strings.TrimSpace(r.Header.Get("x-api-key")) == "" {
-			googKey := strings.TrimSpace(r.Header.Get("x-goog-api-key"))
+		if strings.TrimSpace(headerGetCanonical(r.Header, "Authorization")) == "" && strings.TrimSpace(headerGetCanonical(r.Header, "X-Api-Key")) == "" {
+			googKey := strings.TrimSpace(headerGetCanonical(r.Header, "X-Goog-Api-Key"))
 			if googKey == "" {
 				googKey = strings.TrimSpace(r.URL.Query().Get("key"))
 			}
@@ -170,15 +177,14 @@ func (s *ModelProxy) HandleGeminiAuthentication(handler http.HandlerFunc) http.H
 			return
 		}
 
-		ctx := s.withCallerTenantContext(auth.WithIdentity(r.Context(), id))
-		authedReq := r.WithContext(ctx)
+		authedReq := s.attachAuthenticatedIdentity(r, id)
 		if r.URL != nil && r.URL.RawQuery != "" {
 			q := r.URL.Query()
 			if q.Has("key") {
 				q.Del("key")
 				urlCopy := *r.URL
 				urlCopy.RawQuery = q.Encode()
-				cloned := authedReq.Clone(ctx)
+				cloned := authedReq.Clone(authedReq.Context())
 				cloned.URL = &urlCopy
 				authedReq = cloned
 			}
@@ -814,10 +820,10 @@ func hasControlPlaneHeaderCredentials(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	return strings.TrimSpace(r.Header.Get("Authorization")) != "" ||
-		strings.TrimSpace(r.Header.Get("x-api-key")) != "" ||
-		strings.TrimSpace(r.Header.Get("API-KEY")) != "" ||
-		strings.TrimSpace(r.Header.Get("x-litellm-api-key")) != ""
+	return strings.TrimSpace(headerGetCanonical(r.Header, "Authorization")) != "" ||
+		strings.TrimSpace(headerGetCanonical(r.Header, "X-Api-Key")) != "" ||
+		strings.TrimSpace(headerGetCanonical(r.Header, "Api-Key")) != "" ||
+		strings.TrimSpace(headerGetCanonical(r.Header, "X-Litellm-Api-Key")) != ""
 }
 
 func extractControlPlaneToken(r *http.Request) string {

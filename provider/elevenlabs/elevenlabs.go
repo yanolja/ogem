@@ -3,7 +3,6 @@ package elevenlabs
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"mime/multipart"
@@ -11,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
@@ -379,9 +380,7 @@ func (e *Endpoint) Region() string {
 
 // Shutdown releases idle HTTP connections.
 func (e *Endpoint) Shutdown() error {
-	if e.client != nil {
-		e.client.CloseIdleConnections()
-	}
+	provider.CloseIdleConnectionsIfDedicated(e.client)
 	return nil
 }
 

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -275,12 +274,52 @@ func (p *CredentialPool) currentTime() time.Time {
 	return time.Now()
 }
 
+// EnabledCount returns the number of enabled credentials in the pool without allocating a snapshot.
+func (p *CredentialPool) EnabledCount() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	count := 0
+	for _, c := range p.creds {
+		if c.config.IsEnabled() {
+			count++
+		}
+	}
+	p.mu.Unlock()
+	return count
+}
+
 // Select picks the next eligible credential for model using the pool's configured strategy.
 func (p *CredentialPool) Select(model string) (*CredentialEntry, error) {
 	if p == nil {
 		return nil, ErrNoAvailableCredential
 	}
 	return p.SelectWithStrategy(model, p.strategy)
+}
+
+// SelectFast picks the next eligible credential for model using the pool's configured
+// strategy without allocating a CredentialEntry or cloning CredentialConfig slices/maps,
+// and also returns the total enabled credential count under the same lock acquisition.
+func (p *CredentialPool) SelectFast(model string) (credID, apiKey string, httpClient, streamHTTPClient *http.Client, enabledCount int, err error) {
+	if p == nil {
+		return "", "", nil, nil, 0, ErrNoAvailableCredential
+	}
+	normStrategy := normalizeCredentialStrategy(p.strategy)
+	normModel := strings.ToLower(strings.TrimSpace(model))
+
+	p.mu.Lock()
+	chosen, _, enabled, selErr := p.selectLocked(model, normModel, normStrategy)
+	if selErr != nil {
+		p.mu.Unlock()
+		return "", "", nil, nil, enabled, selErr
+	}
+	credID = chosen.config.ID
+	apiKey = chosen.config.APIKey
+	httpClient = chosen.httpClient
+	streamHTTPClient = chosen.streamHTTPClient
+	p.mu.Unlock()
+	return credID, apiKey, httpClient, streamHTTPClient, enabled, nil
 }
 
 // SelectWithStrategy picks the next eligible credential for model using an explicit
@@ -295,6 +334,20 @@ func (p *CredentialPool) SelectWithStrategy(model string, strategy CredentialSel
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	chosen, routedModel, _, err := p.selectLocked(model, normModel, normStrategy)
+	if err != nil {
+		return nil, err
+	}
+
+	return &CredentialEntry{
+		Config:           chosen.config.Clone(),
+		RoutedModel:      routedModel,
+		HTTPClient:       chosen.httpClient,
+		StreamHTTPClient: chosen.streamHTTPClient,
+	}, nil
+}
+
+func (p *CredentialPool) selectLocked(model, normModel string, normStrategy CredentialSelectionStrategy) (*poolCredential, string, int, error) {
 	now := p.currentTime()
 
 	type candidate struct {
@@ -303,14 +356,17 @@ func (p *CredentialPool) SelectWithStrategy(model string, strategy CredentialSel
 	}
 
 	var (
-		matchedAny bool
-		eligible   []candidate
+		matchedAny   bool
+		enabledCount int
+		eligibleBuf  [8]candidate
 	)
+	eligible := eligibleBuf[:0]
 
 	for _, c := range p.creds {
 		if !c.config.IsEnabled() {
 			continue
 		}
+		enabledCount++
 		routed, ok := c.config.MatchesModel(model)
 		if !ok {
 			continue
@@ -325,9 +381,9 @@ func (p *CredentialPool) SelectWithStrategy(model string, strategy CredentialSel
 
 	if len(eligible) == 0 {
 		if matchedAny {
-			return nil, ErrAllCredentialsCooledDown
+			return nil, "", enabledCount, ErrAllCredentialsCooledDown
 		}
-		return nil, ErrNoAvailableCredential
+		return nil, "", enabledCount, ErrNoAvailableCredential
 	}
 
 	var chosen candidate
@@ -352,23 +408,19 @@ func (p *CredentialPool) SelectWithStrategy(model string, strategy CredentialSel
 		chosen = eligible[bestIdx]
 
 	default: // CredentialStrategyFillFirst
-		sort.SliceStable(eligible, func(i, j int) bool {
-			if eligible[i].cred.config.Priority != eligible[j].cred.config.Priority {
-				return eligible[i].cred.config.Priority < eligible[j].cred.config.Priority
+		bestIdx := 0
+		for i := 1; i < len(eligible); i++ {
+			if eligible[i].cred.config.Priority < eligible[bestIdx].cred.config.Priority ||
+				(eligible[i].cred.config.Priority == eligible[bestIdx].cred.config.Priority &&
+					eligible[i].cred.index < eligible[bestIdx].cred.index) {
+				bestIdx = i
 			}
-			return eligible[i].cred.index < eligible[j].cred.index
-		})
-		chosen = eligible[0]
+		}
+		chosen = eligible[bestIdx]
 	}
 
 	chosen.cred.totalSelections++
-
-	return &CredentialEntry{
-		Config:           chosen.cred.config.Clone(),
-		RoutedModel:      chosen.routedModel,
-		HTTPClient:       chosen.cred.httpClient,
-		StreamHTTPClient: chosen.cred.streamHTTPClient,
-	}, nil
+	return chosen.cred, chosen.routedModel, enabledCount, nil
 }
 
 func (c *poolCredential) isCooledDownLocked(normModel string, now time.Time) bool {

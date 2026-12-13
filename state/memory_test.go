@@ -586,3 +586,55 @@ func TestMemoryManager(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func BenchmarkMemoryManager_Allow(b *testing.B) {
+	manager, cleanup := NewMemoryManager(1024 * 1024)
+	defer cleanup()
+
+	ctx := context.Background()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := manager.Allow(ctx, "vertex", "us-central1", "gemini-3.8-flash", time.Nanosecond); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMemoryManager_Allow_Parallel(b *testing.B) {
+	manager, cleanup := NewMemoryManager(1024 * 1024)
+	defer cleanup()
+
+	ctx := context.Background()
+	regions := []string{"us-central1", "us-east5", "asia-northeast3", "europe-west4", "global"}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		idx := 0
+		for pb.Next() {
+			reg := regions[idx%len(regions)]
+			idx++
+			if _, _, err := manager.Allow(ctx, "vertex", reg, "gemini-3.8-flash", time.Nanosecond); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+func BenchmarkMemoryManager_CanAllow_Parallel(b *testing.B) {
+	manager, cleanup := NewMemoryManager(1024 * 1024)
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, _, err := manager.Allow(ctx, "vertex", "us-central1", "gemini-3.8-flash", time.Nanosecond); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := manager.CanAllow(ctx, "vertex", "us-central1", "gemini-3.8-flash", time.Nanosecond); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}

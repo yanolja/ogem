@@ -345,8 +345,8 @@ func TestDiscoverConfigAll17NativeProvidersAndFailClosedRequirements(t *testing.
 		assert.Equal(t, len(expectedNative)+1, visited)
 	})
 
-	t.Run("unified vertex merges Gemini and Claude into one region by default or two regions when VERTEX_CLAUDE_REGION differs", func(t *testing.T) {
-		// Default: single region us-central1 carries both Gemini and Claude models.
+	t.Run("unified vertex defaults to global and honors explicit regional overrides", func(t *testing.T) {
+		// Default: single region global carries both Gemini and Claude models.
 		cfgDefault, detDefault := DiscoverConfig(context.Background(), AutoDiscoverOptions{
 			LookupEnv: mapLookup(map[string]string{
 				"GOOGLE_CLOUD_PROJECT": "proj-default",
@@ -354,19 +354,31 @@ func TestDiscoverConfigAll17NativeProvidersAndFailClosedRequirements(t *testing.
 		})
 		require.Len(t, detDefault, 1)
 		assert.Equal(t, "vertex", detDefault[0].Name)
-		assert.Equal(t, "us-central1", detDefault[0].Region)
+		assert.Equal(t, "global", detDefault[0].Region)
 		assert.Contains(t, detDefault[0].Models, "gemini-3.8-flash")
 		assert.Contains(t, detDefault[0].Models, "claude-sonnet-5-5")
 		assert.NotContains(t, cfgDefault.Providers, "vclaude")
 		require.Len(t, cfgDefault.Providers["vertex"].Regions, 1)
-		require.Contains(t, cfgDefault.Providers["vertex"].Regions, "us-central1")
-		assert.Len(t, cfgDefault.Providers["vertex"].Regions["us-central1"].Models, len(nativeGeminiModels)+len(nativeClaudeModels))
+		require.Contains(t, cfgDefault.Providers["vertex"].Regions, "global")
+		assert.Len(t, cfgDefault.Providers["vertex"].Regions["global"].Models, len(nativeGeminiModels)+len(nativeClaudeModels))
 
-		// Distinct VERTEX_REGION and VERTEX_CLAUDE_REGION registers both regions under vertex.
+		// Explicit GOOGLE_CLOUD_REGION moves both Gemini and Claude to that region when VERTEX_CLAUDE_REGION is unset.
+		cfgRegional, detRegional := DiscoverConfig(context.Background(), AutoDiscoverOptions{
+			LookupEnv: mapLookup(map[string]string{
+				"GOOGLE_CLOUD_PROJECT": "proj-regional",
+				"GOOGLE_CLOUD_REGION":  "us-central1",
+			}),
+		})
+		require.Len(t, detRegional, 1)
+		assert.Equal(t, "us-central1", detRegional[0].Region)
+		require.Len(t, cfgRegional.Providers["vertex"].Regions, 1)
+		require.Contains(t, cfgRegional.Providers["vertex"].Regions, "us-central1")
+		assert.Len(t, cfgRegional.Providers["vertex"].Regions["us-central1"].Models, len(nativeGeminiModels)+len(nativeClaudeModels))
+
+		// Distinct VERTEX_CLAUDE_REGION splits Claude while Gemini stays on global by default.
 		cfgSplit, detSplit := DiscoverConfig(context.Background(), AutoDiscoverOptions{
 			LookupEnv: mapLookup(map[string]string{
 				"GOOGLE_CLOUD_PROJECT": "proj-split",
-				"VERTEX_REGION":        "global",
 				"VERTEX_CLAUDE_REGION": "us-east5",
 			}),
 		})

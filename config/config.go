@@ -486,6 +486,9 @@ type Config struct {
 	// Optional scheduled remote LiteLLM pricing catalog synchronization.
 	RemotePricing *cost.RemoteSyncConfig `yaml:"remote_pricing,omitempty" json:"remote_pricing,omitempty"`
 
+	// Optional live GCP Cloud Billing Catalog / Pricing API synchronization for Vertex AI Global/Regional SKU pricing.
+	GCPBillingPricing *cost.GCPBillingSyncConfig `yaml:"gcp_billing_pricing,omitempty" json:"gcp_billing_pricing,omitempty"`
+
 	// Declarative CLIProxyAPI-compatible JSON-path request/response payload transformation rules.
 	PayloadRules *payload.RulesConfig `yaml:"payload_rules,omitempty" json:"payload_rules,omitempty"`
 
@@ -639,6 +642,12 @@ func (c *Config) Redacted() Config {
 			cbCopy.ExtraHeaders = redactedHeaders
 		}
 		cp.UsageCallback = &cbCopy
+	}
+
+	if c.GCPBillingPricing != nil {
+		gcpCopy := *c.GCPBillingPricing
+		gcpCopy.APIKey = redact(gcpCopy.APIKey)
+		cp.GCPBillingPricing = &gcpCopy
 	}
 
 	if c.Alerting != nil {
@@ -1222,6 +1231,51 @@ func applyIntegrationEnvOverrides(cfg *Config) {
 	}
 	if cfg.VertexBatch != nil && strings.TrimSpace(cfg.VertexBatch.Project) == "" && strings.TrimSpace(cfg.GoogleCloudProject) != "" {
 		cfg.VertexBatch.Project = cfg.GoogleCloudProject
+	}
+
+	// Live GCP Cloud Billing SKU / Regional multiplier sync for Vertex AI.
+	gcpSyncEnabledRaw := strings.TrimSpace(os.Getenv("OGEM_GCP_BILLING_SYNC_ENABLED"))
+	gcpSyncMode := firstNonEmptyEnv("", "OGEM_GCP_BILLING_SYNC_MODE")
+	gcpBillingAcct := firstNonEmptyEnv("", "OGEM_GCP_BILLING_ACCOUNT")
+	gcpQuotaProj := firstNonEmptyEnv("", "OGEM_GCP_BILLING_QUOTA_PROJECT")
+	gcpBillingKey := firstNonEmptyEnv("", "OGEM_GCP_BILLING_API_KEY")
+	gcpSyncInterval := firstNonEmptyEnv("", "OGEM_GCP_BILLING_SYNC_INTERVAL")
+	gcpRegionalMult := firstNonEmptyEnv("", "OGEM_VERTEX_REGIONAL_MULTIPLIER")
+	if gcpSyncEnabledRaw != "" || gcpSyncMode != "" || gcpBillingAcct != "" || gcpQuotaProj != "" || gcpBillingKey != "" || gcpSyncInterval != "" || gcpRegionalMult != "" {
+		if cfg.GCPBillingPricing == nil {
+			def := cost.DefaultGCPBillingSyncConfig()
+			cfg.GCPBillingPricing = &def
+		}
+		if gcpSyncEnabledRaw != "" {
+			cfg.GCPBillingPricing.Enabled = env.OptionalBoolVariable("OGEM_GCP_BILLING_SYNC_ENABLED", cfg.GCPBillingPricing.Enabled)
+		} else {
+			cfg.GCPBillingPricing.Enabled = true
+		}
+		if gcpSyncMode != "" {
+			cfg.GCPBillingPricing.Mode = gcpSyncMode
+		}
+		if gcpBillingAcct != "" {
+			cfg.GCPBillingPricing.BillingAccount = gcpBillingAcct
+		}
+		if gcpQuotaProj != "" {
+			cfg.GCPBillingPricing.QuotaProject = gcpQuotaProj
+		}
+		if gcpBillingKey != "" {
+			cfg.GCPBillingPricing.APIKey = gcpBillingKey
+		}
+		if gcpSyncInterval != "" {
+			if d, err := time.ParseDuration(gcpSyncInterval); err == nil && d > 0 {
+				cfg.GCPBillingPricing.Interval = d
+			}
+		}
+		if gcpRegionalMult != "" {
+			if f, err := strconv.ParseFloat(gcpRegionalMult, 64); err == nil && f >= 0.5 && f <= 5.0 {
+				cfg.GCPBillingPricing.FallbackRegionalMultiplier = f
+			}
+		}
+	}
+	if cfg.GCPBillingPricing != nil && cfg.GCPBillingPricing.Enabled && strings.TrimSpace(cfg.GCPBillingPricing.QuotaProject) == "" && strings.TrimSpace(cfg.GoogleCloudProject) != "" {
+		cfg.GCPBillingPricing.QuotaProject = cfg.GoogleCloudProject
 	}
 
 	// Resolve pass-through APIKeyEnv secrets from environment.

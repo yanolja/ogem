@@ -4,9 +4,13 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"math"
+	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +21,18 @@ import (
 	"github.com/yanolja/ogem/monitoring"
 	"github.com/yanolja/ogem/openai"
 )
+
+type sha256HasherState struct {
+	h       hash.Hash
+	scratch [256]byte
+	sum     [sha256.Size]byte
+}
+
+var sha256HashPool = sync.Pool{
+	New: func() any {
+		return &sha256HasherState{h: sha256.New()}
+	},
+}
 
 func safeRatio(num, den int64) float64 {
 	if den <= 0 {
@@ -407,6 +423,17 @@ func (cm *CacheManager) getConfig() *CacheConfig {
 	return cfg
 }
 
+func (cm *CacheManager) getConfigAndPolicyVersion() (*CacheConfig, string) {
+	cm.mutex.RLock()
+	cfg := cm.config
+	v := cm.policyVersion
+	if v == "" && cfg != nil {
+		v = cfg.PolicyVersion
+	}
+	cm.mutex.RUnlock()
+	return cfg, v
+}
+
 // SetPolicyVersion sets an active policy version mixed into all cache keys
 // so policy/guardrail updates cleanly invalidate prior cached entries.
 func (cm *CacheManager) SetPolicyVersion(version string) {
@@ -634,21 +661,38 @@ func DefaultCacheConfig() *CacheConfig {
 
 // Lookup searches for a cached response
 func (cm *CacheManager) Lookup(ctx context.Context, request *openai.ChatCompletionRequest, tenantID string) (*CacheLookupResult, error) {
-	cfg := cm.getConfig()
+	cfg, policyVersion := cm.getConfigAndPolicyVersion()
 	if cfg == nil || !cfg.Enabled {
 		return &CacheLookupResult{Found: false, Strategy: StrategyNone}, nil
 	}
 
 	startTime := time.Now()
 
-	// Convert request to cacheable format
-	cacheReq := cm.convertToCacheRequest(request)
-
 	// Determine active strategy
 	strategy := cm.getActiveStrategy()
 
-	var result *CacheLookupResult
-	var err error
+	var (
+		result *CacheLookupResult
+		err    error
+	)
+
+	// Fast path for exact strategy without adaptive learning: stream ChatCompletionRequest
+	// directly into the pooled SHA-256 hasher (zero CacheRequest or Settings map allocations).
+	if strategy == StrategyExact && cm.adaptiveState == nil {
+		result, err = cm.lookupExactChatCtx(ctx, request, policyVersion, tenantID)
+		if err != nil {
+			if cm.logger != nil {
+				cm.logger.Warnw("Cache lookup failed", "error", err, "strategy", strategy)
+			}
+			return &CacheLookupResult{Found: false, Strategy: strategy}, nil
+		}
+		result.Latency = time.Since(startTime)
+		cm.updateLookupStats(result, tenantID)
+		return result, nil
+	}
+
+	// Convert request to cacheable format
+	cacheReq := cm.convertToCacheRequestWithPolicy(request, policyVersion)
 
 	// Perform lookup based on strategy
 	switch strategy {
@@ -693,7 +737,7 @@ func (cm *CacheManager) Store(ctx context.Context, request *openai.ChatCompletio
 // When ttl <= 0, the configured default/tenant TTL policy is used.
 // When MaxTTL > 0, ttl is clamped to MaxTTL.
 func (cm *CacheManager) Set(ctx context.Context, request *openai.ChatCompletionRequest, response *openai.ChatCompletionResponse, tenantID string, ttl time.Duration) error {
-	cfg := cm.getConfig()
+	cfg, policyVersion := cm.getConfigAndPolicyVersion()
 	if cfg == nil || !cfg.Enabled {
 		return nil
 	}
@@ -705,7 +749,7 @@ func (cm *CacheManager) Set(ctx context.Context, request *openai.ChatCompletionR
 	}
 
 	// Convert request to cacheable format
-	cacheReq := cm.convertToCacheRequest(request)
+	cacheReq := cm.convertToCacheRequestWithPolicy(request, policyVersion)
 
 	// Generate cache key (fail closed by skipping cache if canonical marshaling fails)
 	key := cm.generateCacheKey(cacheReq, tenantID)
@@ -940,155 +984,569 @@ func (cm *CacheManager) GetStats() *CacheStats {
 // Helper methods
 
 func (cm *CacheManager) convertToCacheRequest(req *openai.ChatCompletionRequest) *CacheRequest {
-	cacheReq := &CacheRequest{
-		Model:          req.Model,
-		Messages:       req.Messages,
-		Settings:       make(map[string]interface{}),
-		Tools:          req.Tools,
-		ToolChoice:     req.ToolChoice,
-		ResponseFormat: req.ResponseFormat,
-		Seed:           req.Seed,
-		Stop:           req.StopSequences,
-		ProviderPrefs:  req.Provider,
-		PolicyVersion:  cm.getPolicyVersion(),
-	}
+	return cm.convertToCacheRequestWithPolicy(req, cm.getPolicyVersion())
+}
 
-	// Include relevant settings that affect response
-	if req.Temperature != nil {
-		cacheReq.Settings["temperature"] = *req.Temperature
-	}
-	if req.MaxCompletionTokens != nil {
-		cacheReq.Settings["max_completion_tokens"] = *req.MaxCompletionTokens
-	}
-	if maxTokens := req.MaxTokens; maxTokens != nil {
-		cacheReq.Settings["max_tokens"] = *maxTokens
-	}
-	if req.TopP != nil {
-		cacheReq.Settings["top_p"] = *req.TopP
-	}
-	if req.FrequencyPenalty != nil {
-		cacheReq.Settings["frequency_penalty"] = *req.FrequencyPenalty
-	}
-	if req.PresencePenalty != nil {
-		cacheReq.Settings["presence_penalty"] = *req.PresencePenalty
-	}
-	if req.CandidateCount != nil {
-		cacheReq.Settings["n"] = *req.CandidateCount
-	}
-	if len(req.LogitBias) > 0 {
-		cacheReq.Settings["logit_bias"] = req.LogitBias
-	}
-	if req.Logprobs != nil {
-		cacheReq.Settings["logprobs"] = *req.Logprobs
-	}
-	if req.TopLogprobs != nil {
-		cacheReq.Settings["top_logprobs"] = *req.TopLogprobs
-	}
-	if req.ParallelToolCalls != nil {
-		cacheReq.Settings["parallel_tool_calls"] = *req.ParallelToolCalls
-	}
-	if req.ReasoningEffort != nil {
-		cacheReq.Settings["reasoning_effort"] = *req.ReasoningEffort
-	}
-	if req.Thinking != nil {
-		cacheReq.Settings["thinking"] = req.Thinking
-	}
-	if req.Modalities != nil {
-		cacheReq.Settings["modalities"] = *req.Modalities
-	}
-	if req.Audio != nil {
-		cacheReq.Settings["audio"] = req.Audio
-	}
-	if req.WebSearchOptions != nil {
-		cacheReq.Settings["web_search_options"] = req.WebSearchOptions
-	}
-	if req.ServiceTier != nil {
-		cacheReq.Settings["service_tier"] = *req.ServiceTier
-	}
-	if req.FunctionCall != nil {
-		cacheReq.Settings["function_call"] = req.FunctionCall
-	}
-	if len(req.Functions) > 0 {
-		cacheReq.Settings["functions"] = req.Functions
-	}
-	if len(req.Models) > 0 {
-		cacheReq.Settings["models"] = req.Models
-	}
-	if len(req.Transforms) > 0 {
-		cacheReq.Settings["transforms"] = req.Transforms
-	}
-
+func (cm *CacheManager) convertToCacheRequestWithPolicy(req *openai.ChatCompletionRequest, policyVersion string) *CacheRequest {
+	cacheReq := &CacheRequest{}
+	cm.populateCacheRequest(cacheReq, req, policyVersion)
 	return cacheReq
 }
 
-type canonicalCachePayload struct {
-	TenantID       string                       `json:"tenant_id,omitempty"`
-	Model          string                       `json:"model"`
-	Messages       []openai.Message             `json:"messages"`
-	Settings       map[string]interface{}       `json:"settings,omitempty"`
-	Tools          []openai.Tool                `json:"tools,omitempty"`
-	ToolChoice     *openai.ToolChoice           `json:"tool_choice,omitempty"`
-	ResponseFormat *openai.ResponseFormat       `json:"response_format,omitempty"`
-	Seed           *int32                       `json:"seed,omitempty"`
-	Stop           *openai.StopSequences        `json:"stop,omitempty"`
-	ProviderPrefs  *openai.ProviderRoutingPrefs `json:"provider_prefs,omitempty"`
-	PolicyVersion  string                       `json:"policy_version,omitempty"`
+func (cm *CacheManager) populateCacheRequest(cacheReq *CacheRequest, req *openai.ChatCompletionRequest, policyVersion string) {
+	cacheReq.Model = req.Model
+	cacheReq.Messages = req.Messages
+	cacheReq.Tools = req.Tools
+	cacheReq.ToolChoice = req.ToolChoice
+	cacheReq.ResponseFormat = req.ResponseFormat
+	cacheReq.Seed = req.Seed
+	cacheReq.Stop = req.StopSequences
+	cacheReq.ProviderPrefs = req.Provider
+	cacheReq.PolicyVersion = policyVersion
+
+	setSetting := func(k string, v interface{}) {
+		if cacheReq.Settings == nil {
+			cacheReq.Settings = make(map[string]interface{}, 4)
+		}
+		cacheReq.Settings[k] = v
+	}
+
+	// Include relevant settings that affect response (allocate Settings map lazily).
+	if req.Temperature != nil {
+		setSetting("temperature", *req.Temperature)
+	}
+	if req.MaxCompletionTokens != nil {
+		setSetting("max_completion_tokens", *req.MaxCompletionTokens)
+	}
+	if maxTokens := req.MaxTokens; maxTokens != nil {
+		setSetting("max_tokens", *maxTokens)
+	}
+	if req.TopP != nil {
+		setSetting("top_p", *req.TopP)
+	}
+	if req.FrequencyPenalty != nil {
+		setSetting("frequency_penalty", *req.FrequencyPenalty)
+	}
+	if req.PresencePenalty != nil {
+		setSetting("presence_penalty", *req.PresencePenalty)
+	}
+	if req.CandidateCount != nil {
+		setSetting("n", *req.CandidateCount)
+	}
+	if len(req.LogitBias) > 0 {
+		setSetting("logit_bias", req.LogitBias)
+	}
+	if req.Logprobs != nil {
+		setSetting("logprobs", *req.Logprobs)
+	}
+	if req.TopLogprobs != nil {
+		setSetting("top_logprobs", *req.TopLogprobs)
+	}
+	if req.ParallelToolCalls != nil {
+		setSetting("parallel_tool_calls", *req.ParallelToolCalls)
+	}
+	if req.ReasoningEffort != nil {
+		setSetting("reasoning_effort", *req.ReasoningEffort)
+	}
+	if req.Thinking != nil {
+		setSetting("thinking", req.Thinking)
+	}
+	if req.Modalities != nil {
+		setSetting("modalities", *req.Modalities)
+	}
+	if req.Audio != nil {
+		setSetting("audio", req.Audio)
+	}
+	if req.WebSearchOptions != nil {
+		setSetting("web_search_options", req.WebSearchOptions)
+	}
+	if req.ServiceTier != nil {
+		setSetting("service_tier", *req.ServiceTier)
+	}
+	if req.FunctionCall != nil {
+		setSetting("function_call", req.FunctionCall)
+	}
+	if len(req.Functions) > 0 {
+		setSetting("functions", req.Functions)
+	}
+	if len(req.Models) > 0 {
+		setSetting("models", req.Models)
+	}
+	if len(req.Transforms) > 0 {
+		setSetting("transforms", req.Transforms)
+	}
+}
+
+func (st *sha256HasherState) writeByte(b byte) {
+	st.scratch[0] = b
+	_, _ = st.h.Write(st.scratch[:1])
+}
+
+func (st *sha256HasherState) writeUint64(v uint64) {
+	binary.BigEndian.PutUint64(st.scratch[:8], v)
+	_, _ = st.h.Write(st.scratch[:8])
+}
+
+func (st *sha256HasherState) writeString(s string) {
+	st.writeUint64(uint64(len(s)))
+	for len(s) > 0 {
+		n := copy(st.scratch[:], s)
+		_, _ = st.h.Write(st.scratch[:n])
+		s = s[n:]
+	}
+}
+
+func (st *sha256HasherState) writeBool(v bool) {
+	st.scratch[0] = 'b'
+	if v {
+		st.scratch[1] = 1
+	} else {
+		st.scratch[1] = 0
+	}
+	_, _ = st.h.Write(st.scratch[:2])
+}
+
+func (st *sha256HasherState) writeSettingString(s string) {
+	st.writeByte('s')
+	st.writeString(s)
+}
+
+func (st *sha256HasherState) writeSettingStrings(vals []string) {
+	st.writeByte('a')
+	st.writeUint64(uint64(len(vals)))
+	for _, elem := range vals {
+		st.writeString(elem)
+	}
+}
+
+func (st *sha256HasherState) writeFloat(v float64, bitSize int) bool {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return false
+	}
+	if v == 0 {
+		v = 0
+	}
+	abs := math.Abs(v)
+	fmtByte := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		fmtByte = 'e'
+	}
+	num := strconv.AppendFloat(st.scratch[9:9], v, fmtByte, -1, bitSize)
+	n := len(num)
+	st.scratch[0] = 'n'
+	binary.BigEndian.PutUint64(st.scratch[1:9], uint64(n))
+	_, _ = st.h.Write(st.scratch[:9+n])
+	return true
+}
+
+func (st *sha256HasherState) writeInt(v int64) {
+	num := strconv.AppendInt(st.scratch[9:9], v, 10)
+	n := len(num)
+	st.scratch[0] = 'n'
+	binary.BigEndian.PutUint64(st.scratch[1:9], uint64(n))
+	_, _ = st.h.Write(st.scratch[:9+n])
+}
+
+func (st *sha256HasherState) writeTaggedJSON(tag byte, v any) bool {
+	st.writeByte(tag)
+	data, err := json.Marshal(v)
+	if err != nil {
+		return false
+	}
+	st.writeUint64(uint64(len(data)))
+	_, _ = st.h.Write(data)
+	return true
+}
+
+func isSimpleTextMessage(msg *openai.Message) bool {
+	if msg.ReasoningContent != nil ||
+		msg.CacheControl != nil ||
+		msg.Name != nil ||
+		msg.Refusal != nil ||
+		len(msg.ToolCalls) > 0 ||
+		msg.ToolCallId != nil ||
+		msg.FunctionCall != nil ||
+		msg.Annotations != nil ||
+		msg.Audio != nil {
+		return false
+	}
+	return msg.Content == nil || (msg.Content.String != nil && len(msg.Content.Parts) == 0)
+}
+
+func (st *sha256HasherState) writeSettingValue(v interface{}) bool {
+	switch val := v.(type) {
+	case float32:
+		return st.writeFloat(float64(val), 32)
+	case float64:
+		return st.writeFloat(val, 64)
+	case int:
+		st.writeInt(int64(val))
+		return true
+	case int32:
+		st.writeInt(int64(val))
+		return true
+	case int64:
+		st.writeInt(val)
+		return true
+	case bool:
+		st.writeBool(val)
+		return true
+	case string:
+		st.writeSettingString(val)
+		return true
+	case []string:
+		st.writeSettingStrings(val)
+		return true
+	default:
+		return st.writeTaggedJSON('j', v)
+	}
+}
+
+func (st *sha256HasherState) writeHeaderAndMessages(
+	model, policyVersion, tenantID string,
+	includeTenant bool,
+	messages []openai.Message,
+) bool {
+	st.writeByte(1) // canonical hash format version
+	if includeTenant {
+		st.writeByte('T')
+		st.writeString(tenantID)
+	}
+	st.writeByte('M')
+	st.writeString(model)
+	st.writeByte('P')
+	st.writeString(policyVersion)
+
+	st.writeByte('m')
+	st.writeUint64(uint64(len(messages)))
+	for i := range messages {
+		msg := &messages[i]
+		if isSimpleTextMessage(msg) {
+			st.writeByte('s')
+			st.writeString(msg.Role)
+			if msg.Content == nil {
+				st.writeByte(0)
+			} else {
+				st.writeByte(1)
+				st.writeString(*msg.Content.String)
+			}
+		} else {
+			if !st.writeTaggedJSON('j', msg) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (st *sha256HasherState) writeTrailingFields(
+	tools []openai.Tool,
+	toolChoice *openai.ToolChoice,
+	responseFormat *openai.ResponseFormat,
+	seed *int32,
+	stop *openai.StopSequences,
+	providerPrefs *openai.ProviderRoutingPrefs,
+) bool {
+	if len(tools) > 0 {
+		if !st.writeTaggedJSON('o', tools) {
+			return false
+		}
+	}
+	if toolChoice != nil {
+		if !st.writeTaggedJSON('c', toolChoice) {
+			return false
+		}
+	}
+	if responseFormat != nil {
+		if !st.writeTaggedJSON('r', responseFormat) {
+			return false
+		}
+	}
+	if seed != nil {
+		st.writeByte('d')
+		st.writeInt(int64(*seed))
+	}
+	if stop != nil {
+		if !st.writeTaggedJSON('x', stop) {
+			return false
+		}
+	}
+	if providerPrefs != nil {
+		if !st.writeTaggedJSON('p', providerPrefs) {
+			return false
+		}
+	}
+	return true
+}
+
+// computeCacheKeyHex streams req directly into a pooled SHA-256 hasher using length-prefixed
+// canonical framing (zero heap allocations for standard text chat requests) and writes the
+// 64-byte hex digest into dst. Fails closed (returns false) if any arbitrary field fails to encode.
+func (cm *CacheManager) computeCacheKeyHex(dst *[sha256.Size * 2]byte, req *CacheRequest, tenantID string, includeTenant bool) bool {
+	if req == nil {
+		return false
+	}
+
+	st := sha256HashPool.Get().(*sha256HasherState)
+	st.h.Reset()
+	defer sha256HashPool.Put(st)
+
+	if !st.writeHeaderAndMessages(req.Model, req.PolicyVersion, tenantID, includeTenant, req.Messages) {
+		return false
+	}
+
+	if len(req.Settings) > 0 {
+		st.writeByte('S')
+		st.writeUint64(uint64(len(req.Settings)))
+		var stackKeys [24]string
+		var keys []string
+		if len(req.Settings) <= len(stackKeys) {
+			keys = stackKeys[:0]
+		} else {
+			keys = make([]string, 0, len(req.Settings))
+		}
+		for k := range req.Settings {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			st.writeString(k)
+			if !st.writeSettingValue(req.Settings[k]) {
+				return false
+			}
+		}
+	}
+
+	if !st.writeTrailingFields(req.Tools, req.ToolChoice, req.ResponseFormat, req.Seed, req.Stop, req.ProviderPrefs) {
+		return false
+	}
+
+	st.h.Sum(st.sum[:0])
+	hex.Encode(dst[:], st.sum[:])
+	return true
+}
+
+// computeChatCacheKeyHex produces the exact same canonical SHA-256 hex digest as
+// computeCacheKeyHex(convertToCacheRequestWithPolicy(req, policyVersion)) without
+// allocating an intermediate CacheRequest or Settings map.
+func (cm *CacheManager) computeChatCacheKeyHex(
+	dst *[sha256.Size * 2]byte,
+	req *openai.ChatCompletionRequest,
+	policyVersion, tenantID string,
+	includeTenant bool,
+) bool {
+	if req == nil {
+		return false
+	}
+
+	st := sha256HashPool.Get().(*sha256HasherState)
+	st.h.Reset()
+	defer sha256HashPool.Put(st)
+
+	if !st.writeHeaderAndMessages(req.Model, policyVersion, tenantID, includeTenant, req.Messages) {
+		return false
+	}
+
+	// Count populated settings fields matching populateCacheRequest.
+	var settingCount uint64
+	if req.Audio != nil {
+		settingCount++
+	}
+	if req.FrequencyPenalty != nil {
+		settingCount++
+	}
+	if req.FunctionCall != nil {
+		settingCount++
+	}
+	if len(req.Functions) > 0 {
+		settingCount++
+	}
+	if len(req.LogitBias) > 0 {
+		settingCount++
+	}
+	if req.Logprobs != nil {
+		settingCount++
+	}
+	if req.MaxCompletionTokens != nil {
+		settingCount++
+	}
+	if req.MaxTokens != nil {
+		settingCount++
+	}
+	if req.Modalities != nil {
+		settingCount++
+	}
+	if len(req.Models) > 0 {
+		settingCount++
+	}
+	if req.CandidateCount != nil {
+		settingCount++
+	}
+	if req.ParallelToolCalls != nil {
+		settingCount++
+	}
+	if req.PresencePenalty != nil {
+		settingCount++
+	}
+	if req.ReasoningEffort != nil {
+		settingCount++
+	}
+	if req.ServiceTier != nil {
+		settingCount++
+	}
+	if req.Temperature != nil {
+		settingCount++
+	}
+	if req.Thinking != nil {
+		settingCount++
+	}
+	if req.TopLogprobs != nil {
+		settingCount++
+	}
+	if req.TopP != nil {
+		settingCount++
+	}
+	if len(req.Transforms) > 0 {
+		settingCount++
+	}
+	if req.WebSearchOptions != nil {
+		settingCount++
+	}
+
+	if settingCount > 0 {
+		st.writeByte('S')
+		st.writeUint64(settingCount)
+		// Emit settings in strict ASCII alphabetical key order matching computeCacheKeyHex.
+		if req.Audio != nil {
+			st.writeString("audio")
+			if !st.writeTaggedJSON('j', req.Audio) {
+				return false
+			}
+		}
+		if req.FrequencyPenalty != nil {
+			st.writeString("frequency_penalty")
+			if !st.writeFloat(float64(*req.FrequencyPenalty), 32) {
+				return false
+			}
+		}
+		if req.FunctionCall != nil {
+			st.writeString("function_call")
+			if !st.writeTaggedJSON('j', req.FunctionCall) {
+				return false
+			}
+		}
+		if len(req.Functions) > 0 {
+			st.writeString("functions")
+			if !st.writeTaggedJSON('j', req.Functions) {
+				return false
+			}
+		}
+		if len(req.LogitBias) > 0 {
+			st.writeString("logit_bias")
+			if !st.writeTaggedJSON('j', req.LogitBias) {
+				return false
+			}
+		}
+		if req.Logprobs != nil {
+			st.writeString("logprobs")
+			st.writeBool(*req.Logprobs)
+		}
+		if req.MaxCompletionTokens != nil {
+			st.writeString("max_completion_tokens")
+			st.writeInt(int64(*req.MaxCompletionTokens))
+		}
+		if req.MaxTokens != nil {
+			st.writeString("max_tokens")
+			st.writeInt(int64(*req.MaxTokens))
+		}
+		if req.Modalities != nil {
+			st.writeString("modalities")
+			st.writeSettingStrings(*req.Modalities)
+		}
+		if len(req.Models) > 0 {
+			st.writeString("models")
+			st.writeSettingStrings(req.Models)
+		}
+		if req.CandidateCount != nil {
+			st.writeString("n")
+			st.writeInt(int64(*req.CandidateCount))
+		}
+		if req.ParallelToolCalls != nil {
+			st.writeString("parallel_tool_calls")
+			st.writeBool(*req.ParallelToolCalls)
+		}
+		if req.PresencePenalty != nil {
+			st.writeString("presence_penalty")
+			if !st.writeFloat(float64(*req.PresencePenalty), 32) {
+				return false
+			}
+		}
+		if req.ReasoningEffort != nil {
+			st.writeString("reasoning_effort")
+			st.writeSettingString(*req.ReasoningEffort)
+		}
+		if req.ServiceTier != nil {
+			st.writeString("service_tier")
+			st.writeSettingString(*req.ServiceTier)
+		}
+		if req.Temperature != nil {
+			st.writeString("temperature")
+			if !st.writeFloat(float64(*req.Temperature), 32) {
+				return false
+			}
+		}
+		if req.Thinking != nil {
+			st.writeString("thinking")
+			if !st.writeTaggedJSON('j', req.Thinking) {
+				return false
+			}
+		}
+		if req.TopLogprobs != nil {
+			st.writeString("top_logprobs")
+			st.writeInt(int64(*req.TopLogprobs))
+		}
+		if req.TopP != nil {
+			st.writeString("top_p")
+			if !st.writeFloat(float64(*req.TopP), 32) {
+				return false
+			}
+		}
+		if len(req.Transforms) > 0 {
+			st.writeString("transforms")
+			st.writeSettingStrings(req.Transforms)
+		}
+		if req.WebSearchOptions != nil {
+			st.writeString("web_search_options")
+			if !st.writeTaggedJSON('j', req.WebSearchOptions) {
+				return false
+			}
+		}
+	}
+
+	if !st.writeTrailingFields(req.Tools, req.ToolChoice, req.ResponseFormat, req.Seed, req.StopSequences, req.Provider) {
+		return false
+	}
+
+	st.h.Sum(st.sum[:0])
+	hex.Encode(dst[:], st.sum[:])
+	return true
 }
 
 func (cm *CacheManager) generateCacheKey(req *CacheRequest, tenantID string) string {
-	if req == nil {
-		return ""
-	}
-	payload := canonicalCachePayload{
-		TenantID:       tenantID,
-		Model:          req.Model,
-		Messages:       req.Messages,
-		Tools:          req.Tools,
-		ToolChoice:     req.ToolChoice,
-		ResponseFormat: req.ResponseFormat,
-		Seed:           req.Seed,
-		Stop:           req.Stop,
-		ProviderPrefs:  req.ProviderPrefs,
-		PolicyVersion:  req.PolicyVersion,
-	}
-	if len(req.Settings) > 0 {
-		payload.Settings = req.Settings
-	}
-
-	jsonData, err := json.Marshal(payload)
-	if err != nil {
+	var hexBuf [sha256.Size * 2]byte
+	if !cm.computeCacheKeyHex(&hexBuf, req, tenantID, true) {
 		// Fail closed: return empty key so caller skips cache instead of using a lossy fallback hash.
 		return ""
 	}
-	hash := sha256.Sum256(jsonData)
-	return hex.EncodeToString(hash[:])
+	return string(hexBuf[:])
 }
 
 func (cm *CacheManager) generateHash(req *CacheRequest) string {
-	if req == nil {
+	var hexBuf [sha256.Size * 2]byte
+	if !cm.computeCacheKeyHex(&hexBuf, req, "", false) {
 		return ""
 	}
-	payload := canonicalCachePayload{
-		Model:          req.Model,
-		Messages:       req.Messages,
-		Tools:          req.Tools,
-		ToolChoice:     req.ToolChoice,
-		ResponseFormat: req.ResponseFormat,
-		Seed:           req.Seed,
-		Stop:           req.Stop,
-		ProviderPrefs:  req.ProviderPrefs,
-		PolicyVersion:  req.PolicyVersion,
-	}
-	if len(req.Settings) > 0 {
-		payload.Settings = req.Settings
-	}
-
-	jsonData, err := json.Marshal(payload)
-	if err != nil {
-		return ""
-	}
-	hash := sha256.Sum256(jsonData)
-	return hex.EncodeToString(hash[:])[:16] // Shortened hash for display
+	return string(hexBuf[:16]) // Shortened hash for display
 }
 
 func (cm *CacheManager) calculateTTL(req *CacheRequest, tenantID string) time.Duration {

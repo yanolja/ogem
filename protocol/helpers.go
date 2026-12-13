@@ -8,12 +8,14 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
+
+	"github.com/goccy/go-json"
 
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/utils/orderedmap"
@@ -27,6 +29,12 @@ func generateID(prefix string) string {
 	if _, err := rand.Read(buf[:]); err != nil {
 		// Fall back to a monotonic counter if the OS entropy source fails.
 		return fmt.Sprintf("%s%024x", prefix, fallbackIDCounter.Add(1))
+	}
+	if len(prefix) <= 16 {
+		var out [40]byte
+		copy(out[:len(prefix)], prefix)
+		hex.Encode(out[len(prefix):len(prefix)+24], buf[:])
+		return string(out[:len(prefix)+24])
 	}
 	return prefix + hex.EncodeToString(buf[:])
 }
@@ -43,21 +51,86 @@ func clampInt32(n int) int32 {
 	return int32(n)
 }
 
-// formatSSEFrame serializes payload with encoding/json and wraps it in a
-// strictly formatted Server-Sent Events frame.
+var sseBuildBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 512))
+	},
+}
+
+const maxPooledProtoSSEBufCap = 64 << 10
+
+// formatSSEFrame serializes payload with go-json and wraps it in a
+// strictly formatted Server-Sent Events frame using a pooled buffer.
 func formatSSEFrame(event string, payload any) []byte {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return nil
+	buf, _ := sseBuildBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = bytes.NewBuffer(make([]byte, 0, 512))
 	}
-	var buf bytes.Buffer
-	buf.Grow(len(event) + len(data) + 18)
+	buf.Reset()
 	buf.WriteString("event: ")
 	buf.WriteString(event)
 	buf.WriteString("\ndata: ")
-	buf.Write(data)
-	buf.WriteString("\n\n")
-	return buf.Bytes()
+	if err := json.NewEncoder(buf).Encode(payload); err != nil {
+		if buf.Cap() <= maxPooledProtoSSEBufCap {
+			buf.Reset()
+			sseBuildBufPool.Put(buf)
+		}
+		return nil
+	}
+	// json.Encoder.Encode appends a single '\n'; add one more '\n' for SSE framing.
+	buf.WriteByte('\n')
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	if buf.Cap() <= maxPooledProtoSSEBufCap {
+		buf.Reset()
+		sseBuildBufPool.Put(buf)
+	}
+	return out
+}
+
+const lowerHexDigits = "0123456789abcdef"
+
+// appendJSONString appends s as a JSON-encoded string literal matching encoding/json
+// escaping semantics (including HTML-safe <, >, & and control characters) with a
+// zero-allocation fast path for ASCII text.
+func appendJSONString(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			raw, err := json.Marshal(s)
+			if err != nil {
+				return append(dst, `""`...)
+			}
+			return append(dst, raw...)
+		}
+	}
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
+			continue
+		}
+		if start < i {
+			dst = append(dst, s[start:i]...)
+		}
+		switch c {
+		case '"', '\\':
+			dst = append(dst, '\\', c)
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			dst = append(dst, '\\', 'u', '0', '0', lowerHexDigits[c>>4], lowerHexDigits[c&0x0f])
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
 }
 
 func cloneCacheControl(cc *openai.CacheControl) *openai.CacheControl {

@@ -256,11 +256,16 @@ func parseBearerToken(r *http.Request) (string, bearerState) {
 	if header == "" {
 		return "", bearerMissing
 	}
-	parts := strings.Split(header, " ")
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") || parts[1] == "" {
+	idx := strings.IndexByte(header, ' ')
+	if idx <= 0 || idx+1 >= len(header) {
 		return "", bearerMalformed
 	}
-	return parts[1], bearerPresent
+	scheme := header[:idx]
+	token := header[idx+1:]
+	if strings.IndexByte(token, ' ') >= 0 || !strings.EqualFold(scheme, "bearer") {
+		return "", bearerMalformed
+	}
+	return token, bearerPresent
 }
 
 // AuthorizeMaster verifies that r presents the configured master API key in constant time.
@@ -300,21 +305,22 @@ func (g *Gate) Authenticate(r *http.Request) (Identity, Decision) {
 
 	token, state := parseBearerToken(r)
 	if state == bearerMissing {
-		if vals := r.Header.Values("x-api-key"); len(vals) > 0 {
+		// Use pre-canonicalized header names so http.Header.Values hits its zero-alloc fast path.
+		if vals := r.Header.Values("X-Api-Key"); len(vals) > 0 {
 			trimmed := strings.TrimSpace(vals[0])
 			if trimmed == "" {
 				return AnonymousIdentity(), DecisionUnauthorized
 			}
 			token = trimmed
 			state = bearerPresent
-		} else if vals := r.Header.Values("x-litellm-api-key"); len(vals) > 0 {
+		} else if vals := r.Header.Values("X-Litellm-Api-Key"); len(vals) > 0 {
 			trimmed := strings.TrimSpace(vals[0])
 			if trimmed == "" {
 				return AnonymousIdentity(), DecisionUnauthorized
 			}
 			token = trimmed
 			state = bearerPresent
-		} else if vals := r.Header.Values("api-key"); len(vals) > 0 {
+		} else if vals := r.Header.Values("Api-Key"); len(vals) > 0 {
 			trimmed := strings.TrimSpace(vals[0])
 			if trimmed == "" {
 				return AnonymousIdentity(), DecisionUnauthorized
@@ -351,14 +357,33 @@ func (g *Gate) Authenticate(r *http.Request) (Identity, Decision) {
 	}
 
 	if g.enableVirtualKeys && g.virtualKeys != nil {
-		if vk, err := g.virtualKeys.GetKeyByValue(r.Context(), token); err == nil && vk != nil {
+		var (
+			vk  *VirtualKey
+			err error
+		)
+		if imm, ok := g.virtualKeys.(immutableKeyGetter); ok {
+			vk, err = imm.getKeyByValueImmutable(r.Context(), token)
+		} else {
+			vk, err = g.virtualKeys.GetKeyByValue(r.Context(), token)
+		}
+		if err == nil && vk != nil {
 			if !vk.IsActive {
 				return AnonymousIdentity(), DecisionForbidden
 			}
 			if vk.ExpiresAt != nil && time.Now().After(*vk.ExpiresAt) {
 				return AnonymousIdentity(), DecisionForbidden
 			}
-			return VirtualKeyIdentity(vk), DecisionAllow
+			// Managers implementing immutableKeyGetter (or built-in managers) return a safely
+			// isolated/immutable *VirtualKey; Identity.VirtualKey() clones on demand.
+			switch g.virtualKeys.(type) {
+			case immutableKeyGetter, *ValkeyKeyManager:
+				if vk.ID == "" {
+					return AnonymousIdentity(), DecisionAllow
+				}
+				return Identity{role: RoleVirtualKey, virtualKey: vk}, DecisionAllow
+			default:
+				return VirtualKeyIdentity(vk), DecisionAllow
+			}
 		}
 	}
 

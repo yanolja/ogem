@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"math"
@@ -33,25 +34,44 @@ func (cm *CacheManager) lookupExact(req *CacheRequest, tenantID string) (*CacheL
 }
 
 func (cm *CacheManager) lookupExactCtx(ctx context.Context, req *CacheRequest, tenantID string) (*CacheLookupResult, error) {
-	key := cm.generateCacheKey(req, tenantID)
-	defaultSource := "memory"
-	switch cm.backend {
-	case BackendRedis:
-		defaultSource = "redis"
-	case BackendMultiTier:
-		defaultSource = "l1"
-	}
-
-	if key == "" {
+	var hexBuf [sha256.Size * 2]byte
+	if !cm.computeCacheKeyHex(&hexBuf, req, tenantID, true) {
 		return &CacheLookupResult{
 			Found:    false,
 			Strategy: StrategyExact,
-			Source:   defaultSource,
+			Source:   cm.exactDefaultSource(),
 		}, nil
 	}
+	return cm.lookupExactByKeyHex(ctx, &hexBuf, tenantID)
+}
 
+func (cm *CacheManager) lookupExactChatCtx(ctx context.Context, req *openai.ChatCompletionRequest, policyVersion, tenantID string) (*CacheLookupResult, error) {
+	var hexBuf [sha256.Size * 2]byte
+	if !cm.computeChatCacheKeyHex(&hexBuf, req, policyVersion, tenantID, true) {
+		return &CacheLookupResult{
+			Found:    false,
+			Strategy: StrategyExact,
+			Source:   cm.exactDefaultSource(),
+		}, nil
+	}
+	return cm.lookupExactByKeyHex(ctx, &hexBuf, tenantID)
+}
+
+func (cm *CacheManager) exactDefaultSource() string {
+	switch cm.backend {
+	case BackendRedis:
+		return "redis"
+	case BackendMultiTier:
+		return "l1"
+	default:
+		return "memory"
+	}
+}
+
+func (cm *CacheManager) lookupExactByKeyHex(ctx context.Context, hexBuf *[sha256.Size * 2]byte, tenantID string) (*CacheLookupResult, error) {
 	// BackendRedis reads directly from Valkey without keeping an unbounded L1 copy.
 	if cm.backend == BackendRedis {
+		key := string(hexBuf[:])
 		entry, found, err := cm.loadEntryRedis(ctx, tenantID, key)
 		if err != nil {
 			return nil, err
@@ -76,15 +96,14 @@ func (cm *CacheManager) lookupExactCtx(ctx context.Context, req *CacheRequest, t
 		}, nil
 	}
 
-	// BackendMemory and BackendMultiTier check L1 memory first.
+	// BackendMemory and BackendMultiTier check L1 memory first using zero-alloc string(hexBuf[:]) map lookup.
 	cm.mutex.RLock()
-	entry, exists := cm.memoryCache[key]
+	entry, exists := cm.memoryCache[string(hexBuf[:])]
 	valid := exists && entry.TenantID == tenantID && !time.Now().After(entry.ExpiresAt)
 	cm.mutex.RUnlock()
 
 	if valid {
-		cm.updateEntryAccess(entry)
-		materialized, err := cm.materializeEntry(entry)
+		materialized, err := cm.updateAccessAndMaterialize(entry)
 		if err != nil {
 			return nil, err
 		}
@@ -103,6 +122,7 @@ func (cm *CacheManager) lookupExactCtx(ctx context.Context, req *CacheRequest, t
 
 	// For BackendMultiTier, fall through to L2 Valkey and promote hit into L1.
 	if cm.backend == BackendMultiTier {
+		key := string(hexBuf[:])
 		l2Entry, found, err := cm.loadEntryRedis(ctx, tenantID, key)
 		if err != nil {
 			return nil, err
@@ -1093,6 +1113,36 @@ func (cm *CacheManager) decompressEntry(entry *CacheEntry) (*openai.ChatCompleti
 		return nil, fmt.Errorf("failed to unmarshal decompressed cache response: %w", err)
 	}
 	return &resp, nil
+}
+
+// updateAccessAndMaterialize atomically updates access tracking and copies entry
+// under a single lock acquisition before optional gzip decompression.
+func (cm *CacheManager) updateAccessAndMaterialize(entry *CacheEntry) (*CacheEntry, error) {
+	if entry == nil {
+		return nil, fmt.Errorf("cache entry is nil")
+	}
+
+	now := time.Now()
+	cm.mutex.Lock()
+	entry.AccessCount++
+	entry.LastAccess = now
+	if _, inMem := cm.memoryCache[entry.Key]; inMem {
+		if cm.accessOrder == nil {
+			cm.accessOrder = newLRUIndex()
+		}
+		cm.accessOrder.touch(entry.Key)
+	}
+	entryCopy := *entry
+	cm.mutex.Unlock()
+
+	if entryCopy.Compressed && entryCopy.Response == nil {
+		resp, err := cm.decompressEntry(&entryCopy)
+		if err != nil {
+			return nil, err
+		}
+		entryCopy.Response = resp
+	}
+	return &entryCopy, nil
 }
 
 // materializeEntry returns a race-free shallow copy of entry with its Response

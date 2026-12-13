@@ -3,9 +3,9 @@ package routing
 import (
 	"bytes"
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/goccy/go-json"
 	"math"
 	"slices"
 	"strconv"

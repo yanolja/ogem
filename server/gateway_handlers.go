@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -404,9 +406,6 @@ func applyStreamOutputPolicies(
 		return "", nil
 	}
 	if len(pipelines) == 0 {
-		if state != nil {
-			state.tail = trimOverlapTail(state.tail+text, streamGuardrailOverlapBytes)
-		}
 		return text, nil
 	}
 
@@ -464,6 +463,13 @@ func evaluateStreamGuardrail(ctx context.Context, pipeline *guardrails.Pipeline,
 	return applyStreamOutputPolicy(ctx, pipeline, model, cacheTenantPrefix(ctx), nil, text)
 }
 
+var (
+	vkOwnerScopeCache      sync.Map // map[string]string ("keyID" -> "vk:"+keyID)
+	vkOwnerScopeCacheCount atomic.Int64
+)
+
+const maxVKOwnerScopeCacheEntries = 4096
+
 // callerStoreScope maps the verified auth Identity in ctx to the tenant ownerID
 // and master flag enforced by protocol.ResponseStore.
 func callerStoreScope(ctx context.Context) (ownerID string, isMaster bool) {
@@ -472,7 +478,19 @@ func callerStoreScope(ctx context.Context) (ownerID string, isMaster bool) {
 	case auth.RoleMaster:
 		return "master", true
 	case auth.RoleVirtualKey:
-		return "vk:" + id.KeyID(), false
+		keyID := id.KeyID()
+		if cached, ok := vkOwnerScopeCache.Load(keyID); ok {
+			if s, valid := cached.(string); valid {
+				return s, false
+			}
+		}
+		scoped := "vk:" + keyID
+		if vkOwnerScopeCacheCount.Load() < maxVKOwnerScopeCacheEntries {
+			if _, loaded := vkOwnerScopeCache.LoadOrStore(keyID, scoped); !loaded {
+				vkOwnerScopeCacheCount.Add(1)
+			}
+		}
+		return scoped, false
 	default:
 		return "anon", false
 	}
@@ -493,12 +511,13 @@ func (s *ModelProxy) recordGeneration(ctx context.Context, primaryID string, met
 		cacheDisp = string(cacheStatusBypass)
 	}
 
+	attr := AppAttributionFromContext(ctx)
+	now := time.Now()
 	saveUnder := func(id string) {
 		trimmed := strings.TrimSpace(id)
 		if trimmed == "" {
 			return
 		}
-		attr := AppAttributionFromContext(ctx)
 		store.SaveGeneration(protocol.GenerationRecord{
 			ID:               trimmed,
 			OwnerID:          ownerID,
@@ -518,7 +537,7 @@ func (s *ModelProxy) recordGeneration(ctx context.Context, primaryID string, met
 			AppTitle:         attr.Title,
 			Hedged:           meta.Hedged,
 			Streamed:         meta.Streamed,
-			CreatedAt:        time.Now(),
+			CreatedAt:        now,
 		})
 	}
 
@@ -953,20 +972,49 @@ func extractJSONFromGeminiSSEFrame(frame []byte) []byte {
 }
 
 func (g *geminiStreamSink) writeFrames(frames [][]byte) error {
+	if g.sse && len(frames) > 1 {
+		buf, _ := sseFrameBufPool.Get().(*bytes.Buffer)
+		if buf == nil {
+			buf = bytes.NewBuffer(make([]byte, 0, 512))
+		}
+		buf.Reset()
+		for _, f := range frames {
+			if len(f) > 0 {
+				buf.Write(f)
+			}
+		}
+		var err error
+		if buf.Len() > 0 {
+			if g.kw != nil {
+				_, err = g.kw.WriteFrame(buf.Bytes())
+			} else {
+				// #nosec G705 -- SSE text/event-stream JSON frames served with X-Content-Type-Options: nosniff
+				_, err = g.w.Write(buf.Bytes())
+				if err == nil {
+					g.flusher.Flush()
+				}
+			}
+		}
+		if buf.Cap() <= maxPooledSSEBufCap {
+			buf.Reset()
+			sseFrameBufPool.Put(buf)
+		}
+		return err
+	}
 	for _, f := range frames {
 		if len(f) == 0 {
 			continue
 		}
 		if g.sse {
 			if g.kw != nil {
-				if _, err := g.kw.Write(f); err != nil {
+				if _, err := g.kw.WriteFrame(f); err != nil {
 					return err
 				}
-			} else {
-				// #nosec G705 -- SSE text/event-stream JSON frames served with X-Content-Type-Options: nosniff
-				if _, err := g.w.Write(f); err != nil {
-					return err
-				}
+				return nil
+			}
+			// #nosec G705 -- SSE text/event-stream JSON frames served with X-Content-Type-Options: nosniff
+			if _, err := g.w.Write(f); err != nil {
+				return err
 			}
 			continue
 		}
@@ -996,11 +1044,9 @@ func (g *geminiStreamSink) writeFrames(frames [][]byte) error {
 func (g *geminiStreamSink) WriteStart(meta executionMeta) error {
 	clearStreamDeadlines(g.w)
 	if g.sse {
-		g.w.Header().Set("Content-Type", "text/event-stream")
-		g.w.Header().Set("Cache-Control", "no-cache, no-store")
-		g.w.Header().Set("Connection", "keep-alive")
+		setSSEHeaders(g.w)
 	} else {
-		g.w.Header().Set("Content-Type", "application/json")
+		g.w.Header()[hdrContentType] = hdrContentTypeJSON
 	}
 	writeAttributionHeaders(g.w, meta)
 	g.w.WriteHeader(http.StatusOK)

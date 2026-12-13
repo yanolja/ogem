@@ -1,8 +1,9 @@
 package utils
 
 import (
-	"encoding/json"
 	"fmt"
+
+	json "github.com/goccy/go-json"
 )
 
 func Must[T any](obj T, err error) T {

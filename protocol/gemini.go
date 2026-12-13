@@ -2,8 +2,8 @@ package protocol
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
+	"github.com/goccy/go-json"
 	"net/http"
 	"sort"
 	"strings"
@@ -1994,16 +1994,27 @@ func completeJSONObject(raw string) (json.RawMessage, bool) {
 }
 
 func formatGeminiSSEFrame(payload *GeminiGenerateContentResponse) []byte {
-	data, err := json.Marshal(payload)
-	if err != nil {
+	buf, _ := sseBuildBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = bytes.NewBuffer(make([]byte, 0, 512))
+	}
+	buf.Reset()
+	buf.WriteString("data: ")
+	if err := json.NewEncoder(buf).Encode(payload); err != nil {
+		if buf.Cap() <= maxPooledProtoSSEBufCap {
+			buf.Reset()
+			sseBuildBufPool.Put(buf)
+		}
 		return nil
 	}
-	var buf bytes.Buffer
-	buf.Grow(len(data) + 8)
-	buf.WriteString("data: ")
-	buf.Write(data)
-	buf.WriteString("\n\n")
-	return buf.Bytes()
+	buf.WriteByte('\n')
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	if buf.Cap() <= maxPooledProtoSSEBufCap {
+		buf.Reset()
+		sseBuildBufPool.Put(buf)
+	}
+	return out
 }
 
 // GeminiCountTokens validates and converts a Gemini countTokens request and

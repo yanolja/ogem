@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,7 +15,21 @@ import (
 // New field costs: bool=1 intX=X/8 (e.g., int16=2) string=16 []byte=24 ptr=8
 // key (16) + value (24) + expiry (8) + lastReadAt (8) + readCount (8) +
 // Map/GC overhead (64) = 128
-const cacheEntryOverhead = 128
+const (
+	cacheEntryOverhead  = 128
+	slotDeletedSentinel = math.MinInt64
+)
+
+type stateKey struct {
+	provider string
+	region   string
+	model    string
+}
+
+type stateSlot struct {
+	disabledUntil atomic.Int64
+	_             [56]byte // pad to 64-byte cache line to avoid false sharing across endpoints
+}
 
 // If any fields are changed, update cacheEntryOverhead.
 type cacheEntry struct {
@@ -42,9 +57,12 @@ var (
 )
 
 type MemoryManager struct {
-	// Key (provider:region:model) -> disabled_until (unix nanoseconds)
-	state   map[string]int64
-	stateMu sync.RWMutex
+	// Key (provider, region, model) -> atomic disabled_until slot (unix nanoseconds).
+	// Hot-path Allow/CanAllow/Disable read stateSnap lock-free via CAS; stateMu serializes
+	// only infrequent inserts, Enable deletes, and periodic cleanup sweeps.
+	state     map[stateKey]*stateSlot
+	stateSnap atomic.Pointer[map[stateKey]*stateSlot]
+	stateMu   sync.Mutex
 
 	// Any string key -> cache entry
 	cache map[string]*cacheEntry
@@ -79,7 +97,7 @@ func newMemoryManagerWithClock(
 	clk clock.Clock,
 ) (*MemoryManager, func()) {
 	m := &MemoryManager{
-		state:         make(map[string]int64),
+		state:         make(map[stateKey]*stateSlot),
 		cache:         make(map[string]*cacheEntry),
 		cacheMaxBytes: cacheMaxBytes,
 		cacheUsage:    0,
@@ -118,23 +136,76 @@ func (m *MemoryManager) rebuildCacheHeapLocked() {
 	m.cacheHeap = h
 }
 
+func (m *MemoryManager) publishStateSnapLocked() {
+	snap := make(map[stateKey]*stateSlot, len(m.state))
+	for k, v := range m.state {
+		snap[k] = v
+	}
+	m.stateSnap.Store(&snap)
+}
+
 func (m *MemoryManager) Allow(
 	ctx context.Context, provider string, region string, model string,
 	// Interval between model uses.
 	interval time.Duration,
 ) (bool, time.Duration, error) {
-	key := getKey(provider, region, model)
+	key := stateKey{provider: provider, region: region, model: model}
 	now := m.clock.Now().UnixNano()
-
-	m.stateMu.Lock()
-	defer m.stateMu.Unlock()
-
-	if disabledUntil, exists := m.state[key]; exists && disabledUntil > now {
-		waitDuration := time.Duration(disabledUntil - now)
-		return false, waitDuration, nil
+	// Unthrottled fast path (interval <= 0): check Disable() cooldowns only, zero CAS writes or slot inserts.
+	if interval <= 0 {
+		if snap := m.stateSnap.Load(); snap != nil {
+			if slot, exists := (*snap)[key]; exists {
+				if cur := slot.disabledUntil.Load(); cur != slotDeletedSentinel && cur > now {
+					return false, time.Duration(cur - now), nil
+				}
+			}
+		}
+		return true, 0, nil
 	}
 
-	m.state[key] = now + interval.Nanoseconds()
+	nextUntil := now + interval.Nanoseconds()
+	if nextUntil == slotDeletedSentinel {
+		nextUntil++
+	}
+
+	// Lock-free fast path for already-registered endpoints (zero allocs, zero mutex contention).
+	if snap := m.stateSnap.Load(); snap != nil {
+		if slot, exists := (*snap)[key]; exists {
+			for {
+				cur := slot.disabledUntil.Load()
+				if cur == slotDeletedSentinel {
+					break
+				}
+				if cur > now {
+					return false, time.Duration(cur - now), nil
+				}
+				if slot.disabledUntil.CompareAndSwap(cur, nextUntil) {
+					return true, 0, nil
+				}
+			}
+		}
+	}
+
+	// Cold path: register new endpoint slot under stateMu.
+	m.stateMu.Lock()
+	if slot, exists := m.state[key]; exists {
+		for {
+			cur := slot.disabledUntil.Load()
+			if cur > now {
+				m.stateMu.Unlock()
+				return false, time.Duration(cur - now), nil
+			}
+			if slot.disabledUntil.CompareAndSwap(cur, nextUntil) {
+				m.stateMu.Unlock()
+				return true, 0, nil
+			}
+		}
+	}
+	slot := &stateSlot{}
+	slot.disabledUntil.Store(nextUntil)
+	m.state[key] = slot
+	m.publishStateSnapLocked()
+	m.stateMu.Unlock()
 	return true, 0, nil
 }
 
@@ -153,15 +224,16 @@ func (m *MemoryManager) CanAllow(
 		return true, nil
 	}
 
-	key := getKey(provider, region, model)
+	key := stateKey{provider: provider, region: region, model: model}
 	now := m.clock.Now().UnixNano()
 
-	m.stateMu.RLock()
-	disabledUntil, exists := m.state[key]
-	m.stateMu.RUnlock()
-
-	if exists && disabledUntil > now {
-		return false, nil
+	if snap := m.stateSnap.Load(); snap != nil {
+		if slot, exists := (*snap)[key]; exists {
+			cur := slot.disabledUntil.Load()
+			if cur != slotDeletedSentinel && cur > now {
+				return false, nil
+			}
+		}
 	}
 	return true, nil
 }
@@ -170,13 +242,37 @@ func (m *MemoryManager) Disable(
 	ctx context.Context, provider string, region string, model string,
 	duration time.Duration,
 ) error {
-	key := getKey(provider, region, model)
+	key := stateKey{provider: provider, region: region, model: model}
 	disabledUntil := m.clock.Now().Add(duration).UnixNano()
+	if disabledUntil == slotDeletedSentinel {
+		disabledUntil++
+	}
+
+	if snap := m.stateSnap.Load(); snap != nil {
+		if slot, exists := (*snap)[key]; exists {
+			for {
+				cur := slot.disabledUntil.Load()
+				if cur == slotDeletedSentinel {
+					break
+				}
+				if slot.disabledUntil.CompareAndSwap(cur, disabledUntil) {
+					return nil
+				}
+			}
+		}
+	}
 
 	m.stateMu.Lock()
-	defer m.stateMu.Unlock()
-
-	m.state[key] = disabledUntil
+	if slot, exists := m.state[key]; exists {
+		slot.disabledUntil.Store(disabledUntil)
+		m.stateMu.Unlock()
+		return nil
+	}
+	slot := &stateSlot{}
+	slot.disabledUntil.Store(disabledUntil)
+	m.state[key] = slot
+	m.publishStateSnapLocked()
+	m.stateMu.Unlock()
 	return nil
 }
 
@@ -192,9 +288,13 @@ func (m *MemoryManager) Enable(
 	if m == nil {
 		return nil
 	}
-	key := getKey(provider, region, model)
+	key := stateKey{provider: provider, region: region, model: model}
 	m.stateMu.Lock()
-	delete(m.state, key)
+	if slot, exists := m.state[key]; exists {
+		slot.disabledUntil.Store(slotDeletedSentinel)
+		delete(m.state, key)
+		m.publishStateSnapLocked()
+	}
 	m.stateMu.Unlock()
 	return nil
 }
@@ -282,10 +382,6 @@ func (m *MemoryManager) DeleteCache(ctx context.Context, key string) error {
 	return nil
 }
 
-func getKey(provider string, region string, model string) string {
-	return fmt.Sprintf("%s:%s:%s", provider, region, model)
-}
-
 func (m *MemoryManager) deleteCache(entry *cacheEntry) {
 	delete(m.cache, entry.key)
 	m.cacheHeap.Remove(entry)
@@ -310,17 +406,23 @@ func (m *MemoryManager) evictCache(sizeInBytes int64) error {
 }
 
 func cacheSize(key string, value []byte) int64 {
-	return cacheEntryOverhead + int64(len([]byte(key))+len(value))
+	return cacheEntryOverhead + int64(len(key)+len(value))
 }
 
 func (m *MemoryManager) cleanup() {
 	now := m.clock.Now().UnixNano()
 
 	m.stateMu.Lock()
-	for key, disabledUntil := range m.state {
-		if disabledUntil <= now {
+	changed := false
+	for key, slot := range m.state {
+		cur := slot.disabledUntil.Load()
+		if cur <= now && slot.disabledUntil.CompareAndSwap(cur, slotDeletedSentinel) {
 			delete(m.state, key)
+			changed = true
 		}
+	}
+	if changed {
+		m.publishStateSnapLocked()
 	}
 	m.stateMu.Unlock()
 

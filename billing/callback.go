@@ -3,19 +3,21 @@ package billing
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	json "github.com/goccy/go-json"
 	"go.uber.org/zap"
 
 	"github.com/yanolja/ogem/utils/safenet"
@@ -58,8 +60,39 @@ const (
 	// DefaultMaxRedirects bounds HTTP redirects while enforcing same-origin SSRF checks.
 	DefaultMaxRedirects = 3
 
-	maxDrainBytes int64 = 16 << 10
+	maxDrainBytes           int64 = 16 << 10
+	maxPooledCallbackBufCap       = 64 << 10
+	maxJSONScanDepth              = 64
 )
+
+type staticHeader struct {
+	key  string
+	vals []string
+}
+
+type bytesReaderCloser struct {
+	bytes.Reader
+}
+
+func (b *bytesReaderCloser) Close() error { return nil }
+
+type callbackSendState struct {
+	buf bytes.Buffer
+	url url.URL
+	rc  bytesReaderCloser
+	hdr http.Header
+	lr  io.LimitedReader
+}
+
+var callbackSendStatePool = sync.Pool{
+	New: func() any {
+		s := &callbackSendState{
+			hdr: make(http.Header, 6),
+		}
+		s.buf.Grow(512)
+		return s
+	},
+}
 
 var (
 	// ErrInvalidConfig indicates a malformed or insecure billing callback configuration.
@@ -188,11 +221,13 @@ func WithSleepFunc(fn SleepFunc) Option {
 type CallbackDispatcher struct {
 	enabled          bool
 	endpoint         string
+	parsedURL        *url.URL
 	apiKey           string
 	apiKeyHeader     string
 	metadataHeader   string
 	requireMetadata  bool
 	extraHeaders     map[string]string
+	staticHeaders    []staticHeader
 	marginMultiplier float64
 	timeout          time.Duration
 	retryDelays      []time.Duration
@@ -226,9 +261,14 @@ func ExtractMetadataHeader(h http.Header, headerNames string) string {
 	}
 	names := strings.TrimSpace(headerNames)
 	if names == "" {
-		names = DefaultMetadataHeader
+		return strings.TrimSpace(h.Get(DefaultMetadataHeader))
 	}
-	for _, name := range strings.Split(names, ",") {
+	if strings.IndexByte(names, ',') < 0 {
+		return strings.TrimSpace(h.Get(names))
+	}
+	for names != "" {
+		var name string
+		name, names, _ = strings.Cut(names, ",")
 		if name = strings.TrimSpace(name); name == "" {
 			continue
 		}
@@ -274,6 +314,7 @@ func NewCallbackDispatcher(cfg CallbackConfig, logger *zap.SugaredLogger, opts .
 	if strings.ContainsAny(apiKeyHeader, "\r\n") || strings.ContainsAny(cfg.APIKey, "\r\n") {
 		return nil, fmt.Errorf("%w: API key or header contains invalid control characters", ErrInvalidConfig)
 	}
+	apiKeyHeader = http.CanonicalHeaderKey(apiKeyHeader)
 
 	extraHeaders := make(map[string]string, len(cfg.ExtraHeaders))
 	for k, v := range cfg.ExtraHeaders {
@@ -284,7 +325,7 @@ func NewCallbackDispatcher(cfg CallbackConfig, logger *zap.SugaredLogger, opts .
 		if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(v, "\r\n") {
 			return nil, fmt.Errorf("%w: extra header contains invalid control characters", ErrInvalidConfig)
 		}
-		extraHeaders[key] = v
+		extraHeaders[http.CanonicalHeaderKey(key)] = v
 	}
 
 	margin := cfg.MarginMultiplier
@@ -344,6 +385,9 @@ func NewCallbackDispatcher(cfg CallbackConfig, logger *zap.SugaredLogger, opts .
 	} else {
 		ownedTransport = safenet.SafeTransport(cfg.AllowPrivateNetworks)
 		ownedTransport.ResponseHeaderTimeout = timeout
+		ownedTransport.MaxIdleConns = max(ownedTransport.MaxIdleConns, 128)
+		ownedTransport.MaxIdleConnsPerHost = 64
+		ownedTransport.IdleConnTimeout = 90 * time.Second
 		if cfg.AllowPrivateNetworks {
 			ownedTransport.Proxy = http.ProxyFromEnvironment
 		} else {
@@ -361,14 +405,33 @@ func NewCallbackDispatcher(cfg CallbackConfig, logger *zap.SugaredLogger, opts .
 
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 
+	// Pre-build pre-canonicalized static header slices so sendOnce assigns slices directly
+	// without per-request MIMEHeader.Set canonicalization or slice allocations.
+	staticHeaders := make([]staticHeader, 0, len(extraHeaders)+3)
+	for k, v := range extraHeaders {
+		if k == "Content-Type" || k == "Accept" || (cfg.APIKey != "" && k == apiKeyHeader) {
+			continue
+		}
+		staticHeaders = append(staticHeaders, staticHeader{key: k, vals: []string{v}})
+	}
+	staticHeaders = append(staticHeaders,
+		staticHeader{key: "Content-Type", vals: []string{"application/json"}},
+		staticHeader{key: "Accept", vals: []string{"application/json"}},
+	)
+	if cfg.APIKey != "" {
+		staticHeaders = append(staticHeaders, staticHeader{key: apiKeyHeader, vals: []string{cfg.APIKey}})
+	}
+
 	d := &CallbackDispatcher{
 		enabled:          true,
 		endpoint:         parsedURL.String(),
+		parsedURL:        parsedURL,
 		apiKey:           cfg.APIKey,
 		apiKeyHeader:     apiKeyHeader,
 		metadataHeader:   metadataHeader,
 		requireMetadata:  cfg.RequireMetadata,
 		extraHeaders:     extraHeaders,
+		staticHeaders:    staticHeaders,
 		marginMultiplier: margin,
 		timeout:          timeout,
 		retryDelays:      retryDelays,
@@ -406,21 +469,9 @@ func (d *CallbackDispatcher) MetadataHeader() string {
 // It merges top-level fields from ev.RawMetadata, computes cost and optional upstreamCost,
 // and attaches sanitized, bounded operational attributes.
 func BuildPayload(ev UsageEvent, marginMultiplier float64) (map[string]any, error) {
-	if math.IsNaN(marginMultiplier) || math.IsInf(marginMultiplier, 0) || marginMultiplier < 0 {
-		return nil, fmt.Errorf("%w: margin_multiplier must be finite and non-negative", ErrInvalidPayload)
-	}
-	if marginMultiplier == 0 {
-		marginMultiplier = DefaultMarginMultiplier
-	}
-
-	if math.IsNaN(ev.Cost) || math.IsInf(ev.Cost, 0) || ev.Cost < 0 {
-		return nil, fmt.Errorf("%w: cost must be finite and non-negative", ErrInvalidPayload)
-	}
-	if ev.UpstreamCost != nil {
-		u := *ev.UpstreamCost
-		if math.IsNaN(u) || math.IsInf(u, 0) || u < 0 {
-			return nil, fmt.Errorf("%w: upstream_cost must be finite and non-negative", ErrInvalidPayload)
-		}
+	sellCost, upstreamCost, hasUpstreamCost, err := computeCallbackCosts(ev, marginMultiplier)
+	if err != nil {
+		return nil, err
 	}
 
 	payload, err := parseMetadataObject(ev.RawMetadata)
@@ -432,32 +483,6 @@ func BuildPayload(ev UsageEvent, marginMultiplier float64) (map[string]any, erro
 	delete(payload, "cost")
 	delete(payload, "upstreamCost")
 	delete(payload, "attributes")
-
-	var (
-		sellCost        float64
-		upstreamCost    float64
-		hasUpstreamCost bool
-	)
-
-	if marginMultiplier != 1.0 {
-		if ev.UpstreamCost != nil {
-			upstreamCost = normalizeZero(*ev.UpstreamCost)
-		} else {
-			upstreamCost = normalizeZero(ev.Cost)
-		}
-		sellCost = upstreamCost * marginMultiplier
-		if math.IsNaN(sellCost) || math.IsInf(sellCost, 0) || sellCost < 0 {
-			return nil, fmt.Errorf("%w: computed sell cost is not finite", ErrInvalidPayload)
-		}
-		sellCost = normalizeZero(sellCost)
-		hasUpstreamCost = true
-	} else {
-		sellCost = normalizeZero(ev.Cost)
-		if ev.UpstreamCost != nil {
-			upstreamCost = normalizeZero(*ev.UpstreamCost)
-			hasUpstreamCost = true
-		}
-	}
 
 	payload["cost"] = sellCost
 	if hasUpstreamCost {
@@ -497,12 +522,14 @@ func (d *CallbackDispatcher) Report(ev UsageEvent) bool {
 	default:
 		d.mu.RUnlock()
 		d.dropped.Add(1)
-		d.logger.Warnw("billing callback queue full, dropping usage event",
-			"queue_size", cap(d.queue),
-			"model", ev.Model,
-			"provider", ev.Provider,
-			"request_id", ev.RequestID,
-		)
+		if d.logger != nil && d.logger.Desugar().Core().Enabled(zap.WarnLevel) {
+			d.logger.Warnw("billing callback queue full, dropping usage event",
+				"queue_size", cap(d.queue),
+				"model", ev.Model,
+				"provider", ev.Provider,
+				"request_id", ev.RequestID,
+			)
+		}
 		return false
 	}
 }
@@ -584,23 +611,541 @@ func (d *CallbackDispatcher) worker() {
 	}
 }
 
-func (d *CallbackDispatcher) deliver(ctx context.Context, ev UsageEvent) error {
-	payload, err := BuildPayload(ev, d.marginMultiplier)
+func appendJSONFloat(dst *bytes.Buffer, f float64) {
+	var scratch [32]byte
+	abs := math.Abs(f)
+	fmtChar := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		fmtChar = 'e'
+	}
+	b := strconv.AppendFloat(scratch[:0], f, fmtChar, -1, 64)
+	if fmtChar == 'e' {
+		// Match encoding/json exponent formatting (strip leading '+' / extra '0' in e+07 -> e+7).
+		n := len(b)
+		if n >= 4 && b[n-4] == 'e' && (b[n-3] == '+' || b[n-3] == '-') && b[n-2] == '0' {
+			b[n-2] = b[n-1]
+			b = b[:n-1]
+		}
+	}
+	dst.Write(b)
+}
+
+func appendJSONInt64(dst *bytes.Buffer, v int64) {
+	var scratch [24]byte
+	dst.Write(strconv.AppendInt(scratch[:0], v, 10))
+}
+
+func appendJSONString(dst *bytes.Buffer, s string) {
+	simple := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			simple = false
+			break
+		}
+	}
+	if simple {
+		dst.WriteByte('"')
+		dst.WriteString(s)
+		dst.WriteByte('"')
+		return
+	}
+	encoded, err := json.Marshal(s)
 	if err != nil {
-		d.failed.Add(1)
-		d.logger.Warnw("billing callback payload invalid, skipping delivery",
-			"error", err,
-			"model", ev.Model,
-			"provider", ev.Provider,
-			"request_id", ev.RequestID,
-		)
-		return err
+		dst.WriteString(`""`)
+		return
+	}
+	dst.Write(encoded)
+}
+
+func skipJSONWhitespace(s string, pos int) int {
+	for pos < len(s) {
+		switch s[pos] {
+		case ' ', '\t', '\n', '\r':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// scanJSONString validates an RFC 8259 JSON string starting at s[pos] == '"'.
+// Returns the index immediately after the closing '"', whether any escape sequence was seen,
+// and whether the string is valid.
+func scanJSONString(s string, pos int) (int, bool, bool) {
+	if pos >= len(s) || s[pos] != '"' {
+		return pos, false, false
+	}
+	pos++
+	hasEscape := false
+	for pos < len(s) {
+		c := s[pos]
+		if c == '"' {
+			return pos + 1, hasEscape, true
+		}
+		if c < 0x20 {
+			return pos, hasEscape, false
+		}
+		if c == '\\' {
+			hasEscape = true
+			pos++
+			if pos >= len(s) {
+				return pos, true, false
+			}
+			switch s[pos] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				pos++
+			case 'u':
+				if pos+4 >= len(s) ||
+					!isHexDigit(s[pos+1]) || !isHexDigit(s[pos+2]) ||
+					!isHexDigit(s[pos+3]) || !isHexDigit(s[pos+4]) {
+					return pos, true, false
+				}
+				pos += 5
+			default:
+				return pos, true, false
+			}
+			continue
+		}
+		if c < 0x80 {
+			pos++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[pos:])
+		if r == utf8.RuneError && size == 1 {
+			return pos, hasEscape, false
+		}
+		pos += size
+	}
+	return pos, hasEscape, false
+}
+
+func scanJSONNumber(s string, pos int) (int, bool) {
+	if pos >= len(s) {
+		return pos, false
+	}
+	if s[pos] == '-' {
+		pos++
+		if pos >= len(s) {
+			return pos, false
+		}
+	}
+	if s[pos] == '0' {
+		pos++
+	} else if s[pos] >= '1' && s[pos] <= '9' {
+		pos++
+		for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+			pos++
+		}
+	} else {
+		return pos, false
+	}
+	if pos < len(s) && s[pos] == '.' {
+		pos++
+		if pos >= len(s) || s[pos] < '0' || s[pos] > '9' {
+			return pos, false
+		}
+		for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+			pos++
+		}
+	}
+	if pos < len(s) && (s[pos] == 'e' || s[pos] == 'E') {
+		pos++
+		if pos < len(s) && (s[pos] == '+' || s[pos] == '-') {
+			pos++
+		}
+		if pos >= len(s) || s[pos] < '0' || s[pos] > '9' {
+			return pos, false
+		}
+		for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+			pos++
+		}
+	}
+	return pos, true
+}
+
+func scanJSONValue(s string, pos int, depth int) (int, bool) {
+	if depth > maxJSONScanDepth {
+		return pos, false
+	}
+	pos = skipJSONWhitespace(s, pos)
+	if pos >= len(s) {
+		return pos, false
+	}
+	switch s[pos] {
+	case '"':
+		next, _, ok := scanJSONString(s, pos)
+		return next, ok
+	case '{':
+		pos = skipJSONWhitespace(s, pos+1)
+		if pos < len(s) && s[pos] == '}' {
+			return pos + 1, true
+		}
+		for {
+			next, _, ok := scanJSONString(s, pos)
+			if !ok {
+				return next, false
+			}
+			pos = skipJSONWhitespace(s, next)
+			if pos >= len(s) || s[pos] != ':' {
+				return pos, false
+			}
+			next, ok = scanJSONValue(s, pos+1, depth+1)
+			if !ok {
+				return next, false
+			}
+			pos = skipJSONWhitespace(s, next)
+			if pos >= len(s) {
+				return pos, false
+			}
+			if s[pos] == '}' {
+				return pos + 1, true
+			}
+			if s[pos] != ',' {
+				return pos, false
+			}
+			pos = skipJSONWhitespace(s, pos+1)
+		}
+	case '[':
+		pos = skipJSONWhitespace(s, pos+1)
+		if pos < len(s) && s[pos] == ']' {
+			return pos + 1, true
+		}
+		for {
+			next, ok := scanJSONValue(s, pos, depth+1)
+			if !ok {
+				return next, false
+			}
+			pos = skipJSONWhitespace(s, next)
+			if pos >= len(s) {
+				return pos, false
+			}
+			if s[pos] == ']' {
+				return pos + 1, true
+			}
+			if s[pos] != ',' {
+				return pos, false
+			}
+			pos = skipJSONWhitespace(s, pos+1)
+		}
+	case 't':
+		if strings.HasPrefix(s[pos:], "true") {
+			return pos + 4, true
+		}
+		return pos, false
+	case 'f':
+		if strings.HasPrefix(s[pos:], "false") {
+			return pos + 5, true
+		}
+		return pos, false
+	case 'n':
+		if strings.HasPrefix(s[pos:], "null") {
+			return pos + 4, true
+		}
+		return pos, false
+	default:
+		return scanJSONNumber(s, pos)
+	}
+}
+
+// appendSanitizedMetadataFields validates a JSON object string and copies all non-reserved
+// top-level "key":value spans verbatim into dst with zero map or string allocations.
+// Returns needFallback=true when escaped keys or duplicate keys require full JSON decoding.
+func appendSanitizedMetadataFields(dst *bytes.Buffer, trimmed string) (wroteAny bool, needFallback bool, err error) {
+	if len(trimmed) > MaxMetadataBytes {
+		return false, false, fmt.Errorf("%w: metadata exceeds %d bytes", ErrInvalidMetadata, MaxMetadataBytes)
+	}
+	if trimmed[0] != '{' {
+		return false, false, fmt.Errorf("%w: metadata must be a JSON object", ErrInvalidMetadata)
 	}
 
+	pos := skipJSONWhitespace(trimmed, 1)
+	if pos < len(trimmed) && trimmed[pos] == '}' {
+		pos = skipJSONWhitespace(trimmed, pos+1)
+		if pos != len(trimmed) {
+			return false, false, fmt.Errorf("%w: unexpected trailing data after JSON object", ErrInvalidMetadata)
+		}
+		return false, false, nil
+	}
+
+	var seenKeys [16]string
+	seenN := 0
+	startLen := dst.Len()
+
+	for {
+		keyStart := pos
+		keyEnd, hasEscape, ok := scanJSONString(trimmed, pos)
+		if !ok {
+			dst.Truncate(startLen)
+			return false, false, fmt.Errorf("%w: invalid JSON key", ErrInvalidMetadata)
+		}
+		if hasEscape {
+			dst.Truncate(startLen)
+			return false, true, nil
+		}
+		key := trimmed[keyStart+1 : keyEnd-1]
+
+		for i := 0; i < seenN; i++ {
+			if seenKeys[i] == key {
+				dst.Truncate(startLen)
+				return false, true, nil
+			}
+		}
+		if seenN < len(seenKeys) {
+			seenKeys[seenN] = key
+			seenN++
+		} else {
+			dst.Truncate(startLen)
+			return false, true, nil
+		}
+
+		pos = skipJSONWhitespace(trimmed, keyEnd)
+		if pos >= len(trimmed) || trimmed[pos] != ':' {
+			dst.Truncate(startLen)
+			return false, false, fmt.Errorf("%w: expected ':' after key", ErrInvalidMetadata)
+		}
+		valStart := skipJSONWhitespace(trimmed, pos+1)
+		valEnd, ok := scanJSONValue(trimmed, valStart, 1)
+		if !ok {
+			dst.Truncate(startLen)
+			return false, false, fmt.Errorf("%w: invalid JSON value", ErrInvalidMetadata)
+		}
+
+		if key != "cost" && key != "upstreamCost" && key != "attributes" {
+			if wroteAny {
+				dst.WriteByte(',')
+			}
+			dst.WriteString(trimmed[keyStart:keyEnd])
+			dst.WriteByte(':')
+			dst.WriteString(trimmed[valStart:valEnd])
+			wroteAny = true
+		}
+
+		pos = skipJSONWhitespace(trimmed, valEnd)
+		if pos >= len(trimmed) {
+			dst.Truncate(startLen)
+			return false, false, fmt.Errorf("%w: unterminated JSON object", ErrInvalidMetadata)
+		}
+		if trimmed[pos] == '}' {
+			pos = skipJSONWhitespace(trimmed, pos+1)
+			if pos != len(trimmed) {
+				dst.Truncate(startLen)
+				return false, false, fmt.Errorf("%w: unexpected trailing data after JSON object", ErrInvalidMetadata)
+			}
+			return wroteAny, false, nil
+		}
+		if trimmed[pos] != ',' {
+			dst.Truncate(startLen)
+			return false, false, fmt.Errorf("%w: expected ',' or '}' in JSON object", ErrInvalidMetadata)
+		}
+		pos = skipJSONWhitespace(trimmed, pos+1)
+	}
+}
+
+func appendDirectAttributes(dst *bytes.Buffer, ev UsageEvent) {
+	hasAttrs := ev.Model != "" ||
+		(ev.RequestedModel != "" && ev.RequestedModel != ev.Model) ||
+		ev.Provider != "" ||
+		ev.InputTokens > 0 ||
+		ev.OutputTokens > 0 ||
+		ev.CachedTokens > 0 ||
+		ev.Stream != nil ||
+		ev.RequestID != ""
+	if !hasAttrs {
+		return
+	}
+
+	dst.WriteString(`,"attributes":{`)
+	first := true
+	writeKey := func(k string) {
+		if !first {
+			dst.WriteByte(',')
+		}
+		first = false
+		dst.WriteByte('"')
+		dst.WriteString(k)
+		dst.WriteString(`":`)
+	}
+
+	if ev.Model != "" {
+		writeKey("model")
+		appendJSONString(dst, truncateRunes(ev.Model, MaxAttributeStringLen))
+	}
+	if ev.RequestedModel != "" && ev.RequestedModel != ev.Model {
+		writeKey("requested_model")
+		appendJSONString(dst, truncateRunes(ev.RequestedModel, MaxAttributeStringLen))
+	}
+	if ev.Provider != "" {
+		writeKey("provider")
+		appendJSONString(dst, truncateRunes(ev.Provider, MaxAttributeStringLen))
+	}
+	if ev.InputTokens > 0 {
+		writeKey("input_tokens")
+		appendJSONInt64(dst, ev.InputTokens)
+	}
+	if ev.OutputTokens > 0 {
+		writeKey("output_tokens")
+		appendJSONInt64(dst, ev.OutputTokens)
+	}
+	if ev.CachedTokens > 0 {
+		writeKey("cached_tokens")
+		appendJSONInt64(dst, ev.CachedTokens)
+	}
+	if ev.Stream != nil {
+		writeKey("stream")
+		if *ev.Stream {
+			dst.WriteString("true")
+		} else {
+			dst.WriteString("false")
+		}
+	}
+	if ev.RequestID != "" {
+		writeKey("request_id")
+		appendJSONString(dst, truncateRunes(ev.RequestID, MaxAttributeStringLen))
+	}
+	dst.WriteByte('}')
+}
+
+func computeCallbackCosts(ev UsageEvent, marginMultiplier float64) (sellCost, upstreamCost float64, hasUpstreamCost bool, err error) {
+	if math.IsNaN(marginMultiplier) || math.IsInf(marginMultiplier, 0) || marginMultiplier < 0 {
+		return 0, 0, false, fmt.Errorf("%w: margin_multiplier must be finite and non-negative", ErrInvalidPayload)
+	}
+	if marginMultiplier == 0 {
+		marginMultiplier = DefaultMarginMultiplier
+	}
+
+	if math.IsNaN(ev.Cost) || math.IsInf(ev.Cost, 0) || ev.Cost < 0 {
+		return 0, 0, false, fmt.Errorf("%w: cost must be finite and non-negative", ErrInvalidPayload)
+	}
+	if ev.UpstreamCost != nil {
+		u := *ev.UpstreamCost
+		if math.IsNaN(u) || math.IsInf(u, 0) || u < 0 {
+			return 0, 0, false, fmt.Errorf("%w: upstream_cost must be finite and non-negative", ErrInvalidPayload)
+		}
+	}
+
+	if marginMultiplier != 1.0 {
+		if ev.UpstreamCost != nil {
+			upstreamCost = normalizeZero(*ev.UpstreamCost)
+		} else {
+			upstreamCost = normalizeZero(ev.Cost)
+		}
+		sellCost = upstreamCost * marginMultiplier
+		if math.IsNaN(sellCost) || math.IsInf(sellCost, 0) || sellCost < 0 {
+			return 0, 0, false, fmt.Errorf("%w: computed sell cost is not finite", ErrInvalidPayload)
+		}
+		sellCost = normalizeZero(sellCost)
+		hasUpstreamCost = true
+		return sellCost, upstreamCost, hasUpstreamCost, nil
+	}
+
+	sellCost = normalizeZero(ev.Cost)
+	if ev.UpstreamCost != nil {
+		upstreamCost = normalizeZero(*ev.UpstreamCost)
+		hasUpstreamCost = true
+	}
+	return sellCost, upstreamCost, hasUpstreamCost, nil
+}
+
+// encodeCallbackEvent encodes ev directly into dst without intermediate map[string]any
+// allocations on the fast path (any RawMetadata with unique unescaped top-level keys
+// and no ExtraAttributes), falling back to BuildPayload + json.Marshal otherwise.
+func encodeCallbackEvent(dst *bytes.Buffer, ev UsageEvent, marginMultiplier float64) error {
+	if len(ev.ExtraAttributes) == 0 {
+		sellCost, upstreamCost, hasUpstreamCost, err := computeCallbackCosts(ev, marginMultiplier)
+		if err != nil {
+			return err
+		}
+
+		dst.Reset()
+		dst.WriteByte('{')
+		wroteField := false
+
+		if trimmed := strings.TrimSpace(ev.RawMetadata); trimmed != "" {
+			wrote, needFallback, metaErr := appendSanitizedMetadataFields(dst, trimmed)
+			if metaErr != nil {
+				return metaErr
+			}
+			if needFallback {
+				dst.Reset()
+				payload, err := BuildPayload(ev, marginMultiplier)
+				if err != nil {
+					return err
+				}
+				bodyBytes, err := json.Marshal(payload)
+				if err != nil {
+					return fmt.Errorf("%w: failed to marshal payload: %w", ErrInvalidPayload, err)
+				}
+				dst.Write(bodyBytes)
+				return nil
+			}
+			wroteField = wrote
+		}
+
+		if wroteField {
+			dst.WriteByte(',')
+		}
+		dst.WriteString(`"cost":`)
+		appendJSONFloat(dst, sellCost)
+		if hasUpstreamCost {
+			dst.WriteString(`,"upstreamCost":`)
+			appendJSONFloat(dst, upstreamCost)
+		}
+		appendDirectAttributes(dst, ev)
+		dst.WriteByte('}')
+		return nil
+	}
+
+	payload, err := BuildPayload(ev, marginMultiplier)
+	if err != nil {
+		return err
+	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		d.failed.Add(1)
 		return fmt.Errorf("%w: failed to marshal payload: %w", ErrInvalidPayload, err)
+	}
+	dst.Reset()
+	dst.Write(bodyBytes)
+	return nil
+}
+
+func marshalCallbackEvent(ev UsageEvent, marginMultiplier float64) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.Grow(256)
+	if err := encodeCallbackEvent(&buf, ev, marginMultiplier); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func (d *CallbackDispatcher) deliver(ctx context.Context, ev UsageEvent) error {
+	sb := callbackSendStatePool.Get().(*callbackSendState)
+	defer func() {
+		sb.rc.Reset(nil)
+		sb.lr.R = nil
+		clear(sb.hdr)
+		if sb.buf.Cap() <= maxPooledCallbackBufCap {
+			sb.buf.Reset()
+			callbackSendStatePool.Put(sb)
+		}
+	}()
+
+	if err := encodeCallbackEvent(&sb.buf, ev, d.marginMultiplier); err != nil {
+		d.failed.Add(1)
+		if d.logger != nil && d.logger.Desugar().Core().Enabled(zap.WarnLevel) {
+			d.logger.Warnw("billing callback payload invalid, skipping delivery",
+				"error", err,
+				"model", ev.Model,
+				"provider", ev.Provider,
+				"request_id", ev.RequestID,
+			)
+		}
+		return err
 	}
 
 	var lastErr error
@@ -610,7 +1155,7 @@ func (d *CallbackDispatcher) deliver(ctx context.Context, ev UsageEvent) error {
 			return fmt.Errorf("%w: %w", ErrCallbackFailed, ctxErr)
 		}
 
-		statusCode, reqErr := d.sendOnce(ctx, bodyBytes)
+		statusCode, reqErr := d.sendOnce(ctx, sb)
 		if reqErr == nil && statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
 			d.delivered.Add(1)
 			return nil
@@ -627,12 +1172,14 @@ func (d *CallbackDispatcher) deliver(ctx context.Context, ev UsageEvent) error {
 		case statusCode >= http.StatusBadRequest && statusCode < http.StatusInternalServerError:
 			// Never retry 4xx responses (including 429).
 			d.failed.Add(1)
-			d.logger.Warnw("billing callback rejected with non-retryable 4xx response",
-				"status_code", statusCode,
-				"model", ev.Model,
-				"provider", ev.Provider,
-				"request_id", ev.RequestID,
-			)
+			if d.logger != nil && d.logger.Desugar().Core().Enabled(zap.WarnLevel) {
+				d.logger.Warnw("billing callback rejected with non-retryable 4xx response",
+					"status_code", statusCode,
+					"model", ev.Model,
+					"provider", ev.Provider,
+					"request_id", ev.RequestID,
+				)
+			}
 			return fmt.Errorf("%w: HTTP %d (non-retryable)", ErrCallbackFailed, statusCode)
 		case statusCode >= http.StatusInternalServerError:
 			lastErr = fmt.Errorf("HTTP %d", statusCode)
@@ -644,13 +1191,15 @@ func (d *CallbackDispatcher) deliver(ctx context.Context, ev UsageEvent) error {
 
 		if !retryable || attempt >= len(d.retryDelays) {
 			d.failed.Add(1)
-			d.logger.Warnw("billing callback delivery failed after retries",
-				"attempts", attempt+1,
-				"error", lastErr,
-				"model", ev.Model,
-				"provider", ev.Provider,
-				"request_id", ev.RequestID,
-			)
+			if d.logger != nil && d.logger.Desugar().Core().Enabled(zap.WarnLevel) {
+				d.logger.Warnw("billing callback delivery failed after retries",
+					"attempts", attempt+1,
+					"error", lastErr,
+					"model", ev.Model,
+					"provider", ev.Provider,
+					"request_id", ev.RequestID,
+				)
+			}
 			return fmt.Errorf("%w: after %d attempt(s): %w", ErrCallbackFailed, attempt+1, lastErr)
 		}
 
@@ -662,46 +1211,166 @@ func (d *CallbackDispatcher) deliver(ctx context.Context, ev UsageEvent) error {
 	}
 }
 
-func (d *CallbackDispatcher) sendOnce(ctx context.Context, bodyBytes []byte) (int, error) {
+func (d *CallbackDispatcher) sendOnce(ctx context.Context, sb *callbackSendState) (int, error) {
 	callCtx, cancel := context.WithTimeout(ctx, d.timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, d.endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return 0, err
-	}
+	bodyBytes := sb.buf.Bytes()
+	sb.rc.Reset(bodyBytes)
 
-	for k, v := range d.extraHeaders {
-		req.Header.Set(k, v)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	if d.apiKey != "" {
-		req.Header.Set(d.apiKeyHeader, d.apiKey)
+	var req *http.Request
+	if d.parsedURL != nil {
+		sb.url = *d.parsedURL
+		clear(sb.hdr)
+		for _, sh := range d.staticHeaders {
+			sb.hdr[sh.key] = sh.vals
+		}
+		reqBase := http.Request{
+			Method:        http.MethodPost,
+			URL:           &sb.url,
+			Proto:         "HTTP/1.1",
+			ProtoMajor:    1,
+			ProtoMinor:    1,
+			Header:        sb.hdr,
+			Body:          &sb.rc,
+			ContentLength: int64(len(bodyBytes)),
+			Host:          sb.url.Host,
+		}
+		req = reqBase.WithContext(callCtx)
+	} else {
+		var err error
+		req, err = http.NewRequestWithContext(callCtx, http.MethodPost, d.endpoint, &sb.rc)
+		if err != nil {
+			return 0, err
+		}
+		for _, sh := range d.staticHeaders {
+			req.Header[sh.key] = sh.vals
+		}
 	}
 
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
-		_ = resp.Body.Close()
-	}()
+	statusCode := resp.StatusCode
+	sb.lr.R = resp.Body
+	sb.lr.N = maxDrainBytes
+	_, _ = io.Copy(io.Discard, &sb.lr)
+	sb.lr.R = nil
+	_ = resp.Body.Close()
 
-	return resp.StatusCode, nil
+	return statusCode, nil
+}
+
+// parseFlatMetadataObject decodes flat JSON objects (unescaped keys and scalar values:
+// unescaped strings, json.Number, bool, nil) directly without allocating a json.Decoder or
+// copying strings. Returns needFallback=true for nested objects/arrays or escaped strings.
+func parseFlatMetadataObject(trimmed string) (map[string]any, bool, error) {
+	pos := skipJSONWhitespace(trimmed, 1)
+	if pos < len(trimmed) && trimmed[pos] == '}' {
+		pos = skipJSONWhitespace(trimmed, pos+1)
+		if pos != len(trimmed) {
+			return nil, false, fmt.Errorf("%w: unexpected trailing data after JSON object", ErrInvalidMetadata)
+		}
+		return make(map[string]any, 4), false, nil
+	}
+
+	obj := make(map[string]any, 8)
+	for {
+		keyStart := pos
+		keyEnd, hasEscape, ok := scanJSONString(trimmed, pos)
+		if !ok {
+			return nil, false, fmt.Errorf("%w: invalid JSON key", ErrInvalidMetadata)
+		}
+		if hasEscape {
+			return nil, true, nil
+		}
+		key := trimmed[keyStart+1 : keyEnd-1]
+
+		pos = skipJSONWhitespace(trimmed, keyEnd)
+		if pos >= len(trimmed) || trimmed[pos] != ':' {
+			return nil, false, fmt.Errorf("%w: expected ':' after key", ErrInvalidMetadata)
+		}
+		valStart := skipJSONWhitespace(trimmed, pos+1)
+		if valStart >= len(trimmed) {
+			return nil, false, fmt.Errorf("%w: missing JSON value", ErrInvalidMetadata)
+		}
+
+		var valEnd int
+		switch trimmed[valStart] {
+		case '"':
+			end, esc, valid := scanJSONString(trimmed, valStart)
+			if !valid {
+				return nil, false, fmt.Errorf("%w: invalid JSON string value", ErrInvalidMetadata)
+			}
+			if esc {
+				return nil, true, nil
+			}
+			obj[key] = trimmed[valStart+1 : end-1]
+			valEnd = end
+		case '{', '[':
+			return nil, true, nil
+		case 't':
+			if !strings.HasPrefix(trimmed[valStart:], "true") {
+				return nil, false, fmt.Errorf("%w: invalid JSON token", ErrInvalidMetadata)
+			}
+			obj[key] = true
+			valEnd = valStart + 4
+		case 'f':
+			if !strings.HasPrefix(trimmed[valStart:], "false") {
+				return nil, false, fmt.Errorf("%w: invalid JSON token", ErrInvalidMetadata)
+			}
+			obj[key] = false
+			valEnd = valStart + 5
+		case 'n':
+			if !strings.HasPrefix(trimmed[valStart:], "null") {
+				return nil, false, fmt.Errorf("%w: invalid JSON token", ErrInvalidMetadata)
+			}
+			obj[key] = nil
+			valEnd = valStart + 4
+		default:
+			end, valid := scanJSONNumber(trimmed, valStart)
+			if !valid {
+				return nil, false, fmt.Errorf("%w: invalid JSON number", ErrInvalidMetadata)
+			}
+			obj[key] = json.Number(trimmed[valStart:end])
+			valEnd = end
+		}
+
+		pos = skipJSONWhitespace(trimmed, valEnd)
+		if pos >= len(trimmed) {
+			return nil, false, fmt.Errorf("%w: unterminated JSON object", ErrInvalidMetadata)
+		}
+		if trimmed[pos] == '}' {
+			pos = skipJSONWhitespace(trimmed, pos+1)
+			if pos != len(trimmed) {
+				return nil, false, fmt.Errorf("%w: unexpected trailing data after JSON object", ErrInvalidMetadata)
+			}
+			return obj, false, nil
+		}
+		if trimmed[pos] != ',' {
+			return nil, false, fmt.Errorf("%w: expected ',' or '}' in JSON object", ErrInvalidMetadata)
+		}
+		pos = skipJSONWhitespace(trimmed, pos+1)
+	}
 }
 
 func parseMetadataObject(raw string) (map[string]any, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return make(map[string]any), nil
+		return make(map[string]any, 4), nil
 	}
 	if len(trimmed) > MaxMetadataBytes {
 		return nil, fmt.Errorf("%w: metadata exceeds %d bytes", ErrInvalidMetadata, MaxMetadataBytes)
 	}
 	if trimmed[0] != '{' {
 		return nil, fmt.Errorf("%w: metadata must be a JSON object", ErrInvalidMetadata)
+	}
+
+	if obj, needFallback, err := parseFlatMetadataObject(trimmed); err != nil {
+		return nil, err
+	} else if !needFallback {
+		return obj, nil
 	}
 
 	dec := json.NewDecoder(strings.NewReader(trimmed))
@@ -724,47 +1393,61 @@ func parseMetadataObject(raw string) (map[string]any, error) {
 }
 
 func buildAttributes(ev UsageEvent) map[string]any {
-	attrs := make(map[string]any, MaxAttributeEntries)
-	add := func(k string, v any) {
-		if len(attrs) >= MaxAttributeEntries {
-			return
-		}
-		if !isValidAttributeKey(k) {
-			return
-		}
-		if _, exists := attrs[k]; exists {
-			return
-		}
-		sanitized, ok := sanitizeAttributeValue(v)
-		if !ok {
-			return
-		}
-		attrs[k] = sanitized
-	}
-
+	count := 0
 	if ev.Model != "" {
-		add("model", ev.Model)
+		count++
 	}
 	if ev.RequestedModel != "" && ev.RequestedModel != ev.Model {
-		add("requested_model", ev.RequestedModel)
+		count++
 	}
 	if ev.Provider != "" {
-		add("provider", ev.Provider)
+		count++
 	}
 	if ev.InputTokens > 0 {
-		add("input_tokens", ev.InputTokens)
+		count++
 	}
 	if ev.OutputTokens > 0 {
-		add("output_tokens", ev.OutputTokens)
+		count++
 	}
 	if ev.CachedTokens > 0 {
-		add("cached_tokens", ev.CachedTokens)
+		count++
 	}
 	if ev.Stream != nil {
-		add("stream", *ev.Stream)
+		count++
 	}
 	if ev.RequestID != "" {
-		add("request_id", ev.RequestID)
+		count++
+	}
+	if count == 0 && len(ev.ExtraAttributes) == 0 {
+		return nil
+	}
+
+	capHint := min(count+len(ev.ExtraAttributes), MaxAttributeEntries)
+	attrs := make(map[string]any, capHint)
+
+	if ev.Model != "" {
+		attrs["model"] = truncateRunes(ev.Model, MaxAttributeStringLen)
+	}
+	if ev.RequestedModel != "" && ev.RequestedModel != ev.Model {
+		attrs["requested_model"] = truncateRunes(ev.RequestedModel, MaxAttributeStringLen)
+	}
+	if ev.Provider != "" {
+		attrs["provider"] = truncateRunes(ev.Provider, MaxAttributeStringLen)
+	}
+	if ev.InputTokens > 0 {
+		attrs["input_tokens"] = ev.InputTokens
+	}
+	if ev.OutputTokens > 0 {
+		attrs["output_tokens"] = ev.OutputTokens
+	}
+	if ev.CachedTokens > 0 {
+		attrs["cached_tokens"] = ev.CachedTokens
+	}
+	if ev.Stream != nil {
+		attrs["stream"] = *ev.Stream
+	}
+	if ev.RequestID != "" {
+		attrs["request_id"] = truncateRunes(ev.RequestID, MaxAttributeStringLen)
 	}
 
 	if len(ev.ExtraAttributes) > 0 && len(attrs) < MaxAttributeEntries {
@@ -781,7 +1464,15 @@ func buildAttributes(ev UsageEvent) map[string]any {
 			if _, blocked := sensitiveAttributeKeys[k]; blocked {
 				continue
 			}
-			add(k, ev.ExtraAttributes[k])
+			if !isValidAttributeKey(k) {
+				continue
+			}
+			if _, exists := attrs[k]; exists {
+				continue
+			}
+			if sanitized, ok := sanitizeAttributeValue(ev.ExtraAttributes[k]); ok {
+				attrs[k] = sanitized
+			}
 		}
 	}
 
@@ -857,7 +1548,7 @@ func sanitizeAttributeValue(v any) (any, bool) {
 }
 
 func truncateRunes(s string, maxRunes int) string {
-	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+	if maxRunes <= 0 || len(s) <= maxRunes || utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
 	count := 0

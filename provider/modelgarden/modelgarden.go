@@ -3,7 +3,6 @@ package modelgarden
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,8 +10,8 @@ import (
 	"strings"
 	"time"
 
+	json "github.com/goccy/go-json"
 	"golang.org/x/oauth2"
-	"golang.org/x/oauth2/google"
 
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
@@ -153,7 +152,7 @@ func NewEndpointWithConfig(cfg Config) (*Endpoint, error) {
 
 	tokenSource := cfg.TokenSource
 	if tokenSource == nil {
-		ts, err := google.DefaultTokenSource(context.Background(), DefaultScope)
+		ts, err := provider.SharedGoogleTokenSource(context.Background(), DefaultScope)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize Google default token source: %w", err)
 		}
@@ -316,7 +315,7 @@ func (ep *Endpoint) GenerateChatCompletion(ctx context.Context, openaiRequest *o
 }
 
 func (ep *Endpoint) GenerateChatCompletionStream(ctx context.Context, openaiRequest *openai.ChatCompletionRequest) (<-chan *openai.ChatCompletionStreamResponse, <-chan error) {
-	responseCh := make(chan *openai.ChatCompletionStreamResponse)
+	responseCh := make(chan *openai.ChatCompletionStreamResponse, 32)
 	errorCh := make(chan error, 1)
 
 	go func() {
@@ -483,11 +482,9 @@ func (ep *Endpoint) Ping(ctx context.Context) (time.Duration, error) {
 }
 
 func (ep *Endpoint) Shutdown() error {
-	if ep.client != nil {
-		ep.client.CloseIdleConnections()
-	}
-	if ep.streamClient != nil && ep.streamClient != ep.client {
-		ep.streamClient.CloseIdleConnections()
+	provider.CloseIdleConnectionsIfDedicated(ep.client)
+	if ep.streamClient != ep.client {
+		provider.CloseIdleConnectionsIfDedicated(ep.streamClient)
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -52,6 +54,9 @@ type executionMeta struct {
 	Provider        string
 	Region          string
 	Model           string
+	providerHdr     []string
+	regionHdr       []string
+	modelHdr        []string
 	RequestedModel  string
 	ResponseID      string
 	TotalLatency    time.Duration
@@ -59,6 +64,7 @@ type executionMeta struct {
 	CostUSD         float64
 	Cache           cacheStatus
 	Hedged          bool
+	FallbackUsed    bool
 	Streamed        bool
 	Stream          bool
 	InputTokens     int64
@@ -87,58 +93,239 @@ func costResponseHeaders() []string {
 	return names
 }
 
+const (
+	hdrOgemProvider       = "X-Ogem-Provider"
+	hdrOgemRegion         = "X-Ogem-Region"
+	hdrOgemModel          = "X-Ogem-Model"
+	hdrOgemLatencyMs      = "X-Ogem-Latency-Ms"
+	hdrOgemOverheadUs     = "X-Ogem-Overhead-Us"
+	hdrOgemCostUsd        = "X-Ogem-Cost-Usd"
+	hdrOgemCache          = "X-Ogem-Cache"
+	hdrOgemHedged         = "X-Ogem-Hedged"
+	hdrOgemFallback       = "X-Ogem-Fallback"
+	hdrOgemRequestedModel = "X-Ogem-Requested-Model"
+	hdrContentType        = "Content-Type"
+	hdrCacheControl       = "Cache-Control"
+	hdrConnection         = "Connection"
+)
+
+var (
+	hdrTrue                   = []string{"true"}
+	hdrFalse                  = []string{"false"}
+	hdrCacheBypass            = []string{string(cacheStatusBypass)}
+	hdrCacheHit               = []string{string(cacheStatusHit)}
+	hdrCacheMiss              = []string{string(cacheStatusMiss)}
+	hdrZeroCost               = []string{"0.000000"}
+	hdrZeroInt                = []string{"0"}
+	hdrContentTypeJSON        = []string{"application/json"}
+	hdrContentTypeEventStream = []string{"text/event-stream"}
+	hdrCacheControlNoCache    = []string{"no-cache, no-store"}
+	hdrConnectionKeepAlive    = []string{"keep-alive"}
+	noopDeadlineRestore       = func() {}
+)
+
+func setSSEHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h[hdrContentType] = hdrContentTypeEventStream
+	h[hdrCacheControl] = hdrCacheControlNoCache
+	h[hdrConnection] = hdrConnectionKeepAlive
+}
+
+const (
+	smallIntHdrLimit     = 4096
+	smallCostMicrosLimit = 8192 // $0.000000 .. $0.008191 at 6 decimal places
+)
+
+var (
+	smallIntHdrOnce  sync.Once
+	smallIntHdrVals  [smallIntHdrLimit][]string
+	smallCostHdrOnce sync.Once
+	smallCostHdrVals [smallCostMicrosLimit][]string
+)
+
+func initSmallIntHdrVals() {
+	backing := make([]string, smallIntHdrLimit)
+	for i := 0; i < smallIntHdrLimit; i++ {
+		backing[i] = strconv.Itoa(i)
+		smallIntHdrVals[i] = backing[i : i+1 : i+1]
+	}
+}
+
+func initSmallCostHdrVals() {
+	raw := make([]byte, smallCostMicrosLimit*8)
+	for i := 0; i < smallCostMicrosLimit; i++ {
+		off := i * 8
+		raw[off] = '0'
+		raw[off+1] = '.'
+		v := i
+		for d := 7; d >= 2; d-- {
+			raw[off+d] = byte('0' + v%10)
+			v /= 10
+		}
+	}
+	packed := string(raw)
+	backing := make([]string, smallCostMicrosLimit)
+	for i := 0; i < smallCostMicrosLimit; i++ {
+		off := i * 8
+		backing[i] = packed[off : off+8]
+		smallCostHdrVals[i] = backing[i : i+1 : i+1]
+	}
+}
+
+func formatSmallIntHeader(v int64) []string {
+	if v <= 0 {
+		return hdrZeroInt
+	}
+	if v < smallIntHdrLimit {
+		smallIntHdrOnce.Do(initSmallIntHdrVals)
+		return smallIntHdrVals[v]
+	}
+	return []string{strconv.FormatInt(v, 10)}
+}
+
+func formatCostHeader(costUSD float64) []string {
+	var costBuf [32]byte
+	costBytes := strconv.AppendFloat(costBuf[:0], costUSD, 'f', 6, 64)
+	if len(costBytes) == 8 && costBytes[0] == '0' && costBytes[1] == '.' {
+		micros := 0
+		valid := true
+		for i := 2; i < 8; i++ {
+			d := costBytes[i] - '0'
+			if d > 9 {
+				valid = false
+				break
+			}
+			micros = micros*10 + int(d)
+		}
+		if valid {
+			if micros == 0 {
+				return hdrZeroCost
+			}
+			if micros < smallCostMicrosLimit {
+				smallCostHdrOnce.Do(initSmallCostHdrVals)
+				return smallCostHdrVals[micros]
+			}
+		}
+	}
+	return []string{string(costBytes)}
+}
+
 // writeAttributionHeaders writes real-time proxy attribution headers before the first response byte.
 func writeAttributionHeaders(w http.ResponseWriter, meta executionMeta) {
 	if w == nil {
 		return
 	}
 	h := w.Header()
-	if meta.Provider != "" {
-		h.Set("X-Ogem-Provider", meta.Provider)
+
+	// Fast path: pre-sliced immutable provider/region/model slices from routingSnapshot
+	// plus lazily-populated smallIntHdrVals table yield zero allocations for common headers.
+	if len(meta.providerHdr) > 0 {
+		h[hdrOgemProvider] = meta.providerHdr
+	} else if meta.Provider != "" {
+		h[hdrOgemProvider] = []string{meta.Provider}
 	}
-	if meta.Region != "" {
-		h.Set("X-Ogem-Region", meta.Region)
+	if len(meta.regionHdr) > 0 {
+		h[hdrOgemRegion] = meta.regionHdr
+	} else if meta.Region != "" {
+		h[hdrOgemRegion] = []string{meta.Region}
 	}
-	if meta.Model != "" {
-		h.Set("X-Ogem-Model", meta.Model)
-	}
-	h.Set("X-Ogem-Latency-Ms", strconv.FormatInt(max(meta.TotalLatency.Milliseconds(), 0), 10))
-	overheadUs := (meta.TotalLatency - meta.UpstreamLatency).Microseconds()
-	if overheadUs < 0 {
-		overheadUs = 0
-	}
-	h.Set("X-Ogem-Overhead-Us", strconv.FormatInt(overheadUs, 10))
-	h.Set("X-Ogem-Cost-USD", fmt.Sprintf("%.6f", max(meta.CostUSD, 0)))
-	if meta.CostUSD > 0 && !math.IsNaN(meta.CostUSD) && !math.IsInf(meta.CostUSD, 0) {
-		for _, name := range costResponseHeaders() {
-			h.Set(name, strconv.FormatFloat(meta.CostUSD, 'f', 6, 64))
-		}
+	if len(meta.modelHdr) > 0 {
+		h[hdrOgemModel] = meta.modelHdr
+	} else if meta.Model != "" {
+		h[hdrOgemModel] = []string{meta.Model}
 	}
 
-	cacheDisp := meta.Cache
-	if cacheDisp == "" {
-		cacheDisp = cacheStatusBypass
+	h[hdrOgemLatencyMs] = formatSmallIntHeader(meta.TotalLatency.Milliseconds())
+	h[hdrOgemOverheadUs] = formatSmallIntHeader((meta.TotalLatency - meta.UpstreamLatency).Microseconds())
+
+	if meta.CostUSD > 0 && !math.IsNaN(meta.CostUSD) && !math.IsInf(meta.CostUSD, 0) {
+		costSlice := formatCostHeader(meta.CostUSD)
+		h[hdrOgemCostUsd] = costSlice
+		for _, name := range costResponseHeaders() {
+			h[name] = costSlice
+		}
+	} else {
+		h[hdrOgemCostUsd] = hdrZeroCost
 	}
-	h.Set("X-Ogem-Cache", string(cacheDisp))
-	h.Set("X-Ogem-Hedged", strconv.FormatBool(meta.Hedged))
+
+	switch meta.Cache {
+	case "", cacheStatusBypass:
+		h[hdrOgemCache] = hdrCacheBypass
+	case cacheStatusHit:
+		h[hdrOgemCache] = hdrCacheHit
+	case cacheStatusMiss:
+		h[hdrOgemCache] = hdrCacheMiss
+	default:
+		h[hdrOgemCache] = []string{string(meta.Cache)}
+	}
+	if meta.Hedged {
+		h[hdrOgemHedged] = hdrTrue
+	} else {
+		h[hdrOgemHedged] = hdrFalse
+	}
+	if meta.FallbackUsed {
+		h[hdrOgemFallback] = hdrTrue
+		if meta.RequestedModel != "" {
+			h[hdrOgemRequestedModel] = []string{meta.RequestedModel}
+		}
+	}
+}
+
+type readDeadlineSetter interface {
+	SetReadDeadline(time.Time) error
+}
+
+type writeDeadlineSetter interface {
+	SetWriteDeadline(time.Time) error
+}
+
+type responseWriterUnwrapper interface {
+	Unwrap() http.ResponseWriter
+}
+
+func unwrapReadDeadlineSetter(w http.ResponseWriter) readDeadlineSetter {
+	for i := 0; i < 16 && w != nil; i++ {
+		if rds, ok := w.(readDeadlineSetter); ok {
+			return rds
+		}
+		u, ok := w.(responseWriterUnwrapper)
+		if !ok {
+			return nil
+		}
+		w = u.Unwrap()
+	}
+	return nil
+}
+
+func unwrapWriteDeadlineSetter(w http.ResponseWriter) writeDeadlineSetter {
+	for i := 0; i < 16 && w != nil; i++ {
+		if wds, ok := w.(writeDeadlineSetter); ok {
+			return wds
+		}
+		u, ok := w.(responseWriterUnwrapper)
+		if !ok {
+			return nil
+		}
+		w = u.Unwrap()
+	}
+	return nil
 }
 
 // applyBodyReadDeadline enforces a bounded read deadline for the request body phase
-// via http.ResponseController and returns a restore callback clearing the deadline
-// once reading completes so keep-alive connections and SSE/WebSocket upgrades remain healthy.
+// without allocating http.ResponseController / fmt.Errorf when w does not support deadlines.
 func applyBodyReadDeadline(w http.ResponseWriter, timeout time.Duration) func() {
-	if w == nil {
-		return func() {}
+	rds := unwrapReadDeadlineSetter(w)
+	if rds == nil {
+		return noopDeadlineRestore
 	}
 	if timeout <= 0 {
 		timeout = defaultBodyReadTimeout
 	}
-	rc := http.NewResponseController(w)
-	if err := rc.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return func() {}
+	if err := rds.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return noopDeadlineRestore
 	}
 	return func() {
-		_ = rc.SetReadDeadline(time.Time{})
+		_ = rds.SetReadDeadline(time.Time{})
 	}
 }
 
@@ -148,21 +335,180 @@ func clearStreamDeadlines(w http.ResponseWriter) {
 	if w == nil {
 		return
 	}
-	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Time{})
-	_ = rc.SetWriteDeadline(time.Time{})
+	if rds := unwrapReadDeadlineSetter(w); rds != nil {
+		_ = rds.SetReadDeadline(time.Time{})
+	}
+	if wds := unwrapWriteDeadlineSetter(w); wds != nil {
+		_ = wds.SetWriteDeadline(time.Time{})
+	}
 }
 
-// readBoundedBody wraps r.Body with http.MaxBytesReader enforcing limit and a bounded
-// body-phase read deadline, then reads the full payload.
+const (
+	maxPreallocBodyBytes int64 = 1 << 20
+	maxPooledBodyBufCap        = 64 << 10
+)
+
+type pooledBodyBuf struct {
+	data []byte
+}
+
+var bodyReadBufPool = sync.Pool{
+	New: func() any {
+		return &pooledBodyBuf{data: make([]byte, 0, 4096)}
+	},
+}
+
+func releaseBodyReadBuf(pb *pooledBodyBuf) {
+	if pb != nil && cap(pb.data) <= maxPooledBodyBufCap {
+		pb.data = pb.data[:0]
+		bodyReadBufPool.Put(pb)
+	}
+}
+
+type overflowTriggerReader struct{}
+
+func (overflowTriggerReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = 'x'
+	return 1, nil
+}
+
+func (overflowTriggerReader) Close() error { return nil }
+
+// notifyRequestTooLarge invokes net/http's internal requestTooLarge signal on w
+// without touching the network body, matching http.MaxBytesReader connection-close
+// behavior exclusively on HTTP 413 error paths.
+func notifyRequestTooLarge(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	var one [1]byte
+	_, _ = http.MaxBytesReader(w, overflowTriggerReader{}, 0).Read(one[:])
+}
+
+func readBoundedIntoSlice(w http.ResponseWriter, body io.Reader, limit int64, buf []byte) ([]byte, error) {
+	if limit < 0 {
+		limit = 0
+	}
+	maxRead := limit + 1
+	if limit == math.MaxInt64 {
+		maxRead = math.MaxInt64
+	}
+	for {
+		if len(buf) == cap(buf) {
+			nextCap := cap(buf) * 2
+			if nextCap < 4096 {
+				nextCap = 4096
+			}
+			if int64(nextCap) > maxRead && maxRead > 0 {
+				// #nosec G115 -- maxRead < int64(nextCap) where nextCap is a positive int
+				nextCap = int(maxRead)
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		avail := cap(buf) - len(buf)
+		rem := maxRead - int64(len(buf))
+		if int64(avail) > rem {
+			// #nosec G115 -- rem is bounded in [0, avail] where avail is int
+			avail = int(rem)
+		}
+		n, err := body.Read(buf[len(buf) : len(buf)+avail])
+		buf = buf[:len(buf)+n]
+		if int64(len(buf)) > limit {
+			notifyRequestTooLarge(w)
+			return buf[:0], &http.MaxBytesError{Limit: limit}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return buf[:0], err
+		}
+	}
+}
+
+// readBoundedBodyPooled reads r.Body up to limit into a pooled buffer without
+// allocating http.MaxBytesReader, returning the buffer to recycle via
+// releaseBodyReadBuf once the caller finishes handling the request.
+// Callers must NOT retain the returned slice past releaseBodyReadBuf.
+func readBoundedBodyPooled(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, *pooledBodyBuf, error) {
+	if r.Body == nil {
+		return nil, nil, errors.New("missing request body")
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	if r.ContentLength > limit {
+		notifyRequestTooLarge(w)
+		return nil, nil, &http.MaxBytesError{Limit: limit}
+	}
+	if rds := unwrapReadDeadlineSetter(w); rds != nil {
+		timeout := bodyReadTimeout
+		if timeout <= 0 {
+			timeout = defaultBodyReadTimeout
+		}
+		if err := rds.SetReadDeadline(time.Now().Add(timeout)); err == nil {
+			defer func() {
+				_ = rds.SetReadDeadline(time.Time{})
+			}()
+		}
+	}
+	pb, _ := bodyReadBufPool.Get().(*pooledBodyBuf)
+	if pb == nil {
+		pb = &pooledBodyBuf{data: make([]byte, 0, 4096)}
+	}
+	buf := pb.data[:0]
+	if r.ContentLength > 0 && r.ContentLength <= maxPreallocBodyBytes {
+		need := int(r.ContentLength) + 1
+		if cap(buf) < need {
+			buf = make([]byte, 0, need)
+		}
+	}
+	out, err := readBoundedIntoSlice(w, r.Body, limit, buf)
+	if err != nil {
+		pb.data = out[:0]
+		releaseBodyReadBuf(pb)
+		return nil, nil, err
+	}
+	pb.data = out
+	return out, pb, nil
+}
+
+// readBoundedBody enforces limit and a bounded body-phase read deadline directly
+// without allocating http.MaxBytesReader, then returns the full payload.
 func readBoundedBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
 	if r.Body == nil {
 		return nil, errors.New("missing request body")
 	}
-	restore := applyBodyReadDeadline(w, bodyReadTimeout)
-	defer restore()
-	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	return io.ReadAll(r.Body)
+	if limit < 0 {
+		limit = 0
+	}
+	if r.ContentLength > limit {
+		notifyRequestTooLarge(w)
+		return nil, &http.MaxBytesError{Limit: limit}
+	}
+	if rds := unwrapReadDeadlineSetter(w); rds != nil {
+		timeout := bodyReadTimeout
+		if timeout <= 0 {
+			timeout = defaultBodyReadTimeout
+		}
+		if err := rds.SetReadDeadline(time.Now().Add(timeout)); err == nil {
+			defer func() {
+				_ = rds.SetReadDeadline(time.Time{})
+			}()
+		}
+	}
+	initCap := 512
+	if r.ContentLength > 0 && r.ContentLength <= maxPreallocBodyBytes {
+		initCap = int(r.ContentLength) + 1
+	} else if limit < int64(initCap) {
+		initCap = int(limit) + 1
+	}
+	return readBoundedIntoSlice(w, r.Body, limit, make([]byte, 0, initCap))
 }
 
 // parseBoundedMultipartForm enforces a bounded body-phase read deadline and size cap
@@ -270,10 +616,37 @@ func writeGeminiBodyReadError(w http.ResponseWriter, err error) {
 	protocol.WriteGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid request body")
 }
 
-// writeJSON sets the JSON Content-Type header and encodes v to w.
+var jsonRespBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 1024))
+	},
+}
+
+const maxPooledJSONRespBufCap = 128 << 10
+
+// writeJSON sets the JSON Content-Type header and encodes v to w using a pooled buffer.
 func writeJSON(w http.ResponseWriter, v any) error {
-	w.Header().Set("Content-Type", "application/json")
-	return json.NewEncoder(w).Encode(v)
+	buf, _ := jsonRespBufPool.Get().(*bytes.Buffer)
+	if buf == nil {
+		buf = bytes.NewBuffer(make([]byte, 0, 1024))
+	}
+	buf.Reset()
+	err := json.NewEncoder(buf).Encode(v)
+	if err != nil {
+		if buf.Cap() <= maxPooledJSONRespBufCap {
+			buf.Reset()
+			jsonRespBufPool.Put(buf)
+		}
+		return err
+	}
+	w.Header()[hdrContentType] = hdrContentTypeJSON
+	// #nosec G705 -- serialized JSON response body with explicit application/json and nosniff headers
+	_, writeErr := w.Write(buf.Bytes())
+	if buf.Cap() <= maxPooledJSONRespBufCap {
+		buf.Reset()
+		jsonRespBufPool.Put(buf)
+	}
+	return writeErr
 }
 
 type classifiedError struct {
