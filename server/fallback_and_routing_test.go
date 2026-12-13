@@ -22,6 +22,7 @@ import (
 	"github.com/yanolja/ogem/config"
 	"github.com/yanolja/ogem/openai"
 	"github.com/yanolja/ogem/provider"
+	"github.com/yanolja/ogem/routing"
 	"github.com/yanolja/ogem/state"
 )
 
@@ -542,4 +543,71 @@ providers:
 	require.NoError(t, err)
 	require.Len(t, epsNew, 1, "new model must be immediately routable after Reload")
 	assert.Equal(t, "model-beta-v2", epsNew[0].modelStatus.Name)
+}
+
+func TestRoutingSnapshot_DefaultRegionModelInheritance(t *testing.T) {
+	sm, cleanup := state.NewMemoryManager(1 << 20)
+	t.Cleanup(cleanup)
+
+	cfg := &config.Config{
+		OgemApiKey:     "test-master",
+		FileStorageDir: t.TempDir(),
+		RetryInterval:  "1s",
+		PingInterval:   "0",
+		Providers: ogem.ProvidersStatus{
+			"vertex": {
+				Regions: map[string]*ogem.RegionStatus{
+					"default": {
+						Models: []*ogem.SupportedModel{
+							{Name: "gemini-3.8-flash", RateKey: "gemini-3.8-flash"},
+							{Name: "gemini-3.5-flash-lite", RateKey: "gemini-3.5-flash-lite"},
+						},
+					},
+					"global": {
+						Latency: 5 * time.Millisecond,
+						Models: []*ogem.SupportedModel{
+							{Name: "claude-sonnet-5-5", RateKey: "claude-sonnet-5-5"},
+						},
+					},
+					"us-central1": {
+						Latency: 10 * time.Millisecond,
+						Tags:    []string{"regional", "exclusive"},
+					},
+				},
+			},
+		},
+	}
+
+	proxy, err := NewProxyServer(sm, cleanup, cfg, nil, zap.NewNop().Sugar())
+	require.NoError(t, err)
+	t.Cleanup(proxy.Shutdown)
+
+	globalEP := &scriptedFallbackEndpoint{providerName: "vertex", regionName: "global", replyText: "from-global"}
+	regionalEP := &scriptedFallbackEndpoint{providerName: "vertex", regionName: "us-central1", replyText: "from-regional"}
+	proxy.mutex.Lock()
+	proxy.endpoints = []provider.AiEndpoint{globalEP, regionalEP}
+	proxy.rebuildRoutingSnapshotLocked()
+	proxy.mutex.Unlock()
+
+	// Default untagged traffic for inherited default Gemini models routes to vertex/global.
+	for _, model := range []string{"gemini-3.8-flash", "gemini-3.5-flash-lite"} {
+		eps, err := proxy.sortedEndpointsWithContext(context.Background(), "", "", model, nil)
+		require.NoError(t, err)
+		require.Len(t, eps, 1, "model %s should route to untagged vertex/global", model)
+		assert.Equal(t, "vertex", eps[0].endpoint.Provider())
+		assert.Equal(t, "global", eps[0].endpoint.Region())
+	}
+
+	// Region-specific Claude model in vertex/global routes to vertex/global.
+	claudeEPs, err := proxy.sortedEndpointsWithContext(context.Background(), "", "", "claude-sonnet-5-5", nil)
+	require.NoError(t, err)
+	require.Len(t, claudeEPs, 1)
+	assert.Equal(t, "global", claudeEPs[0].endpoint.Region())
+
+	// Explicit regional tag routes inherited default Gemini model to vertex/us-central1.
+	regionalCtx := routing.WithRequestTags(context.Background(), []string{"regional"})
+	regEPs, err := proxy.sortedEndpointsWithContext(regionalCtx, "", "", "gemini-3.8-flash", nil)
+	require.NoError(t, err)
+	require.Len(t, regEPs, 1)
+	assert.Equal(t, "us-central1", regEPs[0].endpoint.Region())
 }

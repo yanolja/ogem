@@ -310,18 +310,44 @@ func buildRoutingSnapshot(endpoints []provider.AiEndpoint, status ogem.Providers
 		b.all = append(b.all, eps...)
 	}
 
-	// Direct map traversal avoids ogem.ProvidersStatus.ForEach sorting/slice allocations
-	// while preserving exact semantics (all buckets are deterministically sorted below).
+	// Direct map traversal avoids ogem.ProvidersStatus.ForEach slice overhead
+	// while preserving exact default-region model inheritance (defaultModels + regionModels).
 	for providerName, provStatus := range status {
 		if provStatus == nil || len(provStatus.Regions) == 0 {
 			continue
 		}
+		var defaultModels []*ogem.SupportedModel
+		if defReg := provStatus.Regions["default"]; defReg != nil {
+			defaultModels = defReg.Models
+		}
 		for region, regionStatus := range provStatus.Regions {
-			if regionStatus == nil || len(regionStatus.Models) == 0 {
+			if region == "default" {
+				continue
+			}
+			var regionModels []*ogem.SupportedModel
+			var regionTags []string
+			var regionLatency time.Duration
+			if regionStatus != nil {
+				regionModels = regionStatus.Models
+				regionTags = regionStatus.Tags
+				regionLatency = regionStatus.Latency
+			}
+			var combinedModels []*ogem.SupportedModel
+			switch {
+			case len(defaultModels) == 0:
+				combinedModels = regionModels
+			case len(regionModels) == 0:
+				combinedModels = defaultModels
+			default:
+				combinedModels = make([]*ogem.SupportedModel, 0, len(defaultModels)+len(regionModels))
+				combinedModels = append(combinedModels, defaultModels...)
+				combinedModels = append(combinedModels, regionModels...)
+			}
+			if len(combinedModels) == 0 {
 				continue
 			}
 			// Always populate exactModels for resolveModelIdentifier compatibility.
-			for _, m := range regionStatus.Models {
+			for _, m := range combinedModels {
 				if m == nil {
 					continue
 				}
@@ -340,7 +366,7 @@ func buildRoutingSnapshot(endpoints []provider.AiEndpoint, status ogem.Providers
 
 			provHdrCache := make(map[string][]string, 8)
 			regHdrCache := make(map[string][]string, 32)
-			modelHdrCache := make(map[string][]string, len(regionStatus.Models))
+			modelHdrCache := make(map[string][]string, len(combinedModels))
 			getHdrSlice := func(cache map[string][]string, val string) []string {
 				if val == "" {
 					return nil
@@ -354,12 +380,12 @@ func buildRoutingSnapshot(endpoints []provider.AiEndpoint, status ogem.Providers
 			}
 
 			// Match array.Find semantics: at most one SupportedModel per (provider, region) per lookup key.
-			seenKeyInRegion := make(map[string]struct{}, len(regionStatus.Models)*2)
-			for _, m := range regionStatus.Models {
+			seenKeyInRegion := make(map[string]struct{}, len(combinedModels)*2)
+			for _, m := range combinedModels {
 				if m == nil {
 					continue
 				}
-				epTags := combineEndpointTags(regionStatus.Tags, m.Tags)
+				epTags := combineEndpointTags(regionTags, m.Tags)
 				mHdr := getHdrSlice(modelHdrCache, m.Name)
 				entries := make([]*endpointStatus, 0, len(liveEPs))
 				for _, ep := range liveEPs {
@@ -368,13 +394,13 @@ func buildRoutingSnapshot(endpoints []provider.AiEndpoint, status ogem.Providers
 					rk := effectiveRateKey(m, m.Name)
 					rep := &routing.EndpointStatus{
 						Endpoint:    ep,
-						Latency:     regionStatus.Latency,
+						Latency:     regionLatency,
 						ModelStatus: m,
 						Tags:        epTags,
 					}
 					entries = append(entries, &endpointStatus{
 						endpoint:           ep,
-						latency:            regionStatus.Latency,
+						latency:            regionLatency,
 						modelStatus:        m,
 						tags:               epTags,
 						routingEP:          rep,
